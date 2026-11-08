@@ -148,6 +148,10 @@ class Settings(BaseSettings):
     laya_url: str = "http://laya:8001"
     laya_timeout_ms: int = 5000
 
+    # Embedding registry (V2 Phase 3, 3.6): platform default model key.
+    # Resolved by name against the embedding_models table; never a seed row.
+    embedding_platform_default: str = "qwen3-vl-embedding-2b"
+
     # Logging
     log_level: str = "INFO"
 

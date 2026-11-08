@@ -184,7 +184,7 @@ def test_laya_health_proxy_and_evaluate(client: TestClient, user_factory) -> Non
     user_factory()
     body = client.get(f"{G}/health/laya").json()
     assert body.get("reachable") is True, body
-    assert body.get("model_version") == "laya-rules-1.0.0"
+    assert body.get("model_version") == "laya-td-1.0.0"
     pid = client.post(G, json={"name": "LayaP", "is_enabled": True}).json()["id"]
     client.post(f"{G}/{pid}/evaluators", json={"evaluator_type": "laya"})
     r = client.post(f"{G}/{pid}/test",
@@ -199,7 +199,7 @@ def test_migration_head_is_guardrails() -> None:
 
     cfg = Config("alembic.ini")
     heads = ScriptDirectory.from_config(cfg).get_heads()
-    assert list(heads) == ["routing_rel13"], heads  # single head: per-key routing + budget pools/holds
+    assert list(heads) == ["prompts_embd15"], heads  # single head: prompts + embedding registry (P3)
 
 
 def test_monitor_failure_is_fallback_continued(db: Session, user_factory) -> None:

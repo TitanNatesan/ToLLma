@@ -48,6 +48,7 @@ import {
 } from "./fields";
 import type { AIModel, DiscoveredModelInfo, Provider, ProviderType } from "@/types";
 import { CatalogBrowserDialog } from "./components/CatalogBrowser";
+import { EmbeddingSection, OcrSection, PlatformDefaultsSection } from "./components/CapabilitySections";
 import {
   CheckCircle2,
   Cpu,
@@ -583,6 +584,17 @@ function ProvidersPageInner() {
                   <div className="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">
                     Discovery
                   </div>
+                  <PlatformDefaultsSection />
+                  <EmbeddingSection
+                    provider={selected}
+                    isOrg={isOrg}
+                    orgName={orgName}
+                  />
+                  <OcrSection
+                    provider={selected}
+                    isOrg={isOrg}
+                    orgName={orgName}
+                  />
                   <dl className="grid grid-cols-2 gap-2">
                     <div className="flex justify-between gap-2">
                       <dt>Available Models:</dt>

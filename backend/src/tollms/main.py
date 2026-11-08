@@ -29,6 +29,8 @@ from tollms.api.models.router import router as models_router
 from tollms.api.notifications.router import router as notifications_router
 from tollms.api.orgs.router import router as orgs_router
 from tollms.api.prompt_logging.router import router as prompt_logging_router
+from tollms.api.prompts.router import router as prompts_router
+from tollms.api.embedding_models.router import router as embedding_models_router
 from tollms.api.scores.router import router as scores_router
 from tollms.api.providers.router import router as providers_router
 from tollms.api.repository.router import router as repository_router
@@ -218,6 +220,8 @@ def create_app() -> FastAPI:
     app.include_router(orgs_router)
     app.include_router(notifications_router)
     app.include_router(public_gateway_router)
+    app.include_router(prompts_router)
+    app.include_router(embedding_models_router)
     app.include_router(privacy_router)
     app.include_router(legal_router)
     app.include_router(security_router)

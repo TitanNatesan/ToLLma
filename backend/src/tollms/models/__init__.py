@@ -86,3 +86,14 @@ from tollms.models.incidents import (  # noqa: F401
     VulnerabilityReport,
 )
 from tollms.models.legal import LegalAcceptance, LegalDocument  # noqa: F401
+from tollms.models.prompts import (  # noqa: F401
+    PromptAssociation,
+    PromptTemplate,
+    PromptVersion,
+)
+from tollms.models.embedding_models import EmbeddingModel  # noqa: F401
+from tollms.models.embedding_mappings import (  # noqa: F401
+    KbChunkEmbedding,
+    KbEmbeddingMigration,
+    MemoryFactEmbedding,
+)
