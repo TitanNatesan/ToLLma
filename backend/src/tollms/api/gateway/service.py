@@ -737,8 +737,10 @@ async def _promptlog_capture(
     org. Same rule as the streaming driver (generation.py passes None too).
     """
     try:
+        from tollms.services.observability.spans import new_span, resolve_trace_id
         from tollms.services.prompt_logging import queue as promptlog_queue
 
+        span = new_span(resolve_trace_id(conversation_id, generation_id, request_id))
         promptlog_queue.enqueue_post(
             db, input_text=input_text, output_text=output_text, user_id=user_id,
             org_id=org_id, api_key_id=getattr(api_key, "id", None),
@@ -747,7 +749,7 @@ async def _promptlog_capture(
             model_id=getattr(model, "id", None),
             conversation_id=conversation_id, endpoint="chat", source="internal",
             request_id=request_id, generation_id=generation_id, status=status,
-            trace_id=str(conversation_id or generation_id or request_id or ""),
+            trace_id=span.trace_id,
             tokens=tokens, latency_ms=latency_ms, error_code=error_code,
             estimated=estimated, full_tokens=full_tokens,
             cost=({"input": cost.input_cost, "output": cost.output_cost,

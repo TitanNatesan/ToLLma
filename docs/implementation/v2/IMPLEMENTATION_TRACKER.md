@@ -1,0 +1,29 @@
+# ToLLma V2 — Master Implementation Tracker
+
+Campaign started: 2026-11-08. Branch `org`. Authority: existing security behavior > ADRs > contracts > roadmap > conventions.
+
+## Phase status
+
+| Phase | Status | Report |
+|---|---|---|
+| 1 Foundation & Reliability | COMPLETED | `PHASE_1_REPORT.md` |
+| 2 Gateway Intelligence & Reliability | IMPLEMENTING | `PHASE_2_REPORT.md` (pending) |
+| 3 Prompts, Embedding (`embd`), OCR | NOT_STARTED | — |
+| 4 Knowledge Bases & RAG | NOT_STARTED | — |
+| 5 Agents, Tools, MCP, Approvals | NOT_STARTED | — |
+| 6 Memory, Evals, Multimodal, Hardening | NOT_STARTED | — |
+
+## Phase 1 requirements
+
+| ID | Description | Status | Owner | Evidence |
+|---|---|---|---|---|
+| 1.1 | Dependency boundaries: remove services→api inversions (generation.py:617-618, guardrails/llm.py:36-37, jobs/scheduler.py:31) | COMPLETED | backend | pending |
+| 1.2 | Tenancy/authorization: shared scope-resolution helper reuse, 404-oracle preserved | COMPLETED | explore | pending |
+| 1.3 | Prompt-log reliability: bounded-queue backpressure + overflow metrics, no silent loss, idempotent persistence | COMPLETED | backend | pending |
+| 1.4 | Observability: correlation/trace IDs, span interface, PromptLog+Score preserved, redaction | COMPLETED | backend | pending |
+| 1.5 | Capability model: generation/image/ocr/text-emb/multimodal-emb/rerank flags on registry, no assumption-marking | COMPLETED | backend | pending |
+| 1.6 | Tests: queue-overflow, authz, boundary, capability, gateway regression | COMPLETED | tester | pending |
+
+## Phase 2–6
+
+Decomposed at phase entry. Canonical specs: `TOLLMA_V2_*.md` + `TOLLMA_V2_ARCHITECTURE_SUMMARY.json`.

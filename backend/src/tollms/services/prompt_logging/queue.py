@@ -41,6 +41,13 @@ _dropped_error = 0
 _duplicates = 0
 _last_error: str | None = None
 
+# Throttled full-drop warnings: every drop bumps _dropped_full + the Valkey
+# counter, but the app-log warning fires at most once per interval — a full
+# queue must not log every request (drop-not-block, never unbounded).
+_FULL_WARN_INTERVAL_S = 60.0
+_last_full_warn_at = 0.0
+_full_warn_suppressed = 0
+
 
 def _default_factory() -> Any:
     from tollms.db.session import SessionLocal
@@ -194,23 +201,29 @@ def flush(timeout_s: float = 10.0) -> bool:
 def reset_stats() -> None:
     """Zero counters (tests only). Does not touch queued items."""
     global _enqueued, _dropped_full, _dropped_error, _duplicates, _last_error
+    global _last_full_warn_at, _full_warn_suppressed
     with _lock:
         _enqueued = 0
         _dropped_full = 0
         _dropped_error = 0
         _duplicates = 0
         _last_error = None
+        _last_full_warn_at = 0.0
+        _full_warn_suppressed = 0
 
 
 def stats() -> dict[str, Any]:
     with _lock:
         return {
             "queue_depth": _queue.qsize(),
+            "maxsize": _queue.maxsize,
             "last_error": _last_error,
             "enqueued": _enqueued,
             "dropped_full": _dropped_full,
             "dropped_error": _dropped_error,
+            "dropped_total": _dropped_full + _dropped_error,
             "duplicates": _duplicates,
+            "warn_suppressed": _full_warn_suppressed,
             "running": running(),
         }
 
@@ -222,7 +235,7 @@ def enqueue_post(db: Any, **kwargs: Any) -> str:
     skipped (policy) | dropped (queue full — counter + warning, no secrets).
     Never raises.
     """
-    global _enqueued, _dropped_full
+    global _enqueued, _dropped_full, _last_full_warn_at, _full_warn_suppressed
     try:
         from tollms.services.prompt_logging import capture as capture_engine
 
@@ -237,16 +250,28 @@ def enqueue_post(db: Any, **kwargs: Any) -> str:
         except stdlib_queue.Full:
             with _lock:
                 _dropped_full += 1
+                now = time.monotonic()
+                if now - _last_full_warn_at >= _FULL_WARN_INTERVAL_S:
+                    _last_full_warn_at = now
+                    suppressed = _full_warn_suppressed
+                    _full_warn_suppressed = 0
+                    should_warn = True
+                else:
+                    _full_warn_suppressed += 1
+                    should_warn = False
+                    suppressed = 0
             try:
                 from tollms.services.observability.events import incr_counter
 
                 incr_counter("gateway.promptlog.dropped", {"reason": "full"})
             except Exception:
                 pass
-            # Ids/status only — the payload holds ciphers, never log it.
-            logger.warning(
-                "promptlog queue full (depth=%d): dropped request_id=%s status=%s",
-                _queue.qsize(), payload.get("request_id"), payload.get("status"))
+            if should_warn:
+                # Ids/status only — the payload holds ciphers, never log it.
+                logger.warning(
+                    "promptlog queue full (depth=%d): dropped request_id=%s status=%s%s",
+                    _queue.qsize(), payload.get("request_id"), payload.get("status"),
+                    f" (suppressed {suppressed} similar)" if suppressed else "")
             return "dropped"
         with _lock:
             _enqueued += 1
@@ -255,7 +280,8 @@ def enqueue_post(db: Any, **kwargs: Any) -> str:
 
             emit("gateway.promptlog.enqueued", depth=_queue.qsize(),
                  status=str(payload.get("status") or "unknown"),
-                 source=str(payload.get("source") or "unknown"))
+                 source=str(payload.get("source") or "unknown"),
+                 trace_id=str(payload.get("trace_id") or "unknown"))
             incr_counter("gateway.promptlog.enqueued")
         except Exception:
             pass

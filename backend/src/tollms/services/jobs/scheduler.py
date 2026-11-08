@@ -28,7 +28,7 @@ _scheduler: BackgroundScheduler | None = None
 
 def _provider_health_job() -> None:
     """Re-validate every active provider so admin sees healthy/broken states."""
-    from tollms.api.providers import service as providers_service
+    from tollms.services import provider_health as health_engine
 
     with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
         if not acquired:
@@ -36,19 +36,7 @@ def _provider_health_job() -> None:
             return
         db = SessionLocal()
         try:
-            providers = providers_service.list_providers(db, active_only=True)
-            logger.info("provider health check: %d providers", len(providers))
-            for provider in providers:
-                try:
-                    ok, message, _ = asyncio.run(
-                        providers_service.validate_provider(db, provider.id)
-                    )
-                    logger.info(
-                        "provider health: %s valid=%s (%s)",
-                        provider.id, ok, message[:120],
-                    )
-                except Exception:
-                    logger.exception("provider health check failed: %s", provider.id)
+            asyncio.run(health_engine.run_health_sweep(db))
         except Exception:
             logger.exception("provider health check crashed")
         finally:
@@ -149,7 +137,7 @@ def _send_deletion_notices(db, now: datetime) -> None:
 
 def _purge_user_data(db, user_id: uuid.UUID) -> dict[str, int]:
     """Hard-delete one account's data in dependency order. No commit."""
-    from sqlalchemy import delete, select, update
+    from sqlalchemy import delete, func, select, update
 
     from tollms.models.api_key import ApiKey, ApiRequestLog
     from tollms.models.attachment import Attachment
@@ -171,10 +159,14 @@ def _purge_user_data(db, user_id: uuid.UUID) -> dict[str, int]:
     from tollms.services.gateway.attachments import delete_bytes
 
     # Disk paths first: conversation-linked rows vanish via CASCADE below.
+    # Non-deleted rows only (soft-deleted rows already lost their bytes at
+    # soft-delete time, and the reported count covers live rows).
     paths = [
         row[0]
         for row in db.execute(
-            select(Attachment.storage_path).where(Attachment.user_id == user_id)
+            select(Attachment.storage_path).where(
+                Attachment.user_id == user_id, Attachment.is_deleted.is_(False)
+            )
         ).all()
     ]
     # Conversation delete CASCADEs messages -> versions/runs, linked
@@ -183,11 +175,23 @@ def _purge_user_data(db, user_id: uuid.UUID) -> dict[str, int]:
         delete(Conversation).where(Conversation.user_id == user_id)
     ).rowcount or 0
     # Strays: uploaded but never sent (conversation_id NULL, cascade missed).
-    strays = db.execute(
+    # Count live rows only; the delete itself takes soft-deleted strays too
+    # (required: Attachment.user_id has no ON DELETE action, so every stray
+    # must go before the user row can be deleted).
+    strays = db.scalar(
+        select(func.count())
+        .select_from(Attachment)
+        .where(
+            Attachment.user_id == user_id,
+            Attachment.conversation_id.is_(None),
+            Attachment.is_deleted.is_(False),
+        )
+    ) or 0
+    db.execute(
         delete(Attachment).where(
             Attachment.user_id == user_id, Attachment.conversation_id.is_(None)
         )
-    ).rowcount or 0
+    )
     for relpath in paths:
         delete_bytes(relpath)
     # Models before providers (models.provider_id has no ON DELETE action).

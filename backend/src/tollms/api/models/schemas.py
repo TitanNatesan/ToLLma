@@ -9,6 +9,15 @@ from pydantic import BaseModel, Field
 
 from tollms.models.registered_model import EndpointType
 
+# Capability vocabulary (V2 §1.5). Mapping notes — no duplicate flags:
+# - text generation IS supports_text; image-understanding input IS
+#   supports_vision (vision == image understanding, one column).
+# - supports_embeddings is the legacy aggregate (True when either embedding
+#   flavor holds); the distinct flavors are supports_text_embeddings (text
+#   input only) and supports_multimodal_embeddings (image/audio/video/pdf in).
+# - supports_ocr_extraction = OCR/document extraction (pdf/document input);
+#   supports_reranking = models.dev `reranking` type. All four new flags
+#   default False and are set only from an explicit upstream statement.
 CAPABILITY_FIELDS = (
     "supports_text",
     "supports_vision",
@@ -20,6 +29,10 @@ CAPABILITY_FIELDS = (
     "supports_reasoning",
     "supports_embeddings",
     "supports_streaming",
+    "supports_ocr_extraction",
+    "supports_text_embeddings",
+    "supports_multimodal_embeddings",
+    "supports_reranking",
 )
 
 
@@ -47,6 +60,10 @@ class ModelCreate(BaseModel):
     supports_reasoning: bool = False
     supports_embeddings: bool = False
     supports_streaming: bool = True
+    supports_ocr_extraction: bool = False
+    supports_text_embeddings: bool = False
+    supports_multimodal_embeddings: bool = False
+    supports_reranking: bool = False
     context_window: int | None = None
     max_output_tokens: int | None = None
     release_date: date | None = None
@@ -74,6 +91,10 @@ class ModelUpdate(BaseModel):
     supports_reasoning: bool | None = None
     supports_embeddings: bool | None = None
     supports_streaming: bool | None = None
+    supports_ocr_extraction: bool | None = None
+    supports_text_embeddings: bool | None = None
+    supports_multimodal_embeddings: bool | None = None
+    supports_reranking: bool | None = None
     context_window: int | None = None
     max_output_tokens: int | None = None
     release_date: date | None = None
@@ -104,6 +125,10 @@ class ModelRead(BaseModel):
     supports_reasoning: bool
     supports_embeddings: bool = False
     supports_streaming: bool
+    supports_ocr_extraction: bool = False
+    supports_text_embeddings: bool = False
+    supports_multimodal_embeddings: bool = False
+    supports_reranking: bool = False
     context_window: int | None
     max_output_tokens: int | None
     release_date: date | None
@@ -147,6 +172,12 @@ def read_model(m) -> ModelRead:
         supports_reasoning=m.supports_reasoning,
         supports_embeddings=m.supports_embeddings,
         supports_streaming=m.supports_streaming,
+        # bool(): transient (pre-flush) rows read None here; the columns
+        # are NOT NULL DEFAULT FALSE so persisted rows are always bools.
+        supports_ocr_extraction=bool(m.supports_ocr_extraction),
+        supports_text_embeddings=bool(m.supports_text_embeddings),
+        supports_multimodal_embeddings=bool(m.supports_multimodal_embeddings),
+        supports_reranking=bool(m.supports_reranking),
         context_window=m.context_window,
         max_output_tokens=m.max_output_tokens,
         release_date=m.release_date,

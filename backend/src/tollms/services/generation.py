@@ -43,6 +43,7 @@ from tollms.core.exceptions import classify_provider_failure
 from tollms.models.message_history import GenerationRun
 from tollms.models.request_log import RequestStatus
 from tollms.services import request_logs as request_log_engine
+from tollms.services import attachments as attachment_store
 from tollms.services.gateway.costing import CostBreakdown, UsageTokens, calculate, is_priced, prices_for_model, pricing_pin
 from tollms.services.model_repository.lookup import find_for_model
 
@@ -560,9 +561,10 @@ class GenerationManager:
         cancelled-partial, failed). Fail-open: never raises, never touches
         Valkey usage counters, never logs content."""
         try:
+            from tollms.services.observability.spans import new_span, resolve_trace_id
             from tollms.services.prompt_logging import queue as promptlog_queue
 
-            trace_id = str(spec.conversation_id or spec.generation_id)
+            span = new_span(resolve_trace_id(spec.conversation_id, spec.generation_id))
             promptlog_queue.enqueue_post(
                 db, input_text=spec.history_text, output_text=text,
                 user_id=spec.user_id, org_id=spec.org_id,
@@ -571,7 +573,7 @@ class GenerationManager:
                 conversation_id=spec.conversation_id, endpoint="chat",
                 source="internal", request_id=spec.key_request_id,
                 generation_id=spec.generation_id, status=status,
-                trace_id=trace_id,
+                trace_id=span.trace_id,
                 tokens={"prompt": tokens.prompt, "completion": tokens.completion},
                 estimated=estimated,
                 full_tokens={"total": tokens.prompt + tokens.completion,
@@ -614,15 +616,7 @@ class GenerationManager:
         if not images:
             return []
         try:
-            from tollms.api.attachments import service as attachment_service
-            from tollms.api.attachments.schemas import AttachmentRead
-        except Exception:
-            logger.warning(
-                "generation %s: inline image persistence unavailable", spec.generation_id, exc_info=True
-            )
-            return []
-        try:
-            rows = attachment_service.persist_inline_images(
+            rows = attachment_store.persist_inline_images(
                 db,
                 images=images,
                 conversation_id=spec.conversation_id,
@@ -630,7 +624,7 @@ class GenerationManager:
                 user_id=spec.user_id,
                 model_label=spec.model_label,
             )
-            return [AttachmentRead.model_validate(row).model_dump(mode="json") for row in rows]
+            return [attachment_store.attachment_card(row) for row in rows]
         except Exception:
             logger.warning(
                 "generation %s: inline image persistence failed", spec.generation_id, exc_info=True

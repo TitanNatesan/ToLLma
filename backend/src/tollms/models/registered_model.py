@@ -129,6 +129,15 @@ class AIModel(SoftDeleteMixin, TimestampedModel):
     supports_reasoning: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     supports_embeddings: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     supports_streaming: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # V2 §1.5 distinct capability flags. All default False and are only set
+    # from an explicit upstream statement (models.dev `type` / `modalities`
+    # via the repository row), never inferred. supports_vision doubles as
+    # image-understanding input (no duplicate flag); supports_embeddings stays
+    # as the legacy aggregate (True when either embedding flavor is True).
+    supports_ocr_extraction: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    supports_text_embeddings: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    supports_multimodal_embeddings: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    supports_reranking: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     context_window: Mapped[int | None] = mapped_column(nullable=True)
     max_output_tokens: Mapped[int | None] = mapped_column(nullable=True)

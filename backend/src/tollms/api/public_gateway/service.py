@@ -794,6 +794,7 @@ async def _promptlog_capture(db: Session, prepared: _Prepared, *,
     """Prompt-log hook: immutable ledger write, fail-open always. Never raises,
     never touches Valkey usage counters, never logs content or raw keys."""
     try:
+        from tollms.services.observability.spans import new_span
         from tollms.services.prompt_logging import queue as promptlog_queue
 
         ctx = prepared.ctx
@@ -816,7 +817,7 @@ async def _promptlog_capture(db: Session, prepared: _Prepared, *,
             conversation_id=None, endpoint=prepared.unified.endpoint,
             source="external", request_id=prepared.meta.request_id,
             generation_id=_deterministic_generation_id(prepared.meta.request_id),
-            trace_id=prepared.meta.request_id,
+            trace_id=new_span(prepared.meta.request_id).trace_id,
             session_key=getattr(prepared.meta, "session_key", None),
             status=status,
             tokens=({"prompt": tokens.prompt, "completion": tokens.completion}

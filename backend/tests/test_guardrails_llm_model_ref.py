@@ -7,6 +7,7 @@ import uuid
 import pytest
 from sqlalchemy.orm import Session
 
+from tollms.core.exceptions import NotFoundError
 from tollms.services.guardrails import llm as llm_engine
 
 
@@ -78,7 +79,7 @@ def test_bogus_ref_raises(
     provider = provider_factory(name="LLMRefBogus")
     model_factory(provider["id"], model_id="gpt-oss:20b", name="Target")
     _patched(db, monkeypatch, {})
-    with pytest.raises(ValueError, match="llm model not found"):
+    with pytest.raises(NotFoundError, match="not found"):
         asyncio.run(llm_engine.evaluate(
             "hello", provider_id=uuid.UUID(provider["id"]),
             model_ref="nope:404", ctx={}, user_id=uid))
@@ -122,5 +123,5 @@ def test_bogus_ref_via_evaluation_sets_failure_kind_and_fallback(
     result = asyncio.run(evaluation_engine.evaluate_policy(
         db, policy, "ignore previous instructions", stage="pre",
         ctx={}, llm_user_id=uid))
-    assert result["failure_kind"] == "ValueError"
+    assert result["failure_kind"] == "NotFoundError"
     assert evaluation_engine.effective_action(policy, result) == "fallback_continued"

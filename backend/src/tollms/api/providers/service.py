@@ -4,7 +4,6 @@ import inspect
 import json
 import logging
 import os
-import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -21,6 +20,11 @@ from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.locks import locked
 from tollms.services.cache.manager import cache_invalidate_sync, get_manager
 from tollms.services.gateway.factory import build_adapter
+from tollms.services.provider_health import (
+    VALIDATION_MESSAGE_MAX_LENGTH,
+    check_provider,
+    sanitize_validation_message,
+)
 from tollms.services.observability.events import emit
 from tollms.models.registered_model import AIModel
 from tollms.models.provider import Provider, ProviderType
@@ -28,29 +32,6 @@ from tollms.api.providers.schemas import DiscoveredModelInfo, DiscoveryResult, P
 
 logger = logging.getLogger(__name__)
 
-VALIDATION_MESSAGE_MAX_LENGTH = 500
-
-_SK_RE = re.compile(r"sk-[A-Za-z0-9_-]{8,}")
-_BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/=]+", re.IGNORECASE)
-_API_KEY_VALUE_RE = re.compile(r"(api[_-]?key\s*[:=]\s*['\"]?)[^\s'\";,]+", re.IGNORECASE)
-_URL_USERINFO_RE = re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@")
-
-
-def sanitize_validation_message(message: str | None) -> str | None:
-    """Scrub secret material from a validation message before persisting.
-
-    Probe errors can echo credentials (rejected keys, bearer tokens, URLs
-    carrying userinfo), and the message is surfaced on the admin providers
-    endpoint — so redact key-like tokens and URL userinfo, then truncate.
-    Only the text is rewritten; the valid/invalid status is untouched.
-    """
-    if not message:
-        return message
-    scrubbed = _SK_RE.sub("[redacted]", message)
-    scrubbed = _BEARER_RE.sub("Bearer [redacted]", scrubbed)
-    scrubbed = _API_KEY_VALUE_RE.sub(r"\1[redacted]", scrubbed)
-    scrubbed = _URL_USERINFO_RE.sub(r"\1[redacted]@", scrubbed)
-    return scrubbed[:VALIDATION_MESSAGE_MAX_LENGTH]
 
 
 def masked_credentials(provider: Provider) -> dict[str, str]:
@@ -314,34 +295,9 @@ async def validate_provider(
     provider = get_provider(db, provider_id, user_id)
     if user_id is not None and provider.org_id is not None:
         _require_org_provider_perm(db, provider, user_id, "Providers.Validate")
-    manager = get_manager()
-    if transport is None:
-        hit = await manager.get(cache_keys.provider_validation(provider.id))
-        if isinstance(hit, dict) and "valid" in hit:
-            logger.info("provider %s validation: cache hit", provider.id)
-            return bool(hit["valid"]), str(hit.get("message", "")), float(hit.get("latency_ms", 0))
-    adapter = build_adapter(provider, None, decrypted_credentials(provider), transport)
-    try:
-        valid, message, latency = await adapter.validate_credentials()
-    except Exception as e:
-        logger.exception("provider %s validation crashed", provider.id)
-        valid, message, latency = False, f"validation failed: {e}", 0
-    # Probe errors may echo secrets; scrub before persisting, caching,
-    # returning or logging so the admin `validation_message` never stores them.
-    message = sanitize_validation_message(message) or ""
-    checked_at = datetime.now(timezone.utc)
-    provider.validation_status = "valid" if valid else "invalid"
-    provider.validation_message = message
-    provider.last_validated_at = checked_at
-    db.commit()
-    if transport is None:
-        await manager.set(
-            cache_keys.provider_validation(provider.id),
-            {"valid": valid, "message": message, "latency_ms": latency, "checked_at": checked_at.isoformat()},
-            ttl=cache_ttl.VALIDATION,
-        )
-    logger.info("provider %s validation: valid=%s (%s)", provider.id, valid, message)
-    return valid, message, latency
+    # The api module's factory reference is the historical test seam
+    # (monkeypatch on this module), so it is passed through explicitly.
+    return await check_provider(db, provider, transport, adapter_factory=build_adapter)
 
 
 # Failure-triggered revalidation: minimum interval per provider between

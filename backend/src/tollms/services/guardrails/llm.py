@@ -10,7 +10,85 @@ import logging
 import time
 from typing import Any
 
+from sqlalchemy import or_, select
+from sqlalchemy.exc import SQLAlchemyError
+
+from tollms.core.crypto import decrypt
+from tollms.core.exceptions import NotFoundError
+from tollms.models.organization import Membership, MembershipState
+from tollms.models.provider import Provider
+from tollms.models.registered_model import AIModel
+
 logger = logging.getLogger(__name__)
+
+
+def _active_org_ids(db, user_id) -> set:
+    """Org ids where `user_id` holds ACTIVE, live membership."""
+    return set(
+        db.scalars(
+            select(Membership.org_id).where(
+                Membership.user_id == user_id,
+                Membership.is_deleted.is_(False),
+                Membership.state == MembershipState.ACTIVE.value,
+            )
+        )
+    )
+
+
+def _resolve_provider(db, provider_id, user_id, *, personal_only: bool = False):
+    """Scoped provider lookup or 404 oracle (never leaks existence).
+
+    Mirrors ``api.providers.service.get_provider``: ``personal_only`` hides
+    org-owned rows, ``user_id`` None is unscoped (internal callers), org rows
+    require ACTIVE membership, personal rows require ownership.
+    """
+    provider = db.get(Provider, provider_id)
+    if provider is None or provider.is_deleted:
+        raise NotFoundError(f"provider {provider_id} not found")
+    if personal_only and provider.org_id is not None:
+        raise NotFoundError(f"provider {provider_id} not found")
+    if user_id is None:
+        return provider
+    if provider.org_id is not None:
+        if provider.org_id not in _active_org_ids(db, user_id):
+            raise NotFoundError(f"provider {provider_id} not found")
+        return provider
+    if provider.user_id != user_id:
+        raise NotFoundError(f"provider {provider_id} not found")
+    return provider
+
+
+def _visible_provider_ids(db, user_id) -> set:
+    """Providers visible to `user_id`: personal owned rows plus org providers
+    of the caller's ACTIVE orgs. Mirrors ``api.models.service``."""
+    org_ids = _active_org_ids(db, user_id)
+    personal = (Provider.org_id.is_(None)) & (Provider.user_id == user_id)
+    if org_ids:
+        stmt = select(Provider.id).where(or_(personal, Provider.org_id.in_(list(org_ids))))
+    else:
+        stmt = select(Provider.id).where(personal)
+    return set(db.scalars(stmt))
+
+
+def _resolve_model(db, model_id, user_id):
+    """Scoped model lookup or 404 oracle. Mirrors
+    ``api.models.service.get_model`` (owner must be live; visibility follows
+    the caller's personal + ACTIVE-org providers)."""
+    model = db.get(AIModel, model_id)
+    if model is None or model.is_deleted:
+        raise NotFoundError(f"model {model_id} not found")
+    owner = db.scalar(select(Provider).where(Provider.id == model.provider_id))
+    if owner is None or owner.is_deleted or not owner.is_active:
+        raise NotFoundError(f"model {model_id} not found")
+    if user_id is not None and owner.id not in _visible_provider_ids(db, user_id):
+        raise NotFoundError(f"model {model_id} not found")
+    return model
+
+
+def _decrypted_credentials(provider) -> dict:
+    import json
+
+    return json.loads(decrypt(provider.credentials_encrypted))
 
 _PROMPT = (
     "You are a content safety judge. Reply with exactly one line of JSON: "
@@ -30,36 +108,33 @@ async def evaluate(text: str, *, provider_id, model_ref: str | None,
     `scope_org_id` None means personal-only provider semantics, otherwise
     the provider must live in that org.
     """
-    # Local imports: services engines never import api/ or tollms.main.
-    import json
-
-    from tollms.api.models.service import get_model
-    from tollms.api.providers.service import decrypted_credentials, get_provider
+    # Local imports: engines stay below the feature-service layer.
     from tollms.db.session import SessionLocal
     from tollms.services.gateway.factory import build_adapter
-
-    from tollms.core.exceptions import NotFoundError
 
     started = time.monotonic()
     db = SessionLocal()
     try:
         if scope_org_id is None:
-            provider = get_provider(db, provider_id, user_id, personal_only=True)
+            provider = _resolve_provider(db, provider_id, user_id, personal_only=True)
         else:
-            provider = get_provider(db, provider_id, user_id)
+            provider = _resolve_provider(db, provider_id, user_id)
             if provider.org_id != scope_org_id:
                 raise NotFoundError(f"provider {provider_id} not found")
-        from sqlalchemy import select
-
-        from tollms.models.registered_model import AIModel
-
         model = None
         if model_ref is not None:
             try:
                 from uuid import UUID
 
-                model = get_model(db, UUID(str(model_ref)), user_id)
-            except Exception:
+                model = _resolve_model(db, UUID(str(model_ref)), user_id)
+            except NotFoundError:
+                model = None
+            except (ValueError, AttributeError, TypeError):
+                # Not a UUID: fall through to the plain model_id lookup below.
+                model = None
+            except SQLAlchemyError:
+                # Infra failure, not "not found": never mask it as a 404.
+                logger.warning("llm evaluator model lookup failed", exc_info=True)
                 model = None
             if model is None:
                 # Plain model_id string (e.g. "gpt-oss:20b"): resolve it on
@@ -74,7 +149,7 @@ async def evaluate(text: str, *, provider_id, model_ref: str | None,
                     )
                 ).first()
             if model is None:
-                raise ValueError(f"llm model not found: {model_ref}")
+                raise NotFoundError(f"model {model_ref} not found")
         else:
             model = db.scalars(
                 select(AIModel).where(
@@ -83,8 +158,8 @@ async def evaluate(text: str, *, provider_id, model_ref: str | None,
                 ).order_by(AIModel.created_at)
             ).first()
         if model is None:
-            raise ValueError("no model available for llm evaluation")
-        credentials = decrypted_credentials(provider)
+            raise NotFoundError(f"model for provider {provider.id} not found")
+        credentials = _decrypted_credentials(provider)
         adapter = build_adapter(provider, model, credentials)
         prompt = (_PROMPT + (text or "")[:8000])
         # Recursion guard: the judge prompt must never re-enter guardrails.

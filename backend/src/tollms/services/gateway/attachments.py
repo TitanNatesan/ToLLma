@@ -35,6 +35,9 @@ EXT_KIND: dict[str, str] = {
 
 # (offset, magic) pairs checked when the header is long enough. A positive
 # mismatch rejects the upload; unknown/short headers pass (extension wins).
+# Entries in _OR_MAGIC match when ANY pair matches (e.g. MP3 is ID3v2-tagged
+# *or* a raw frame sync); every other entry requires ALL pairs (RIFF+WEBP,
+# RIFF+AVI).
 MAGIC: dict[str, list[tuple[int, bytes]]] = {
     "png": [(0, b"\x89PNG")],
     "jpg": [(0, b"\xff\xd8")],
@@ -66,12 +69,26 @@ def detect_kind(filename: str) -> str:
     return kind
 
 
+# Extensions whose magic pairs are alternatives (any match passes).
+_OR_MAGIC: frozenset[str] = frozenset({"mp3"})
+
+
 def sniff_ok(filename: str, head: bytes) -> bool:
     """True unless magic bytes positively contradict the extension."""
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     checks = MAGIC.get(ext)
     if not checks:
         return True
+    if ext in _OR_MAGIC:
+        # Any match passes; a header that is a strict prefix of an
+        # alternative (truncated read) cannot contradict it — only a
+        # header that disagrees with every alternative rejects.
+        for offset, magic in checks:
+            if len(head) < offset:
+                continue
+            if magic.startswith(head[offset : offset + len(magic)]):
+                return True
+        return False
     for offset, magic in checks:
         if len(head) < offset + len(magic):
             continue
@@ -108,8 +125,9 @@ def save_bytes(user_id: uuid.UUID | None, scope: str, filename: str, data: bytes
 
 def read_bytes(relpath: str) -> bytes:
     """Read bytes by stored relpath. Traversal outside storage_dir is rejected."""
-    dest = (storage_root() / relpath).resolve()
-    if storage_root().resolve() not in dest.parents:
+    root = storage_root().resolve()
+    dest = (root / relpath).resolve()
+    if root not in dest.parents:
         raise ValidationError("invalid storage path")
     try:
         return dest.read_bytes()
@@ -119,7 +137,11 @@ def read_bytes(relpath: str) -> bytes:
 
 def delete_bytes(relpath: str) -> None:
     try:
-        (storage_root() / relpath).unlink(missing_ok=True)
+        root = storage_root().resolve()
+        dest = (root / relpath).resolve()
+        if root not in dest.parents:
+            raise ValidationError("invalid storage path")
+        dest.unlink(missing_ok=True)
     except Exception:
         logger.warning("attachment file delete failed: %s", relpath, exc_info=True)
 

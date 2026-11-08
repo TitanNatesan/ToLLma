@@ -158,6 +158,48 @@ def _lookup_uncached(db: Session, query: str, provider_hint: str | None = None) 
     return rows[0] if rows else None
 
 
+# Upstream modality spellings that count as document input (v1 api.json uses
+# the generic "pdf"; v2 MIME spellings are accepted for forward-compat).
+_OCR_INPUT_MODALITIES = {"pdf", "document", "file"}
+
+
+def _is_text_modality(modality: str) -> bool:
+    return modality == "text" or modality.startswith("text/")
+
+
+def _is_ocr_modality(modality: str) -> bool:
+    mod = modality.lower()
+    return mod in _OCR_INPUT_MODALITIES or "pdf" in mod
+
+
+def _upstream_model_signals(entry: RepositoryModel) -> tuple[str | None, list[str]]:
+    """Explicit upstream capability signals for one repository row.
+
+    Returns (model_type, input_modalities), both from the persisted
+    models.dev payload (raw_source_payload) so new upstream fields work
+    without a schema change. Never fabricates: empty/unknown upstream
+    inputs come back empty (no fallback to the row's per-modality columns,
+    which describe text-generation capability, not embedding/OCR).
+    """
+    raw = getattr(entry, "raw_source_payload", None) or {}
+    info = raw.get("modelsdev") or {}
+    if not isinstance(info, dict):
+        info = {}
+    raw_type = info.get("type")
+    model_type = str(raw_type).strip().lower() if isinstance(raw_type, str) and raw_type.strip() else None
+    modalities = info.get("modalities") or {}
+    inputs = (
+        [str(m).lower() for m in (modalities.get("input") or []) if isinstance(m, str)]
+        if isinstance(modalities, dict)
+        else []
+    )
+    # Explicit only (matches the backfill migration): empty/unknown upstream
+    # inputs stay empty so embedding/OCR/rerank flags default False. The
+    # text-generation flag in suggest_payload still falls back to the row's
+    # own chat columns — which never imply embedding/OCR capability.
+    return model_type, inputs
+
+
 def suggest_payload(entry: RepositoryModel) -> dict[str, Any]:
     """Map a repository entry to AIModel create fields. Prices converted per-token -> per-1M."""
     from decimal import Decimal as _Decimal
@@ -178,6 +220,8 @@ def suggest_payload(entry: RepositoryModel) -> dict[str, Any]:
     legacy = endpoint_enum(primary)
     endpoints = set(supported)
     chat_capable = bool(entry.supports_chat) or bool(endpoints & {"responses", "chat_completions", "messages", "converse"})
+    model_type, upstream_inputs = _upstream_model_signals(entry)
+    is_embedding = model_type == "embedding" or "embeddings" in endpoints
     return {
         "model_id": entry.provider_model_id,
         "name": entry.display_name or entry.provider_model_id,
@@ -197,8 +241,18 @@ def suggest_payload(entry: RepositoryModel) -> dict[str, Any]:
         "supports_image_generation": entry.supports_image_output or "images/generations" in endpoints,
         "supports_tool_calling": entry.supports_tool_calling,
         "supports_reasoning": entry.supports_reasoning,
-        "supports_embeddings": entry.supports_embeddings or "embeddings" in endpoints,
+        "supports_embeddings": entry.supports_embeddings or "embeddings" in endpoints or model_type == "embedding",
         "supports_streaming": entry.supports_streaming and chat_capable,
+        # V2 §1.5 distinct flags (explicit upstream statements only; the
+        # supports_*_input columns above are unchanged). supports_vision
+        # already covers image-understanding input — no duplicate flag.
+        "supports_ocr_extraction": any(_is_ocr_modality(m) for m in upstream_inputs),
+        "supports_text_embeddings": is_embedding and bool(upstream_inputs) and all(
+            _is_text_modality(m) for m in upstream_inputs
+        ),
+        "supports_multimodal_embeddings": is_embedding
+        and any(not _is_text_modality(m) for m in upstream_inputs),
+        "supports_reranking": model_type == "reranking",
         # Extended composer capabilities live in model metadata (no extra
         # columns): video/files/caching plus the media rate card the cost
         # estimator reads. Image generation is also a first-class flag below.

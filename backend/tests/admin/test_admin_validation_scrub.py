@@ -30,6 +30,11 @@ SECRET_SAMPLES = (
     "request rejected (api_key=supersecret123) retry later",
     "missing api-key=hunter2-secret-value in headers",
     "could not connect to https://deploy:s3cret-value@proxy.internal:8080/v1",
+    "get https://api.example.com/v1/models?key=query-secret-123 failed",
+    "get https://api.example.com/v1?foo=1&token=query-token-456 failed",
+    "header x-api-key: header-secret-789 rejected",
+    "auth failed token: colon-token-000 retry",
+    'probe echoed {"api_key": "json-secret-111"} back',
 )
 
 
@@ -53,7 +58,9 @@ def _assert_scrubbed(original: str, scrubbed: str | None) -> None:
     assert isinstance(scrubbed, str), f"expected a string, got {type(scrubbed).__name__}"
     assert "[redacted]" in scrubbed, f"nothing redacted: {scrubbed!r}"
     for token in ("sk-abcDEF1234567890", "abcDEF123.xyz_456-789", "supersecret123",
-                  "hunter2-secret-value", "s3cret-value"):
+                  "hunter2-secret-value", "s3cret-value", "query-secret-123",
+                  "query-token-456", "header-secret-789", "colon-token-000",
+                  "json-secret-111"):
         if token in original:
             assert token not in scrubbed, f"secret leaked: {token!r} in {scrubbed!r}"
     assert len(scrubbed) <= provider_service.VALIDATION_MESSAGE_MAX_LENGTH

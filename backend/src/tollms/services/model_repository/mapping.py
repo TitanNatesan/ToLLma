@@ -51,6 +51,11 @@ FALLBACK_SUGGESTED: dict[str, Any] = {
     "supports_tool_calling": False,
     "supports_reasoning": False,
     "supports_streaming": True,
+    "supports_embeddings": False,
+    "supports_ocr_extraction": False,
+    "supports_text_embeddings": False,
+    "supports_multimodal_embeddings": False,
+    "supports_reranking": False,
     "endpoint_type": "chat_completions",
 }
 
