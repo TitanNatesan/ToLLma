@@ -32,11 +32,13 @@ from tollms.models.organization import (  # noqa: F401
     TeamMembership,
     TeamPermissionSet,
 )
+from tollms.models.budgets import BudgetEvent, BudgetHold, BudgetPool  # noqa: F401
 from tollms.models.password_reset import PasswordResetToken  # noqa: F401
 from tollms.models.provider import Provider, ProviderType  # noqa: F401
 from tollms.models.provider_catalog import ProviderCatalog  # noqa: F401
 from tollms.models.purge_audit import PurgeAuditLog  # noqa: F401
 from tollms.models.registered_model import AIModel, EndpointType  # noqa: F401
+from tollms.models.routing import KeyRoutingConfig, RoutingDecision  # noqa: F401
 from tollms.models.guardrail import (  # noqa: F401
     Action,
     Category,

@@ -11,6 +11,7 @@ from tollms.core.security import require_active_user
 from tollms.models.user import User
 from tollms.api.providers import service
 from tollms.api.providers.schemas import (
+    ProviderReliabilityRead,
     ProviderSecurityRead,
     DiscoveryResult,
     DraftDiscoveredModel,
@@ -129,3 +130,13 @@ def security(
     """Encryption validation for a provider's stored credentials."""
     provider = service.get_provider(db, provider_id, user.id)
     return ProviderSecurityRead.model_validate(service.credential_security(provider))
+@router.get("/{provider_id}/reliability", response_model=ProviderReliabilityRead)
+def reliability(
+    provider_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_active_user),
+) -> ProviderReliabilityRead:
+    """Breaker + health read for one provider (never probes)."""
+    return ProviderReliabilityRead.model_validate(
+        service.get_reliability(db, provider_id, user.id)
+    )

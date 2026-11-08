@@ -62,6 +62,29 @@ def _usage_rollup_job() -> None:
             db.close()
 
 
+def _budget_holds_job() -> None:
+    """Expire stale budget holds (durable mirror of Valkey reservations).
+
+    Valkey counters self-heal by TTL, so this sweep only retires the rows —
+    it never touches usage accounting. Lock-guarded, fail-open, skipped
+    under pytest like every other job.
+    """
+    from tollms.services.budgets import holds as hold_engine
+
+    with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
+        if not acquired:
+            logger.warning("budget holds sweep skipped: lock held")
+            return
+        db = SessionLocal()
+        try:
+            closed = hold_engine.reconcile_expired(db)
+            logger.info("budget holds sweep finished: %d stale holds expired", closed)
+        except Exception:
+            logger.exception("budget holds sweep crashed")
+        finally:
+            db.close()
+
+
 def _cleanup_job() -> None:
     """Delete used OR expired password-reset tokens (single-use + time-boxed)."""
     from datetime import datetime, timezone
@@ -415,6 +438,12 @@ def _promptlog_cleanup_job() -> None:
 
 JOB_DEFS: tuple[dict, ...] = (
     {
+        "id": "budget-holds",
+        "func": _budget_holds_job,
+        "trigger": "interval",
+        "minutes": 5,
+    },
+    {
         "id": "provider-health",
         "func": _provider_health_job,
         "trigger": "interval",
@@ -461,7 +490,7 @@ def start() -> None:
         sched.add_job(func, trigger, id=job_id, replace_existing=True, **options)
     sched.start()
     _scheduler = sched
-    logger.info("operations scheduler started (health 24h, rollup 1h, cleanup 1d, deletion 1d, promptlog 1d)")
+    logger.info("operations scheduler started (holds 5m, health 24h, rollup 1h, cleanup 1d, deletion 1d, promptlog 1d)")
 
 
 def shutdown() -> None:

@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from tollms.api.keys import analytics as key_analytics
+from tollms.api.keys import routing as key_routing
 from tollms.api.keys import service
 from tollms.api.keys.schemas import (
     ApiKeyCreate,
@@ -18,6 +19,9 @@ from tollms.api.keys.schemas import (
     ModelPermissionIn,
     PolicyIn,
     PolicyRead,
+    RoutingConfigIn,
+    RoutingConfigRead,
+    RoutingDecisionRead,
 )
 from tollms.core.deps import get_db
 from tollms.core.security import require_active_user
@@ -150,3 +154,37 @@ def analytics(
     user: User = Depends(require_active_user),
 ) -> KeyAnalytics:
     return key_analytics.get_analytics(db, key_id, user.id, preset)
+
+
+@router.get("/{key_id}/routing", response_model=RoutingConfigRead | None)
+def get_routing(
+    key_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(require_active_user)
+) -> RoutingConfigRead | None:
+    """Read the key routing switch (null when never configured)."""
+    row = key_routing.get_routing(db, key_id, user.id)
+    return RoutingConfigRead.model_validate(row) if row is not None else None
+
+
+@router.patch("/{key_id}/routing", response_model=RoutingConfigRead)
+def patch_routing(
+    key_id: uuid.UUID,
+    data: RoutingConfigIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_active_user),
+) -> RoutingConfigRead:
+    """Upsert the key routing switch."""
+    return RoutingConfigRead.model_validate(key_routing.put_routing(db, key_id, data, user.id))
+
+
+@router.get("/{key_id}/routing/decisions", response_model=list[RoutingDecisionRead])
+def routing_decisions(
+    key_id: uuid.UUID,
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_active_user),
+) -> list[RoutingDecisionRead]:
+    """Decision audit trail for one key (newest first, owner-scoped)."""
+    return [
+        RoutingDecisionRead.model_validate(row)
+        for row in key_routing.list_decisions(db, key_id, user.id, limit=limit)
+    ]

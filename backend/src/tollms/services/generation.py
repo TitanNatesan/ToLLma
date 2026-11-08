@@ -411,12 +411,32 @@ class GenerationManager:
             db.rollback()
             logger.warning("generation %s: progress flush failed", spec.generation_id, exc_info=True)
 
+    def _breaker_key(self, spec: GenerationSpec) -> str | None:
+        try:
+            return str(spec.provider_id) if spec.provider_id is not None else None
+        except Exception:
+            return None
+
+    def _breaker_done(self, spec: GenerationSpec, exc: BaseException | None) -> None:
+        """Feed streaming outcomes into the breaker (no retries here: bytes
+        may already be delivered). Never raises, never changes row handling."""
+        try:
+            from tollms.services.reliability import breaker as _breaker
+
+            if exc is None:
+                _breaker.on_success(self._breaker_key(spec))
+            else:
+                _breaker.on_failure(self._breaker_key(spec), exc)
+        except Exception:
+            logger.warning("generation %s: breaker record failed", spec.generation_id, exc_info=True)
+
     async def _finish_completed(self, db, spec: GenerationSpec, result: ChatResult) -> dict:
         tokens, breakdown, estimated, price_pin, priced = self._price(db, spec, result, partial=False)
         latency_ms = (datetime.now(timezone.utc) - self._started(db, spec)).total_seconds() * 1000
         await self._store_final(db, spec, result.text, tokens, breakdown, latency_ms, MessageStatus.COMPLETED, None, estimated,
                                 finish_reason=result.finish_reason, pricing_version=price_pin, priced=priced)
         _reconcile_key_policy(spec, completed=True, result=result, tokens=tokens, breakdown=breakdown)
+        self._breaker_done(spec, None)
         attachments = self._store_inline_images(db, spec, result)
         await self._cache_write_state(spec, MessageStatus.COMPLETED.value, result.text)
         self._invalidate_usage(spec)
@@ -440,6 +460,7 @@ class GenerationManager:
 
     async def _finish_failed(self, db, spec: GenerationSpec, result: ChatResult, error: str) -> dict:
         classified = classify_provider_failure(RuntimeError(error))
+        self._breaker_done(spec, RuntimeError(error))
         spec.error_code = classified.code.value
         tokens, breakdown, estimated, price_pin, priced = self._price(db, spec, result, partial=True)
         latency_ms = (datetime.now(timezone.utc) - self._started(db, spec)).total_seconds() * 1000

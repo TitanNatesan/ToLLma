@@ -49,6 +49,9 @@ from tollms.services.cost_estimator import (
     media_rate_card,
 )
 from tollms.services.gateway import dispatch
+from tollms.services.reliability import breaker as reliability
+from tollms.services.reliability import idempotency as idem_store
+from tollms.services.reliability import reconcile as accounting
 from tollms.services.gateway.adapters.base import (
     BaseProviderAdapter,
     ChatResult,
@@ -76,6 +79,9 @@ logger = logging.getLogger(__name__)
 
 CHAT_ENDPOINTS = frozenset({"chat_completions", "responses", "messages"})
 MEDIA_ENDPOINTS = frozenset({"images", "image_edits", "videos"})
+# Idempotency store cap for media outcomes (M4): larger payloads skip caching
+# so a same-key retry executes fresh instead of replaying nothing.
+MEDIA_IDEM_MAX_BYTES = 256 * 1024
 _STATUS_CODES = {
     401: "UNAUTHENTICATED",
     403: "FORBIDDEN",
@@ -403,6 +409,24 @@ def _org_cap_usd(db: Session, ctx: KeyContext) -> Decimal | None:
     return key_policy.org_cap_usd(db, ctx)
 
 
+def _audit_route(db: Session, ctx: KeyContext, meta: ClientMeta, provider, model) -> None:
+    """Best-effort routing decision audit on live traffic (M2). Never raises.
+
+    Runs between the allow-list and the budget gates: the selector + decision
+    row observe every opted-in request without changing serving behavior.
+    """
+    try:
+        from tollms.api.keys import routing as routing_service
+
+        routing_service.maybe_audit_route(
+            db, ctx.key_id, ctx.user_id,
+            provider_id=provider.id, model_id=model.id,
+            request_id=meta.request_id,
+        )
+    except Exception:
+        logger.warning("public gateway: routing audit failed", exc_info=True)
+
+
 def _record_usage(
     ctx: KeyContext,
     provider: Provider,
@@ -453,6 +477,10 @@ class _Prepared:
     provider_label: str = field(init=False)
     model_label: str = field(init=False)
     org_cap: Decimal | None = None
+    # Idempotency claim for this request (None = no key / fail-open).
+    idem: Any = None
+    # Replay of a stored outcome: never touches limits or usage ledgers.
+    is_replay: bool = False
 
     def __post_init__(self) -> None:
         self.provider_label = self.provider.provider_type.value.lower()
@@ -559,6 +587,7 @@ def _prepare(
         raise NotFoundError(f"model not found: {unified.model_identifier}")
     if not ctx.model_allowed(provider.id, model.id):
         raise ForbiddenError("model_not_allowed")
+    _audit_route(db, ctx, meta, provider, model)
     _require_capability(model, unified.endpoint)
     if unified.endpoint in CHAT_ENDPOINTS:
         _require_chat_capabilities(model, unified)
@@ -840,7 +869,232 @@ async def _promptlog_capture(db: Session, prepared: _Prepared, *,
         logger.warning("public gateway promptlog hook failed", exc_info=True)
 
 
+# --- idempotency (Idempotency-Key) ------------------------------------------------------
+
+
+def _idem_fingerprint(unified: UnifiedRequest) -> str:
+    """Request shape the idempotency key maps to (endpoint + model + body)."""
+    messages = [
+        {
+            "role": message.role,
+            "content": message.content,
+            "media": [
+                {"kind": part.kind, "mime": part.mime_type, "len": len(part.data_b64)}
+                for part in message.media
+            ],
+            "extra": message.extra,
+        }
+        for message in unified.messages
+    ]
+    return idem_store.fingerprint({
+        "endpoint": unified.endpoint,
+        "model": unified.model_identifier,
+        "stream": unified.stream,
+        "system": unified.system,
+        "max_tokens": unified.max_tokens,
+        "temperature": unified.temperature,
+        "top_p": unified.top_p,
+        "stop": unified.stop,
+        "tools": unified.tools,
+        "tool_choice": unified.tool_choice,
+        "reasoning_level": unified.reasoning_level,
+        "prompt": unified.prompt,
+        "media_options": unified.media_options,
+        "response_format": unified.response_format,
+        "messages": messages,
+        "raw": unified.raw,
+    })
+
+
+def _stored_chat_outcome(
+    prepared: _Prepared,
+    *,
+    text: str,
+    usage: UsageTokens,
+    total: int,
+    breakdown: CostBreakdown,
+    tool_calls: list[dict[str, Any]] | None,
+    finish_reason: str | None,
+    estimated: bool,
+) -> dict[str, Any]:
+    return {
+        "kind": "chat",
+        "text": text,
+        "usage": {
+            "prompt": usage.prompt, "completion": usage.completion,
+            "cache_read": usage.cache_read, "cache_write": usage.cache_write,
+            "reasoning": usage.reasoning,
+        },
+        "total": total,
+        "cost": {
+            "input": str(breakdown.input_cost), "output": str(breakdown.output_cost),
+            "total": str(breakdown.total_cost),
+            "cache_read": str(breakdown.cache_read_cost),
+            "cache_write": str(breakdown.cache_write_cost),
+            "reasoning": str(breakdown.reasoning_cost),
+        },
+        "tool_calls": [dict(call) for call in (tool_calls or [])],
+        "finish_reason": finish_reason,
+        "estimated": bool(estimated),
+        "model_identifier": prepared.unified.model_identifier,
+        "endpoint": prepared.unified.endpoint,
+        "provider_label": prepared.provider_label,
+        "model_label": prepared.model_label,
+    }
+
+
+def _stored_media_outcome(prepared: _Prepared, outcome: MediaOutcome) -> dict[str, Any]:
+    import base64 as _b64
+
+    return {
+        "kind": "media",
+        "payloads_b64": [_b64.b64encode(payload).decode("ascii") for payload in outcome.payloads],
+        "is_video": outcome.is_video,
+        "cost": str(outcome.cost),
+        "estimated": outcome.estimated,
+        "model_identifier": prepared.unified.model_identifier,
+        "endpoint": outcome.endpoint,
+        "provider_label": prepared.provider_label,
+        "model_label": prepared.model_label,
+    }
+
+
+async def _idem_complete(prepared: _Prepared, outcome: dict[str, Any]) -> None:
+    """Store the winner's outcome for replays. No-op without a claim. Never raises."""
+    try:
+        claim = getattr(prepared, "idem", None)
+        if claim is None or getattr(prepared, "is_replay", False):
+            return
+        await idem_store.complete(
+            claim.redis_key, {"fingerprint": claim.fingerprint, "outcome": outcome}
+        )
+    except Exception:
+        logger.warning("public gateway: idempotency store failed", exc_info=True)
+
+
+async def _idem_fail(prepared: _Prepared) -> None:
+    """Mark the claim failed so a retry executes fresh. Never raises."""
+    try:
+        claim = getattr(prepared, "idem", None)
+        if claim is None:
+            return
+        await idem_store.fail(claim.redis_key)
+    except Exception:
+        logger.warning("public gateway: idempotency fail-mark failed", exc_info=True)
+
+
+def _rebuild_chat_outcome(stored: dict[str, Any], meta: ClientMeta) -> ChatOutcome:
+    usage_d = stored.get("usage") or {}
+    usage = UsageTokens(
+        prompt=int(usage_d.get("prompt") or 0),
+        completion=int(usage_d.get("completion") or 0),
+        cache_read=int(usage_d.get("cache_read") or 0),
+        cache_write=int(usage_d.get("cache_write") or 0),
+        reasoning=int(usage_d.get("reasoning") or 0),
+    )
+    cost_d = stored.get("cost") or {}
+    breakdown = CostBreakdown(
+        input_cost=Decimal(str(cost_d.get("input") or 0)),
+        output_cost=Decimal(str(cost_d.get("output") or 0)),
+        total_cost=Decimal(str(cost_d.get("total") or 0)),
+        cache_read_cost=Decimal(str(cost_d.get("cache_read") or 0)),
+        cache_write_cost=Decimal(str(cost_d.get("cache_write") or 0)),
+        reasoning_cost=Decimal(str(cost_d.get("reasoning") or 0)),
+    )
+    return ChatOutcome(
+        request_id=meta.request_id,
+        model_identifier=str(stored.get("model_identifier") or ""),
+        provider_label=str(stored.get("provider_label") or ""),
+        text=str(stored.get("text") or ""),
+        usage=usage,
+        total_tokens=int(stored.get("total") or (usage.prompt + usage.completion)),
+        breakdown=breakdown,
+        latency_ms=0.0,
+        estimated=bool(stored.get("estimated")),
+        tool_calls=list(stored.get("tool_calls") or []),
+        finish_reason=stored.get("finish_reason"),
+    )
+
+
+def _rebuild_media_outcome(stored: dict[str, Any], meta: ClientMeta) -> MediaOutcome:
+    import base64 as _b64
+
+    return MediaOutcome(
+        request_id=meta.request_id,
+        model_identifier=str(stored.get("model_identifier") or ""),
+        provider_label=str(stored.get("provider_label") or ""),
+        endpoint=str(stored.get("endpoint") or ""),
+        payloads=[_b64.b64decode(item) for item in (stored.get("payloads_b64") or [])],
+        is_video=bool(stored.get("is_video")),
+        cost=Decimal(str(stored.get("cost") or 0)),
+        estimated=bool(stored.get("estimated")),
+        latency_ms=0.0,
+    )
+
+
+class _ReplayAdapter:
+    """Re-emits a stored chat outcome as provider chunks (stream replays).
+
+    Lets replays reuse the exact SSE frame builders with zero provider I/O.
+    """
+
+    def __init__(self, stored: dict[str, Any]) -> None:
+        self._stored = stored
+        self.max_output_tokens = None
+        self.reasoning_level = None
+        self.prompt_cache = None
+
+    async def chat_stream(self, messages, tools=None, tool_choice=None):  # noqa: ANN001, ANN201
+        from tollms.services.gateway.adapters.base import StreamChunk as _Chunk
+
+        for position, call in enumerate(self._stored.get("tool_calls") or []):
+            yield _Chunk(tool_call_delta={
+                "index": position,
+                "id": call.get("id") or f"call_{position}",
+                "name": call.get("name") or "",
+                "arguments_delta": call.get("arguments") or "",
+            })
+        text = self._stored.get("text") or ""
+        if text:
+            yield _Chunk(delta=text)
+        usage = self._stored.get("usage") or {}
+        yield _Chunk(
+            delta="",
+            prompt_tokens=int(usage.get("prompt") or 0),
+            completion_tokens=int(usage.get("completion") or 0),
+            total_tokens=int(self._stored.get("total") or 0),
+        )
+
+
 # --- non-streaming execution ----------------------------------------------------------
+
+
+async def _replay_stored(
+    db: Session,
+    ctx: KeyContext,
+    unified: UnifiedRequest,
+    meta: ClientMeta,
+    stored: dict[str, Any],
+) -> ChatOutcome | MediaOutcome | StreamResult:
+    """Rebuild a stored idempotent outcome with zero provider I/O and zero
+    accounting touch (the winner's reservation + audit row stay the single
+    record). Streaming replays re-emit the stored text as fresh SSE."""
+    outcome = idem_store.replay_response(stored)
+    if unified.stream and unified.endpoint in CHAT_ENDPOINTS and outcome.get("kind") == "chat":
+        resolved: ResolvedModel = resolve_model(
+            db, unified.model_identifier, ctx.user_id, org_ids=_caller_org_ids(db, ctx) or None,
+        )
+        provider, model = resolved.provider, resolved.model
+        replayed = _Prepared(
+            ctx=ctx, meta=meta, unified=unified, provider=provider, model=model,
+            adapter=_ReplayAdapter(outcome), messages=[], history_text="",
+            started=time.monotonic(), is_replay=True,
+        )
+        replayed.org_cap = _org_cap_usd(db, ctx)
+        return StreamResult(iterator=_stream_chat(replayed, db))
+    if outcome.get("kind") == "media":
+        return _rebuild_media_outcome(outcome, meta)
+    return _rebuild_chat_outcome(outcome, meta)
 
 
 async def execute_unified(
@@ -848,15 +1102,31 @@ async def execute_unified(
     ctx: KeyContext,
     unified: UnifiedRequest,
     meta: ClientMeta,
+    idempotency_key: str | None = None,
 ) -> ChatOutcome | MediaOutcome | StreamResult | DeniedResult:
     """Authorize and run one public request, or return its SSE iterator.
 
     Always records one API log row: success, stream end, disconnect or failure.
+    Replays of a stored idempotent outcome return with no new audit/usage rows.
     """
     started = time.monotonic()
+    claim: Any = None
+    if idem_store.normalize_key(idempotency_key) is not None:
+        fingerprint_hex = _idem_fingerprint(unified)
+        claim = await idem_store.begin(ctx.key_id, idempotency_key, fingerprint_hex)
+        if claim is not None and claim.status == "replay":
+            return await _replay_stored(db, ctx, unified, meta, claim.stored or {})
+        if claim is not None and claim.status == "wait":
+            stored = await idem_store.wait_for_result(claim.redis_key)
+            if stored is not None:
+                return await _replay_stored(db, ctx, unified, meta, stored)
+            raise idem_store.conflict_in_progress()
     try:
         prepared = _prepare(db, ctx, unified, meta)
+        prepared.idem = claim
     except _LimitsDenied as denied:
+        if claim is not None:
+            await idem_store.fail(claim.redis_key)
         error = denied.result.payload.get("error", {})
         emit(
             "gateway.denied",
@@ -875,6 +1145,8 @@ async def execute_unified(
         )
         return denied.result
     except Exception as exc:
+        if claim is not None:
+            await idem_store.fail(claim.redis_key)
         _log_request(
             db, ctx, meta, unified,
             status="failed",
@@ -897,6 +1169,43 @@ async def execute_unified(
         # here to keep the 403 model_not_allowed shape identical to the
         # non-streaming path.
         _tool_kwargs(prepared.adapter.chat_stream, prepared.unified)
+        # Open breakers fail closed before SSE starts (H1): no 200 with a
+        # dead provider, and the reservation releases like any pre-byte failure.
+        if not reliability.allow(str(prepared.provider.id)):
+            from tollms.core.exceptions import ModelUnavailableError
+
+            err = ModelUnavailableError(
+                f"provider {prepared.provider_label} temporarily unavailable (circuit open)"
+            )
+            await _idem_fail(prepared)
+            _release_reservation(prepared)
+            _provider_error_event(
+                code=err.code.value, endpoint=prepared.unified.endpoint,
+                key_prefix=prepared.ctx.key_prefix,
+            )
+            _log_request(
+                db, prepared.ctx, meta, prepared.unified,
+                status="failed",
+                provider_label=prepared.provider_label,
+                model_label=prepared.model_label,
+                error_code=err.code.value,
+                latency_ms=(time.monotonic() - started) * 1000,
+                is_streaming=True,
+            )
+            raise err
+        if claim is not None:
+            async def _record(outcome: dict[str, Any]) -> None:
+                await idem_store.complete(
+                    claim.redis_key,
+                    {"fingerprint": claim.fingerprint, "outcome": outcome},
+                )
+
+            async def _drop() -> None:
+                await idem_store.fail(claim.redis_key)
+
+            return StreamResult(
+                iterator=_stream_chat(prepared, db, on_complete=_record, on_error=_drop)
+            )
         return StreamResult(iterator=_stream_chat(prepared, db))
     if unified.endpoint in CHAT_ENDPOINTS:
         return await _execute_chat(db, prepared)
@@ -932,8 +1241,10 @@ async def _execute_chat(db: Session, prepared: _Prepared) -> ChatOutcome:
         # kwargs but forwards them only when chat_stream supports them, so
         # checking chat would let tool-less adapters (Gemini/Vertex) slip
         # through to a silent text-only success.
-        result = await prepared.adapter.chat(
-            prepared.messages, **_tool_kwargs(prepared.adapter.chat_stream, prepared.unified)
+        tool_kwargs = _tool_kwargs(prepared.adapter.chat_stream, prepared.unified)
+        result = await reliability.guarded_call(
+            lambda: prepared.adapter.chat(prepared.messages, **tool_kwargs),
+            provider_key=str(prepared.provider.id),
         )
         latency_ms = (time.monotonic() - started) * 1000
         tokens, total, breakdown, estimated, price_pin, priced = _finalize_usage(
@@ -974,6 +1285,14 @@ async def _execute_chat(db: Session, prepared: _Prepared) -> ChatOutcome:
                            cost=breakdown, pricing_version=price_pin,
                            priced=priced,
                            finish_reason=result.finish_reason)
+        await _idem_complete(
+            prepared,
+            _stored_chat_outcome(
+                prepared, text=text, usage=tokens, total=total,
+                breakdown=breakdown, tool_calls=result.tool_calls,
+                finish_reason=result.finish_reason, estimated=estimated,
+            ),
+        )
         return ChatOutcome(
             request_id=prepared.meta.request_id,
             model_identifier=prepared.unified.model_identifier,
@@ -990,6 +1309,7 @@ async def _execute_chat(db: Session, prepared: _Prepared) -> ChatOutcome:
     except Exception as exc:
         latency_ms = (time.monotonic() - started) * 1000
         classified = classify_provider_failure(exc)
+        await _idem_fail(prepared)
         _release_reservation(prepared)
         _provider_error_event(
             code=classified.code.value, endpoint=prepared.unified.endpoint,
@@ -1036,6 +1356,7 @@ async def _execute_media(db: Session, prepared: _Prepared) -> MediaOutcome:
             payload = await dispatch.call_endpoint(
                 adapter,
                 "video/generations",
+                provider_key=str(prepared.provider.id),
                 prompt=unified.prompt,
                 options=_pick_options(adapter.generate_video, options, ("size", "seconds")),
             )
@@ -1059,7 +1380,8 @@ async def _execute_media(db: Session, prepared: _Prepared) -> MediaOutcome:
             count = max(1, int(options.get("n") or 1))
             payloads = [
                 await dispatch.call_endpoint(
-                    adapter, "images/generations", prompt=unified.prompt, options=kwargs
+                    adapter, "images/generations", provider_key=str(prepared.provider.id),
+                    prompt=unified.prompt, options=kwargs,
                 )
                 for _ in range(count)
             ]
@@ -1085,6 +1407,27 @@ async def _execute_media(db: Session, prepared: _Prepared) -> MediaOutcome:
             "public gateway media: key=%s model=%s endpoint=%s cost=%s latency=%.0fms",
             prepared.ctx.key_prefix, prepared.model_label, unified.endpoint, cost, latency_ms,
         )
+        media_outcome = MediaOutcome(
+            request_id=prepared.meta.request_id,
+            model_identifier=prepared.unified.model_identifier,
+            provider_label=prepared.provider_label,
+            endpoint=unified.endpoint,
+            payloads=payloads,
+            is_video=is_video,
+            cost=cost,
+            estimated=estimated,
+            latency_ms=latency_ms,
+        )
+        if sum(len(payload) for payload in payloads) > MEDIA_IDEM_MAX_BYTES:
+            # Too large to cache: mark the claim failed so a same-key retry
+            # executes fresh (non-replayable), never a hollow replay.
+            logger.info(
+                "public gateway media outcome oversized, skipping idempotency cache: key=%s bytes=%d",
+                prepared.ctx.key_prefix, sum(len(payload) for payload in payloads),
+            )
+            await _idem_fail(prepared)
+        else:
+            await _idem_complete(prepared, _stored_media_outcome(prepared, media_outcome))
         # Media bytes are never captured: text prompt only, when present.
         await _promptlog_capture(db, prepared, input_text=unified.prompt or "",
                            output_text="", status="completed",
@@ -1103,6 +1446,7 @@ async def _execute_media(db: Session, prepared: _Prepared) -> MediaOutcome:
     except Exception as exc:
         latency_ms = (time.monotonic() - started) * 1000
         classified = classify_provider_failure(exc)
+        await _idem_fail(prepared)
         _release_reservation(prepared)
         _provider_error_event(
             code=classified.code.value, endpoint=unified.endpoint,
@@ -1223,8 +1567,19 @@ def _responses_usage_details(tokens: UsageTokens, total: int) -> dict[str, Any]:
     return usage
 
 
-async def _stream_chat(prepared: _Prepared, db: Session) -> AsyncIterator[str]:
-    """Streaming chat: immediate SSE, usage from the terminal chunk, one log."""
+async def _stream_chat(
+    prepared: _Prepared,
+    db: Session,
+    on_complete: Any = None,
+    on_error: Any = None,
+) -> AsyncIterator[str]:
+    """Streaming chat: immediate SSE, usage from the terminal chunk, one log.
+
+    `on_complete` stores the terminal outcome (idempotent streams);
+    `on_error` marks the attempt failed. Replays (`is_replay`) re-emit stored
+    text with zero usage/accounting side effects. Mid-stream provider
+    failures after delivered bytes yield the interrupt envelope first.
+    """
     fmt = prepared.unified.response_format or "openai"
     created = int(time.time())
     prefixes = {"openai": "chatcmpl-", "responses": "resp_", "anthropic": "msg_"}
@@ -1574,44 +1929,60 @@ async def _stream_chat(prepared: _Prepared, db: Session) -> AsyncIterator[str]:
         tokens, total, breakdown, estimated, price_pin, priced = _finalize_usage(
             db, prepared.provider, prepared.model, prepared.history_text, result.text, result
         )
-        _record_usage(
-            prepared.ctx, prepared.provider, prepared.model,
-            tokens=total, cost=breakdown.total_cost,
-            request_id=prepared.meta.request_id,
-            org_cap=prepared.org_cap,
-        )
-        latency_ms = (time.monotonic() - prepared.started) * 1000
-        _log_request(
-            db, prepared.ctx, prepared.meta, prepared.unified,
-            status="success",
-            provider_label=prepared.provider_label,
-            model_label=prepared.model_label,
-            latency_ms=latency_ms,
-            cost=breakdown.total_cost,
-            tokens=tokens,
-            total_tokens=total,
-            is_streaming=True,
-            usage_estimated=estimated,
-        )
+        replay = prepared.is_replay
+        if not replay:
+            # Terminal success feeds the breaker (H1; replays deliver stored
+            # bytes with zero provider I/O, so they never record).
+            reliability.on_success(str(prepared.provider.id))
+            _record_usage(
+                prepared.ctx, prepared.provider, prepared.model,
+                tokens=total, cost=breakdown.total_cost,
+                request_id=prepared.meta.request_id,
+                org_cap=prepared.org_cap,
+            )
+            latency_ms = (time.monotonic() - prepared.started) * 1000
+            _log_request(
+                db, prepared.ctx, prepared.meta, prepared.unified,
+                status="success",
+                provider_label=prepared.provider_label,
+                model_label=prepared.model_label,
+                latency_ms=latency_ms,
+                cost=breakdown.total_cost,
+                tokens=tokens,
+                total_tokens=total,
+                is_streaming=True,
+                usage_estimated=estimated,
+            )
+        else:
+            latency_ms = (time.monotonic() - prepared.started) * 1000
         logged = True
         logger.info(
             "public gateway stream done: key=%s model=%s tokens=%s cost=%s latency=%.0fms",
             prepared.ctx.key_prefix, prepared.model_label, total, breakdown.total_cost, latency_ms,
         )
-        await _promptlog_capture(db, prepared, input_text=prepared.history_text,
-                           output_text=result.text, status="completed",
-                           latency_ms=latency_ms, tokens=tokens,
-                           estimated=estimated, total_tokens=total,
-                           cost=breakdown, pricing_version=price_pin,
-                           priced=priced,
-                           finish_reason=result.finish_reason)
-        # Guardrail post on streams is audit-only (delivery already happened).
-        _guardrail_post(db, prepared, result.text, allow_block=False,
-                            tool_calls=result.tool_calls)
+        if not prepared.is_replay:
+            await _promptlog_capture(db, prepared, input_text=prepared.history_text,
+                               output_text=result.text, status="completed",
+                               latency_ms=latency_ms, tokens=tokens,
+                               estimated=estimated, total_tokens=total,
+                               cost=breakdown, pricing_version=price_pin,
+                               priced=priced,
+                               finish_reason=result.finish_reason)
+            # Guardrail post on streams is audit-only (delivery already happened).
+            _guardrail_post(db, prepared, result.text, allow_block=False,
+                                tool_calls=result.tool_calls)
+        if on_complete is not None:
+            await on_complete(_stored_chat_outcome(
+                prepared, text=result.text, usage=tokens, total=total,
+                breakdown=breakdown, tool_calls=result.tool_calls,
+                finish_reason=result.finish_reason, estimated=estimated,
+            ))
         for frame in _close(tokens, total):
             yield frame
     except asyncio.CancelledError:
-        if not logged:
+        if on_error is not None:
+            await on_error()
+        if not logged and not prepared.is_replay:
             _release_reservation(prepared)
             await _promptlog_capture(
                 db, prepared, input_text=prepared.history_text,
@@ -1632,7 +2003,9 @@ async def _stream_chat(prepared: _Prepared, db: Session) -> AsyncIterator[str]:
     except GeneratorExit:
         # Client went away while suspended on yield (aclose without cancel):
         # no frames may be emitted here, but the terminal row still applies.
-        if not logged:
+        if on_error is not None:
+            await on_error()
+        if not logged and not prepared.is_replay:
             _release_reservation(prepared)
             await _promptlog_capture(
                 db, prepared, input_text=prepared.history_text,
@@ -1652,7 +2025,12 @@ async def _stream_chat(prepared: _Prepared, db: Session) -> AsyncIterator[str]:
         raise
     except Exception as exc:
         classified = classify_provider_failure(exc)
-        if not logged:
+        if on_error is not None:
+            await on_error()
+        if not logged and not prepared.is_replay:
+            # Terminal provider failure feeds the breaker (H1). Cancel paths
+            # above never record: a client disconnect is not a provider signal.
+            reliability.on_failure(str(prepared.provider.id), exc)
             _release_reservation(prepared)
             _provider_error_event(
                 code=classified.code.value, endpoint=prepared.unified.endpoint,
@@ -1684,6 +2062,10 @@ async def _stream_chat(prepared: _Prepared, db: Session) -> AsyncIterator[str]:
             "public gateway stream failed: key=%s model=%s error=%s",
             prepared.ctx.key_prefix, prepared.model_label, classified.message,
         )
+        if result.text:
+            # Bytes already delivered: the client must resume/replay instead
+            # of assuming a clean end — interrupt envelope first.
+            yield _sse(reliability.interrupted_envelope(prepared.meta.request_id))
         for frame in _error(classified):
             yield frame
 

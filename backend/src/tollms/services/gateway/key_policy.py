@@ -263,6 +263,10 @@ def enforce_chat_policy(
     if denial is not None:
         _deny("budget")
         raise ForbiddenError(denial[0])
+    pool_denial = _deny_over_pools(db, ctx, estimated_cost)
+    if pool_denial is not None:
+        _deny("pool")
+        raise TooManyRequestsError(pool_denial[0], retry_after=None)
     decision = limits.check_request(
         ctx,
         provider_id=provider.id,
@@ -310,3 +314,21 @@ def reconcile_chat_usage(
         )
     except Exception:
         logger.warning("key policy: usage reconciliation failed", exc_info=True)
+
+
+def _deny_over_pools(
+    db: Session, ctx: KeyContext, estimated_cost: Decimal
+) -> tuple[str, object] | None:
+    """(reason, pool_id) when a covering budget pool is breached, else None.
+
+    Spend-position gate inside the ordered policy (after the Postgres spend
+    fallback, before Valkey limits). Breach appends a `threshold_exceeded`
+    event to the pool ledger. Lazy import: budgets engines must stay
+    importable without the gateway layer (no top-level cycle).
+    """
+    from tollms.services.budgets import pools as budget_pools
+
+    hit = budget_pools.check_pools(db, ctx, Decimal(str(estimated_cost or 0)))
+    if hit is None:
+        return None
+    return hit

@@ -45,6 +45,7 @@ from tollms.api.conversations.service import (
     active_assistant_message,
     active_path,
     add_message,
+    client_fingerprint as _stored_client_fingerprint,
     create_conversation,
     find_assistant_by_client_key,
     get_conversation,
@@ -54,6 +55,7 @@ from tollms.api.conversations.service import (
 from tollms.api.attachments.schemas import AttachmentRead
 from tollms.api.conversations.schemas import ConversationCreate
 from tollms.services.gateway.adapters.base import BaseProviderAdapter, ChatMessage, ChatResult, MediaPart
+from tollms.services.reliability import breaker as reliability
 from tollms.services.gateway import attachments as attachment_engine
 from tollms.services.gateway import caching as caching_engine
 from tollms.services.gateway.costing import CostBreakdown, UsageTokens, calculate, is_priced, prices_for_model, pricing_pin
@@ -1081,6 +1083,92 @@ def _finalize_usage(
     return tokens, total, breakdown, estimated, pricing_pin(repo), is_priced(prices)
 
 
+def _client_fingerprint(data: ChatRequest) -> str:
+    """Request fingerprint a client_key maps to (model + messages hash).
+
+    Same key + same body adopts; same key + different body 409s instead of
+    silently adopting a stale row.
+    """
+    import hashlib
+    import json
+
+    try:
+        canonical = json.dumps(
+            {
+                "provider_id": str(data.provider_id),
+                "model_id": str(data.model_id),
+                "message": data.message or "",
+                "system": data.system,
+                "reasoning_level": data.reasoning_level,
+                "attachment_ids": sorted(str(a) for a in (data.attachment_ids or [])),
+            },
+            sort_keys=True,
+            default=str,
+        )
+    except Exception:
+        canonical = f"{data.provider_id}|{data.model_id}|{data.message}"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _require_same_fingerprint(prior, fingerprint: str, client_key: str) -> None:
+    """Same key + different body is a 409, never a silent adopt.
+
+    Rows stamped before fingerprints existed carry none and adopt as before.
+    """
+    stored = _stored_client_fingerprint(prior)
+    if stored is not None and stored != fingerprint:
+        raise ConflictError(f"client_key {client_key!r} already used for a different request")
+
+
+def _cross_key_clash(db: Session, user_id: uuid.UUID | None, data: ChatRequest) -> None:
+    """Same (user, client_key) under another API key: 409, never cross-adopt."""
+    if find_assistant_by_client_key(db, user_id, data.client_key) is not None:  # type: ignore[arg-type]
+        raise ConflictError("client_key already used under a different API key")
+
+
+def _audit_live_route(
+    db: Session, *, api_key_id, user_id, provider_id, model_id, request_id: str | None
+) -> None:
+    """Best-effort routing decision audit on live traffic (M2). Never raises.
+
+    Runs between the allow-list and the budget gates: the selector + decision
+    row observe every opted-in request without changing serving behavior.
+    """
+    try:
+        from tollms.api.keys import routing as routing_service
+
+        routing_service.maybe_audit_route(
+            db, api_key_id, user_id,
+            provider_id=provider_id, model_id=model_id, request_id=request_id,
+        )
+    except Exception:
+        logger.warning("gateway: routing audit failed", exc_info=True)
+
+
+def _adopted_response(db: Session, msg, user_id: uuid.UUID | None) -> ChatResponse:
+    """Rebuild a chat response from a terminal assistant row (idempotent
+    retry of a completed/failed send). Read-only: no new rows or usage."""
+    from tollms.api.attachments.schemas import AttachmentRead as _AttachmentRead
+
+    grouped = attachment_service.attachments_for_messages(db, [msg.id], user_id)
+    attachments = [_AttachmentRead.model_validate(row) for row in grouped.get(msg.id, [])]
+    return ChatResponse(
+        conversation_id=msg.conversation_id, message_id=msg.id, content=msg.content or "",
+        prompt_tokens=msg.prompt_tokens or 0, completion_tokens=msg.completion_tokens or 0,
+        total_tokens=msg.total_tokens or ((msg.prompt_tokens or 0) + (msg.completion_tokens or 0)),
+        cache_read_tokens=msg.cache_read_tokens or 0,
+        cache_write_tokens=msg.cache_write_tokens or 0,
+        reasoning_tokens=msg.reasoning_tokens or 0,
+        input_cost=msg.input_cost or 0, output_cost=msg.output_cost or 0,
+        total_cost=msg.total_cost or 0,
+        cache_read_cost=msg.cache_read_cost or 0,
+        cache_write_cost=msg.cache_write_cost or 0,
+        reasoning_cost=msg.reasoning_cost or 0,
+        usage_estimated=bool(msg.usage_estimated), latency_ms=msg.latency_ms or 0.0,
+        attachments=attachments,
+    )
+
+
 async def run_chat(
     db: Session,
     data: ChatRequest,
@@ -1094,12 +1182,32 @@ async def run_chat(
     provider, model = _resolve(db, data.provider_id, data.model_id, user_id)
     _enforce_key_model(db, api_key, model.id)
     api_key_id = api_key.id if api_key is not None else None
+    fingerprint = _client_fingerprint(data)
+    if data.client_key:
+        # Idempotent retry (header or body key): same key + same body adopts
+        # the terminal row — no new rows, no provider I/O, no reservation.
+        # Same key + different body 409s; same key under another key 409s.
+        prior = find_assistant_by_client_key(db, user_id, data.client_key, api_key_id=api_key_id)
+        if prior is None:
+            _cross_key_clash(db, user_id, data)
+        elif prior.status in TERMINAL_STATUSES:
+            _require_same_fingerprint(prior, fingerprint, data.client_key)
+            db.refresh(prior)
+            logger.info(
+                "gateway chat adopted by client_key: %s status=%s",
+                prior.id, prior.status.value,
+            )
+            return _adopted_response(db, prior, user_id)
     start = time.monotonic()
     started_at = datetime.now(timezone.utc)
     # Pre-flight reservation id: the client idempotency key when present, else
     # the conversation under test, else a fresh id (reconciled with actuals below).
     request_id = data.client_key or (
         str(data.conversation_id) if data.conversation_id is not None else uuid.uuid4().hex
+    )
+    _audit_live_route(
+        db, api_key_id=api_key_id, user_id=user_id,
+        provider_id=provider.id, model_id=model.id, request_id=request_id,
     )
     ctx: key_engine.KeyContext | None = None
     org_cap: Decimal | None = None
@@ -1166,7 +1274,9 @@ async def run_chat(
             "gateway chat: provider=%s model=%s conv=%s attachments=%d media=%d",
             provider.provider_type, model.model_id, conv_id, len(rows), len(media),
         )
-        result = await adapter.chat(history)
+        result = await reliability.guarded_call(
+            lambda: adapter.chat(history), provider_key=str(provider.id),
+        )
         latency_ms = (time.monotonic() - start) * 1000
         tokens, total, breakdown, estimated, price_pin, priced = _finalize_usage(
             db, provider, model, "".join(m.content for m in history), result
@@ -1187,8 +1297,12 @@ async def run_chat(
             status=MessageStatus.COMPLETED, started_at=started_at,
             completed_at=datetime.now(timezone.utc),
             user_id=user_id, session_id=session_id, usage_estimated=estimated,
-            api_key_id=api_key_id,
+            api_key_id=api_key_id, client_key=data.client_key,
         )
+        if data.client_key:
+            assistant.metadata_ = {
+                **(assistant.metadata_ or {}), "client_fingerprint": fingerprint
+            }
         # Guardrail post: audit-first; a blocked buffer_then_inspect verdict
         # withholds the text (usage/cost rows stand — the provider billed).
         guard_action = _guardrail_post(
@@ -1557,6 +1671,10 @@ async def _setup_generation(
     request_id = data.client_key or (
         str(data.conversation_id) if data.conversation_id is not None else uuid.uuid4().hex
     )
+    _audit_live_route(
+        db, api_key_id=api_key.id if api_key is not None else None, user_id=user_id,
+        provider_id=provider.id, model_id=model.id, request_id=request_id,
+    )
     ctx, org_cap = _enforce_chat_key(
         db, api_key, provider, model,
         estimated_tokens=est_tokens, estimated_cost=est_cost,
@@ -1607,8 +1725,14 @@ async def start_generation(
     """
     setup_start = time.monotonic()
     if data.client_key:
-        existing = find_assistant_by_client_key(db, user_id, data.client_key)
+        fingerprint = _client_fingerprint(data)
+        existing = find_assistant_by_client_key(
+            db, user_id, data.client_key, api_key_id=data.key_id
+        )
+        if existing is None:
+            _cross_key_clash(db, user_id, data)
         if existing is not None:
+            _require_same_fingerprint(existing, fingerprint, data.client_key)
             db.refresh(existing)
             logger.info(
                 "generation adopted by client_key: %s status=%s", existing.id, existing.status.value,
@@ -1643,6 +1767,11 @@ async def start_generation(
                 user_id=user_id, session_id=session_id,
                 api_key_id=setup.api_key_id, client_key=data.client_key,
             )
+            if data.client_key:
+                assistant.metadata_ = {
+                    **(assistant.metadata_ or {}),
+                    "client_fingerprint": _client_fingerprint(data),
+                }
             run = GenerationRun(
                 message_id=assistant.id,
                 user_id=user_id,
@@ -1676,8 +1805,15 @@ async def start_generation(
         # Lost a same-key/in-flight race: adopt the winner, never duplicate.
         db.rollback()
         if data.client_key:
-            winner = find_assistant_by_client_key(db, user_id, data.client_key)
+            winner = find_assistant_by_client_key(
+                db, user_id, data.client_key, api_key_id=data.key_id
+            )
+            if winner is None and find_assistant_by_client_key(db, user_id, data.client_key) is not None:
+                # Same (user, client_key) under another key: never adopt across keys.
+                _release_chat_reservation(setup.key_ctx, provider, model, setup.request_id, setup.key_org_cap)
+                raise ConflictError("client_key already used under a different API key")
             if winner is not None:
+                _require_same_fingerprint(winner, _client_fingerprint(data), data.client_key)
                 # Winner proceeds under its own reservation (same request_id
                 # slot when the client_key matches); the duplicate INCR stays
                 # reserved and is reconciled by the winner's finish path, so
@@ -1779,6 +1915,10 @@ async def _drain_to_sse(
         yield f"data: {json.dumps({'conversation_id': str(msg.conversation_id), 'generation_id': str(msg.id), 'message_id': str(msg.id), 'status': msg.status.value})}\n\n"
         if snapshot:
             yield f"data: {json.dumps({'content': msg.content, 'status': msg.status.value})}\n\n"
+        if msg.status == MessageStatus.FAILED and (msg.content or "").strip():
+            # Partial bytes were delivered before the failure: the client must
+            # resume/replay instead of assuming a clean end.
+            yield f"data: {json.dumps(reliability.interrupted_envelope(str(msg.id)))}\n\n"
         yield f"data: {json.dumps(_terminal_from_row(db, msg, _message_attachments(db, msg.id, user_id)))}\n\n"
         return
     # Subscribe + snapshot with no await between: the snapshot covers exactly
@@ -1798,6 +1938,7 @@ async def _drain_to_sse(
     yield f"data: {json.dumps({'conversation_id': str(msg.conversation_id), 'generation_id': str(msg.id), 'message_id': str(msg.id), 'status': msg.status.value})}\n\n"
     if snapshot:
         yield f"data: {json.dumps({'content': buffered, 'status': msg.status.value})}\n\n"
+    delivered = False
     try:
         while True:
             if await is_disconnected():
@@ -1807,8 +1948,11 @@ async def _drain_to_sse(
             except asyncio.TimeoutError:
                 continue
             if kind == "delta":
+                delivered = True
                 yield f"data: {json.dumps({'delta': payload})}\n\n"
             elif kind == "terminal":
+                if isinstance(payload, dict) and payload.get("status") == MessageStatus.FAILED.value and delivered:
+                    yield f"data: {json.dumps(reliability.interrupted_envelope(str(msg.id)))}\n\n"
                 yield f"data: {json.dumps(payload)}\n\n"
                 return
     finally:

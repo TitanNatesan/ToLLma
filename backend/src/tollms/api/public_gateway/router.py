@@ -33,8 +33,17 @@ router = APIRouter(prefix="/v1", tags=["public-gateway"])
 _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 
-async def _run(request: Request, db: Session, ctx, unified: UnifiedRequest):
-    return await service.execute_unified(db, ctx, unified, service.client_meta(request))
+async def _run(
+    request: Request,
+    db: Session,
+    ctx,
+    unified: UnifiedRequest,
+    idempotency_key: str | None = None,
+):
+    return await service.execute_unified(
+        db, ctx, unified, service.client_meta(request),
+        idempotency_key=idempotency_key,
+    )
 
 
 def _stream(result: service.StreamResult) -> StreamingResponse:
@@ -212,9 +221,10 @@ async def chat_completions(
     request: Request,
     ctx=Depends(service.api_key_required),
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     unified = translators.from_openai_chat(data.model_dump())
-    result = await _run(request, db, ctx, unified)
+    result = await _run(request, db, ctx, unified, idempotency_key)
     if isinstance(result, service.DeniedResult):
         return _denied(result)
     if isinstance(result, service.StreamResult):
@@ -228,9 +238,10 @@ async def responses(
     request: Request,
     ctx=Depends(service.api_key_required),
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     unified = translators.from_responses(data.model_dump())
-    result = await _run(request, db, ctx, unified)
+    result = await _run(request, db, ctx, unified, idempotency_key)
     if isinstance(result, service.DeniedResult):
         return _denied(result)
     if isinstance(result, service.StreamResult):
@@ -245,10 +256,11 @@ async def messages(
     ctx=Depends(service.api_key_required),
     db: Session = Depends(get_db),
     anthropic_version: Annotated[str | None, Header(alias="anthropic-version")] = None,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     """Anthropic Messages shape. `anthropic-version` is accepted, not required."""
     unified = translators.from_anthropic_messages(data.model_dump())
-    result = await _run(request, db, ctx, unified)
+    result = await _run(request, db, ctx, unified, idempotency_key)
     if isinstance(result, service.DeniedResult):
         return _denied(result)
     if isinstance(result, service.StreamResult):
@@ -260,6 +272,7 @@ async def messages(
 async def key_identity(
     ctx=Depends(service.api_key_required),
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     return service.key_identity(db, ctx)
 
@@ -268,6 +281,7 @@ async def key_identity(
 async def list_models(
     ctx=Depends(service.api_key_required),
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     data = []
     for provider, model in service.list_public_models(db, ctx):
@@ -290,9 +304,10 @@ async def images_generations(
     request: Request,
     ctx=Depends(service.api_key_required),
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     unified = translators.from_images(data.model_dump(), edits=False)
-    result = await _run(request, db, ctx, unified)
+    result = await _run(request, db, ctx, unified, idempotency_key)
     if isinstance(result, service.DeniedResult):
         return _denied(result)
     return _images_payload(result)
@@ -304,9 +319,10 @@ async def images_edits(
     request: Request,
     ctx=Depends(service.api_key_required),
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     unified = translators.from_images(data.model_dump(), edits=True)
-    result = await _run(request, db, ctx, unified)
+    result = await _run(request, db, ctx, unified, idempotency_key)
     if isinstance(result, service.DeniedResult):
         return _denied(result)
     return _images_payload(result)
@@ -318,9 +334,10 @@ async def videos_generations(
     request: Request,
     ctx=Depends(service.api_key_required),
     db: Session = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     unified = translators.from_videos(data.model_dump())
-    result = await _run(request, db, ctx, unified)
+    result = await _run(request, db, ctx, unified, idempotency_key)
     if isinstance(result, service.DeniedResult):
         return _denied(result)
     return _video_payload(result)

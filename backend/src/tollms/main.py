@@ -20,6 +20,7 @@ from tollms.api.guardrails.router import router as guardrails_router
 from tollms.api.gateway.router import chat_router as chat_router
 from tollms.api.gateway.router import router as gateway_router
 from tollms.api.admin.router import router as admin_router
+from tollms.api.budgets.router import router as budgets_router
 from tollms.api.keys.router import router as keys_router
 from tollms.api.public_gateway.router import router as public_gateway_router
 from tollms.services.admin import activity as admin_activity
@@ -213,6 +214,7 @@ def create_app() -> FastAPI:
     app.include_router(request_logs_router)
     app.include_router(admin_router)
     app.include_router(keys_router)
+    app.include_router(budgets_router)
     app.include_router(orgs_router)
     app.include_router(notifications_router)
     app.include_router(public_gateway_router)

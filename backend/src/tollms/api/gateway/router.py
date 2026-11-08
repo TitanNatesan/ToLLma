@@ -2,7 +2,7 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -19,6 +19,7 @@ from tollms.api.gateway.schemas import (
     GenerationCancelRead,
     GenerationStarted,
 )
+from tollms.services.reliability.idempotency import normalize_key
 from tollms.api.models.schemas import ModelRead
 
 router = APIRouter(prefix="/api/v1/gateway", tags=["gateway"])
@@ -49,26 +50,47 @@ def chat_models(
 # mirroring the attachments router (/api/v1/chat/attachments).
 
 
+def _with_idempotency(data: ChatRequest, idempotency_key: str | None) -> ChatRequest:
+    """Idempotency-Key header adopts the body client_key semantics: same-key
+    retries adopt the existing generation instead of duplicating rows.
+
+    A header that conflicts with an explicit body key is a 422 (ambiguous
+    idempotency scope); an overlong header 422s via normalize_key.
+    """
+    from tollms.core.exceptions import ValidationError
+
+    key = normalize_key(idempotency_key)
+    if key and data.client_key and key != data.client_key:
+        raise ValidationError("Idempotency-Key conflicts with the body client_key")
+    if key and not data.client_key:
+        data = data.model_copy(update={"client_key": key})
+    return data
+
+
 @router.post("/chat", response_model=ChatResponse)
 async def chat(
     data: ChatRequest, request: Request,
     db: Session = Depends(get_db), user: User = Depends(require_active_user),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> ChatResponse:
     return await service.run_chat(
-        db, data, user_id=user.id, session_id=get_current_session_id(request),
+        db, _with_idempotency(data, idempotency_key),
+        user_id=user.id, session_id=get_current_session_id(request),
         client_ip=gateway_client_ip(request),
     )
 
 
 @router.post("/stream")
 async def start_stream(
-    data: ChatRequest, request: Request, db: Session = Depends(get_db), user: User = Depends(require_active_user)
+    data: ChatRequest, request: Request, db: Session = Depends(get_db), user: User = Depends(require_active_user),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> StreamingResponse:
     """Create the generation (assistant row starts RUNNING) and stream its
     progress events. The connection is a subscriber: dropping it never stops
     the backend generation — reattach via GET stream/{generation_id}."""
     started = await service.start_generation(
-        db, data, user_id=user.id, session_id=get_current_session_id(request),
+        db, _with_idempotency(data, idempotency_key),
+        user_id=user.id, session_id=get_current_session_id(request),
         client_ip=gateway_client_ip(request),
     )
     return StreamingResponse(

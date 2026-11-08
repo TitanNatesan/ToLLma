@@ -730,3 +730,27 @@ def credential_security(provider: Provider) -> dict:
         "validation_status": provider.validation_status or "unknown",
         "last_validated_at": provider.last_validated_at,
     }
+def get_reliability(db: Session, provider_id: uuid.UUID, user_id: uuid.UUID | None = None) -> dict:
+    """Breaker + health read for one provider. Read-only: never probes.
+
+    Same visibility as validate/discover (404 oracle beyond scope).
+    """
+    from tollms.services.reliability.breaker import describe, provider_timeout
+
+    provider = get_provider(db, provider_id, user_id)
+    snapshot = describe(str(provider.id))
+    provider_type = getattr(getattr(provider, "provider_type", None), "value", None)
+    return {
+        "provider_id": provider.id,
+        "breaker": {
+            "state": snapshot.get("state", "closed"),
+            "failures": int(snapshot.get("failures") or 0),
+            "open": bool(snapshot.get("open")),
+            "threshold": int(snapshot.get("threshold") or 0),
+            "open_ttl_seconds": float(snapshot.get("open_ttl_seconds") or 0),
+        },
+        "validation_status": provider.validation_status or "unknown",
+        "validation_message": provider.validation_message,
+        "last_validated_at": provider.last_validated_at,
+        "timeout_seconds": provider_timeout(provider_type),
+    }

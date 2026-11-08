@@ -446,12 +446,19 @@ def active_assistant_message(
     )
 
 
+#: Sentinel for "no api_key scoping" (legacy callers: recovery endpoint, tests).
+_UNSCOPED = object()
+
+
 def find_assistant_by_client_key(
-    db: Session, user_id: uuid.UUID | None, client_key: str
+    db: Session, user_id: uuid.UUID | None, client_key: str, api_key_id=_UNSCOPED
 ) -> Message | None:
     """Idempotency lookup: the assistant row a same-key send created before.
 
     Ownership-checked like everything else (None user = unscoped, tests only).
+    Pass `api_key_id` (None for the legacy keyless path) to scope the lookup
+    to (user/org, api_key, client_key): same-key sends under a different key
+    never adopt each other's rows. Omit it for the legacy unscoped lookup.
     """
     stmt = select(Message).where(
         Message.client_key == client_key,
@@ -462,7 +469,22 @@ def find_assistant_by_client_key(
         stmt = stmt.where(Message.user_id == user_id)
     else:
         stmt = stmt.where(Message.user_id.is_(None))
+    if api_key_id is not _UNSCOPED:
+        if api_key_id is not None:
+            stmt = stmt.where(Message.api_key_id == api_key_id)
+        else:
+            stmt = stmt.where(Message.api_key_id.is_(None))
     return db.scalar(stmt)
+
+
+def client_fingerprint(message: Message | None) -> str | None:
+    """Request fingerprint stamped at creation (None on legacy rows)."""
+    try:
+        meta = (message.metadata_ if message is not None else None) or {}
+        value = meta.get("client_fingerprint")
+        return str(value) if value else None
+    except Exception:
+        return None
 
 
 def list_messages(

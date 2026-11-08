@@ -160,3 +160,22 @@ class ProviderSecurityRead(BaseModel):
     credential_keys: list[str]
     validation_status: str
     last_validated_at: datetime | None = None
+class ProviderBreakerRead(BaseModel):
+    """Circuit-breaker snapshot for one provider (read-only, in-process)."""
+
+    state: str = Field(description="closed | open | half-open")
+    failures: int = 0
+    open: bool = False
+    threshold: int = 5
+    open_ttl_seconds: float = 30.0
+
+
+class ProviderReliabilityRead(BaseModel):
+    """Breaker + health read for one provider. Never probes the provider."""
+
+    provider_id: uuid.UUID
+    breaker: ProviderBreakerRead
+    validation_status: str = "unknown"
+    validation_message: str | None = None
+    last_validated_at: datetime | None = None
+    timeout_seconds: float = 120.0

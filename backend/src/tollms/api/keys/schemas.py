@@ -170,3 +170,44 @@ class KeyAnalytics(BaseModel):
     top_models: list[AnalyticsModelRow] = Field(default_factory=list)
     top_endpoints: list[AnalyticsEndpointRow] = Field(default_factory=list)
     top_countries: list[AnalyticsCountryRow] = Field(default_factory=list)
+
+
+class RoutingConfigIn(BaseModel):
+    """Per-key routing switch. `default_model` pins {provider_id, model_id}."""
+
+    enabled: bool = False
+    default_model: dict | None = None
+    prefs: dict = Field(default_factory=dict)
+    strategy: str = "cost"
+    allow_user_override: bool = True
+
+
+class RoutingConfigRead(BaseModel):
+    id: uuid.UUID
+    api_key_id: uuid.UUID
+    enabled: bool
+    default_model: dict | None = None
+    prefs: dict = Field(default_factory=dict)
+    strategy: str
+    allow_user_override: bool
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class RoutingDecisionRead(BaseModel):
+    id: uuid.UUID
+    api_key_id: uuid.UUID
+    request_id: str
+    candidates: list = Field(default_factory=list)
+    excluded: list = Field(default_factory=list)
+    selected_model: str | None = None
+    selected_provider: str | None = None
+    strategy: str
+    override: dict | None = None
+    reasons: dict = Field(default_factory=dict)
+    latency_ms: int
+    created_at: datetime
+
+    model_config = {"from_attributes": True}

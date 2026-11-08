@@ -93,4 +93,14 @@ def build_adapter(
 ) -> BaseProviderAdapter:
     endpoint = resolve_endpoint(provider, model)
     cls = adapter_class(provider, endpoint)
-    return cls(credentials=credentials, model_id=model.model_id if model else "", transport=transport)
+    adapter = cls(credentials=credentials, model_id=model.model_id if model else "", transport=transport)
+    # Reliability: provider-specific request timeout (adapters keep their
+    # own default when the family is unknown).
+    try:
+        from tollms.services.reliability.breaker import provider_timeout
+
+        provider_type = getattr(getattr(provider, "provider_type", None), "value", None)
+        adapter.timeout = provider_timeout(provider_type)
+    except Exception:
+        pass
+    return adapter
