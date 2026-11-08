@@ -1,0 +1,519 @@
+{
+    "agent_platform_recommendation": "new services/agents/ + api/agents/ module reusing guardrail versioning, key allow-lists, catalog gates, conversation storage; start in-process with iteration caps",
+    "audit_type": "read_only_architecture_discovery",
+    "composition": {
+        "backend_entry": "backend/src/tollms/main.py:228",
+        "backend_packages": 31,
+        "frontend_pages": 33,
+        "frontend_stack": "Next.js 16.3.5 + React 19 + zustand + React Query + Tailwind",
+        "layers": "api -> services -> models (lazy cross-layer imports exist, cycle-free)",
+        "routers": [
+            "/auth",
+            "/api/v1/chat",
+            "/api/v1/gateway",
+            "/api/v1/orgs",
+            "/api/v1/providers",
+            "/api/v1/models",
+            "/api/v1/conversations",
+            "/api/v1/catalog",
+            "/api/v1/model-repository",
+            "/api/v1/keys",
+            "/api/v1/analytics",
+            "/api/analytics",
+            "/api/v1/search",
+            "/api/v1/messages",
+            "/api/v1/shares",
+            "/api/v1/exports",
+            "/api/v1/prompt-logs",
+            "/api/v1/guardrails",
+            "/api/v1/governance",
+            "/api/v1/security",
+            "/api/v1/privacy",
+            "/api/v1/legal",
+            "/api/v1/settings",
+            "/api/v1/notifications",
+            "/api/v1/request-logs",
+            "/api/v1/scores",
+            "/api/v1/benchmarks",
+            "/api/v1/chat/attachments",
+            "/v1 (public)",
+            "/api/admin",
+            "/health"
+        ]
+    },
+    "cross_module_dependencies": [
+        {
+            "feature": "intelligent routing",
+            "ports": [
+                "after allow-list/capability filter, before build_adapter/check_request"
+            ],
+            "reuses": "catalog + allow-list + costing + guardrail hooks",
+            "status": "PARTIAL"
+        },
+        {
+            "feature": "provider reliability",
+            "ports": [
+                "wrap adapter invocation in services/gateway executor"
+            ],
+            "reuses": "classify_provider_failure + reservation ledger + revalidation throttle",
+            "status": "PARTIAL"
+        },
+        {
+            "feature": "agent platform",
+            "ports": [
+                "new services/agents/ + api/agents/; chat surfaces gain agent_id; public agent-invoke route"
+            ],
+            "reuses": "guardrail versioning pattern + key allow-lists + catalog gates + conversation storage + ledgers",
+            "status": "NOT_IMPLEMENTED"
+        },
+        {
+            "feature": "tool execution",
+            "ports": [
+                "services/tools/ executor between tool_calls response and next model call; MCP as one backend"
+            ],
+            "reuses": "tool pass-through transport + capability flags + budgets + guardrail corpus",
+            "status": "TRANSPORT_ONLY"
+        },
+        {
+            "feature": "prompt management",
+            "ports": [
+                "new services/prompts/ renderer; agents/compaction reference versions by id"
+            ],
+            "reuses": "guardrail versioning pattern + chat runner + PromptLog eval sink",
+            "status": "NOT_IMPLEMENTED"
+        },
+        {
+            "feature": "memory",
+            "ports": [
+                "L1 config + correction-aware compaction; L2 retrieval via _history_blocks"
+            ],
+            "reuses": "conversation tree + SUMMARY compaction + supports_embeddings adapters",
+            "status": "HISTORY_ONLY"
+        },
+        {
+            "feature": "knowledge base",
+            "ports": [
+                "kb_documents + kb_chunks(pgvector HNSW); hybrid ts_rank_cd+cosine in ensure_budget as system block with citations"
+            ],
+            "reuses": "extract_text + save_bytes + embed() + assemble_context + FTS pattern",
+            "status": "NOT_IMPLEMENTED"
+        },
+        {
+            "feature": "graphrag",
+            "ports": [
+                "deferred; entities:[] JSONB stub on chunks for backfill-free v2"
+            ],
+            "reuses": "tree-walk + judge prompt (future)",
+            "status": "DEFERRED"
+        },
+        {
+            "feature": "observability+evals",
+            "ports": [
+                "additive traces/spans + eval_datasets/runs/items -> Score sink; no backfill break"
+            ],
+            "reuses": "trace_id correlation + Score + retention engine + emit counters",
+            "status": "PARTIAL"
+        },
+        {
+            "feature": "governance pools",
+            "ports": [
+                "budget_pools table; hook enforce_chat_policy + reconcile; budget.threshold -> _notify"
+            ],
+            "reuses": "ApiKeyPolicy math + Valkey limits + org cap + Notification",
+            "status": "PARTIAL"
+        },
+        {
+            "feature": "multimodal",
+            "ports": [
+                "nullable dims/duration on Attachment; render attachments[] from terminal payload"
+            ],
+            "reuses": "adapters + media flags + reserves + inline-image persistence",
+            "status": "BACKEND_DONE"
+        },
+        {
+            "feature": "semantic cache",
+            "ports": [
+                "deferred; exact-match gateway_response() first if justified by query-clustering data"
+            ],
+            "reuses": "CachingPlan + cache_read/write accounting + embed()",
+            "status": "DEFERRED"
+        }
+    ],
+    "implementation_dependencies": [
+        "prompts + robustness before agents",
+        "routing parallelizable early",
+        "KB before graph/semantic-cache decisions (measured)",
+        "queue-drop fix before eval scale",
+        "single-process generation fix during agent phase",
+        "tools attach to agent runtime",
+        "memory L2 last"
+    ],
+    "infrastructure": {
+        "arq": false,
+        "laya_sidecar": "http://laya:8001, 5s timeout, semaphore 20, separately deployable",
+        "monitoring": false,
+        "nginx": false,
+        "postgres": "17, mandatory, single alembic head c41d7e2a9b03",
+        "qdrant": false,
+        "s3": false,
+        "scheduler": "in-process APScheduler (health 24h, rollup 1h, cleanups 1d, repo-sync 6h)",
+        "storage": "local disk storage/uploads, 25MB cap, traversal-guarded",
+        "valkey": "8 pinned, OPTIONAL-BY-DESIGN (sessions, tollma:* cache, locks, rate windows, generation pointers)"
+    },
+    "missing_tables": [
+        "workspaces",
+        "agents",
+        "agent_versions",
+        "tools",
+        "tool_bindings",
+        "approvals",
+        "prompts",
+        "prompt_versions",
+        "memories",
+        "kb_documents",
+        "kb_chunks",
+        "traces",
+        "spans",
+        "eval_datasets",
+        "eval_runs",
+        "subscriptions",
+        "invoices",
+        "plans",
+        "budget_pools"
+    ],
+    "modules": {
+        "agents_tools": {
+            "federal_tool_execution": "NOT_IMPLEMENTED (gateway never executes; public passes through, client-side)",
+            "mcp_langgraph_workflow": "NOT_IMPLEMENTED (zero app-code hits)",
+            "status": "NOT_IMPLEMENTED",
+            "tool_transport": "IMPLEMENTED (UnifiedRequest.tools -> adapters; 403 on unsupported, never silent)"
+        },
+        "background_jobs": {
+            "idempotency": "by-construction (upserts, WHERE deletes, ledger dedup, client_key adopt)",
+            "retry_policy": "none per-job; per-item try/except",
+            "scheduler": "APScheduler in-process",
+            "status": "PARTIAL (no distributed queue, no job-status table)",
+            "worker_queue": "NOT_IMPLEMENTED"
+        },
+        "compaction": {
+            "auto_threshold": "0.80",
+            "branch_aware": true,
+            "manual_threshold": "0.20",
+            "status": "IMPLEMENTED",
+            "summarizer": "adapter-direct, reasoning forced off",
+            "two_phase_lock": true
+        },
+        "conversations": {
+            "active_leaf": true,
+            "edit_regen": "new sibling versions, priors preserved",
+            "failed_cancelled_preserved": true,
+            "fork_branch": true,
+            "owner": "user-only, no org_id",
+            "public_sharing": "whole-tree read-only, fail-closed revoke",
+            "status": "IMPLEMENTED",
+            "summary_role": true,
+            "tree": "parent_message_id + version_number + uq sibling version"
+        },
+        "gateway": {
+            "allow_list": "ApiKeyModelPermission, empty=unrestricted",
+            "auth": "SHA-256 hash-only, 30s context cache, 90s tombstone",
+            "compatibility": "OpenAI chat+Responses, Anthropic Messages, images/edits, video, /models, /me",
+            "enforcement_order": "owner->enabled->expiry->IP(deny-wins,fail-closed)->allow-list->spend->Valkey limits",
+            "model_selection": "explicit client string/UUIDs + key allow-list + org pin; NO auto-routing",
+            "planes": [
+                "in-app conversation-persisted",
+                "public /v1 stateless"
+            ],
+            "status": "IMPLEMENTED",
+            "streaming": "public immediate SSE; in-app backend-owned + reattach",
+            "usage": "atomic reserve->reconcile, exactly-once, delivery-dedup UQ"
+        },
+        "guardrails": {
+            "assignment": "global/provider/key x internal/external",
+            "auditing": "immutable trigger rows, redacted excerpts, deduped notify",
+            "categories_deterministic": [
+                "secret_leakage",
+                "pii",
+                "prompt_injection",
+                "tool_action",
+                "unsafe_output",
+                "invalid_structure"
+            ],
+            "delivery_modes": 4,
+            "enforcement": [
+                "monitor",
+                "warn",
+                "block"
+            ],
+            "evaluators": [
+                "deterministic",
+                "laya",
+                "jev",
+                "openai_moderation",
+                "llm"
+            ],
+            "fail_semantics": "per-policy failure_action allow|block; bridges fail-open except blocking-pre+block",
+            "mandatory_policies": true,
+            "post_streaming": "audit-only by design",
+            "pre_check": "both planes, block aborts before provider call",
+            "status": "IMPLEMENTED",
+            "streaming_withhold": "buffer_then_inspect non-streaming only"
+        },
+        "model_repository": {
+            "capability_flags": 19,
+            "custom_providers": "OpenAI-compatible + SSRF guard",
+            "price_columns": 14,
+            "source": "models.dev ONLY (policy)",
+            "status": "IMPLEMENTED",
+            "sync": "6h APScheduler + 24h provider-health"
+        },
+        "observability": {
+            "ledgers": [
+                "RequestLog",
+                "ApiRequestLog",
+                "PromptLog",
+                "UsageDailyAggregate"
+            ],
+            "prompt_logging_scopes": "personal XOR org; key targets + overrides; zero_retention veto",
+            "retention": "per-row expires_at; expiry NULLs ciphers",
+            "spans_traces": "NOT_IMPLEMENTED",
+            "status": "IMPLEMENTED (request-oriented)",
+            "tool_retrieval_agent_steps": "NOT_IMPLEMENTED"
+        },
+        "prompt_caching": {
+            "accounting": "usage_extras -> discounted billing",
+            "app_response_cache": "NOT_IMPLEMENTED (gateway_response() reserved, zero call sites)",
+            "engines": "per-family plan (OpenAI key, Anthropic breakpoints, Bedrock cachePoint, Gemini implicit)",
+            "semantic_cache": "NOT_IMPLEMENTED",
+            "status": "PASS_THROUGH_ONLY"
+        },
+        "storage_files": {
+            "attachments": "local disk, magic-byte sniff, traversal guard, stdlib+pypdf extract, whisper, ffmpeg-graceful",
+            "qdrant_vectors": "NOT_IMPLEMENTED",
+            "s3": "NOT_IMPLEMENTED (boto3 = Bedrock SigV4 only)",
+            "search": "Postgres FTS TSVECTOR+GIN",
+            "status": "LOCAL_DISK_ONLY"
+        },
+        "virtual_keys": {
+            "budgets_rates": "max_budget/reset, rpm/rph/rpd, tpm/tpd, daily/monthly, per-model overrides",
+            "expiry_revocation": "expires_at + tombstone revoke",
+            "ip_rules": "allow/deny CIDR, deny-wins, overlap rejected",
+            "org_binding": "org_id nullable (personal vs org)",
+            "rotation": true,
+            "status": "IMPLEMENTED",
+            "workspace_id": "NOT_IMPLEMENTED (no workspaces table)"
+        },
+        "workspace_authorization": {
+            "granularity": "~60 codes, 9 groups, prerequisite ladder; per-key model allow-list only per-resource primitive",
+            "isolation": "user_id/org_id scoping + 404-oracle (never 403-oracle)",
+            "status": "IMPLEMENTED",
+            "teams": "flat, own nothing; analytics = roster approximation",
+            "workspace_table": "NOT_IMPLEMENTED (orgs are the workspace)"
+        }
+    },
+    "open_questions": {
+        "architectural": [
+            "multi-replica target (handoff vs sticky vs queue)?",
+            "embedding provider + dimensionality standard?",
+            "promptlog depth/loss SLO at eval scale?",
+            "parent_key_id/routing_strategy intended semantics?"
+        ],
+        "product_owner": [
+            "new workspaces table vs org_id reuse?",
+            "whole-tree share incl. failed/cancelled intended?",
+            "streaming post-check residual risk accepted?",
+            "graphrag/semcache deferral accepted?",
+            "billing provider/plan model?",
+            "break-glass + root-transfer requirements?"
+        ],
+        "runtime_verification": [
+            "provider timeout/payload behavior live",
+            "frontend media-output rendering",
+            "laya latency/accuracy in production",
+            "JEV/LLM-judge usage in the wild"
+        ]
+    },
+    "project": "ToLLma",
+    "repository": {
+        "backend_entry": "backend/src/tollms/main.py:228",
+        "branch": "org@715cc0a",
+        "compose_services": [
+            "postgres:17",
+            "backend",
+            "laya:8001",
+            "valkey:8",
+            "frontend"
+        ],
+        "migration_head": "c41d7e2a9b03 (single linear head, 3 revisions)",
+        "tree_state": "clean"
+    },
+    "requirements": {
+        "advanced_observability": {
+            "complexity": "Medium",
+            "depends_on": [
+                "ledgers (done)",
+                "queue-drop fix"
+            ],
+            "status": "PARTIAL"
+        },
+        "agent_platform": {
+            "complexity": "Very High",
+            "depends_on": [
+                "prompts",
+                "routing",
+                "tools",
+                "guardrails"
+            ],
+            "status": "NOT_IMPLEMENTED"
+        },
+        "budgets_quotas_governance": {
+            "complexity": "Small-Medium",
+            "depends_on": [
+                "usage accounting (done)"
+            ],
+            "status": "PARTIAL (key+org done; team/user/agent/alerts missing)"
+        },
+        "graphrag_kag": {
+            "complexity": "Large",
+            "depends_on": [
+                "KB + eval baseline"
+            ],
+            "status": "DEFERRED"
+        },
+        "intelligent_routing": {
+            "complexity": "Medium",
+            "depends_on": [],
+            "status": "PARTIAL (restrictions done; selector missing)"
+        },
+        "knowledge_base_rag": {
+            "complexity": "Medium",
+            "depends_on": [
+                "attachments",
+                "embeddings",
+                "compaction"
+            ],
+            "status": "NOT_IMPLEMENTED"
+        },
+        "memory": {
+            "complexity": "Low (L1) / High (L2)",
+            "depends_on": [
+                "agents"
+            ],
+            "status": "HISTORY_ONLY"
+        },
+        "multimodal": {
+            "complexity": "Small",
+            "depends_on": [],
+            "status": "BACKEND_DONE"
+        },
+        "prompt_management": {
+            "complexity": "Medium",
+            "depends_on": [],
+            "status": "NOT_IMPLEMENTED"
+        },
+        "provider_reliability": {
+            "complexity": "High",
+            "depends_on": [
+                "shared Valkey"
+            ],
+            "status": "PARTIAL (no retry/breaker)"
+        },
+        "semantic_caching": {
+            "complexity": "Medium + risk",
+            "depends_on": [
+                "query-clustering evidence"
+            ],
+            "status": "DEFERRED"
+        },
+        "tool_execution": {
+            "complexity": "Very High",
+            "depends_on": [
+                "agent bindings",
+                "retry patterns",
+                "guardrail scans"
+            ],
+            "status": "TRANSPORT_ONLY"
+        }
+    },
+    "technical_debt": [
+        {
+            "evidence": "services/generation.py:13-15,183-196",
+            "id": "D1",
+            "relevance": "R3/R4 durable runs, R7 ingest, R9 evals, R11 long-polls",
+            "severity": "Critical",
+            "title": "single-process GenerationManager"
+        },
+        {
+            "evidence": "services/prompt_logging/queue.py:30,236-250",
+            "id": "D2",
+            "relevance": "R9 completeness, R10 spend accuracy",
+            "severity": "Critical",
+            "title": "prompt-log queue drop-on-full"
+        },
+        {
+            "evidence": "services/generation.py:617-618; services/guardrails/llm.py:36-37; routers admin/public_gateway/attachments/health -> engines",
+            "id": "D3",
+            "relevance": "R7/R9 background jobs reuse",
+            "severity": "High",
+            "title": "services<->api layer inversion"
+        },
+        {
+            "evidence": "api/conversations/service.py:46-54 vs orgs/analytics org attribution",
+            "id": "D4",
+            "relevance": "KB docs, budgets scoping",
+            "severity": "High",
+            "title": "tenant-scope split (user chats vs org analytics)"
+        },
+        {
+            "evidence": "services/generation.py:8-11,244,828-833",
+            "id": "D5",
+            "relevance": "R11 media long-polls",
+            "severity": "High",
+            "title": "Valkey-best-effort cancel signaling"
+        },
+        {
+            "evidence": "Idempotency-Key zero hits; public request_id server-generated",
+            "id": "D6",
+            "relevance": "add with R10 pools",
+            "severity": "High",
+            "title": "no public-plane idempotency header"
+        },
+        {
+            "evidence": "multi-commit gateway/_store_final/_purge_user_data",
+            "id": "D7",
+            "relevance": "KB ingest must be upsert-idempotent",
+            "severity": "Medium",
+            "title": "transaction boundaries"
+        },
+        {
+            "evidence": "generation.py:388 unbounded parts",
+            "id": "D8",
+            "relevance": "long streams",
+            "severity": "Medium",
+            "title": "stream memory cap missing"
+        },
+        {
+            "evidence": "orgs/analytics/service.py:224,467,476 per-row db.get",
+            "id": "D9",
+            "relevance": "large orgs",
+            "severity": "Medium",
+            "title": "N+1 watch spots (bounded)"
+        },
+        {
+            "evidence": "ix_conversations_user_created suffices now",
+            "id": "D10",
+            "relevance": "KB doc listings later",
+            "severity": "Medium",
+            "title": "listing partial index (future)"
+        }
+    ],
+    "verification": {
+        "alembic_heads": "c41d7e2a9b03 single head",
+        "live_provider_calls": 0,
+        "methods": "8 parallel read-only workstreams + first-hand spot checks",
+        "report": "TOLLMA_CODEBASE_DISCOVERY_REPORT.md",
+        "secrets_in_report": false,
+        "writes_performed": 2,
+        "writes_scope": "two new untracked deliverable files only; no source/config/test modification"
+    }
+}

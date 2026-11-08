@@ -1,0 +1,916 @@
+{
+ "apis": [
+  {
+   "auth": "session + owner scope (EXISTS pattern)",
+   "method": "GET",
+   "path": "/retention",
+   "phase": "P0"
+  },
+  {
+   "auth": "session + Keys.* / routing scope (PROPOSED)",
+   "method": "GET",
+   "path": "/api/v1/keys/{id}/routing",
+   "phase": "P1"
+  },
+  {
+   "auth": "session + Keys.* / routing scope (PROPOSED)",
+   "method": "POST",
+   "path": "/api/v1/keys/{id}/routing",
+   "phase": "P1"
+  },
+  {
+   "auth": "session + routing read (PROPOSED)",
+   "method": "GET",
+   "path": "/api/v1/providers/{id}/reliability",
+   "phase": "P1"
+  },
+  {
+   "auth": "virtual key + Idempotency-Key header (PROPOSED header, EXISTS key auth)",
+   "method": "POST",
+   "path": "/v1/*",
+   "phase": "P1"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "GET",
+   "path": "/api/v1/prompts",
+   "phase": "P2"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "POST",
+   "path": "/api/v1/prompts",
+   "phase": "P2"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "POST",
+   "path": "/api/v1/prompts/{id}/render",
+   "phase": "P2"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "POST",
+   "path": "/api/v1/prompts/compare",
+   "phase": "P2"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "GET",
+   "path": "/api/v1/kb",
+   "phase": "P2"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "POST",
+   "path": "/api/v1/kb",
+   "phase": "P2"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "POST",
+   "path": "/api/v1/kb/{id}/query",
+   "phase": "P2"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "GET",
+   "path": "/api/v1/traces",
+   "phase": "P3"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "GET",
+   "path": "/api/v1/traces/{id}",
+   "phase": "P3"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "POST",
+   "path": "/api/v1/evals/runs",
+   "phase": "P3"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "GET",
+   "path": "/api/v1/budgets/pools",
+   "phase": "P3"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "POST",
+   "path": "/api/v1/budgets/pools/{id}/debit",
+   "phase": "P3"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "POST",
+   "path": "/api/v1/budgets/pools/{id}/credit",
+   "phase": "P3"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "GET",
+   "path": "/v1/agents",
+   "phase": "P4"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "POST",
+   "path": "/api/v1/agents/runs",
+   "phase": "P4"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "POST",
+   "path": "/api/v1/agents/runs/{id}/approve",
+   "phase": "P4"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "POST",
+   "path": "/api/v1/agents/runs/{id}/resume",
+   "phase": "P4"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "POST",
+   "path": "/api/v1/agents/runs/{id}/cancel",
+   "phase": "P4"
+  },
+  {
+   "auth": "session + owner scope, SSE (PROPOSED)",
+   "method": "GET",
+   "path": "/api/v1/agents/runs/{id}/events",
+   "phase": "P4"
+  },
+  {
+   "auth": "virtual key, gateway-gated (PROPOSED route, EXISTS gating)",
+   "method": "POST",
+   "path": "/v1/agents/{id}/invoke",
+   "phase": "P4"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "GET",
+   "path": "/api/v1/memory/facts",
+   "phase": "P5"
+  },
+  {
+   "auth": "session + owner scope (PROPOSED)",
+   "method": "POST",
+   "path": "/api/v1/memory/facts",
+   "phase": "P5"
+  },
+  {
+   "method": "POST/GET/PATCH/DELETE",
+   "path": "/api/v1/secrets + /{id}/rotate + /{id}/access-events",
+   "phase": "P4",
+   "auth": "session JWT"
+  },
+  {
+   "method": "POST/GET",
+   "path": "/api/v1/kb/{id}/embedding-migration + /cutover + /rollback + /retire",
+   "phase": "P2",
+   "auth": "session JWT"
+  }
+ ],
+ "dependencies": [
+  "P0 -> P1",
+  "P1 -> P2",
+  "P1 -> P3",
+  "P2 -> P3",
+  "P2 -> P5",
+  "P3 -> P4",
+  "P3 -> P5"
+ ],
+ "embedding_service": {
+  "coexistence": "self-hosted embd sidecar and external provider embeddings may both be registered; each collection pinned to exactly one model; queries use the pinned model only",
+  "internal_endpoints": [
+   {
+    "auth": "none (loopback / compose network only)",
+    "method": "GET",
+    "path": "/health"
+   },
+   {
+    "auth": "none (loopback / compose network only)",
+    "method": "GET",
+    "path": "/models"
+   },
+   {
+    "auth": "none (loopback / compose network only)",
+    "method": "GET",
+    "path": "/ready"
+   },
+   {
+    "auth": "none (loopback / compose network only)",
+    "method": "POST",
+    "path": "/embed"
+   }
+  ],
+  "migration_rule": "new model version or dims change => new collection (<prefix>__<new_model>), re-embed all points, flip registry pin, then drop old collection; never write two models' vectors into one collection",
+  "model_selection_rule": "per-collection pin: embedding_models row pinned at collection creation; retrieval for a collection always embeds with the pinned model",
+  "pattern": "laya/ sidecar (EXISTS): app.py + config.py thresholds + MODEL_VERSION; embd/ mirrors it (PROPOSED)",
+  "registry_fields": [
+   "model",
+   "dims",
+   "version",
+   "provider",
+   "collection_pin",
+   "status"
+  ]
+ },
+ "implementation_phases": [
+  {
+   "acceptance": [
+    "no services->api imports (inversion grep clean)",
+    "Alembic head unchanged",
+    "queue metrics documented"
+   ],
+   "deps": [],
+   "goal": "tenant abstraction core/tenancy.py owner-scope helpers + docs; fix layer inversions (persist_inline_images + provider-credential access from api/ into services/); promptlog queue depth metrics/alert + backfill-safe retention docs; NO schema changes",
+   "id": "P0"
+  },
+  {
+   "acceptance": [
+    "Idempotency-Key replay returns original with single charge",
+    "breaker opens and half-opens via validate_credentials",
+    "reconcile reservation-safe",
+    "per-endpoint timeouts enforced"
+   ],
+   "deps": [
+    "P0"
+   ],
+   "goal": "per-key model routing (allow-list/capability selector) + reliability (breaker, idempotency, bounded retries, reconcile, interrupt envelope, reliability endpoint, per-key routing UI)",
+   "id": "P1"
+  },
+  {
+   "acceptance": [
+    "duplicate ingest is no-op",
+    "Qdrant down fails closed with citations intact",
+    "cross-tenant KB query 404s"
+   ],
+   "deps": [
+    "P0",
+    "P1"
+   ],
+   "goal": "prompt library + KB ingest/retrieval + embd sidecar + Qdrant compose additions",
+   "id": "P2"
+  },
+  {
+   "acceptance": [
+    "spill-to-disk verified under burst",
+    "pool balance == sum(events)",
+    "eval runs reproduce Score"
+   ],
+   "deps": [
+    "P0",
+    "P1",
+    "P2"
+   ],
+   "goal": "traces/spans, eval datasets/items/runs reusing Score, budget pools/events, spill-to-disk BEFORE eval scale, trace explorer + eval UI + pool bars",
+   "id": "P3"
+  },
+  {
+   "acceptance": [
+    "capped runs terminate cleanly",
+    "approval pause/resume state-identical",
+    "every model call gateway-gated",
+    "SSE replays history"
+   ],
+   "deps": [
+    "P0",
+    "P1",
+    "P2",
+    "P3"
+   ],
+   "goal": "agents + immutable versions + 3 bindings + runs/steps/approvals/grants + tool abstraction (HTTP+MCP) + executor + caps + inspector SSE + studio UI + public invoke route",
+   "id": "P4"
+  },
+  {
+   "acceptance": [
+    "corrections supersede, never served stale",
+    "provenance-tagged fact blocks in context",
+    "purge deletes PG row + Qdrant point",
+    "media renders with dims/duration"
+   ],
+   "deps": [
+    "P0",
+    "P2",
+    "P3"
+   ],
+   "goal": "memory_facts + Qdrant memory_facts__<model>; L1 correction-aware compaction + L2 retrieval via _history_blocks with provenance tags; FE image/audio/video render + dims/duration cols",
+   "id": "P5"
+  },
+  {
+   "acceptance": [
+    "entry criteria met and product decision recorded"
+   ],
+   "deps": [
+    "P2",
+    "P3"
+   ],
+   "goal": "DEFERRED: GraphRAG, semantic cache, billing \u2014 each with entry criteria (KB precision/recall; query-clustering data; product decision)",
+   "id": "deferred"
+  }
+ ],
+ "migration_order": [
+  {
+   "description": "prompt_templates, prompt_versions, prompt_associations",
+   "phase": "P2",
+   "revision": "prompts12"
+  },
+  {
+   "description": "key_routing_configs, routing_decisions, budget_holds",
+   "phase": "P1",
+   "revision": "routing_rel13"
+  },
+  {
+   "description": "embedding_models, knowledge_bases, kb_documents, kb_chunks, kb_chunk_embeddings, kb_embedding_migrations, kb_ingest_jobs",
+   "phase": "P2",
+   "revision": "kb_embd14"
+  },
+  {
+   "description": "traces, spans, eval_datasets, eval_items, eval_runs, budget_pools, budget_events",
+   "phase": "P3",
+   "revision": "obs_eval_budget15"
+  },
+  {
+   "description": "agents, agent_versions, agent_tool_bindings, agent_kb_bindings, agent_guardrail_bindings, agent_runs, agent_steps, agent_approvals, agent_grants, tools, mcp_servers, tool_credentials, secrets, secret_versions, secret_access_events, tool_invocations",
+   "phase": "P4",
+   "revision": "agents_tools16"
+  },
+  {
+   "description": "memory_facts, memory_fact_embeddings",
+   "phase": "P5",
+   "revision": "memory17"
+  }
+ ],
+ "modules": {
+  "a": {
+   "depends_on": [],
+   "new_apis": [],
+   "new_tables": [],
+   "qdrant_use": "none",
+   "reuses": "EXISTS 404-oracle, ck_*_owner_scope CHECKs, Fernet crypto",
+   "risks": [
+    "call-site drift during service moves"
+   ],
+   "status": "proposed",
+   "title": "tenancy foundations + layer hygiene"
+  },
+  "b": {
+   "depends_on": [
+    "a"
+   ],
+   "new_apis": [
+    "GET/POST /v1/routing/configs",
+    "GET /v1/routing/reliability"
+   ],
+   "new_tables": [
+    "key_routing_configs",
+    "routing_decisions"
+   ],
+   "qdrant_use": "none",
+   "reuses": "EXISTS key auth, Retry-After envelope, validate_credentials",
+   "risks": [
+    "retry amplification"
+   ],
+   "status": "proposed",
+   "title": "routing + reliability"
+  },
+  "c": {
+   "depends_on": [
+    "a",
+    "b"
+   ],
+   "new_apis": [],
+   "new_tables": [],
+   "qdrant_use": "none",
+   "reuses": "EXISTS promptlog queue pattern (bounded, fail-open)",
+   "risks": [],
+   "status": "proposed",
+   "title": "reliability primitives (breaker/idem/reconcile, Valkey-keyed)"
+  },
+  "d": {
+   "depends_on": [
+    "a",
+    "b"
+   ],
+   "new_apis": [
+    "/v1/prompts CRUD",
+    "/v1/prompts/{id}/render",
+    "/v1/prompts/compare"
+   ],
+   "new_tables": [
+    "prompt_templates",
+    "prompt_template_versions",
+    "prompt_template_associations"
+   ],
+   "qdrant_use": "none",
+   "reuses": "EXISTS gateway generation path for render/compare billing",
+   "risks": [
+    "version pin drift"
+   ],
+   "status": "proposed",
+   "title": "prompts library"
+  },
+  "e": {
+   "depends_on": [
+    "a",
+    "b"
+   ],
+   "new_apis": [
+    "/v1/kb CRUD",
+    "/v1/kb/{id}/query"
+   ],
+   "new_tables": [
+    "knowledge_bases",
+    "kb_documents",
+    "kb_chunks",
+    "kb_ingest_jobs"
+   ],
+   "qdrant_use": "kb_chunks__<model> (write + filtered search)",
+   "reuses": "EXISTS guardrail pre-check, laya sidecar pattern",
+   "risks": [
+    "embedding upgrade orphans collections"
+   ],
+   "status": "proposed",
+   "title": "knowledge bases + ingest pipeline"
+  },
+  "f": {
+   "depends_on": [
+    "d",
+    "e"
+   ],
+   "new_apis": [
+    "embd internal: POST /embed, GET /health, GET /ready, GET /models"
+   ],
+   "new_tables": [
+    "embedding_models"
+   ],
+   "qdrant_use": "owns collection-per-model pin registry",
+   "reuses": "EXISTS laya/ sidecar shape, MODEL_VERSION discipline",
+   "risks": [
+    "embd downtime blocks ingest/query (fail-closed by design)"
+   ],
+   "status": "proposed",
+   "title": "embedding service (embd sidecar + registry)"
+  },
+  "g": {
+   "depends_on": [
+    "a",
+    "b"
+   ],
+   "new_apis": [
+    "GET /v1/traces[/{id}]"
+   ],
+   "new_tables": [
+    "traces",
+    "spans"
+   ],
+   "qdrant_use": "none",
+   "reuses": "EXISTS observability events + redaction backstop, request_id linkage",
+   "risks": [
+    "trace volume vs retention cost"
+   ],
+   "status": "proposed",
+   "title": "observability traces/spans"
+  },
+  "h": {
+   "depends_on": [
+    "a",
+    "g"
+   ],
+   "new_apis": [
+    "/v1/evals/datasets CRUD",
+    "POST /v1/evals/runs"
+   ],
+   "new_tables": [
+    "eval_datasets",
+    "eval_dataset_items",
+    "eval_runs"
+   ],
+   "qdrant_use": "none",
+   "reuses": "EXISTS Score model",
+   "risks": [
+    "eval burst OOM (gated on spill-to-disk)"
+   ],
+   "status": "proposed",
+   "title": "evals"
+  },
+  "i": {
+   "depends_on": [
+    "a"
+   ],
+   "new_apis": [
+    "/v1/budget-pools CRUD + debit/credit"
+   ],
+   "new_tables": [
+    "budget_pools",
+    "budget_pool_events"
+   ],
+   "qdrant_use": "none",
+   "reuses": "EXISTS usage ledgers (read), immutable-ledger pattern from prompt_logs",
+   "risks": [
+    "double-spend on concurrent debit (row lock + CHECK)"
+   ],
+   "status": "proposed",
+   "title": "budget pools"
+  },
+  "j": {
+   "depends_on": [
+    "a",
+    "b",
+    "d",
+    "g"
+   ],
+   "new_apis": [
+    "/v1/agents CRUD",
+    "/v1/agent-runs + approve/resume/cancel",
+    "GET /v1/agent-runs/{id}/events SSE",
+    "POST /v1/agents/{id}/invoke"
+   ],
+   "new_tables": [
+    "agents",
+    "agent_versions",
+    "agent_tool_bindings",
+    "agent_mcp_bindings",
+    "agent_model_bindings",
+    "agent_runs",
+    "agent_run_steps",
+    "agent_approvals",
+    "agent_tool_grants",
+    "tools",
+    "mcp_servers",
+    "tool_credentials",
+    "tool_invocations"
+   ],
+   "qdrant_use": "none (agents query KB/memory through their gated paths)",
+   "reuses": "EXISTS gateway/key/budget/guardrail per step; P2 prompts render; P3 traces",
+   "risks": [
+    "runaway loops/cost; tool-output injection"
+   ],
+   "status": "proposed",
+   "title": "agents + tools/MCP"
+  },
+  "k": {
+   "depends_on": [
+    "a",
+    "e",
+    "f"
+   ],
+   "new_apis": [
+    "/v1/memory/facts CRUD"
+   ],
+   "new_tables": [
+    "memory_facts"
+   ],
+   "qdrant_use": "memory_facts__<model> (write + filtered search)",
+   "reuses": "EXISTS compaction (SUMMARY+tail), _history_blocks, retention purge",
+   "risks": [
+    "stale facts contradict; model drift"
+   ],
+   "status": "proposed",
+   "title": "memory + multimodal render"
+  }
+ },
+ "open_decisions": [
+  {
+   "owner": "product",
+   "question": "reliability endpoint path/shape: GET /v1/routing/reliability (PROPOSED) \u2014 confirm or rename",
+   "recommendation": "keep; mirrors thin-router + key-scope conventions"
+  },
+  {
+   "owner": "backend",
+   "question": "pool debit concurrency primitive (row lock vs serializable)",
+   "recommendation": "SELECT FOR UPDATE on pool row + CHECK balance>=0; single-process makes this sufficient"
+  },
+  {
+   "owner": "backend",
+   "question": "spill-to-disk format (sqlite vs append-only jsonl)",
+   "recommendation": "append-only jsonl, fsync per batch; sqlite is a second DB to operate"
+  },
+  {
+   "owner": "product",
+   "question": "deferred promotion thresholds (GraphRAG/semcache/billing entry numbers)",
+   "recommendation": "set numeric gates after P3 eval harness produces first precision/recall + query-cluster numbers"
+  }
+ ],
+ "proposed_tables": [
+  {
+   "name": "prompt_associations",
+   "lifecycle": "versioned (immutable versions; associations point at version_id)",
+   "owner_scope": "user_id XOR org_id",
+   "phase": "P2"
+  },
+  {
+   "name": "prompt_versions",
+   "lifecycle": "immutable rows; retention expiry NULLs ciphers (EXISTS prompt_logs pattern)",
+   "owner_scope": "user_id XOR org_id",
+   "phase": "P2"
+  },
+  {
+   "name": "prompt_templates",
+   "lifecycle": "soft-delete; versions immutable underneath",
+   "owner_scope": "user_id XOR org_id",
+   "phase": "P2"
+  },
+  {
+   "name": "key_routing_configs",
+   "lifecycle": "soft-delete; configs versioned by update-with-audit",
+   "owner_scope": "key-owner (user_id XOR org_id via key)",
+   "phase": "P1"
+  },
+  {
+   "name": "routing_decisions",
+   "lifecycle": "append-only decision ledger",
+   "owner_scope": "key-owner",
+   "phase": "P1"
+  },
+  {
+   "name": "embedding_models",
+   "lifecycle": "registry; status lifecycle active/deprecated",
+   "owner_scope": "global (platform-managed, read-all)",
+   "phase": "P2"
+  },
+  {
+   "name": "knowledge_bases",
+   "lifecycle": "soft-delete; purge cascades to Qdrant points",
+   "owner_scope": "user_id XOR org_id",
+   "phase": "P2"
+  },
+  {
+   "name": "kb_documents",
+   "lifecycle": "soft-delete; content_hash dedupes",
+   "owner_scope": "via knowledge_bases",
+   "phase": "P2"
+  },
+  {
+   "name": "kb_chunks",
+   "lifecycle": "immutable per ingest; re-embed creates new rows, never in-place model swap",
+   "owner_scope": "via knowledge_bases",
+   "phase": "P2"
+  },
+  {
+   "name": "kb_ingest_jobs",
+   "lifecycle": "state machine pending/running/failed/done; bounded retries; terminal-only",
+   "owner_scope": "via knowledge_bases",
+   "phase": "P2"
+  },
+  {
+   "name": "traces",
+   "lifecycle": "append-only; retention expiry",
+   "owner_scope": "user_id XOR org_id",
+   "phase": "P3"
+  },
+  {
+   "name": "spans",
+   "lifecycle": "append-only; retention expiry with parent",
+   "owner_scope": "via traces",
+   "phase": "P3"
+  },
+  {
+   "name": "eval_datasets",
+   "lifecycle": "soft-delete; versioned items",
+   "owner_scope": "user_id XOR org_id",
+   "phase": "P3"
+  },
+  {
+   "name": "eval_items",
+   "lifecycle": "immutable per dataset version",
+   "owner_scope": "via eval_datasets",
+   "phase": "P3"
+  },
+  {
+   "name": "eval_runs",
+   "lifecycle": "terminal states only; reuses Score rows (EXISTS)",
+   "owner_scope": "user_id XOR org_id",
+   "phase": "P3"
+  },
+  {
+   "name": "budget_pools",
+   "lifecycle": "soft-delete; balance derived, never stored",
+   "owner_scope": "org_id (or user_id personal)",
+   "phase": "P3"
+  },
+  {
+   "name": "budget_events",
+   "lifecycle": "append-only immutable ledger; no update/delete API",
+   "owner_scope": "via budget_pools",
+   "phase": "P3"
+  },
+  {
+   "name": "agents",
+   "lifecycle": "soft-delete; versions immutable",
+   "owner_scope": "user_id XOR org_id",
+   "phase": "P4"
+  },
+  {
+   "name": "agent_versions",
+   "lifecycle": "immutable once created (no update API)",
+   "owner_scope": "via agents",
+   "phase": "P4"
+  },
+  {
+   "name": "agent_tool_bindings",
+   "lifecycle": "soft-delete; run-scoped least privilege",
+   "owner_scope": "via agents",
+   "phase": "P4"
+  },
+  {
+   "name": "agent_kb_bindings",
+   "lifecycle": "soft-delete; URL allowlisted",
+   "owner_scope": "via agents",
+   "phase": "P4"
+  },
+  {
+   "name": "agent_guardrail_bindings",
+   "lifecycle": "soft-delete; capability-filtered at run",
+   "owner_scope": "via agents",
+   "phase": "P4"
+  },
+  {
+   "name": "agent_runs",
+   "lifecycle": "state machine; pause/resume via approvals; cancel terminal",
+   "owner_scope": "via agents",
+   "phase": "P4"
+  },
+  {
+   "name": "agent_steps",
+   "lifecycle": "append-only per run",
+   "owner_scope": "via agent_runs",
+   "phase": "P4"
+  },
+  {
+   "name": "agent_approvals",
+   "lifecycle": "pending/approved/denied; terminal-only",
+   "owner_scope": "via agent_runs",
+   "phase": "P4"
+  },
+  {
+   "name": "agent_grants",
+   "lifecycle": "per-run grant; revoked on run terminal",
+   "owner_scope": "via agent_runs",
+   "phase": "P4"
+  },
+  {
+   "name": "tools",
+   "lifecycle": "registry; soft-delete",
+   "owner_scope": "user_id XOR org_id",
+   "phase": "P4"
+  },
+  {
+   "name": "mcp_servers",
+   "lifecycle": "registry; soft-delete; URL allowlisted",
+   "owner_scope": "user_id XOR org_id",
+   "phase": "P4"
+  },
+  {
+   "name": "tool_credentials",
+   "lifecycle": "refs-only (Fernet-sealed pointer); rotation via replace",
+   "owner_scope": "user_id XOR org_id",
+   "phase": "P4"
+  },
+  {
+   "name": "tool_invocations",
+   "lifecycle": "append-only invocation ledger",
+   "owner_scope": "via agent_runs",
+   "phase": "P4"
+  },
+  {
+   "name": "memory_facts",
+   "lifecycle": "soft-delete; correction = supersede chain; purge cascades to Qdrant",
+   "owner_scope": "user_id XOR org_id",
+   "phase": "P5"
+  },
+  {
+   "name": "kb_chunk_embeddings",
+   "phase": "P2",
+   "owner_scope": "inherits kb_documents (CASCADE)",
+   "lifecycle": "per-space rows; stale retained for rollback window"
+  },
+  {
+   "name": "kb_embedding_migrations",
+   "phase": "P2",
+   "owner_scope": "inherits knowledge_bases (CASCADE)",
+   "lifecycle": "state machine in_progress|validated|cut_over|rolled_back|retired"
+  },
+  {
+   "name": "memory_fact_embeddings",
+   "phase": "P5",
+   "owner_scope": "inherits memory_facts (CASCADE)",
+   "lifecycle": "per-space rows; stale retained for rollback window"
+  },
+  {
+   "name": "secrets",
+   "phase": "P4",
+   "owner_scope": "user XOR org",
+   "lifecycle": "soft-delete; versions retained per audit retention"
+  },
+  {
+   "name": "secret_versions",
+   "phase": "P4",
+   "owner_scope": "inherits secrets",
+   "lifecycle": "IMMUTABLE append-only"
+  },
+  {
+   "name": "secret_access_events",
+   "phase": "P4",
+   "owner_scope": "inherits secrets",
+   "lifecycle": "append-only audit retention"
+  },
+  {
+   "name": "budget_holds",
+   "phase": "P1",
+   "owner_scope": "scope_type/scope_id (user|org|key|agent)",
+   "lifecycle": "held|settled|refunded|expired; settled/refunded purged at 13mo ledger retention"
+  }
+ ],
+ "qdrant_collections": [
+  {
+   "metric_source": "pinned embedding model dims (registry)",
+   "name_pattern": "kb_chunks__<model>",
+   "payload_fields": [
+    "org_id",
+    "user_id",
+    "kb_id",
+    "doc_id",
+    "chunk_id",
+    "content_hash"
+   ],
+   "phase": "P2",
+   "tenant_filter": "org_id/user_id filtered pre-search (similarity never replaces authz)",
+   "vector": "dense, dims = pinned model dims"
+  },
+  {
+   "metric_source": "pinned embedding model dims (registry)",
+   "name_pattern": "memory_facts__<model>",
+   "payload_fields": [
+    "org_id",
+    "user_id",
+    "fact_id",
+    "superseded"
+   ],
+   "phase": "P5",
+   "tenant_filter": "org_id/user_id filtered pre-search; superseded=true excluded",
+   "vector": "dense, dims = pinned model dims"
+  }
+ ],
+ "valkey_keys": [
+  {
+   "name_pattern": "tollma:breaker:{provider}:{model}",
+   "phase": "P1",
+   "purpose": "circuit-breaker state per provider+model"
+  },
+  {
+   "name_pattern": "tollma:idem:{key_hash}:{idem_key}",
+   "phase": "P1",
+   "purpose": "idempotency record, 24h TTL, namespaced by key_hash"
+  }
+ ],
+ "risks": [
+  {
+   "mitigation": "rule-based selector only; no cost optimizer in V2",
+   "phase": "P1",
+   "severity": "high",
+   "title": "retry amplification / cost blowup"
+  },
+  {
+   "mitigation": "per-collection pin + new-collection migration rule; compat tests",
+   "phase": "P2",
+   "severity": "high",
+   "title": "embedding-space mixing across models"
+  },
+  {
+   "mitigation": "spill-to-disk gate before eval scale; sampling + retention",
+   "phase": "P3",
+   "severity": "high",
+   "title": "eval/trace volume OOM"
+  },
+  {
+   "mitigation": "iteration/token/cost/duration caps default-low; guardrail post-check on tool results",
+   "phase": "P4",
+   "severity": "high",
+   "title": "agent runaway loops / tool-output injection"
+  },
+  {
+   "mitigation": "supersede chain + recency/correction ranking; purge cascades verified",
+   "phase": "P5",
+   "severity": "medium",
+   "title": "stale/contradictory memory facts"
+  },
+  {
+   "severity": "Medium",
+   "title": "embedding migration without mapping discipline",
+   "mitigation": "UNIQUE(chunk,model) + migration state machine + validation gates before cutover",
+   "phase": "P2"
+  },
+  {
+   "severity": "High",
+   "title": "secret material leaking into definitions/logs",
+   "mitigation": "write-only APIs, immutable versions, executor-only resolution, access-event audit, secret-scan CI",
+   "phase": "P4"
+  }
+ ]
+}
