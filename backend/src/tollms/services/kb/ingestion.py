@@ -22,6 +22,7 @@ on ``(kb_id, content_hash)`` duplicate detection (ERD §7
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
 import os
 import re
@@ -163,6 +164,185 @@ def extraction_input(
     }
 
 
+def _pdf_page_texts(data: bytes) -> list[str] | None:
+    """Per-page native text via pypdf. ``None`` when the PDF cannot be
+    opened at all (encrypted/corrupt) — callers fail closed."""
+    from pypdf import PdfReader
+
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        return [(page.extract_text() or "") for page in reader.pages]
+    except Exception as exc:
+        logger.warning("per-page PDF extraction failed: %s", exc)
+        return None
+
+
+def _assign_ocr_text(
+    ocr_text: str | None, ocr_pages: Any, wanted: list[int],
+) -> dict[int, tuple[str, Any]]:
+    """Map requested 1-based pages to ``(text, confidence)``.
+
+    Trusts result ORDER, not the service's ``page_no`` labels: result page
+    ``j`` belongs to ``wanted[j]`` (images are sent in ``wanted`` order).
+    Falls back to an even word-boundary split when the per-page breakdown
+    is missing/mismatched — order preserved, never duplicated.
+    """
+    seq = [((pg.get("text") or ""), pg.get("confidence"))
+           for pg in (ocr_pages or []) if isinstance(pg, dict)]
+    if seq and len(seq) == len(wanted):
+        return {pno: seq[j] for j, pno in enumerate(wanted)}
+    text = ocr_text or ""
+    if len(wanted) == 1:
+        return {wanted[0]: (text, None)}
+    words = text.split()
+    chunk = max(1, (len(words) + len(wanted) - 1) // len(wanted))
+    return {pno: (" ".join(words[j * chunk:(j + 1) * chunk]), None)
+            for j, pno in enumerate(wanted)}
+
+
+def _finalize(
+    source: SourceMetadata, *, text: str, pages: list[dict[str, Any]],
+    tables: list[dict[str, Any]], headings: list[dict[str, Any]],
+    method: str, adapter: str, model: str,
+) -> IngestResult:
+    """Truncate + extraction validation + result build (fail-closed)."""
+    if len(text) > MAX_CHARS:
+        text = text[:MAX_CHARS]  # ponytail: hard cap, paginate docs if it matters
+    # Extraction validation: never silently index empty/corrupt content.
+    from tollms.services.ocr.routing import text_sufficiency
+
+    check = text_sufficiency(text)
+    if not check.sufficient:
+        return IngestResult(
+            status="failed", source=source, method=method, model=model,
+            error=f"extracted text unusable: {check.reason}",
+            error_code="VALIDATION_ERROR")
+    return IngestResult(
+        status="ready", source=source, text=text, pages=pages,
+        tables=tables, headings=headings, method=method,
+        model=f"{adapter}:{model}")
+
+
+async def _ingest_pdf(
+    *, data: bytes, source: SourceMetadata, doc_id: str,
+    extraction_service: Any | None, force_ocr: bool,
+) -> IngestResult:
+    """Per-page native-vs-OCR routing for PDFs.
+
+    Pages with sufficient native text stay native; image-only/insufficient
+    pages are rasterized and sent to OCR in one call (images ordered by
+    page). The merge preserves page order with per-page ``method``
+    provenance; each page comes from exactly one source (native XOR ocr).
+    """
+    from tollms.services.kb import raster as raster_engine
+    from tollms.services.ocr.routing import text_sufficiency
+
+    page_texts = _pdf_page_texts(data)
+    if page_texts is None:
+        return IngestResult(
+            status="failed", source=source, method="ocr",
+            error="could not extract text from PDF (corrupt or encrypted?)",
+            error_code="VALIDATION_ERROR")
+    if not page_texts:
+        return IngestResult(
+            status="failed", source=source, method="ocr",
+            error="PDF has no pages", error_code="VALIDATION_ERROR")
+
+    native_ok = ([False] * len(page_texts) if force_ocr
+                 else [text_sufficiency(t).sufficient for t in page_texts])
+    if all(native_ok):
+        return _finalize(
+            source, text=normalize_text("\n\n".join(page_texts)),
+            pages=[{"page_no": i + 1, "text": normalize_text(t),
+                    "confidence": 1.0, "method": "native-text"}
+                   for i, t in enumerate(page_texts)],
+            tables=[], headings=[], method="native-text",
+            adapter="native-text", model="native-text")
+
+    cap = raster_engine.raster_max_pages()
+    if len(page_texts) > cap:
+        return IngestResult(
+            status="failed", source=source, method="ocr",
+            error=f"{len(page_texts)} pages exceeds max {cap}",
+            error_code="VALIDATION_ERROR")
+    if extraction_service is None:
+        return IngestResult(
+            status="failed", source=source, method="ocr",
+            error="OCR required (insufficient native text) but no "
+                  "extraction service is configured",
+            error_code="MODEL_UNAVAILABLE")
+
+    ocr_wanted = [i + 1 for i, ok in enumerate(native_ok) if not ok]
+    renders = raster_engine.render_pdf_pages(data, pages=ocr_wanted)
+    good = [r for r in renders if r.ok]
+    render_err = {r.page_no: r.error for r in renders if not r.ok}
+    assigned: dict[int, tuple[str, Any]] = {}
+    adapter, model, tables, headings = "ocr", "ocr", [], []
+    if good:
+        import base64
+
+        images = [base64.b64encode(r.png).decode() for r in good]
+        items = (await extraction_service.extract(
+            [{"doc_id": doc_id, "images_b64": images, "mime_type": "image/png",
+              "native_text": None, "content_hash": source.content_hash}],
+            idempotency_key=f"kb-ingest:{source.content_hash}",
+        ))["results"]
+        item = items[0]
+        if item["status"] != "ok" or item["result"] is None:
+            return IngestResult(
+                status="failed", source=source, method="ocr",
+                error=item.get("error") or "extraction failed",
+                error_code=item.get("error_code") or "PROVIDER_ERROR")
+        res = item["result"]
+        adapter, model = res.get("adapter", "") or "ocr", res.get("model", "") or "ocr"
+        wanted = [r.page_no for r in good]
+        assigned = _assign_ocr_text(res.get("text"), res.get("pages"), wanted)
+
+        def _orig(seq: Any) -> Any:
+            try:
+                j = int(seq) - 1  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                return seq
+            if 0 <= j < len(wanted):
+                return wanted[j]
+            return wanted[-1]
+
+        tables = [{"page_no": _orig(t.get("page_no")), "rows": t.get("rows"),
+                   "caption": t.get("caption", "")}
+                  for t in (res.get("tables") or [])]
+        headings = [{"text": b.get("text"), "page_no": _orig(b.get("page_no")),
+                     "level": b.get("level", 0)}
+                    for b in (res.get("headings") or [])]
+
+    texts: list[str] = []
+    merged: list[dict[str, Any]] = []
+    used_native = used_ocr = False
+    for i, native_text in enumerate(page_texts):
+        page_no = i + 1
+        if native_ok[i]:
+            entry = {"page_no": page_no, "text": normalize_text(native_text),
+                     "confidence": 1.0, "method": "native-text"}
+            used_native = True
+        elif page_no in assigned and assigned[page_no][0].strip():
+            otext, conf = assigned[page_no]
+            entry = {"page_no": page_no, "text": normalize_text(otext),
+                     "confidence": conf, "method": "ocr"}
+            used_ocr = True
+        else:
+            entry = {"page_no": page_no, "text": "", "confidence": None,
+                     "method": "ocr",
+                     "error": render_err.get(
+                         page_no, "ocr returned no text for this page")}
+        merged.append(entry)
+        if entry["text"].strip():
+            texts.append(entry["text"])
+    method = ("mixed" if used_native and used_ocr
+              else "native-text" if used_native else "ocr")
+    return _finalize(source, text=normalize_text("\n\n".join(texts)),
+                     pages=merged, tables=tables, headings=headings,
+                     method=method, adapter=adapter, model=model)
+
+
 async def ingest_document(
     *,
     filename: str, content_type: str | None, data: bytes,
@@ -174,6 +354,11 @@ async def ingest_document(
     source = validate_file(filename, content_type, data)
     doc_id = doc_id or uuid.uuid4().hex
     ext = source.filename.rsplit(".", 1)[-1].lower()
+
+    if ext == "pdf" and source.file_type == "document":
+        return await _ingest_pdf(
+            data=data, source=source, doc_id=doc_id,
+            extraction_service=extraction_service, force_ocr=force_ocr)
 
     native_text: str | None = None
     if ext in NATIVE_EXTS and source.file_type == "document":
@@ -219,20 +404,9 @@ async def ingest_document(
                      "level": b.get("level", 0)}
                     for b in (res.get("headings") or [])]
 
-    if len(text) > MAX_CHARS:
-        text = text[:MAX_CHARS]  # ponytail: hard cap, paginate docs if it matters
-    # Extraction validation: never silently index empty/corrupt content.
-    from tollms.services.ocr.routing import text_sufficiency
-
-    check = text_sufficiency(text)
-    if not check.sufficient:
-        return IngestResult(
-            status="failed", source=source, method=method, model=model,
-            error=f"extracted text unusable: {check.reason}",
-            error_code="VALIDATION_ERROR")
-    return IngestResult(
-        status="ready", source=source, text=text, pages=pages,
-        tables=tables, headings=headings, method=method, model=f"{adapter}:{model}")
+    return _finalize(source, text=text, pages=pages, tables=tables,
+                     headings=headings, method=method, adapter=adapter,
+                     model=model)
 
 
 def require_indexable(result: IngestResult) -> IngestResult:

@@ -240,6 +240,9 @@ def update_provider(
         provider.name = data.name
     if data.credentials is not None:
         provider.credentials_encrypted = encrypt(json.dumps(_guard_base_url(dict(data.credentials))))
+        provider.validation_status = "unknown"
+        provider.validation_message = None
+        provider.last_validated_at = None
     if data.metadata is not None:
         provider.metadata_ = data.metadata
     if data.is_active is not None:

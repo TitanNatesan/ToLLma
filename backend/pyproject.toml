@@ -28,6 +28,7 @@ dependencies = [
     "boto3>=1.34",
     "google-auth>=2.0",
     "pypdf>=6.0",
+    "pypdfium2>=4.0",
     "python-multipart>=0.0.18",
     "fpdf2>=2.8",
     "openpyxl>=3.1",

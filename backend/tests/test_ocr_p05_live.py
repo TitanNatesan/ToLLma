@@ -132,8 +132,16 @@ def _run(**kw):
 # ---------------------------------------------------------------- config state
 
 
-def test_ocr_inference_config_missing_fail_closed():
-    """OCR_API_KEY empty; no model endpoint wired (OCR_BASE_URL/MODEL unset)."""
+def test_ocr_inference_config_missing_fail_closed(monkeypatch):
+    """Simulated unwired deployment: with no vision endpoint configured the
+    client keeps the compose-DNS default (fail-closed, no host route).
+
+    monkeypatch: the compose .env now wires production OCR_* values ambiently;
+    hermetic tests must simulate absence explicitly instead of asserting it.
+    """
+    for var in ("OCR_API_KEY", "OCR_BASE_URL", "OCR_MODEL",
+                "OCR_CAPABILITY_CONFIRMED"):
+        monkeypatch.delenv(var, raising=False)
     assert os.environ.get("OCR_API_KEY", "") == "", "OCR_API_KEY must stay empty in test env"
     assert not os.environ.get("OCR_BASE_URL"), "no vision endpoint wired for OCR"
     assert not os.environ.get("OCR_MODEL"), "no OCR model selected"
@@ -142,7 +150,11 @@ def test_ocr_inference_config_missing_fail_closed():
     assert client._base_url == "http://ocr:8003"  # compose-DNS default, no host route
 
 
-def test_infra_ocr_reports_unverified_and_not_ready():
+def test_infra_ocr_reports_verified_and_ready():
+    """Production wiring (verified 2026-11-09, see
+    docs/implementation/v2/OCR_PRODUCTION_CONFIGURATION.md): the INFRA ocr
+    service serves the confirmed OpenWebUI vision model with capability True
+    and /ready 200. No vision calls here (identity + readiness only)."""
     base = _discover_ocr_base()
     if base is None:
         pytest.skip("INFRA ocr unreachable from host")
@@ -150,12 +162,12 @@ def test_infra_ocr_reports_unverified_and_not_ready():
     assert tok, "INTERNAL_OCR_TOKEN required to query INFRA ocr"
     models = httpx.get(base + "/v1/models",
                        headers={"Authorization": f"Bearer {tok}"}, timeout=10).json()
-    assert models[0]["model"] == "qwen-vl-ocr"
+    assert models[0]["model"] == "ucx0204/glm-4.6V-Flash-Q8:latest"
     assert models[0]["adapter"] == "qwen-vl-ocr"
-    assert models[0]["supports_ocr_extraction"] is None  # UNVERIFIED -> fail-closed
-    assert models[0]["verified"] is False
+    assert models[0]["supports_ocr_extraction"] is True  # OCR_CAPABILITY_CONFIRMED=true
+    assert models[0]["verified"] is False  # static code marker, not the readiness signal
     r = httpx.get(base + "/ready", headers={"Authorization": f"Bearer {tok}"}, timeout=10)
-    assert r.status_code == 503 and r.json()["ready"] is False  # BLOCKED
+    assert r.status_code == 200 and r.json()["ready"] is True
 
 
 # ------------------------------------------------------- native path (hermetic)
@@ -172,7 +184,9 @@ def test_native_single_page_pdf_content_and_provenance():
     assert res.method == "native-text"
     assert res.model == "native-text:native-text"
     assert "Project ToLLma extracts document text" in res.text
-    assert res.pages == [] and res.tables == []  # native path: no per-page/table split
+    assert res.pages != [] and len(res.pages) == 1  # per-page native provenance
+    assert res.pages[0].get("method", "native-text") in ("native-text", "")
+    assert res.tables == []  # native path preserves no structured tables (OCR-only)
     assert res.source.content_hash != ""
 
 
@@ -205,7 +219,10 @@ def test_scanned_pdf_without_service_is_model_unavailable():
     assert "no extraction service" in res.error
 
 
-def test_scanned_pdf_live_service_fails_closed_not_capable():
+def test_scanned_pdf_live_service_fails_closed_no_images():
+    """Capability is confirmed, so a blank PDF reaches the service and fails
+    closed on content (no page images, no native text) -- VALIDATION_ERROR,
+    never fabricated text. No vision calls (zero images posted)."""
     base = _discover_ocr_base()
     if base is None:
         pytest.skip("INFRA ocr unreachable from host")
@@ -214,8 +231,8 @@ def test_scanned_pdf_live_service_fails_closed_not_capable():
                data=_blank_pdf(), extraction_service=client)
     assert res.status == "failed"
     assert res.method == "ocr"
-    assert res.error_code == "MODEL_NOT_CAPABLE"  # capability None -> fail-closed
-    assert "not confirmed for OCR extraction" in res.error
+    assert res.error_code == "VALIDATION_ERROR"  # confirmed capability, empty content
+    assert "no page images" in res.error
 
 
 def test_live_extract_native_shortcut_needs_no_images():
