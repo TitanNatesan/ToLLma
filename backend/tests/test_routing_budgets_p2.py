@@ -422,3 +422,76 @@ def test_pool_duplicate_scope_window_rejected(client: TestClient, user_factory) 
     payload = {"scope_type": "user", "scope_id": user["id"], "limit_usd": "10.00"}
     assert client.post("/api/v1/budgets/pools", json=payload).status_code == 201
     assert client.post("/api/v1/budgets/pools", json=payload).status_code == 422
+
+
+# --- Stage 8 H3: org pool writes require Budgets.Update (404-oracle) --------
+
+def _s8_client(tag: str) -> TestClient:
+    c = TestClient(__import__("tollms.main", fromlist=["app"]).app)
+    email = f"s8h3-{tag}-{uuid.uuid4().hex[:8]}@tollma.ai"
+    r = c.post("/auth/signup", json={"email": email, "password": "Password123",
+                                     "age_confirmed": True})
+    assert r.status_code == 200, r.text
+    token = r.json().get("debug_verification_token")
+    if token:
+        assert c.get("/auth/verify", params={"token": token}).status_code == 200
+    return c
+
+
+def test_org_pool_write_gate_perm_not_membership(
+    client: TestClient, db: Session, user_factory,
+) -> None:
+    """Org pools: plain members read but cannot write; Budgets.Update can."""
+    from tollms.models.organization import Invitation
+
+    user_factory()
+    org = client.post("/api/v1/orgs", json={"name": "Pool Org"}).json()
+    oid = org["id"]
+
+    member = _s8_client("member")
+    mem_email = member.get("/auth/me").json()["email"]
+    inv = client.post(f"/api/v1/orgs/{oid}/invitations",
+                      json={"email": mem_email, "set_ids": []})
+    assert inv.status_code == 201, inv.text
+    inv_row = db.get(Invitation, uuid.UUID(inv.json()["id"]))
+    assert member.post(
+        f"/api/v1/orgs/invitations/by-token/{inv_row.token}/accept"
+    ).status_code == 200
+
+    # Root creates; plain member reads fine but writes 404.
+    r = client.post("/api/v1/budgets/pools",
+                    json={"scope_type": "org", "scope_id": oid,
+                          "limit_usd": "10.00"})
+    assert r.status_code == 201, r.text
+    pool_id = r.json()["id"]
+    assert member.get("/api/v1/budgets/pools").status_code == 200
+    assert member.get(f"/api/v1/budgets/pools/{pool_id}").status_code == 200
+    assert member.get(
+        f"/api/v1/budgets/pools/{pool_id}/events").status_code == 200
+    assert member.post("/api/v1/budgets/pools",
+                       json={"scope_type": "org", "scope_id": oid,
+                             "window": "calendar_month",
+                             "limit_usd": "5.00"}).status_code == 404
+    assert member.patch(f"/api/v1/budgets/pools/{pool_id}",
+                        json={"limit_usd": "99"}).status_code == 404
+    assert member.delete(
+        f"/api/v1/budgets/pools/{pool_id}").status_code == 404
+
+    # Strangers still get the oracle on reads too.
+    stranger = _s8_client("outsider")
+    assert stranger.get(f"/api/v1/budgets/pools/{pool_id}").status_code == 404
+
+    # Granting Budgets.Update (+Read prerequisite) opens writes.
+    budget_set = client.post(
+        f"/api/v1/orgs/{oid}/sets",
+        json={"name": "BudgetEditors",
+              "permissions": ["Budgets.Read", "Budgets.Update"]})
+    assert budget_set.status_code == 201, budget_set.text
+    mem_id = member.get("/auth/me").json()["id"]
+    assign = client.post(f"/api/v1/orgs/{oid}/members/{mem_id}/sets",
+                         json={"set_ids": [budget_set.json()["id"]]})
+    assert assign.status_code == 200, assign.text
+    assert member.patch(f"/api/v1/budgets/pools/{pool_id}",
+                        json={"limit_usd": "42"}).status_code == 200
+    assert member.delete(
+        f"/api/v1/budgets/pools/{pool_id}").status_code == 204

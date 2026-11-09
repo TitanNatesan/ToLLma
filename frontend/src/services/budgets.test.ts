@@ -109,6 +109,15 @@ describe("budgets client", () => {
     expect(rows).toEqual(events);
   });
 
+  it("never synthesizes hostname:8000 for non-localhost hosts", async () => {
+    vi.stubGlobal("window", { location: { hostname: "app.example.com", protocol: "https:" } });
+    const fetchMock = mockFetch([POOL]);
+    await listBudgetPools();
+    const [url] = fetchMock.mock.calls[0] as [string];
+    expect(url).toBe("http://api:8000/api/v1/budgets/pools");
+    expect(url).not.toContain("app.example.com");
+  });
+
   it("maps backend detail strings and status codes to messages", () => {
     expect(budgetErrorMessage(new ApiError(404, "Not Found", { detail: "gone" }, "x"))).toBe("gone");
     expect(budgetErrorMessage(new ApiError(404, "Not Found", {}, "x"))).toBe(

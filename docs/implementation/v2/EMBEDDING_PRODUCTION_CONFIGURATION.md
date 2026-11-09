@@ -25,7 +25,7 @@ is 200 iff ≥ 1 active row has verified (non-null) dimensions.
 | Variable | Value |
 |---|---|
 | `EMBD_ADAPTER_KIND` | `openai-compatible` (`POST {base}/embeddings`, `{model, input}` shape) |
-| `EMBD_ADAPTER_URL` | `<OPENWEBUI_BASE_URL>/v1` (live: `http://115.247.148.78:3002/api/v1`) |
+| `EMBD_ADAPTER_URL` | `<OPENWEBUI_BASE_URL>/v1` (live: `<OPENWEBUI_HOST>/api/v1` — host redacted, see OCR_PRODUCTION_CONFIGURATION.md Key handling) |
 | `EMBD_ADAPTER_KEY` | OpenWebUI API key (gitignored `.env` only — never committed, never printed) |
 | `EMBD_ADAPTER_KIND=custom` alt | `CustomEndpointEmbeddingAdapter` (`{model, inputs, kind}` body, `/embed` path) for TEI/vLLM/custom shapes; override `payload_builder`/`response_parser` for exotic deployments |
 

@@ -35,9 +35,6 @@ const FORBIDDEN_MESSAGE = "Live health stream requires platform admin access (40
 // host-mapped backend port, SSR/build-time evaluation falls back to env.
 function apiBase(): string {
   if (typeof window !== "undefined") {
-    if (window.location.hostname && window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1") {
-      return `${window.location.protocol}//${window.location.hostname}:8000`;
-    }
   }
   return process.env.BACKEND_URL ?? process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 }

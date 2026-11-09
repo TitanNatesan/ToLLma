@@ -53,6 +53,27 @@ def _scope_visible(db: Session, scope_type: str, scope_id: uuid.UUID, caller_id:
         raise ValidationError(f"unknown scope_type: {scope_type!r}")
 
 
+def _require_pool_write(
+    db: Session, scope_type: str, scope_id: uuid.UUID, caller_id: uuid.UUID,
+) -> None:
+    """Write gate mirroring ``agents._require_role(..., "editor")``: user
+    scopes pass only their owner; key scopes pass key visibility; org scopes
+    require the ``Budgets.Update`` perm (root included) — mere members stay
+    read-only. Denials are the 404-oracle; reads stay member-visible via
+    :func:`_scope_visible`."""
+    if scope_type == "user":
+        if scope_id != caller_id:
+            raise NotFoundError(f"budget pool scope {scope_id} not found")
+        return
+    if scope_type == "org":
+        from tollms.api.orgs.common.guards import _member_org, _require_perm
+
+        org, mem = _member_org(db, scope_id, caller_id)
+        _require_perm(db, org, mem, caller_id, "Budgets.Update")
+        return
+    _scope_visible(db, scope_type, scope_id, caller_id)
+
+
 def _read(db: Session, pool: BudgetPool) -> dict:
     spent = pool_engine.pool_spent_micros(db, pool)
     return {
@@ -65,7 +86,7 @@ def _read(db: Session, pool: BudgetPool) -> dict:
 
 
 def create_pool(db: Session, data: PoolIn, caller_id: uuid.UUID) -> dict:
-    _scope_visible(db, data.scope_type, data.scope_id, caller_id)
+    _require_pool_write(db, data.scope_type, data.scope_id, caller_id)
     exists = db.scalar(
         select(BudgetPool).where(
             BudgetPool.scope_type == data.scope_type,
@@ -128,7 +149,7 @@ def patch_pool(db: Session, pool_id: uuid.UUID, data: PoolPatch, caller_id: uuid
     pool = db.get(BudgetPool, pool_id)
     if pool is None:
         raise NotFoundError(f"budget pool {pool_id} not found")
-    _scope_visible(db, pool.scope_type, pool.scope_id, caller_id)
+    _require_pool_write(db, pool.scope_type, pool.scope_id, caller_id)
     if data.limit_usd is not None:
         pool.limit_usd = data.limit_usd
     if data.notify_at_pct is not None:
@@ -142,7 +163,7 @@ def delete_pool(db: Session, pool_id: uuid.UUID, caller_id: uuid.UUID) -> None:
     pool = db.get(BudgetPool, pool_id)
     if pool is None:
         raise NotFoundError(f"budget pool {pool_id} not found")
-    _scope_visible(db, pool.scope_type, pool.scope_id, caller_id)
+    _require_pool_write(db, pool.scope_type, pool.scope_id, caller_id)
     db.delete(pool)  # events cascade; settled history lives in the ledgers
     db.commit()
     logger.info("budget pool deleted: %s", pool_id)

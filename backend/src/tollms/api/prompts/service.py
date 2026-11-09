@@ -81,6 +81,27 @@ def _scope_check(db: Session, template: PromptTemplate, user_id: uuid.UUID) -> N
         raise NotFoundError("prompt not found") from exc
 
 
+def _require_prompt_editor(
+    db: Session, template: PromptTemplate, user_id: uuid.UUID,
+) -> None:
+    """Write gate mirroring ``agents._require_role(..., "editor")`` and
+    ``tools._require_tool_editor``: the personal owner passes, any ACTIVE
+    org member passes, everyone else gets the 404-oracle. Reads stay
+    member-visible via :func:`_scope_check`; every mutation calls this."""
+    if template.owner_user_id is not None:
+        if template.owner_user_id != user_id:
+            raise NotFoundError("prompt not found")
+        return
+    from tollms.api.orgs.common.guards import _member_org
+
+    try:
+        _member_org(db, template.owner_org_id, user_id)
+    except Exception as exc:
+        if isinstance(exc, NotFoundError):
+            raise
+        raise NotFoundError("prompt not found") from exc
+
+
 def get_template(db: Session, template_id: uuid.UUID, user_id: uuid.UUID) -> PromptTemplate:
     template = db.get(PromptTemplate, template_id)
     if template is None or template.is_deleted:
@@ -215,6 +236,7 @@ def patch_template(
     db: Session, template_id: uuid.UUID, data: TemplatePatch, user_id: uuid.UUID,
 ) -> dict:
     template = get_template(db, template_id, user_id)
+    _require_prompt_editor(db, template, user_id)
     if data.name is not None and data.name.strip() != template.name:
         published = db.scalar(
             select(func.count(PromptVersion.id)).where(
@@ -242,7 +264,11 @@ def patch_template(
 
 def delete_template(db: Session, template_id: uuid.UUID, user_id: uuid.UUID) -> None:
     template = get_template(db, template_id, user_id)
+    _require_prompt_editor(db, template, user_id)
     template.is_deleted = True
+    # LOW: clear the live pointer like the archive-patch path does, so a
+    # restored row can never point at a version from its deleted lifetime.
+    template.current_version_id = None
     template.deleted_at = datetime.now(timezone.utc)
     template.deleted_by = user_id
     db.commit()  # versions retained (immutable history survives the template)
@@ -262,6 +288,7 @@ def create_version(
     db: Session, template_id: uuid.UUID, data: VersionIn, user_id: uuid.UUID,
 ) -> dict:
     template = get_template(db, template_id, user_id)
+    _require_prompt_editor(db, template, user_id)
     if data.agent_version_id is not None:
         _require_agent_version_visible(db, data.agent_version_id, user_id)
     if db.scalar(
@@ -316,6 +343,7 @@ def publish_version(
     """draft->published + pointer move; re-publishing a published row moves
     the pointer only (= rollback). Archived rows are terminal (422)."""
     template = get_template(db, template_id, user_id)
+    _require_prompt_editor(db, template, user_id)
     version = get_version_by_no(db, template, data.version_no)
     if version.status == ARCHIVED:
         raise ValidationError("archived versions cannot be published")
@@ -334,6 +362,7 @@ def rollback_version(
 ) -> dict:
     """Pointer move to an older published row; history untouched."""
     template = get_template(db, template_id, user_id)
+    _require_prompt_editor(db, template, user_id)
     version = get_version_by_no(db, template, data.version_no)
     if version.status != PUBLISHED:
         raise ValidationError("rollback targets a published version")
@@ -348,6 +377,7 @@ def archive_version(
 ) -> dict:
     """published->archived (terminal). Clears the pointer when it pointed here."""
     template = get_template(db, template_id, user_id)
+    _require_prompt_editor(db, template, user_id)
     version = get_version_by_no(db, template, data.version_no)
     if version.status != PUBLISHED:
         raise ValidationError("only published versions can be archived")
@@ -473,7 +503,13 @@ def bind_agent_slot(
         raise ValidationError(
             "only published prompt versions can be bound to an agent slot")
     template = get_template(db, version.template_id, user_id)
-    _require_agent_version_visible(db, agent_version_id, user_id)
+    _require_prompt_editor(db, template, user_id)
+    agent_version = _require_agent_version_visible(db, agent_version_id, user_id)
+    from tollms.api.agents import service as agent_service
+
+    agent_service._require_role(
+        db, agent_service.get_agent(db, agent_version.agent_id, user_id),
+        user_id, "editor")
     if db.scalar(
         select(PromptAssociation.id).where(
             PromptAssociation.agent_version_id == agent_version_id,
@@ -533,12 +569,21 @@ def render_agent_slot(
 
 
 def validate_agent_slot_bindings(db: Session, agent_version_id: uuid.UUID) -> None:
-    """Agent pre-publish gate: every slot binding must still resolve to a
-    live published version. Unknown/deleted templates fail the publish."""
+    """Agent pre-publish gate: the LIVE binding per slot (latest created
+    per ``(agent_version_id, slot)``) must still resolve to a published
+    version. Superseded history rows are ignored, never deleted — the
+    ledger stays append-only. Unknown/deleted templates fail the publish."""
     rows = list(db.scalars(
         select(PromptAssociation).where(
-            PromptAssociation.agent_version_id == agent_version_id)))
+            PromptAssociation.agent_version_id == agent_version_id
+        ).order_by(PromptAssociation.slot,
+                   PromptAssociation.created_at.desc(),
+                   PromptAssociation.id.desc())))
+    seen: set[str] = set()
     for row in rows:
+        if row.slot in seen:
+            continue  # superseded history: validated only at its own time
+        seen.add(row.slot)
         version = db.get(PromptVersion, row.prompt_version_id)
         template = (db.get(PromptTemplate, version.template_id)
                     if version is not None else None)

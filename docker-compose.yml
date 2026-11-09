@@ -22,6 +22,11 @@ services:
     env_file: [ .env ]
     restart: unless-stopped
     ports: [ "${BACKEND_PORT}:8000" ]
+    # Backstop only (Stage 8): 4g / 2cpu headroom cap pending real memory
+    # profiling — deliberately generous so the write path can never OOM on
+    # the cap. Lower only with measured RSS/p95 data, never pre-emptively.
+    mem_limit: 4g
+    cpus: 2.0
     depends_on:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }

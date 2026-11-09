@@ -203,18 +203,45 @@ one chunk per call (`services/kb/indexing.py`). Do not "fix" by batching
 indexer calls until the provider supports OpenAI-shape batch input; the
 per-vector cost below already reflects the sequential path.
 
-## 5a. Compose resource caps (conservative, qdrant/embd/ocr only)
+## 5a-bis. Pre-upgrade orphan check: prompt slot bindings (read-only)
 
-`docker-compose.yml` sets `mem_limit`/`cpus` on exactly three services.
-`backend`/`frontend`/`postgres` are deliberately uncapped — no production
-memory profile was measured for them, and a wrong cap OOM-kills the
-write path. Revisit only with measured RSS/p95 data.
+Run before EVERY upgrade that touches `prompt_versions`,
+`prompt_associations`, or `agent_versions` (Stage 8 M8): dangling slot
+bindings fail agent publish closed (422) at runtime, so surface them in
+the maintenance window instead of at publish time. Zero rows expected;
+any row printed must be rebound or archived before proceeding.
+
+```sql
+-- Orphan slot bindings: association -> version/template/agent_version gone
+-- or no longer live (deleted template, non-published version, missing agent).
+SELECT a.id, a.agent_version_id, a.slot, a.prompt_version_id,
+       v.status AS version_status, v.template_id,
+       t.is_deleted AS template_deleted, av.id AS agent_version_id_ok
+FROM prompt_associations a
+LEFT JOIN prompt_versions v ON v.id = a.prompt_version_id
+LEFT JOIN prompt_templates t ON t.id = v.template_id
+LEFT JOIN agent_versions av ON av.id = a.agent_version_id
+WHERE v.id IS NULL
+   OR v.status <> 'published'
+   OR t.id IS NULL
+   OR t.is_deleted
+   OR av.id IS NULL;
+```
+
+## 5a. Compose resource caps (conservative, backend backstop added)
+
+`docker-compose.yml` sets `mem_limit`/`cpus` on four services.
+`backend` carries a generous backstop cap (4g/2.0, Stage 8) — headroom, not
+a target: no production memory profile was measured yet, so the cap is set
+high enough to never OOM the write path. Lower only with measured RSS/p95
+data, never pre-emptively. `frontend`/`postgres` stay deliberately uncapped.
 
 | Service | `mem_limit` | `cpus` | Basis |
 |---|---|---|---|
 | `qdrant` | 4g | 2.0 | Memory-mapped vector index needs headroom; data itself lives on `qdrant_data` |
 | `embd` | 1g | 1.0 | Thin FastAPI proxy over the external provider (no local weights); bounded batch sizes |
 | `ocr` | 2g | 2.0 | Local image decode/pixel buffers spike per request |
+| `backend` | 4g | 2.0 | Backstop pending profiling (Stage 8); deliberately generous |
 
 `docker compose config -q` passes with these in place. Caps are headroom,
 not targets: alert on sustained > 70% of cap before raising, never

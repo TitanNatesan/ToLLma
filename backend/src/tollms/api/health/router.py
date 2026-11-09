@@ -30,7 +30,9 @@ def readiness() -> JSONResponse:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
     except Exception:
-        logger.exception("readiness check: database unreachable")
+        # warning, not exception: a down database is an expected degraded
+        # state (M7), not an app bug — no traceback spam in the logs.
+        logger.warning("readiness check: database unreachable")
         return JSONResponse(status_code=503,
                             content={"status": "degraded",
                                      "database": "unreachable"})

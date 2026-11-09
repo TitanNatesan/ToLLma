@@ -320,3 +320,147 @@ def test_cleanup_no_residue():
     assert RASTER.render_pdf_pages(b"garbage", pages=[1])[0].ok is False
     assert set(os.listdir(tempfile.gettempdir())) == before_tmp
     assert set(os.listdir(os.getcwd())) == before_cwd
+
+
+# --- Stage 8 H4: single worker, shared handle, clamped timeouts -----------
+
+def test_single_worker_shared_handle(monkeypatch):
+    """One document opens ONE PdfDocument shared across its pages."""
+    import pypdfium2
+
+    real = pypdfium2.PdfDocument
+    calls = {"n": 0}
+
+    class _Counting(real):
+        def __init__(self, *a, **k):
+            calls["n"] += 1
+            super().__init__(*a, **k)
+
+    monkeypatch.setattr(pypdfium2, "PdfDocument", _Counting)
+    data = _scanned_pdf(3)
+    out = RASTER.render_pdf_pages(data)
+    assert all(r.ok for r in out), [r.error for r in out]
+    assert len(out) == 3
+    assert calls["n"] == 1, f"expected 1 shared open, got {calls['n']}"
+
+
+def test_timeout_releases_worker(monkeypatch):
+    """A slow page fails fast per-page AND the document deadline releases."""
+    import time
+
+    def _slow(doc, page_idx, dpi):
+        time.sleep(0.6)
+        return b"png"
+
+    monkeypatch.setattr(RASTER, "_render_page_from_doc", _slow)
+    data = _scanned_pdf(2)
+    start = time.monotonic()
+    out = RASTER.render_pdf_pages(data, timeout_s=0.05)
+    elapsed = time.monotonic() - start
+    assert all(not r.ok and "timed out" in r.error for r in out)
+    # 2 x 0.6 s serial would take >= 1.2 s; timeouts must release far sooner.
+    assert elapsed < 0.9, f"worker not released: {elapsed:.2f}s"
+
+
+def test_total_deadline_caps_slow_document(monkeypatch):
+    """Total deadline (min(pages*timeout, cap)) bounds the whole document:
+    once the budget is spent, remaining pages fail fast instead of each
+    burning a full per-page timeout."""
+    import time
+
+    def _slow(doc, page_idx, dpi):
+        time.sleep(0.5)
+        return b"png"
+
+    monkeypatch.setattr(RASTER, "_render_page_from_doc", _slow)
+    monkeypatch.setattr(RASTER, "TOTAL_DEADLINE_CAP_S", 0.06)
+    data = _scanned_pdf(3)
+    start = time.monotonic()
+    out = RASTER.render_pdf_pages(data, timeout_s=30.0)
+    elapsed = time.monotonic() - start
+    assert len(out) == 3 and all(not r.ok for r in out)
+    assert "timed out" in out[0].error  # first page burns the budget
+    assert any("deadline" in r.error for r in out[1:]), [r.error for r in out]
+    assert elapsed < 1.0, f"total deadline not enforced: {elapsed:.2f}s"
+
+
+def test_invalid_timeout_clamped_not_instant_fail(monkeypatch):
+    """Non-positive timeouts clamp to the default (LOW): real renders pass."""
+    data = _blank_pdf()
+    assert RASTER.render_pdf_page(data, 1, timeout_s=0).ok is True
+    assert RASTER.render_pdf_page(data, 1, timeout_s=-5).ok is True
+    monkeypatch.setenv("PDF_RASTER_TIMEOUT_S", "0")
+    assert RASTER.raster_timeout_s() == RASTER.DEFAULT_TIMEOUT_S
+    monkeypatch.setenv("PDF_RASTER_TIMEOUT_S", "-3")
+    assert RASTER.raster_timeout_s() == RASTER.DEFAULT_TIMEOUT_S
+    monkeypatch.setenv("PDF_RASTER_TIMEOUT_S", "bogus")
+    assert RASTER.raster_timeout_s() == RASTER.DEFAULT_TIMEOUT_S
+
+
+def test_handles_always_closed():
+    """Bitmap/page/doc handles close: no leaked PdfDocument handles."""
+    import time
+
+    import pypdfium2
+
+    real = pypdfium2.PdfDocument
+    state = {"opened": 0, "closed": 0}
+
+    class _Tracked(real):
+        def __init__(self, *a, **k):
+            state["opened"] += 1
+            super().__init__(*a, **k)
+
+        def close(self):
+            state["closed"] += 1
+            super().close()
+
+    import tollms.services.kb.raster as _r
+
+    orig = pypdfium2.PdfDocument
+    pypdfium2.PdfDocument = _Tracked
+    try:
+        data = _scanned_pdf(2)
+        assert all(r.ok for r in _r.render_pdf_pages(data))
+        deadline = time.monotonic() + 5
+        while state["closed"] < state["opened"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert state["closed"] == state["opened"] == 1
+    finally:
+        pypdfium2.PdfDocument = orig
+
+
+# --- Stage 8 M1: unknown page_no dropped + partial warning, never moved ---
+
+def test_ocr_unknown_page_tables_dropped_partial():
+    """Provider tables/headings with unknown page_no are dropped with an
+    explicit partial warning — never attributed to wanted[-1]."""
+    from fpdf import FPDF
+
+    class _ShadyOcr(_FakeOcr):
+        async def extract(self, documents, idempotency_key=None):
+            marker = (OCR_MARKER_A + " ") * 14
+            return {"results": [{
+                "doc_id": documents[0]["doc_id"], "status": "ok",
+                "result": {"text": marker,
+                           "pages": [{"page_no": 1, "text": marker,
+                                      "confidence": 0.9}],
+                           "tables": [{"page_no": 99, "rows": [["x"]],
+                                       "caption": "ghost"},
+                                      {"page_no": 1, "rows": [["y"]],
+                                       "caption": "real"}],
+                           "headings": [{"text": "lost", "page_no": "zzz",
+                                         "level": 1}],
+                           "model": "fake-ocr", "adapter": "fake"},
+                "error": "", "error_code": ""}]}
+
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.image(io.BytesIO(_scan_png(OCR_MARKER_A)), x=10, y=10, w=180)
+    res = _ingest(filename="shady.pdf", content_type="application/pdf",
+                  data=bytes(pdf.output()), extraction_service=_ShadyOcr())
+    assert res.status == "ready", res.error
+    assert res.tables == [{"page_no": 1, "rows": [["y"]], "caption": "real"}]
+    assert res.headings == []
+    assert any("partial" in w and "dropped 2" in w for w in res.warnings), res.warnings
+    assert "warnings" in res.to_dict()

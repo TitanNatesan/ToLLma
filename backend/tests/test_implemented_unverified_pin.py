@@ -639,3 +639,77 @@ def test_evl04_embedding_eval_metrics_and_recommendation_only(
     assert run["aggregate"]["n"] == len(fx.RETRIEVAL_FIXTURES)
     assert run["aggregate"]["pass_rate"] == 1.0
     assert len(run["aggregate"]["cases"]) == len(fx.RETRIEVAL_FIXTURES)
+
+
+# --- Stage 8 H2: slot validation reads only the LIVE binding per slot -----
+
+def test_prm05_validate_ignores_superseded_history(client, user_factory) -> None:
+    """Agent publish checks the latest binding per slot; stale history rows
+    (archived after a rebind) no longer fail the gate, while a stale LIVE
+    binding still fails closed."""
+    user_factory()
+    tid = _template(client, name="slot-live")["id"]
+    _version(client, tid, user_template="V1 {{x}}")
+    _publish(client, tid, 1)
+    _version(client, tid, user_template="V2 {{x}}")
+    _publish(client, tid, 2)
+    ver_rows = client.get(f"/api/v1/prompts/{tid}/versions").json()
+    v1_id = next(v["id"] for v in ver_rows if v["version_no"] == 1)
+    v2_id = next(v["id"] for v in ver_rows if v["version_no"] == 2)
+
+    # History (v1) + live (v2) on one slot: publish succeeds.
+    agent = _agent(client, name="slot-gate")
+    aver = _agent_version(client, agent["id"])
+    for vid in (v1_id, v2_id):
+        r = client.post("/api/v1/prompts/associations",
+                        json={"prompt_version_id": vid,
+                              "agent_version_id": aver["id"], "slot": "main"})
+        assert r.status_code == 201, r.text
+    assert client.post(f"/api/v1/agents/{agent['id']}/publish",
+                       json={"version_no": 1}).status_code == 200
+
+    # Archive the SUPERSEDED v1: a fresh agent binding the live v2 still
+    # publishes (history ignored, untouched in the ledger).
+    assert client.post(f"/api/v1/prompts/{tid}/archive",
+                       json={"version_no": 1}).status_code == 200
+    agent2 = _agent(client, name="slot-gate-2")
+    aver2 = _agent_version(client, agent2["id"])
+    assert client.post("/api/v1/prompts/associations",
+                       json={"prompt_version_id": v2_id,
+                             "agent_version_id": aver2["id"],
+                             "slot": "main"}).status_code == 201
+    assert client.post(f"/api/v1/agents/{agent2['id']}/publish",
+                       json={"version_no": 1}).status_code == 200
+
+    # Bind v2 while live, then archive it: the LIVE binding is stale, so
+    # publish fails closed (422).
+    agent3 = _agent(client, name="slot-gate-3")
+    aver3 = _agent_version(client, agent3["id"])
+    assert client.post("/api/v1/prompts/associations",
+                       json={"prompt_version_id": v2_id,
+                             "agent_version_id": aver3["id"],
+                             "slot": "main"}).status_code == 201
+    assert client.post(f"/api/v1/prompts/{tid}/archive",
+                       json={"version_no": 2}).status_code == 200
+    r = client.post(f"/api/v1/agents/{agent3['id']}/publish",
+                    json={"version_no": 1})
+    assert r.status_code == 422, r.text
+
+
+def test_pre_upgrade_orphan_check_sql_valid(db) -> None:
+    """Stage 8 M8: the deployment guide's orphan-check query runs and finds
+    zero rows on a clean database (read-only contract test)."""
+    from sqlalchemy import text as _text
+
+    rows = list(db.execute(_text(
+        "SELECT a.id, a.agent_version_id, a.slot, a.prompt_version_id,"
+        " v.status AS version_status, v.template_id,"
+        " t.is_deleted AS template_deleted, av.id AS agent_version_id_ok"
+        " FROM prompt_associations a"
+        " LEFT JOIN prompt_versions v ON v.id = a.prompt_version_id"
+        " LEFT JOIN prompt_templates t ON t.id = v.template_id"
+        " LEFT JOIN agent_versions av ON av.id = a.agent_version_id"
+        " WHERE v.id IS NULL OR v.status <> 'published'"
+        " OR t.id IS NULL OR t.is_deleted OR av.id IS NULL"
+    )))
+    assert rows == []

@@ -10,7 +10,7 @@ each was verified. Secrets are never stored here — see "Key handling".
 
 | Variable | Value | Meaning |
 |---|---|---|
-| `OCR_BASE_URL` | `<OPENWEBUI_BASE_URL>/v1` (live: `http://115.247.148.78:3002/api/v1`) | OpenAI-compatible API root. The adapter posts to `{OCR_BASE_URL}/chat/completions` and probes `{OCR_BASE_URL}/models` for health |
+| `OCR_BASE_URL` | `<OPENWEBUI_BASE_URL>/v1` (live: `<OPENWEBUI_HOST>/api/v1` — host redacted, see Key handling) | OpenAI-compatible API root. The adapter posts to `{OCR_BASE_URL}/chat/completions` and probes `{OCR_BASE_URL}/models` for health |
 | `OCR_MODEL` | `ucx0204/glm-4.6V-Flash-Q8:latest` | Exact model id **including the `:latest` tag**, as listed by `GET /v1/models`. The extractor refuses to substitute any other id (`asked for X, configured for Y` fail-closed) |
 | `OCR_API_KEY` | OpenWebUI API key (same credential as `EMBD_ADAPTER_KEY`) | Sent as `Authorization: Bearer` on every vision call. Set from `~/.tollms-live-keys.env` (`OPENWEBUI_API_KEY`), gitignored `.env` only — never committed, never printed |
 | `OCR_CAPABILITY_CONFIRMED` | `true` | Flips `supports_ocr_extraction` None → True. The ONLY switch that turns `/ready` from 503 to 200 |
@@ -64,6 +64,10 @@ static marker/note is a follow-up, not required for serving.
 - `OCR_API_KEY` lives ONLY in gitignored `.env` (local compose) and
   `~/.tollms-live-keys.env` (chmod 600, outside the repo). To rotate:
   update both, `docker compose up -d ocr`, re-run step 4–5 above.
+- Host/IP redaction: the live gateway host is intentionally NOT recorded
+  here. Operators resolve `<OPENWEBUI_HOST>` from `~/.tollms-live-keys.env`
+  (`OPENWEBUI_BASE_URL`); if the host ever leaks into docs/logs, rotate
+  `OPENWEBUI_API_KEY` + `OCR_API_KEY` and re-scrub.
 - Vision calls cost inference: keep probes minimal (this verification used
   < 10 total). E2E suites must use tiny pages and assert, not chatter.
 

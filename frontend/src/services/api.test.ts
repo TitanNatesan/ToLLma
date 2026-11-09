@@ -147,6 +147,30 @@ describe("api client", () => {
   });
 });
 
+describe("apiBase host handling (never synthesize hostname:8000)", () => {
+  it("uses NEXT_PUBLIC_API_URL on non-localhost hosts", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify([])));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("window", { location: { hostname: "app.example.com", protocol: "https:" } });
+    delete process.env.BACKEND_URL;
+    process.env.NEXT_PUBLIC_API_URL = "https://api.example.com";
+    await listProviders();
+    expect(fetchMock).toHaveBeenCalledWith("https://api.example.com/api/v1/providers", expect.anything());
+  });
+
+  it("falls back to localhost without adopting the page hostname", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify([])));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("window", { location: { hostname: "app.example.com", protocol: "https:" } });
+    delete process.env.BACKEND_URL;
+    delete process.env.NEXT_PUBLIC_API_URL;
+    await listProviders();
+    const [url] = fetchMock.mock.calls[0] as [string];
+    expect(url).not.toContain("app.example.com");
+    expect(url).toBe("http://localhost:8000/api/v1/providers");
+  });
+});
+
 describe("uploadChatAttachment (XHR progress)", () => {
   class FakeXHR {
     static instances: FakeXHR[] = [];

@@ -347,3 +347,137 @@ def test_mapping_unique_per_space_and_stale(db) -> None:
         db, KbChunkEmbedding, ref_id=chunk, model_id=m1.id).indexing_status
         == "stale")
     db.rollback()
+
+
+# --- Stage 8 H1: prompt write gate (editor seam, 404-oracle) ----------------
+
+def _org_client(tag: str):
+    from fastapi.testclient import TestClient
+
+    from tollms.main import app
+
+    c = TestClient(app)
+    email = f"s8h1-{tag}-{uuid.uuid4().hex[:8]}@tollma.ai"
+    r = c.post("/auth/signup", json={"email": email, "password": "Password123",
+                                     "age_confirmed": True})
+    assert r.status_code == 200, r.text
+    token = r.json().get("debug_verification_token")
+    if token:
+        assert c.get("/auth/verify", params={"token": token}).status_code == 200
+    return c
+
+
+def test_prompt_write_gate_personal_cross_owner_404(client, user_factory) -> None:
+    """Personal prompt writes are owner-only; strangers get the oracle."""
+    user_factory()
+    stranger = _org_client("stranger")
+    tid = _template(client)["id"]
+    assert _version(client, tid).status_code == 201
+    assert stranger.post(f"/api/v1/prompts/{tid}/versions",
+                         json={"user_template": "Hi"}).status_code == 404
+    assert stranger.post(f"/api/v1/prompts/{tid}/publish",
+                         json={"version_no": 1}).status_code == 404
+    assert stranger.patch(f"/api/v1/prompts/{tid}",
+                          json={"description": "x"}).status_code == 404
+    assert stranger.delete(f"/api/v1/prompts/{tid}").status_code == 404
+    # Reads are untouched for the owner.
+    assert client.get(f"/api/v1/prompts/{tid}").status_code == 200
+
+
+def test_prompt_org_write_gate_member_ok_stranger_404(client, db, user_factory) -> None:
+    """Org prompt writes: ACTIVE members pass, strangers 404; reads stay open."""
+    from tollms.models.organization import Invitation
+
+    user_factory()
+    owner = client
+    org = owner.post("/api/v1/orgs", json={"name": "Prompt Org"}).json()
+    oid = org["id"]
+    tid = _template(owner, name="org-tpl", owner_org_id=oid)["id"]
+    assert _version(owner, tid, user_template="Owner draft {{x}}").status_code == 201
+
+    stranger = _org_client("outsider")
+    assert stranger.post(f"/api/v1/prompts/{tid}/versions",
+                         json={"user_template": "Hi"}).status_code == 404
+    assert stranger.post(f"/api/v1/prompts/{tid}/publish",
+                         json={"version_no": 1}).status_code == 404
+    assert stranger.post(f"/api/v1/prompts/{tid}/rollback",
+                         json={"version_no": 1}).status_code == 404
+    assert stranger.post(f"/api/v1/prompts/{tid}/archive",
+                         json={"version_no": 1}).status_code == 404
+    assert stranger.get(f"/api/v1/prompts/{tid}").status_code == 404
+
+    member = _org_client("member")
+    mem_email = member.get("/auth/me").json()["email"]
+    inv = owner.post(f"/api/v1/orgs/{oid}/invitations",
+                     json={"email": mem_email, "set_ids": []})
+    assert inv.status_code == 201, inv.text
+    inv_row = db.get(Invitation, uuid.UUID(inv.json()["id"]))
+    acc = member.post(
+        f"/api/v1/orgs/invitations/by-token/{inv_row.token}/accept")
+    assert acc.status_code == 200, acc.text
+
+    # Member reads + writes pass.
+    assert member.get(f"/api/v1/prompts/{tid}").status_code == 200
+    r = member.post(f"/api/v1/prompts/{tid}/publish", json={"version_no": 1})
+    assert r.status_code == 200, r.text
+    assert _version(member, tid).status_code == 201
+    r = member.post(f"/api/v1/prompts/{tid}/publish", json={"version_no": 2})
+    assert r.status_code == 200, r.text
+
+
+def test_prompt_bind_requires_agent_editor(client, user_factory) -> None:
+    """Viewers who can see the agent still cannot bind prompts to its slots."""
+    from fastapi.testclient import TestClient
+
+    user_factory()
+    me = client.get("/auth/me").json()
+    stranger = _org_client("viewer")
+
+    aid = client.post("/api/v1/agents", json={"name": "bound"}).json()["id"]
+    aver = client.post(
+        f"/api/v1/agents/{aid}/versions",
+        json={"instructions": "Be helpful.",
+              "model_config": {"mode": "explicit", "model_id": "m"},
+              "execution_limits": {"max_iterations": 1, "max_tool_calls": 1,
+                                   "max_cost_usd": 1.0, "max_duration_s": 5}}).json()
+    tid = _template(stranger, name="vprompt")["id"]
+    assert _version(stranger, tid).status_code == 201
+    stranger.post(f"/api/v1/prompts/{tid}/publish", json={"version_no": 1})
+    v1_id = stranger.get(f"/api/v1/prompts/{tid}/versions").json()[0]["id"]
+
+    stranger_me = stranger.get("/auth/me").json()
+    g = client.post(f"/api/v1/agents/{aid}/grants",
+                    json={"grantee_user_id": stranger_me["id"], "role": "viewer"})
+    assert g.status_code == 201, g.text
+
+    # Viewer sees the agent version but cannot bind (editor gate, 404-oracle).
+    assert stranger.get(f"/api/v1/agents/{aid}").status_code == 200
+    r = stranger.post("/api/v1/prompts/associations",
+                      json={"prompt_version_id": v1_id,
+                            "agent_version_id": aver["id"], "slot": "s"})
+    assert r.status_code == 404, r.text
+
+    # Editor grant opens the bind.
+    assert client.delete(
+        f"/api/v1/agents/{aid}/grants/{g.json()['id']}").status_code == 204
+    g2 = client.post(
+        f"/api/v1/agents/{aid}/grants",
+        json={"grantee_user_id": stranger_me["id"], "role": "editor"})
+    assert g2.status_code == 201, g2.text
+    r = stranger.post("/api/v1/prompts/associations",
+                      json={"prompt_version_id": v1_id,
+                            "agent_version_id": aver["id"], "slot": "s"})
+    assert r.status_code == 201, r.text
+
+
+def test_prompt_delete_clears_current_pointer(client, db, user_factory) -> None:
+    """LOW: delete clears current_version_id like the archive-patch path."""
+    from tollms.models.prompts import PromptTemplate
+
+    user_factory()
+    tid = _template(client)["id"]
+    assert _version(client, tid).status_code == 201
+    _publish(client, tid, 1)
+    assert client.delete(f"/api/v1/prompts/{tid}").status_code == 204
+    row = db.get(PromptTemplate, uuid.UUID(tid))
+    assert row.is_deleted and row.current_version_id is None

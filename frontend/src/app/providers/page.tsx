@@ -577,8 +577,11 @@ function ProvidersPageInner() {
                   </div>
                 )}
 
-                {/* Breaker + health snapshot (personal scope; never probes). */}
-                {!isOrg && <ReliabilityCard key={selected.id} providerId={selected.id} />}
+                {/* Breaker + health snapshot (never probes). The personal
+                    reliability read has dual visibility for active org members,
+                    so org scope reuses it perm-gated on Providers.Read (the
+                    !canRead org case returns early above; personal path untouched). */}
+                {(!isOrg || canRead) && <ReliabilityCard key={selected.id} providerId={selected.id} />}
 
                 {/* Discovery statistics */}
                 <div

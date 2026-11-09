@@ -136,6 +136,9 @@ class IngestResult:
     model: str = ""  # extractor model id (provenance)
     error: str = ""
     error_code: str = ""
+    # Non-empty means PARTIAL: some provider rows referenced unknown pages
+    # and were dropped rather than misattributed (never silently reassigned).
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -146,6 +149,7 @@ class IngestResult:
             "size_bytes": self.source.size_bytes,
             "content_hash": self.source.content_hash,
             "error": self.error, "error_code": self.error_code,
+            "warnings": list(self.warnings),
         }
 
 
@@ -204,6 +208,7 @@ def _finalize(
     source: SourceMetadata, *, text: str, pages: list[dict[str, Any]],
     tables: list[dict[str, Any]], headings: list[dict[str, Any]],
     method: str, adapter: str, model: str,
+    warnings: list[str] | None = None,
 ) -> IngestResult:
     """Truncate + extraction validation + result build (fail-closed)."""
     if len(text) > MAX_CHARS:
@@ -220,7 +225,7 @@ def _finalize(
     return IngestResult(
         status="ready", source=source, text=text, pages=pages,
         tables=tables, headings=headings, method=method,
-        model=f"{adapter}:{model}")
+        model=f"{adapter}:{model}", warnings=list(warnings or []))
 
 
 async def _ingest_pdf(
@@ -298,21 +303,38 @@ async def _ingest_pdf(
         wanted = [r.page_no for r in good]
         assigned = _assign_ocr_text(res.get("text"), res.get("pages"), wanted)
 
-        def _orig(seq: Any) -> Any:
+        def _orig(seq: Any) -> Any | None:
+            # M1: unknown page labels map to None (dropped + warned below),
+            # never to wanted[-1] — silently attributing a provider row to
+            # the wrong page corrupts citations.
             try:
                 j = int(seq) - 1  # type: ignore[arg-type]
             except (TypeError, ValueError):
-                return seq
+                return None
             if 0 <= j < len(wanted):
                 return wanted[j]
-            return wanted[-1]
+            return None
 
-        tables = [{"page_no": _orig(t.get("page_no")), "rows": t.get("rows"),
-                   "caption": t.get("caption", "")}
-                  for t in (res.get("tables") or [])]
-        headings = [{"text": b.get("text"), "page_no": _orig(b.get("page_no")),
-                     "level": b.get("level", 0)}
-                    for b in (res.get("headings") or [])]
+        dropped = 0
+        tables = []
+        for t in res.get("tables") or []:
+            pno = _orig(t.get("page_no"))
+            if pno is None:
+                dropped += 1
+                continue
+            tables.append({"page_no": pno, "rows": t.get("rows"),
+                           "caption": t.get("caption", "")})
+        headings = []
+        for b in res.get("headings") or []:
+            pno = _orig(b.get("page_no"))
+            if pno is None:
+                dropped += 1
+                continue
+            headings.append({"text": b.get("text"), "page_no": pno,
+                             "level": b.get("level", 0)})
+        part_warnings = (
+            [f"partial: dropped {dropped} table/heading rows with unknown "
+             "page_no (not attributed to any page)"] if dropped else [])
 
     texts: list[str] = []
     merged: list[dict[str, Any]] = []
@@ -340,7 +362,8 @@ async def _ingest_pdf(
               else "native-text" if used_native else "ocr")
     return _finalize(source, text=normalize_text("\n\n".join(texts)),
                      pages=merged, tables=tables, headings=headings,
-                     method=method, adapter=adapter, model=model)
+                     method=method, adapter=adapter, model=model,
+                     warnings=part_warnings)
 
 
 async def ingest_document(

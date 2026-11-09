@@ -21,14 +21,11 @@ import type {
 
 const BASE = "/api/v1/budgets/pools";
 
-// Server components resolve BACKEND_URL (service name); client components
-// fall back to NEXT_PUBLIC_API_URL (host-mapped port for the browser).
+// Server components resolve BACKEND_URL (service name); client components use
+// NEXT_PUBLIC_API_URL (host-mapped port for the browser). Never derive a base
+// from window.location: synthesizing hostname:8000 breaks non-localhost
+// deployments (HTTPS hosts, custom ports, proxies).
 function apiBase(): string {
-  if (typeof window !== "undefined") {
-    if (window.location.hostname && window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1") {
-      return `${window.location.protocol}//${window.location.hostname}:8000`;
-    }
-  }
   return process.env.BACKEND_URL ?? process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 }
 
