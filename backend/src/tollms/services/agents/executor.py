@@ -556,7 +556,13 @@ def park_for_approval(
     db: Session, run_id: uuid.UUID, step_id: uuid.UUID,
     requested_by: uuid.UUID, *, tool_name: str = "",
 ) -> dict | None:
-    """Park a run on a high-risk tool call. Returns the approval row."""
+    """Park a run on a high-risk tool call. Returns the approval row.
+
+    Decided policy (Q1 2026-11-09, status quo): resume re-prompts the model;
+    the approved call is NOT re-executed (args persist as ``args_hash`` only,
+    never plaintext). A model re-issuing the identical call parks again —
+    approvers should expect re-park on re-issue. See QUESTIONS_FOR_USER.md.
+    """
     approval_id = uuid.uuid4()
     now = _utcnow()
     db.execute(text(
