@@ -11,6 +11,7 @@ hardcoded — and OCR provider config stays independent from embedding config.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -34,6 +35,12 @@ from ocr.engine.types import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Retried once: gateways intermittently reject valid creds (transient 401)
+# and vision models nondeterministically emit prose instead of the requested
+# JSON. Persistent bad creds / broken models still fail closed on attempt 2.
+_RETRYABLE_STATUSES = frozenset({401, 408, 429, 500, 502, 503, 504})
+_RETRY_DELAY_S = 1.0
 
 EXTRACTION_PROMPT = (
     "Transcribe this document page to JSON with keys: "
@@ -138,17 +145,32 @@ class QwenVLOCRExtractor(DocumentExtractor):
             }],
             "temperature": 0,
         }
-        r = await client.post(
-            f"{self._base_url}/chat/completions", json=body, headers=self._headers())
-        if r.status_code >= 400:
-            raise ExtractionError(
-                f"ocr provider error {r.status_code}: {r.text[:300]}")
-        try:
-            content = r.json()["choices"][0]["message"]["content"]
-            payload = json.loads(_strip_fences(content))
-        except (KeyError, IndexError, ValueError) as exc:
-            raise ExtractionError(f"ocr provider returned unparseable output: {exc}") from exc
-        return _page_from_payload(payload, page_no)
+        url = f"{self._base_url}/chat/completions"
+        network_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                r = await client.post(url, json=body, headers=self._headers())
+            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                network_error = exc
+                await asyncio.sleep(_RETRY_DELAY_S)
+                continue
+            if r.status_code >= 400:
+                if r.status_code in _RETRYABLE_STATUSES and attempt == 0:
+                    await asyncio.sleep(_RETRY_DELAY_S)
+                    continue
+                raise ExtractionError(
+                    f"ocr provider error {r.status_code}: {r.text[:300]}")
+            try:
+                content = r.json()["choices"][0]["message"]["content"]
+                payload = json.loads(_strip_fences(content))
+            except (KeyError, IndexError, ValueError) as exc:
+                if attempt == 0:
+                    await asyncio.sleep(_RETRY_DELAY_S)
+                    continue
+                raise ExtractionError(
+                    f"ocr provider returned unparseable output: {exc}") from exc
+            return _page_from_payload(payload, page_no)
+        raise ExtractionUnavailableError(str(network_error)[:300])
 
     async def extract(self, images: list[bytes], *, model: str,
                       mime_type: str = "image/png") -> ExtractionResult:
