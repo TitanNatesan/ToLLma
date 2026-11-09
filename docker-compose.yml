@@ -25,6 +25,9 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
+      qdrant: { condition: service_started }
+      embd: { condition: service_started }
+      ocr: { condition: service_started }
     volumes: [ "./backend:/app" ]
     healthcheck:
       test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)\"" ]
@@ -32,6 +35,51 @@ services:
       timeout: 3s
       retries: 5
       start_period: 2s
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.4
+    container_name: tollms-qdrant
+    restart: unless-stopped
+    # Backend reaches Qdrant over the compose network (QDRANT_URL default
+    # http://qdrant:6333); no host port to avoid clashing with scratch
+    # test containers. Add "127.0.0.1:6333:6333" temporarily for debugging.
+    volumes: [ qdrant_data:/qdrant/storage ]
+    healthcheck:
+      test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:6333/', timeout=3)\"" ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  embd:
+    build: { context: ./backend }
+    container_name: tollms-embd
+    env_file: [ .env ]
+    restart: unless-stopped
+    command: [ "uvicorn", "tollms.api.embd.app:app", "--host", "0.0.0.0", "--port", "8002" ]
+    # No host port: internal-only (INTERNAL_EMBED_TOKEN Bearer). Backend
+    # reaches it as http://embd:8002 (EMBD_URL default).
+    healthcheck:
+      test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8002/health', timeout=3)\"" ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  ocr:
+    build: { context: ./backend }
+    container_name: tollms-ocr
+    env_file: [ .env ]
+    restart: unless-stopped
+    command: [ "uvicorn", "tollms.api.ocr.app:app", "--host", "0.0.0.0", "--port", "8003" ]
+    # No host port: internal-only (INTERNAL_OCR_TOKEN Bearer). Backend
+    # reaches it as http://ocr:8003 (OCR_URL default).
+    healthcheck:
+      test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8003/health', timeout=3)\"" ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
   laya:
     build: { context: ./laya }
@@ -80,5 +128,6 @@ services:
 volumes:
   postgres_data:
   valkey_data:
+  qdrant_data:
   frontend_node_modules:
   frontend_next:
