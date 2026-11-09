@@ -251,8 +251,7 @@ def test_live_cross_tenant_isolation(client, db, user_factory) -> None:
     _upload(client, kb_b["id"])
     chunks_b, _ = _chunks(db, kb_b["id"], texts_b)
 
-    model = SimpleNamespace.from_mapping(
-        {"model_key": small_key, "dimensions": 384})
+    model = SimpleNamespace(model_key=small_key, dimensions=384, metric="cosine")
     name = store.ensure_collection(model)
     assert qdrant_config(name)["size"] == 384
     _index_chunks(db, store, model, name,
@@ -317,10 +316,8 @@ def test_live_migration_rollback(client, db, user_factory) -> None:
     _upload(client, kb["id"])
     chunks, _ = _chunks(db, kb["id"], texts)
 
-    s_info = SimpleNamespace.from_mapping(
-        {"model_key": s_key, "dimensions": 384})
-    b_info = SimpleNamespace.from_mapping(
-        {"model_key": b_key, "dimensions": 768})
+    s_info = SimpleNamespace(model_key=s_key, dimensions=384, metric="cosine")
+    b_info = SimpleNamespace(model_key=b_key, dimensions=768, metric="cosine")
     s_col = store.ensure_collection(s_info)
     assert qdrant_config(s_col)["size"] == 384
     _index_chunks(db, store, s_info, s_col,
