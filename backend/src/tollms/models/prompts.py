@@ -8,7 +8,7 @@ Lifecycle (ERD §4/§5/§12, ADR-18 pointer moves):
   flips ``draft->published`` and moves the pointer; ``rollback`` re-points at
   an older ``published`` row; ``archive`` is terminal (``published->archived``).
 - ``PromptAssociation`` binds an agent version slot to a prompt version.
-  ``agent_version_id`` is a bare UUID until the agents tables land (P4);
+  ``agent_version_id`` FKs to ``agent_versions.id`` (tightened in P5);
   ``prompt_version_id`` is RESTRICT (never orphan a referenced prompt).
 """
 
@@ -119,9 +119,10 @@ class PromptVersion(Base):
     user_template: Mapped[str] = mapped_column(Text, nullable=False)
     params: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
     slot: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # Bare UUID: agents tables land in P4; tenant-compatibility checked then.
     agent_version_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), nullable=True
+        UUID(as_uuid=True),
+        ForeignKey("agent_versions.id", ondelete="SET NULL"),
+        nullable=True,
     )
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(16), default=DRAFT, nullable=False)
@@ -150,8 +151,11 @@ class PromptAssociation(TimestampedModel):
         Index("ix_prompt_associations_version", "prompt_version_id"),
     )
 
-    # Bare UUID until agents land (P4); tenant-compatibility checked then.
-    agent_version_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    agent_version_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("agent_versions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
     prompt_version_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("prompt_versions.id", ondelete="RESTRICT"),

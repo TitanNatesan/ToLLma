@@ -98,8 +98,30 @@ from tollms.models.kb import (  # noqa: F401
     KbIngestJob,
     KnowledgeBase,
 )
+from tollms.models.agents import (  # noqa: F401
+    Agent,
+    AgentApproval,
+    AgentGrant,
+    AgentGuardrailBinding,
+    AgentKbBinding,
+    AgentRun,
+    AgentStep,
+    AgentToolBinding,
+    AgentVersion,
+)
 from tollms.models.embedding_mappings import (  # noqa: F401
     KbChunkEmbedding,
     KbEmbeddingMigration,
     MemoryFactEmbedding,
+)
+from tollms.models.secrets import (  # noqa: F401
+    Secret,
+    SecretAccessEvent,
+    SecretVersion,
+)
+from tollms.models.tools import (  # noqa: F401
+    McpServer,
+    Tool,
+    ToolCredential,
+    ToolInvocation,
 )

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { BarChart3, BookOpen, Cpu, Database, FileText, KeyRound, LogOut, MessageSquare, ScrollText, Settings, ShieldCheck, type LucideIcon } from "lucide-react";
+import { BarChart3, BookOpen, Bot, Cpu, Database, FileText, KeyRound, LogOut, MessageSquare, ScrollText, Settings, ShieldCheck, Wrench, type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { logout } from "@/services/api";
 import { useAuthStore } from "@/store/auth";
@@ -21,6 +21,8 @@ export const PERSONAL_NAV: NavItem[] = [
   { href: "/api-keys", label: "API Keys", icon: KeyRound },
   { href: "/guardrails", label: "Guardrails", icon: ShieldCheck },
   { href: "/prompts", label: "Prompts", icon: FileText },
+  { href: "/agents", label: "Agents", icon: Bot },
+  { href: "/tools", label: "Tools", icon: Wrench },
   { href: "/knowledge", label: "Knowledge", icon: Database },
   { href: "/prompt-logs", label: "Prompt Logs", icon: ScrollText },
   { href: "/analytics", label: "Analytics", icon: BarChart3 },

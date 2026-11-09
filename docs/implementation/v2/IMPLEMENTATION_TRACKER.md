@@ -10,7 +10,7 @@ Campaign started: 2026-11-08. Branch `org`. Authority: existing security behavio
 | 2 Gateway Intelligence & Reliability | COMPLETED | `PHASE_2_REPORT.md` |
 | 3 Prompts, Embedding (`embd`), OCR | COMPLETED | `PHASE_3_REPORT.md` |
 | 4 Knowledge Bases & RAG | COMPLETED | `PHASE_4_REPORT.md` |
-| 5 Agents, Tools, MCP, Approvals | IMPLEMENTING | `PHASE_5_REPORT.md` (pending) |
+| 5 Agents, Tools, MCP, Approvals | COMPLETED | `PHASE_5_REPORT.md` |
 | 6 Memory, Evals, Multimodal, Hardening | NOT_STARTED | — |
 
 ## Phase 1 requirements
