@@ -349,7 +349,21 @@ def test_wf_d_ocr_blocked_native_rag_live(client, db, user_factory) -> None:
     from tollms.services.kb.qdrant_store import HttpQdrantStore
     tag = uuid.uuid4().hex[:8]
     me = user_factory(email=f"wfd-{tag}@tollma.ai")
-    # scanned shape: valid %PDF with one blank page (no text) -> ocr path
+    # scanned shape: valid %PDF with one blank page (no text) -> ocr path.
+    # Deterministic fail-closed contract (no live OCR dependency): the ocr
+    # service answers HTTP 200 with a failed item (e.g. MODEL_NOT_CAPABLE
+    # when its model is unconfirmed) — ingestion must surface failed, never
+    # fabricate text or index vectors.
+    import httpx as _httpx
+
+    def _dead_ocr(request: _httpx.Request) -> _httpx.Response:
+        body = {"results": [{"doc_id": "scan", "status": "failed",
+                             "result": None,
+                             "error": "model 'qwen-vl-ocr' is not confirmed "
+                                      "for OCR extraction",
+                             "error_code": "MODEL_NOT_CAPABLE"}]}
+        return _httpx.Response(200, json=body)
+
     from pypdf import PdfWriter
     buf = io.BytesIO()
     w = PdfWriter()
@@ -358,12 +372,13 @@ def test_wf_d_ocr_blocked_native_rag_live(client, db, user_factory) -> None:
     scanned = buf.getvalue()
     res = asyncio.run(I.ingest_document(
         filename="scan.pdf", content_type="application/pdf", data=scanned,
-        extraction_service=OcrClient()))
+        extraction_service=OcrClient(
+            transport=_httpx.MockTransport(_dead_ocr))))
     assert res.status == "failed", res
     assert res.method == "ocr" and res.error_code == "MODEL_NOT_CAPABLE", \
         f"{res.error_code}: {res.error}"
-    print(f"\nD OCR-step BLOCKED live (fail-closed {res.error_code}, "
-          f"UNVERIFIED qwen-vl-ocr, no vectors indexed)")
+    print(f"\nD OCR-step fail-closed ({res.error_code}), "
+          f"no vectors indexed)")
     # native doc -> full live RAG on the platform nomic space
     emb = _platform_model(client, db, me["id"], NOMIC, NOMIC_DIMS)
     r = client.post("/api/v1/kb", json={"name": f"wf-d-kb-{tag}",

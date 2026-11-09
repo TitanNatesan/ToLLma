@@ -417,12 +417,14 @@ def _deletion_job() -> None:
 def _memory_sweep_job() -> None:
     """Expire past-``expires_at`` memory facts (active -> deleted).
 
-    Delegates to the canonical ``api.memory.service.sweep_expired_memory``
+    Delegates to the canonical ``services.memory_expiry.sweep_expired_memory``
     (single implementation - PG tombstone + Qdrant point drops by mapping
-    ``point_id`` read-back; no duplicated literals here). The lazy import
-    keeps the services/api layering at module scope.
+    ``point_id`` read-back; no duplicated literals here). No api imports:
+    services must never import tollms.api (boundary test enforced).
     """
-    from tollms.api.memory import service as memory_service
+    from tollms.services.memory_expiry import (
+        sweep_expired_memory as _sweep_expired_memory,
+    )
 
     with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
         if not acquired:
@@ -430,7 +432,7 @@ def _memory_sweep_job() -> None:
             return
         db = SessionLocal()
         try:
-            count = memory_service.sweep_expired_memory(db)
+            count = _sweep_expired_memory(db)
             logger.info("memory sweep finished: %d facts expired", count)
         except Exception:
             logger.exception("memory sweep crashed")
