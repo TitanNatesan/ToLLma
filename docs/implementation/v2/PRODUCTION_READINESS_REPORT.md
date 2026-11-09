@@ -36,3 +36,9 @@ Live model inference quality, OCR model quality, live-MCP stateful sessions, mul
 - DNS-rebinding ACCEPTED_RISK retired via pinning.
 - Q1 decided. New defects D2/D6/D7/D8/D9/D10/D11 fixed + pinned.
 - Remaining conditions: live LLM provider keys (/operators responsibility), Qdrant prod sizing/backup sign-off, OCR model endpoint, retention cron scheduling (implemented, needs schedule enablement), eval worker enablement.
+
+## Final verdict (2026-11-09, campaign close)
+
+**READY WITH CONDITIONS.** Full backend suite 2113 passed / 0 source failures; frontend 508/508; live embd/OCR/Qdrant/MCP/E2E verified; Stage-8 review findings all fixed; rasterization + OCR wiring complete (E2E-05/06/07 green, CER 0.000-0.040); missing UIs built (/budgets, routing tab, reliability incl. org).
+
+Conditions carried forward: vendor Qwen models UNVERIFIED (fail-closed); no CI LLM keys; backup schedule + vuln scan are operator tasks; multi-replica untested by design; chat Playwright harness conflict pre-existing.
