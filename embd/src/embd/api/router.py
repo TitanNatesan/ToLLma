@@ -63,12 +63,34 @@ def _health_body(request: Request) -> dict:
     return {"status": "ok", "model_keys": [r.model_key for r in registry.all()]}
 
 
-def _ready_body(request: Request) -> tuple[dict, bool]:
+async def _ready_body(request: Request) -> tuple[dict, bool]:
+    """Registry + live adapter probe. Ready iff at least one servable row
+    answers the adapter health check; a dead provider is 503, never 200-ok.
+    """
     registry: embd_service.InMemoryRegistry = request.app.state.registry
     keys = registry.servable_keys()
-    ok = bool(keys)
-    return ({"ready": ok, "model_keys": keys,
-             "detail": "" if ok else "no active model with verified dimensions"}, ok)
+    if not keys:
+        return ({"ready": False, "model_keys": [],
+                 "detail": "no active model with verified dimensions"}, False)
+    engine = getattr(request.app.state, "engine", None)
+    factory = getattr(engine, "_adapters", None) if engine is not None else None
+    if factory is None:
+        return ({"ready": False, "model_keys": keys,
+                 "detail": "embedding engine not configured"}, False)
+    healthy: list[str] = []
+    for key in keys:
+        row = registry.get(key)
+        try:
+            adapter = factory(row)
+            probe = await adapter.health()
+            if probe.ok:
+                healthy.append(key)
+        except Exception:
+            continue
+    if healthy:
+        return ({"ready": True, "model_keys": healthy, "detail": ""}, True)
+    return ({"ready": False, "model_keys": keys,
+             "detail": f"adapter unreachable for: {', '.join(keys)}"}, False)
 
 
 @router.get("/health")
@@ -102,7 +124,7 @@ async def ready(
     from fastapi.responses import JSONResponse
 
     authed = await _authed(request, creds)
-    body, ok = _ready_body(request)
+    body, ok = await _ready_body(request)
     if not authed:
         body = {"ready": body["ready"]}
     return JSONResponse(status_code=200 if ok else 503, content=body)

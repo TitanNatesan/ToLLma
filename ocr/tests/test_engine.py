@@ -321,3 +321,36 @@ def test_idem_store_bounded_lru_with_ttl():
     assert len(svc._idem_store) == engine_service.IDEM_CACHE_MAX
     assert "k0" not in svc._idem_store
     assert svc._idem_get(f"k{engine_service.IDEM_CACHE_MAX + 4}") is item
+
+
+@pytest.mark.parametrize("body", [
+    {"choices": None},
+    {"choices": [None]},
+    {"choices": [{"message": None}]},
+])
+def test_qwen_adapter_null_payload_is_unparseable_not_unavailable(monkeypatch, body):
+    """Live 2026-11-09: garbage/non-image bytes -> gateway 200 with null
+    payload slots -> raw ``TypeError: 'NoneType' object is not
+    subscriptable`` escaped as MODEL_UNAVAILABLE. Null shapes are malformed
+    provider output: fail closed as PROVIDER_ERROR ("unparseable output"),
+    retried once like other malformed output."""
+    import asyncio
+
+    from ocr.engine import adapters as _a
+
+    monkeypatch.setattr(_a, "_RETRY_DELAY_S", 0)
+    calls = []
+
+    def h(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(200, json=body)
+
+    adapter = QwenVLOCRExtractor(base_url="http://mock", model="m",
+                                 transport=httpx.MockTransport(h))
+    svc = ExtractionService(adapter, model="m", supports_ocr_extraction=True)
+    (item,) = asyncio.run(svc.extract_documents(
+        [ExtractInput(doc_id="d", images=[b"i"])]))
+    assert item.status == "failed"
+    assert item.error_code.endswith("PROVIDER_ERROR"), item.error_code
+    assert "unparseable output" in item.error, item.error
+    assert len(calls) == 2, "exactly one retry, then fail closed"

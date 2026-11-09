@@ -2,6 +2,7 @@ services:
   postgres:
     image: postgres:17
     container_name: tollms-postgres
+    restart: unless-stopped
     env_file: [ .env ]
     environment:
       POSTGRES_DB: ${POSTGRES_DB}

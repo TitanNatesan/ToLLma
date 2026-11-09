@@ -163,7 +163,7 @@ class QwenVLOCRExtractor(DocumentExtractor):
             try:
                 content = r.json()["choices"][0]["message"]["content"]
                 payload = json.loads(_strip_fences(content))
-            except (KeyError, IndexError, ValueError) as exc:
+            except (KeyError, IndexError, TypeError, ValueError) as exc:
                 if attempt == 0:
                     await asyncio.sleep(_RETRY_DELAY_S)
                     continue
