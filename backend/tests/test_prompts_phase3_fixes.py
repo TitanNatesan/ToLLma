@@ -73,8 +73,10 @@ def test_identity_change_blocked_with_refs(client, db, user_factory) -> None:
     _admin(client, db, user_factory)
     row = _model(client)
     mid = uuid.UUID(row["id"])
+    from tests.conftest import seed_kb_chunk_id
+
     mapping_helpers.queue_mapping(
-        db, KbChunkEmbedding, ref_id=uuid.uuid4(),
+        db, KbChunkEmbedding, ref_id=seed_kb_chunk_id(db, mid),
         model_id=mid, collection_name="kb_chunks__emb-a")
     db.commit()
 

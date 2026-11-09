@@ -31,6 +31,7 @@ from tollms.api.orgs.router import router as orgs_router
 from tollms.api.prompt_logging.router import router as prompt_logging_router
 from tollms.api.prompts.router import router as prompts_router
 from tollms.api.embedding_models.router import router as embedding_models_router
+from tollms.api.kb.router import router as kb_router
 from tollms.api.scores.router import router as scores_router
 from tollms.api.providers.router import router as providers_router
 from tollms.api.repository.router import router as repository_router
@@ -64,6 +65,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     repository_scheduler.start()
     jobs_scheduler.start()
     promptlog_queue.start()
+    from tollms.api.kb import purge as kb_purge
+
+    kb_purge.register_default_backends()
     yield
     promptlog_queue.stop()
     await _shutdown_generations()
@@ -222,6 +226,7 @@ def create_app() -> FastAPI:
     app.include_router(public_gateway_router)
     app.include_router(prompts_router)
     app.include_router(embedding_models_router)
+    app.include_router(kb_router)
     app.include_router(privacy_router)
     app.include_router(legal_router)
     app.include_router(security_router)

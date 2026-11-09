@@ -4,9 +4,10 @@ Vectors live ONLY in Qdrant; these rows map PG content to per-model points so
 embedding upgrades migrate by dual-write + backfill + cutover + retire
 (never in-place swaps, never mixed spaces).
 
-``chunk_id`` / ``kb_id`` / ``fact_id`` are bare UUIDs: the KB and memory-fact
-tables land with other Phase 3 work; the FKs tighten then. ``*_model_id``
-refs ARE real FKs (RESTRICT: never delete a model with live mappings).
+``fact_id`` is a bare UUID until the memory-fact table lands (P5).
+``chunk_id`` / ``kb_id`` became real FKs (CASCADE) with the KB tables
+(Phase 4). ``*_model_id`` refs ARE real FKs (RESTRICT: never delete a
+model with live mappings).
 """
 
 import uuid
@@ -22,7 +23,7 @@ from sqlalchemy import (
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from tollms.db.base import Base, TimestampedModel
 
@@ -59,8 +60,12 @@ class KbChunkEmbedding(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
-    # Bare UUID until kb_chunks lands (other Phase 3 scope).
-    chunk_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    chunk_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("kb_chunks.id", name="fk_kb_chunk_embeddings_chunk",
+                   ondelete="CASCADE"),
+        nullable=False,
+    )
     embedding_model_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("embedding_models.id", ondelete="RESTRICT"),
@@ -77,6 +82,8 @@ class KbChunkEmbedding(Base):
     indexed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+    chunk: Mapped["KbChunk"] = relationship(back_populates="embeddings")
 
 
 class KbEmbeddingMigration(TimestampedModel):
@@ -96,8 +103,12 @@ class KbEmbeddingMigration(TimestampedModel):
         Index("ix_kb_embedding_migrations_kb_state", "kb_id", "state"),
     )
 
-    # Bare UUID until knowledge_bases lands (other Phase 3 scope).
-    kb_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    kb_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("knowledge_bases.id", name="fk_kb_embedding_migrations_kb",
+                   ondelete="CASCADE"),
+        nullable=False,
+    )
     from_model_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("embedding_models.id", ondelete="RESTRICT"),
@@ -115,6 +126,8 @@ class KbEmbeddingMigration(TimestampedModel):
     cut_over_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+    kb: Mapped["KnowledgeBase"] = relationship(back_populates="migrations")
 
 
 class MemoryFactEmbedding(Base):

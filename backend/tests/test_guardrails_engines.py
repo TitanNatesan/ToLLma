@@ -199,7 +199,7 @@ def test_migration_head_is_guardrails() -> None:
 
     cfg = Config("alembic.ini")
     heads = ScriptDirectory.from_config(cfg).get_heads()
-    assert list(heads) == ["prompts_embd15"], heads  # single head: prompts + embedding registry (P3)
+    assert list(heads) == ["kb_phase4"], heads  # single head: KB tables (Phase 4 KB part)
 
 
 def test_monitor_failure_is_fallback_continued(db: Session, user_factory) -> None:

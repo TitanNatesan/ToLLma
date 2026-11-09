@@ -92,6 +92,12 @@ from tollms.models.prompts import (  # noqa: F401
     PromptVersion,
 )
 from tollms.models.embedding_models import EmbeddingModel  # noqa: F401
+from tollms.models.kb import (  # noqa: F401
+    KbChunk,
+    KbDocument,
+    KbIngestJob,
+    KnowledgeBase,
+)
 from tollms.models.embedding_mappings import (  # noqa: F401
     KbChunkEmbedding,
     KbEmbeddingMigration,

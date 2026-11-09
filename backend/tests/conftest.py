@@ -180,3 +180,33 @@ def model_factory(client: TestClient, user_factory):
         return r.json()
 
     return _make
+
+
+def seed_kb_chunk_id(db: Session, embedding_model_id) -> "uuid.UUID":
+    """Real chunk row for mapping-table tests.
+
+    ``kb_chunk_embeddings.chunk_id`` is a CASCADE FK to ``kb_chunks.id``
+    (Phase 4 tightened the P3 bare UUID), so mapping tests must seed a live
+    KB -> document -> chunk chain instead of random UUIDs.
+    """
+    import uuid as _uuid
+
+    from tollms.models.kb import KbChunk, KbDocument, KnowledgeBase
+    from tollms.models.user import User
+
+    user = User(email=f"seed-{_uuid.uuid4().hex}@tollma.ai")
+    db.add(user)
+    db.flush()
+    kb = KnowledgeBase(owner_user_id=user.id, name="seed",
+                       embedding_model_id=embedding_model_id)
+    db.add(kb)
+    db.flush()
+    doc = KbDocument(kb_id=kb.id, filename="s.txt", mime="text/plain",
+                     size_bytes=1, storage_uri="kb://seed",
+                     content_hash=_uuid.uuid4().hex, version_no=1)
+    db.add(doc)
+    db.flush()
+    chunk = KbChunk(doc_id=doc.id, chunk_no=0, chars="seed", token_count=1)
+    db.add(chunk)
+    db.flush()
+    return chunk.id

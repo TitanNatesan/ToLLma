@@ -7,6 +7,7 @@ import {
   BookOpen,
   Building2,
   Cpu,
+  Database,
   FileText,
   KeyRound,
   LayoutDashboard,
@@ -26,7 +27,7 @@ import { useOrg, useOrgs } from "@/hooks/useOrgs";
 export type OrgSection =
   | "overview" | "chat" | "members" | "teams" | "sets" | "providers" | "guardrails" | "operations"
   | "budgets" | "analytics" | "audit" | "settings" | "docs"
-  | "prompt-logs" | "prompts"
+  | "prompt-logs" | "prompts" | "knowledge"
   // Legacy sections: no nav item; the page redirects them to operations+tab.
   | "keys" | "requests" | "invitations";
 
@@ -49,6 +50,7 @@ const ITEMS: Item[] = [
   { id: "providers", label: "Providers", icon: Cpu },
   { id: "guardrails", label: "Guardrails", icon: ShieldCheck },
   { id: "prompts", label: "Prompts", icon: FileText },
+  { id: "knowledge", label: "Knowledge", icon: Database },
   { id: "prompt-logs", label: "Prompt Logs", icon: ScrollText },
   { id: "keys", label: "API Keys", icon: KeyRound },
   { id: "analytics", label: "Analytics", icon: BarChart3 },
@@ -67,6 +69,7 @@ const UNIFIED_HREF: Partial<Record<OrgSection, string>> = {
   providers: "/providers",
   guardrails: "/guardrails",
   prompts: "/prompts",
+  knowledge: "/knowledge",
   "prompt-logs": "/prompt-logs",
   keys: "/api-keys",
   analytics: "/analytics",
@@ -114,6 +117,7 @@ export function useOrgNavItems(orgId: string): OrgNavEntry[] {
         case "providers":
         case "guardrails":
         case "prompts":
+        case "knowledge":
         case "prompt-logs":
         case "keys":
         case "analytics":

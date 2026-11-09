@@ -8,6 +8,8 @@ import uuid
 import pytest
 from sqlalchemy import select
 
+from tests.conftest import seed_kb_chunk_id
+
 from tollms.models.embedding_mappings import (
     KbChunkEmbedding,
     MemoryFactEmbedding,
@@ -288,7 +290,7 @@ def test_registry_delete_blocked_by_mappings(client, db, user_factory) -> None:
     assert r.status_code == 201, r.text
     model_id = uuid.UUID(r.json()["id"])
     mapping_helpers.queue_mapping(
-        db, KbChunkEmbedding, ref_id=uuid.uuid4(),
+        db, KbChunkEmbedding, ref_id=seed_kb_chunk_id(db, model_id),
         model_id=model_id, collection_name="kb_chunks__m1")
     db.commit()
     assert client.delete(
@@ -313,7 +315,7 @@ def test_mapping_unique_per_space_and_stale(db) -> None:
     with pytest.raises(Exception):
         mapping_helpers.collection_name_for("nope!", "bogus-kind")
 
-    chunk = uuid.uuid4()
+    chunk = seed_kb_chunk_id(db, m1.id)
     row = mapping_helpers.queue_mapping(
         db, KbChunkEmbedding, ref_id=chunk, model_id=m1.id,
         collection_name="kb_chunks__k1")
