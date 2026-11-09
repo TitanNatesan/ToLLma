@@ -25,7 +25,6 @@ from typing import Any, Protocol
 import httpx
 
 from tollms.core.exceptions import ValidationError
-from tollms.services.embeddings.types import EmbeddingModelInfo
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +79,7 @@ class SearchResult:
 class QdrantStore(Protocol):
     """Transport contract: real (REST) and fake (in-memory) implement this."""
 
-    def ensure_collection(self, model: EmbeddingModelInfo, kind: str = "kb_chunks") -> str:
+    def ensure_collection(self, model: Any, kind: str = "kb_chunks") -> str:
         """Create the per-model collection if missing; return its name."""
         ...
 
@@ -89,7 +88,7 @@ class QdrantStore(Protocol):
         ...
 
     async def search(self, collection: str, vector: list[float], *,
-                     model: EmbeddingModelInfo,
+                     model: Any,
                      tenant: dict[str, str],
                      allowed_ids: set[str],
                      top_k: int, score_threshold: float | None = None) -> SearchResult:
@@ -104,7 +103,7 @@ class QdrantStore(Protocol):
         ...
 
 
-def check_space(collection: str, model: EmbeddingModelInfo,
+def check_space(collection: str, model: Any,
                 vector: list[float]) -> None:
     """Fail closed when a vector does not belong to the pinned space."""
     if model.dimensions is None:
@@ -118,7 +117,7 @@ def check_space(collection: str, model: EmbeddingModelInfo,
 
 
 def build_filter(*, tenant: dict[str, str], allowed_ids: set[str],
-                 model: EmbeddingModelInfo) -> dict[str, Any]:
+                 model: Any) -> dict[str, Any]:
     """Server-built Qdrant filter (ADR-17 step 3). Tenant predicate mandatory."""
     if not tenant or not any(tenant.values()):
         raise ValidationError("retrieval requires a tenant predicate")
@@ -132,7 +131,7 @@ def build_filter(*, tenant: dict[str, str], allowed_ids: set[str],
 
 
 def check_payload(payload: dict[str, Any], *, tenant: dict[str, str],
-                  allowed_ids: set[str], model: EmbeddingModelInfo) -> bool:
+                  allowed_ids: set[str], model: Any) -> bool:
     """ADR-17 step 4: membership + tenant match, else drop (fail closed)."""
     if payload.get("chunk_id") not in allowed_ids:
         return False
@@ -155,7 +154,7 @@ class HttpQdrantStore:
         return httpx.AsyncClient(base_url=self._base, timeout=self._timeout,
                                  transport=self._transport)
 
-    def ensure_collection(self, model: EmbeddingModelInfo,
+    def ensure_collection(self, model: Any,
                           kind: str = "kb_chunks") -> str:
         import httpx as _sync
 
@@ -193,7 +192,7 @@ class HttpQdrantStore:
         return len(points)
 
     async def search(self, collection: str, vector: list[float], *,
-                     model: EmbeddingModelInfo,
+                     model: Any,
                      tenant: dict[str, str],
                      allowed_ids: set[str],
                      top_k: int, score_threshold: float | None = None) -> SearchResult:
@@ -253,7 +252,7 @@ class InMemoryQdrantStore:
         self._spaces: dict[str, tuple[int, str, str]] = {}  # name -> (dims, metric, model_key)
         self.dropped_points = 0  # drift counter hook for tests
 
-    def ensure_collection(self, model: EmbeddingModelInfo,
+    def ensure_collection(self, model: Any,
                           kind: str = "kb_chunks") -> str:
         name = collection_name(model.model_key, kind=kind)
         if model.dimensions is None:
@@ -281,7 +280,7 @@ class InMemoryQdrantStore:
         return len(points)
 
     async def search(self, collection: str, vector: list[float], *,
-                     model: EmbeddingModelInfo,
+                     model: Any,
                      tenant: dict[str, str],
                      allowed_ids: set[str],
                      top_k: int, score_threshold: float | None = None) -> SearchResult:

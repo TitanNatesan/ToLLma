@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from tollms.core.exceptions import ErrorCode, ValidationError
+from ocr.core.exceptions import ErrorCode, ValidationError
 
 OcrMethod = Literal["native-text", "ocr"]
 

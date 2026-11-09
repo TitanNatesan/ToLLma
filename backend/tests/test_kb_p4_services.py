@@ -12,7 +12,7 @@ import hashlib
 import pytest
 
 from tollms.core.exceptions import ValidationError
-from tollms.services.embeddings.types import EmbeddingModelInfo
+from types import SimpleNamespace
 from tollms.services.kb import chunking as C
 from tollms.services.kb import eval as E
 from tollms.services.kb import ingestion as I
@@ -28,8 +28,8 @@ from tollms.services.kb.qdrant_store import (
     qdrant_status,
 )
 
-MODEL = EmbeddingModelInfo(model_key="t4", dimensions=4, metric="cosine")
-MODEL_B = EmbeddingModelInfo(model_key="other", dimensions=4, metric="cosine")
+MODEL = SimpleNamespace(model_key="t4", dimensions=4, metric="cosine")
+MODEL_B = SimpleNamespace(model_key="other", dimensions=4, metric="cosine")
 TENANT_A = {"user_id": "u-a", "org_id": ""}
 COL = "kb_chunks__t4"
 

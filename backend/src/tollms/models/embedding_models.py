@@ -1,8 +1,14 @@
-"""Embedding registry (V2 Phase 3, 3.6): platform catalog of embedding models.
+"""Embedding registry (V2 Phase 3, 3.6; L1 owner scope): platform catalog +
+user/org rows.
 
 Rows are created via the session API only — no hardcoded seed. The platform
 default key resolves from config (``embedding_platform_default``); selection
 never silently switches (resolution engine fails closed on unknown/inactive).
+
+Ownership: both owner columns NULL = platform row (admin-managed,
+server-side ``deployment_ref``); exactly one set = user/org row (BYOK —
+references the owner's provider credential via the secrets vault,
+executor-only resolution). Cross-owner access is a 404 oracle.
 
 ``status`` is the lifecycle (``active`` | ``deprecated`` | ``disabled``);
 ``is_active`` is a derived view kept so the embeddings engine's duck-typed
@@ -16,6 +22,7 @@ from decimal import Decimal
 
 from sqlalchemy import (
     CheckConstraint,
+    ForeignKey,
     Index,
     Numeric,
     String,
@@ -56,6 +63,17 @@ class EmbeddingModel(TimestampedModel):
                         name="ck_embedding_models_scope"),
         CheckConstraint("status IN ('active', 'deprecated', 'disabled')",
                         name="ck_embedding_models_status"),
+        # Both NULL = platform row; exactly one set = user/org row.
+        CheckConstraint(
+            "(owner_user_id IS NULL AND owner_org_id IS NULL) OR "
+            "(owner_user_id IS NOT NULL AND owner_org_id IS NULL) OR "
+            "(owner_user_id IS NULL AND owner_org_id IS NOT NULL)",
+            name="ck_embedding_models_owner_xor",
+        ),
+        Index("ix_embedding_models_owner_user", "owner_user_id"),
+        Index("ix_embedding_models_owner_org", "owner_org_id"),
+        Index("ix_embedding_models_provider", "provider_id"),
+        Index("ix_embedding_models_credential", "credential_secret_id"),
         CheckConstraint(
             "max_input_chars IS NULL OR max_input_chars > 0",
             name="ck_embedding_models_max_chars",
@@ -81,6 +99,24 @@ class EmbeddingModel(TimestampedModel):
     max_input_chars: Mapped[int | None] = mapped_column(nullable=True)
     max_batch: Mapped[int | None] = mapped_column(nullable=True)
     scope: Mapped[str] = mapped_column(String(16), default="platform", nullable=False)
+    # Owner scope (NULL/NULL = platform row). Bare FK columns, no
+    # relationships — same precedent as KnowledgeBase.embedding_model_id.
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=True
+    )
+    owner_org_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id"), nullable=True
+    )
+    # Owner credential pointer (NULL on platform rows): provider row for
+    # display/config + vault secret for executor-only material resolution.
+    provider_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("providers.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    credential_secret_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("secrets.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
     status: Mapped[str] = mapped_column(String(16), default=ACTIVE, nullable=False)
     price_per_million: Mapped[Decimal] = mapped_column(
         Numeric(12, 6), default=Decimal("0"), nullable=False

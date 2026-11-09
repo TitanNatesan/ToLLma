@@ -32,7 +32,7 @@ from typing import Any
 
 from tollms.core.exceptions import ValidationError
 from tollms.services.gateway import attachments as attachment_engine
-from tollms.services.ocr.service import ExtractInput, route_input
+from tollms.services.ocr.routing import route_input
 
 logger = logging.getLogger(__name__)
 
@@ -150,20 +150,24 @@ class IngestResult:
 
 def extraction_input(
     *, doc_id: str, data: bytes, source: SourceMetadata, native_text: str | None,
-) -> ExtractInput:
-    """Build the OCR-service input for one validated upload."""
-    images = [data] if source.file_type == "image" else []
-    return ExtractInput(
-        doc_id=doc_id, images=images, mime_type=source.mime,
-        native_text=native_text, content_hash=source.content_hash,
-    )
+) -> dict[str, Any]:
+    """Build the OCR-service wire input for one validated upload
+    (matches ``ocr`` POST /v1/extract ``ExtractDocIn``)."""
+    import base64
+
+    images = [base64.b64encode(data).decode()] \
+        if source.file_type == "image" else []
+    return {
+        "doc_id": doc_id, "images_b64": images, "mime_type": source.mime,
+        "native_text": native_text, "content_hash": source.content_hash,
+    }
 
 
 async def ingest_document(
     *,
     filename: str, content_type: str | None, data: bytes,
     doc_id: str | None = None,
-    extraction_service: Any | None = None,  # P3 ExtractionService, OCR path only
+    extraction_service: Any | None = None,  # OcrClient (HTTP), OCR path only
     force_ocr: bool = False,
 ) -> IngestResult:
     """Validate + extract + normalize one upload (never raises on content)."""
@@ -191,31 +195,34 @@ async def ingest_document(
                 error="OCR required (insufficient native text) but no "
                       "extraction service is configured",
                 error_code="MODEL_UNAVAILABLE")
-        items = await extraction_service.extract_documents(
+        items = (await extraction_service.extract(
             [extraction_input(doc_id=doc_id, data=data, source=source,
                               native_text=native_text)],
             idempotency_key=f"kb-ingest:{source.content_hash}",
-        )
+        ))["results"]
         item = items[0]
-        if item.status != "ok" or item.result is None:
+        if item["status"] != "ok" or item["result"] is None:
             return IngestResult(
                 status="failed", source=source, method="ocr",
-                error=item.error or "extraction failed",
-                error_code=item.error_code or "PROVIDER_ERROR")
-        res = item.result
-        model, adapter = res.provenance.model, res.provenance.adapter
-        text = normalize_text(res.text)
-        pages = [{"page_no": p.page_no, "text": p.text,
-                  "confidence": p.confidence} for p in res.pages]
-        tables = [{"page_no": t.page_no, "rows": t.rows,
-                   "caption": t.caption} for t in res.tables]
-        headings = [{"text": b.text, "page_no": b.page_no, "level": b.level}
-                    for b in res.headings]
+                error=item.get("error") or "extraction failed",
+                error_code=item.get("error_code") or "PROVIDER_ERROR")
+        res = item["result"]
+        model, adapter = res.get("model", ""), res.get("adapter", "")
+        text = normalize_text(res.get("text") or "")
+        pages = [{"page_no": p.get("page_no"), "text": p.get("text"),
+                  "confidence": p.get("confidence")}
+                 for p in (res.get("pages") or [])]
+        tables = [{"page_no": t.get("page_no"), "rows": t.get("rows"),
+                   "caption": t.get("caption", "")}
+                  for t in (res.get("tables") or [])]
+        headings = [{"text": b.get("text"), "page_no": b.get("page_no"),
+                     "level": b.get("level", 0)}
+                    for b in (res.get("headings") or [])]
 
     if len(text) > MAX_CHARS:
         text = text[:MAX_CHARS]  # ponytail: hard cap, paginate docs if it matters
     # Extraction validation: never silently index empty/corrupt content.
-    from tollms.services.ocr.service import text_sufficiency
+    from tollms.services.ocr.routing import text_sufficiency
 
     check = text_sufficiency(text)
     if not check.sufficient:

@@ -21,7 +21,7 @@ from typing import Any
 
 import httpx
 
-from tollms.services.ocr.types import (
+from ocr.engine.types import (
     BBox,
     ExtractionError,
     ExtractionNotCapableError,

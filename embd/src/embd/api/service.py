@@ -5,13 +5,13 @@ from __future__ import annotations
 import logging
 import os
 
-from tollms.services.embeddings.adapters import (
+from embd.engine.adapters import (
     CustomEndpointEmbeddingAdapter,
     EmbeddingAdapter,
     OpenAICompatibleEmbeddingAdapter,
 )
-from tollms.services.embeddings.service import EmbeddingService
-from tollms.services.embeddings.types import EmbeddingModelInfo, RegistryLike
+from embd.engine.service import EmbeddingService
+from embd.engine.types import EmbeddingModelInfo, RegistryLike
 
 logger = logging.getLogger(__name__)
 

@@ -6,21 +6,21 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from tollms.api.ocr.app import create_ocr_app
-from tollms.services.ocr.adapters import (
+from ocr.api.app import create_ocr_app
+from ocr.engine.adapters import (
     DocumentExtractor,
     ExtractorHealth,
     ExtractorMetadata,
     QwenVLOCRExtractor,
     validate_ocr_capability,
 )
-from tollms.services.ocr.service import (
+from ocr.engine.service import (
     ExtractInput,
     ExtractionService,
     route_input,
     text_sufficiency,
 )
-from tollms.services.ocr.types import (
+from ocr.engine.types import (
     ExtractionNotCapableError,
     ExtractionPageLimitError,
     ExtractionResult,
@@ -233,7 +233,7 @@ def _app(**kw):
               "adapter": "fake", "supports_ocr_extraction": kw.pop("capable", True),
               "verified": False}
 
-    from tollms.api.ocr.app import create_ocr_app as _create
+    from ocr.api.app import create_ocr_app as _create
     app = _create(config=config, token=kw["token"])
     app.state.engine._extractor = _FakeExtractor()
     return app

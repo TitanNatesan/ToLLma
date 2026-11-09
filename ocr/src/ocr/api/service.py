@@ -6,10 +6,10 @@ import base64
 import binascii
 import os
 
-from tollms.services.ocr.adapters import DocumentExtractor, QwenVLOCRExtractor
-from tollms.services.ocr.defaults import ocr_config
-from tollms.services.ocr.service import ExtractInput, ExtractionService
-from tollms.services.ocr.types import ExtractionPageLimitError
+from ocr.engine.adapters import DocumentExtractor, QwenVLOCRExtractor
+from ocr.engine.defaults import ocr_config
+from ocr.engine.service import ExtractInput, ExtractionService
+from ocr.engine.types import ExtractionPageLimitError
 
 
 def build_extractor(config: dict | None = None,

@@ -21,7 +21,6 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol
 
 from tollms.core.exceptions import ValidationError
-from tollms.services.embeddings.types import EmbeddingModelInfo
 from tollms.services.kb.chunking import Chunk
 from tollms.services.kb.qdrant_store import (
     QdrantStore, check_space, collection_name,
@@ -33,16 +32,16 @@ logger = logging.getLogger(__name__)
 class MappingStore(Protocol):
     """Persistence contract for per-space mapping rows (ERD §8b)."""
 
-    def queue(self, *, chunk_id: str, model: EmbeddingModelInfo,
+    def queue(self, *, chunk_id: str, model: Any,
               collection: str) -> dict[str, Any]:
         """Insert (or return) the ``queued`` row for (chunk, model)."""
         ...
 
-    def mark_indexed(self, chunk_id: str, model: EmbeddingModelInfo, *,
+    def mark_indexed(self, chunk_id: str, model: Any, *,
                      point_id: str) -> None:
         ...
 
-    def mark_failed(self, chunk_id: str, model: EmbeddingModelInfo,
+    def mark_failed(self, chunk_id: str, model: Any,
                     error: str) -> None:
         ...
 
@@ -53,7 +52,7 @@ class InMemoryMappingStore:
     def __init__(self) -> None:
         self.rows: dict[tuple[str, str], dict[str, Any]] = {}
 
-    def queue(self, *, chunk_id: str, model: EmbeddingModelInfo,
+    def queue(self, *, chunk_id: str, model: Any,
               collection: str) -> dict[str, Any]:
         key = (chunk_id, model.model_key)
         row = self.rows.get(key)
@@ -65,12 +64,12 @@ class InMemoryMappingStore:
             self.rows[key] = row
         return row
 
-    def mark_indexed(self, chunk_id: str, model: EmbeddingModelInfo, *,
+    def mark_indexed(self, chunk_id: str, model: Any, *,
                      point_id: str) -> None:
         row = self.rows[(chunk_id, model.model_key)]
         row.update(indexing_status="indexed", point_id=point_id, error=None)
 
-    def mark_failed(self, chunk_id: str, model: EmbeddingModelInfo,
+    def mark_failed(self, chunk_id: str, model: Any,
                     error: str) -> None:
         row = self.rows[(chunk_id, model.model_key)]
         row.update(indexing_status="failed", error=error[:2000])
@@ -102,7 +101,7 @@ class IndexReport:
 async def index_chunks(
     chunks: list[Chunk],
     *,
-    model: EmbeddingModelInfo,
+    model: Any,
     doc_id: str,
     kb_id: str,
     tenant: dict[str, str],
@@ -110,7 +109,7 @@ async def index_chunks(
     store: QdrantStore,
     mappings: MappingStore,
     kind: str = "kb_chunks",
-    target_model: EmbeddingModelInfo | None = None,
+    target_model: Any | None = None,
 ) -> IndexReport:
     """Embed + upsert one batch; partial failures recorded, never raised.
 

@@ -29,7 +29,6 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from tollms.core.exceptions import ValidationError
-from tollms.services.embeddings.types import EmbeddingModelInfo
 from tollms.services.kb.qdrant_store import (
     QdrantStore, SearchResult, check_payload,
 )
@@ -91,7 +90,7 @@ def validate_filters(filters: dict[str, Any] | None) -> dict[str, Any]:
 async def retrieve(
     req: RetrievalRequest,
     *,
-    model: EmbeddingModelInfo,  # KB's PINNED model (resource_pin resolved by caller)
+    model: Any,  # KB's PINNED model (resource_pin resolved by caller)
     collection: str,
     tenant: dict[str, str],  # e.g. {"user_id": ...} or {"org_id": ...}
     kb_ids: set[str],  # step 1: PG-resolved authorized KB set (must contain kb)
@@ -189,7 +188,7 @@ def _ms(started: float) -> float:
 async def retrieve_test(
     req: RetrievalRequest,
     *,
-    model: EmbeddingModelInfo,
+    model: Any,
     collection: str,
     tenant: dict[str, str],
     kb_ids: set[str],

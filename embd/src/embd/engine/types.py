@@ -17,7 +17,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
-from tollms.core.exceptions import (
+from embd.core.exceptions import (
     ApplicationException,
     ErrorCode,
     ValidationError,

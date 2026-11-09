@@ -13,8 +13,8 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-from tollms.services.ocr.adapters import DocumentExtractor, validate_ocr_capability
-from tollms.services.ocr.types import (
+from ocr.engine.adapters import DocumentExtractor, validate_ocr_capability
+from ocr.engine.types import (
     BatchItemResult,
     ExtractionPageLimitError,
     ExtractionResult,
@@ -114,7 +114,7 @@ class ExtractionService:
         return results
 
     async def _extract_one(self, doc: ExtractInput) -> BatchItemResult:
-        from tollms.services.ocr import adapters as _a
+        from ocr.engine import adapters as _a
 
         method, _ = route_input(doc.native_text)
         if method == "native-text" and not doc.force_ocr:
@@ -149,7 +149,7 @@ class ExtractionService:
                                    error=str(exc)[:500], error_code=str(code))
 
     def _native_page(self, doc: ExtractInput):
-        from tollms.services.ocr.types import OCRBlock, OCRPage
+        from ocr.engine.types import OCRBlock, OCRPage
 
         text = (doc.native_text or "").strip()
         para = OCRBlock(kind="paragraph", text=text, page_no=1, confidence=1.0)

@@ -2,7 +2,7 @@
 
 Mount with ``app.mount("/embd", create_embd_app())`` or serve standalone::
 
-    uvicorn tollms.api.embd.app:app --port 8002
+    uvicorn embd.api.app:app --port 8002
 
 Internal Bearer auth (``INTERNAL_EMBED_TOKEN``); never included in the
 public backend app. ``rows`` seeds the registry (dicts in the
@@ -13,9 +13,9 @@ from __future__ import annotations
 
 from fastapi import FastAPI
 
-from tollms.api.embd import service as embd_service
-from tollms.api.embd.router import router
-from tollms.core.exceptions import register_handlers
+from embd.api import service as embd_service
+from embd.api.router import router
+from embd.core.exceptions import register_handlers
 
 
 def create_embd_app(rows: list[dict] | None = None, token: str | None = None,

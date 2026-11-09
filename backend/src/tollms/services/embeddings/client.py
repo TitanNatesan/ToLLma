@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from tollms.services.embeddings.types import (
+from tollms.services.embeddings.errors import (
     EmbeddingKind,
     EmbeddingModelNotFoundError,
     EmbeddingModelUnavailableError,

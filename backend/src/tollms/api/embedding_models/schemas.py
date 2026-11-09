@@ -10,6 +10,12 @@ from pydantic import BaseModel, Field
 class EmbeddingModelIn(BaseModel):
     model_key: str = Field(min_length=1, max_length=128)
     provider: str = "local"
+    # Owner scope: both NULL = platform row (admin only); exactly one set =
+    # user/org row (owner only). Credential pointer required for owned rows.
+    owner_user_id: uuid.UUID | None = None
+    owner_org_id: uuid.UUID | None = None
+    provider_id: uuid.UUID | None = None
+    credential_secret_id: uuid.UUID | None = None
     version: str = Field(default="1", max_length=32)
     deployment_ref: str | None = None
     dimensions: int | None = Field(default=None, gt=0)
@@ -27,6 +33,10 @@ class EmbeddingModelIn(BaseModel):
 
 
 class EmbeddingModelPatch(BaseModel):
+    # Owner scope is immutable (like providers): rebind only the credential
+    # pointer (e.g. after a vault rotation into a new secret row).
+    provider_id: uuid.UUID | None = None
+    credential_secret_id: uuid.UUID | None = None
     deployment_ref: str | None = None
     dimensions: int | None = Field(default=None, gt=0)
     modalities: list[str] | None = None
@@ -59,6 +69,10 @@ class EmbeddingModelRead(BaseModel):
     max_batch: int | None
     scope: str
     status: str
+    owner_user_id: uuid.UUID | None = None
+    owner_org_id: uuid.UUID | None = None
+    provider_id: uuid.UUID | None = None
+    credential_secret_id: uuid.UUID | None = None
     is_active: bool
     price_per_million: Decimal
     created_at: datetime

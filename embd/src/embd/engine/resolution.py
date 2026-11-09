@@ -7,7 +7,7 @@ back to another model — silent substitution would mix embedding spaces.
 
 from __future__ import annotations
 
-from tollms.services.embeddings.types import (
+from embd.engine.types import (
     EmbeddingCapabilityError,
     EmbeddingModality,
     EmbeddingModelInfo,

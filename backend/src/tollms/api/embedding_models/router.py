@@ -1,5 +1,6 @@
-"""Embedding registry endpoints. Reads are session-gated (deployment_ref is
-platform-admin-only); writes are platform-admin only."""
+"""Embedding endpoints. Reads are session-gated (deployment connection
+details stay platform-admin-only); platform writes are platform-admin only,
+owned-row writes are owner only (404 oracle cross-owner)."""
 
 import uuid
 
@@ -15,10 +16,14 @@ from tollms.api.embedding_models.schemas import (
     EmbeddingTestRead,
 )
 from tollms.core.deps import get_db
-from tollms.core.security import platform_admin_required, require_active_user
+from tollms.core.security import require_active_user
 from tollms.models.user import PlatformRole, User
 
 router = APIRouter(prefix="/api/v1/embedding-models", tags=["embedding-models"])
+
+
+def _is_admin(user: User) -> bool:
+    return user.platform_role == PlatformRole.PLATFORM_ADMIN
 
 
 def _read(row: dict, user: User) -> EmbeddingModelRead:
@@ -31,9 +36,10 @@ def _read(row: dict, user: User) -> EmbeddingModelRead:
 @router.post("", response_model=EmbeddingModelRead, status_code=201)
 def create_model(
     data: EmbeddingModelIn, db: Session = Depends(get_db),
-    user: User = Depends(platform_admin_required),
+    user: User = Depends(require_active_user),
 ) -> EmbeddingModelRead:
-    return EmbeddingModelRead(**service.create_model(db, data))
+    return EmbeddingModelRead(**service.create_model(
+        db, data, user_id=user.id, is_admin=_is_admin(user)))
 
 
 @router.get("", response_model=list[EmbeddingModelRead])
@@ -41,7 +47,8 @@ def list_models(
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
 ) -> list[EmbeddingModelRead]:
-    return [_read(row, user) for row in service.list_models(db)]
+    return [_read(row, user) for row in service.list_models(
+        db, user_id=user.id, is_admin=_is_admin(user))]
 
 
 @router.get("/default", response_model=EmbeddingModelRead)
@@ -69,21 +76,23 @@ def get_model(
     model_id: uuid.UUID, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
 ) -> EmbeddingModelRead:
-    return _read(service.get_model(db, model_id), user)
+    return _read(service.get_model(
+        db, model_id, user_id=user.id, is_admin=_is_admin(user)), user)
 
 
 @router.patch("/{model_id}", response_model=EmbeddingModelRead)
 def patch_model(
     model_id: uuid.UUID, data: EmbeddingModelPatch,
     db: Session = Depends(get_db),
-    user: User = Depends(platform_admin_required),
+    user: User = Depends(require_active_user),
 ) -> EmbeddingModelRead:
-    return EmbeddingModelRead(**service.patch_model(db, model_id, data))
+    return EmbeddingModelRead(**service.patch_model(
+        db, model_id, data, user_id=user.id, is_admin=_is_admin(user)))
 
 
 @router.delete("/{model_id}", status_code=204)
 def delete_model(
     model_id: uuid.UUID, db: Session = Depends(get_db),
-    user: User = Depends(platform_admin_required),
+    user: User = Depends(require_active_user),
 ) -> None:
-    service.delete_model(db, model_id)
+    service.delete_model(db, model_id, user_id=user.id, is_admin=_is_admin(user))

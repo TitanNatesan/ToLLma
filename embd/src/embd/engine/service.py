@@ -5,9 +5,9 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
-from tollms.services.embeddings.adapters import EmbeddingAdapter
-from tollms.services.embeddings.resolution import resolve_embedding_model
-from tollms.services.embeddings.types import (
+from embd.engine.adapters import EmbeddingAdapter
+from embd.engine.resolution import resolve_embedding_model
+from embd.engine.types import (
     EmbeddingDimensionError,
     EmbeddingKind,
     EmbeddingModality,
@@ -50,7 +50,7 @@ class EmbeddingService:
         user_override: str | None = None,
         resource_pin: str | None = None,
     ) -> EmbedResult:
-        from tollms.services.embeddings.types import EmbeddingError
+        from embd.engine.types import EmbeddingError
 
         if not inputs:
             raise EmbeddingError("no inputs to embed")

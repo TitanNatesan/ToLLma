@@ -13,12 +13,15 @@ def _row(db, key="e5-test", **kw):
     db.commit()
 
 
-class _FakeAdapter:
-    async def embed_batch(self, inputs, *, model, kind="document", max_batch=128):
-        return [[0.25] * 4 for _ in inputs]
+class _FakeClient:
+    """Fake EmbdClient: same wire shape as POST /v1/embed (no live calls)."""
 
-    def require_flavor(self, modality):
-        return None
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def embed(self, model_key, inputs, kind="document"):
+        return {"embeddings": [[0.25] * 4 for _ in inputs],
+                "dimensions": 4, "model_key": model_key, "tokens": 0}
 
 
 def test_probe_requires_session(client):
@@ -43,8 +46,7 @@ def test_probe_non_embedding_model_422(client, db, user_factory):
 def test_probe_happy_path_returns_dims_only(client, db, user_factory, monkeypatch):
     user_factory()
     _row(db, key="e5-test")
-    monkeypatch.setattr("tollms.api.embd.service.default_adapter_factory",
-                        lambda row: _FakeAdapter())
+    monkeypatch.setattr("tollms.services.embeddings.client.EmbdClient", _FakeClient)
     r = client.post("/api/v1/embedding-models/e5-test/test", json={"text": "hi"})
     assert r.status_code == 200, r.text
     body = r.json()
@@ -63,8 +65,7 @@ def test_probe_throttle_429(client, db, user_factory, monkeypatch):
     """H4: per-user probe throttle (30/min) -> 429 past the cap."""
     user_factory()
     _row(db, key="e5-test")
-    monkeypatch.setattr("tollms.api.embd.service.default_adapter_factory",
-                        lambda row: _FakeAdapter())
+    monkeypatch.setattr("tollms.services.embeddings.client.EmbdClient", _FakeClient)
     for _ in range(30):
         r = client.post("/api/v1/embedding-models/e5-test/test", json={"text": "hi"})
         assert r.status_code == 200, r.text
@@ -84,8 +85,7 @@ def test_probe_pool_breach_403(client, db, user_factory, monkeypatch):
 
     uid = _uuid.UUID(user["id"])
     _row(db, key="e5-test")
-    monkeypatch.setattr("tollms.api.embd.service.default_adapter_factory",
-                        lambda row: _FakeAdapter())
+    monkeypatch.setattr("tollms.services.embeddings.client.EmbdClient", _FakeClient)
     db.add(BudgetPool(scope_type="user", scope_id=uid, window="rolling",
                       limit_usd=_Decimal("0.01"), notify_at_pct=80))
     db.commit()
@@ -99,8 +99,7 @@ def test_probe_pool_lookup_failure_503(client, db, user_factory, monkeypatch):
     """H4: unreadable pool position fails closed (503), never free embeds."""
     user_factory()
     _row(db, key="e5-test")
-    monkeypatch.setattr("tollms.api.embd.service.default_adapter_factory",
-                        lambda row: _FakeAdapter())
+    monkeypatch.setattr("tollms.services.embeddings.client.EmbdClient", _FakeClient)
 
     def _boom(*args, **kwargs):
         raise RuntimeError("pool store down")

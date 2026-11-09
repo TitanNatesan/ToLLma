@@ -10,21 +10,21 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from tollms.api.embd.app import create_embd_app
-from tollms.api.embd.service import InMemoryRegistry
-from tollms.services.embeddings.adapters import (
+from embd.api.app import create_embd_app
+from embd.api.service import InMemoryRegistry
+from embd.engine.adapters import (
     CustomEndpointEmbeddingAdapter,
     OpenAICompatibleEmbeddingAdapter,
     build_adapter,
 )
-from tollms.services.embeddings.defaults import (
+from embd.engine.defaults import (
     MODEL_KEY as QWEN_KEY,
     qwen3_vl_embedding_seed,
     verification_status,
 )
-from tollms.services.embeddings.resolution import resolve_embedding_model
-from tollms.services.embeddings.service import EmbeddingService
-from tollms.services.embeddings.types import (
+from embd.engine.resolution import resolve_embedding_model
+from embd.engine.service import EmbeddingService
+from embd.engine.types import (
     EmbeddingAuthError,
     EmbeddingCapabilityError,
     EmbeddingDimensionError,
@@ -195,7 +195,7 @@ class _FakeAdapter(OpenAICompatibleEmbeddingAdapter):
         return [[3.0] * self._dims for _ in inputs]
 
     async def health(self):
-        from tollms.services.embeddings.adapters import AdapterHealth
+        from embd.engine.adapters import AdapterHealth
         return AdapterHealth(ok=True, latency_ms=1.0)
 
 

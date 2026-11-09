@@ -7,14 +7,14 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from tollms.api.ocr import service as ocr_service
-from tollms.api.ocr.schemas import (
+from ocr.api import service as ocr_service
+from ocr.api.schemas import (
     ExtractIn,
     ExtractItemOut,
     ExtractOut,
     OcrModelRead,
 )
-from tollms.core.exceptions import AuthenticationError
+from ocr.core.exceptions import AuthenticationError
 
 router = APIRouter(tags=["ocr-internal"])
 _bearer = HTTPBearer(auto_error=False)

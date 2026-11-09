@@ -21,7 +21,7 @@ from typing import Any, Literal
 
 import httpx
 
-from tollms.services.embeddings.types import (
+from embd.engine.types import (
     EmbeddingKind,
     EmbeddingModality,
     normalize_embedding_error,
@@ -70,7 +70,7 @@ class EmbeddingAdapter(ABC):
         """Liveness probe. Never raises; ``ok=False`` carries the detail."""
 
     def require_flavor(self, modality: EmbeddingModality) -> None:
-        from tollms.services.embeddings.types import EmbeddingCapabilityError
+        from embd.engine.types import EmbeddingCapabilityError
 
         supported = (
             self.metadata.supports_multimodal_embeddings

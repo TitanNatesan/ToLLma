@@ -7,10 +7,10 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from tollms.api.embd import service as embd_service
-from tollms.api.embd.schemas import EmbedIn, EmbedOut
-from tollms.core.exceptions import AuthenticationError
-from tollms.services.embeddings.types import MAX_BATCH
+from embd.api import service as embd_service
+from embd.api.schemas import EmbedIn, EmbedOut
+from embd.core.exceptions import AuthenticationError
+from embd.engine.types import MAX_BATCH
 
 router = APIRouter(tags=["embd-internal"])
 _bearer = HTTPBearer(auto_error=False)

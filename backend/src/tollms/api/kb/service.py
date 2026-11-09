@@ -38,7 +38,7 @@ from tollms.core.exceptions import (
     ValidationError,
 )
 from tollms.models.embedding_mappings import KbChunkEmbedding, KbEmbeddingMigration
-from tollms.models.embedding_models import EmbeddingModel
+from tollms.models.embedding_models import ACTIVE, EmbeddingModel
 from tollms.models.kb import (
     DOC_PURGED,
     DOC_READY,
@@ -54,16 +54,13 @@ from tollms.models.kb import (
     KnowledgeBase,
 )
 from tollms.models.organization import Membership
-from tollms.services.embeddings.types import EmbeddingModelInfo
+from tollms.services.embeddings.client import EmbdClient
 from tollms.services.embedding_mappings.mapping import collection_name_for
 from tollms.services.kb import chunking as chunking_engine
 from tollms.services.kb import indexing as indexing_engine
 from tollms.services.kb import ingestion as ingestion_engine
 from tollms.services.kb import retrieval as retrieval_engine
 from tollms.services.kb.qdrant_store import HttpQdrantStore, QdrantStore
-
-if TYPE_CHECKING:
-    from tollms.services.embeddings.service import EmbeddingService
 
 logger = logging.getLogger(__name__)
 
@@ -239,6 +236,27 @@ def _read_migration(
     }
 
 
+def _require_pinnable_model(
+    db: Session, model_id: uuid.UUID, user_id: uuid.UUID, *,
+    what: str = "embedding_model_id",
+) -> EmbeddingModel:
+    """KB read-pin gate (L2): the model must exist AND be pinnable by this
+    caller (platform row or own-scope row — 422 otherwise, never an oracle
+    leak) AND be servable (active + verified dimensions — rejected at pin
+    time, not just at embed)."""
+    from tollms.api.embedding_models import service as emb_service
+
+    row = db.get(EmbeddingModel, model_id)
+    if row is None:
+        raise ValidationError(f"unknown {what}")
+    if not emb_service.is_visible_to(db, row, user_id):
+        raise ValidationError(f"{what} is not available in this scope")
+    if row.status != ACTIVE or row.dimensions is None:
+        raise ValidationError(
+            f"{what} is not servable (must be active with verified dimensions)")
+    return row
+
+
 # --- KBs -----------------------------------------------------------------
 
 def create_kb(db: Session, data: KBIn, user_id: uuid.UUID) -> dict:
@@ -248,8 +266,7 @@ def create_kb(db: Session, data: KBIn, user_id: uuid.UUID) -> dict:
 
         _member_org(db, data.owner_org_id, user_id)
         owner_user_id, owner_org_id = None, data.owner_org_id
-    if db.get(EmbeddingModel, data.embedding_model_id) is None:
-        raise ValidationError("unknown embedding_model_id")
+    _require_pinnable_model(db, data.embedding_model_id, user_id)
     _validate_kb_configs(data.chunking_config, data.retrieval_config)
     kb = KnowledgeBase(
         owner_user_id=owner_user_id, owner_org_id=owner_org_id,
@@ -694,9 +711,8 @@ def start_migration(
     user_id: uuid.UUID,
 ) -> dict:
     kb = get_kb(db, kb_id, user_id)
-    to_model = db.get(EmbeddingModel, data.to_model_id)
-    if to_model is None:
-        raise ValidationError("unknown to_model_id")
+    _require_pinnable_model(
+        db, data.to_model_id, user_id, what="to_model_id")
     if data.to_model_id == kb.embedding_model_id:
         raise ValidationError("to_model_id is already the read pin")
     if kb.dual_write_model_id is not None:
@@ -847,37 +863,43 @@ def _default_qdrant_store() -> QdrantStore:
     return HttpQdrantStore()
 
 
-def _engine_for(model: EmbeddingModelInfo) -> EmbeddingService:
-    from tollms.api.embd.service import InMemoryRegistry, build_engine
+def _embd_client() -> EmbdClient:
+    """embd service client (server-side internal token, never browsers)."""
+    return EmbdClient()
 
-    return build_engine(InMemoryRegistry([model.to_dict()]),
-                       platform_default=model.model_key)
+
+def _check_dims(model: Any, vectors: list[list[float]]) -> None:
+    for v in vectors:
+        if len(v) != model.dimensions:
+            raise ValidationError(
+                f"embd dims {len(v)} != registry dims {model.dimensions} "
+                f"({model.model_key!r})")
 
 
 def _default_embed_query(
-    model: EmbeddingModelInfo,
+    model: Any,
 ) -> Callable[[str], Awaitable[list[float]]]:
-    """Production query embedder (pinned model, fail-closed without EMBD)."""
-    engine = _engine_for(model)
+    """Production query embedder (pinned model, fail-closed without embd)."""
+    client = _embd_client()
 
     async def _embed(query: str) -> list[float]:
-        res = await engine.embed_texts([query], kind="query",
-                                       resource_pin=model.model_key)
-        return res.embeddings[0]
+        res = await client.embed(model.model_key, [query], kind="query")
+        _check_dims(model, res["embeddings"])
+        return res["embeddings"][0]
 
     return _embed
 
 
 def _default_embed_batch(
-    model: EmbeddingModelInfo,
+    model: Any,
 ) -> Callable[[list[str]], Awaitable[list[list[float]]]]:
-    """Production document embedder (pinned model, fail-closed without EMBD)."""
-    engine = _engine_for(model)
+    """Production document embedder (pinned model, fail-closed without embd)."""
+    client = _embd_client()
 
     async def _embed(texts: list[str]) -> list[list[float]]:
-        res = await engine.embed_texts(texts, kind="document",
-                                       resource_pin=model.model_key)
-        return res.embeddings
+        res = await client.embed(model.model_key, texts, kind="document")
+        _check_dims(model, res["embeddings"])
+        return res["embeddings"]
 
     return _embed
 
@@ -903,7 +925,7 @@ def retrieve_test(
     model_row = db.get(EmbeddingModel, kb.embedding_model_id)
     if model_row is None:
         raise ValidationError("kb embedding model is not configured")
-    model = EmbeddingModelInfo.from_mapping(model_row)
+    model = model_row  # registry row: model_key/dimensions/metric/is_active
     collection = collection_name_for(model.model_key)
     tenant = _kb_tenant(kb)
     kb_ids = {str(kb.id)}
@@ -955,12 +977,12 @@ class _PgMappingStore:
     for the ingest pipeline; the engine stays ORM-agnostic)."""
 
     def __init__(self, db: Session, *, model_id: uuid.UUID,
-                 model: EmbeddingModelInfo) -> None:
+                 model: Any) -> None:
         self._db = db
         self._model_id = model_id
         self._model = model
 
-    def queue(self, *, chunk_id: str, model: EmbeddingModelInfo,
+    def queue(self, *, chunk_id: str, model: Any,
               collection: str) -> dict[str, Any]:
         from tollms.core.exceptions import ConflictError
         from tollms.services.embedding_mappings import mapping as mapping_helpers
@@ -978,7 +1000,7 @@ class _PgMappingStore:
                 "collection_name": collection, "point_id": str(row.point_id),
                 "indexing_status": row.indexing_status, "error": row.error}
 
-    def mark_indexed(self, chunk_id: str, model: EmbeddingModelInfo, *,
+    def mark_indexed(self, chunk_id: str, model: Any, *,
                      point_id: str) -> None:
         from tollms.services.embedding_mappings import mapping as mapping_helpers
 
@@ -988,7 +1010,7 @@ class _PgMappingStore:
         mapping_helpers.mark_indexed(self._db, row,
                                      point_id=uuid.UUID(point_id))
 
-    def mark_failed(self, chunk_id: str, model: EmbeddingModelInfo,
+    def mark_failed(self, chunk_id: str, model: Any,
                     error: str) -> None:
         from tollms.services.embedding_mappings import mapping as mapping_helpers
 
@@ -1002,6 +1024,7 @@ def run_ingest_job(
     db: Session, job_id: uuid.UUID, *, user_id: uuid.UUID | None = None,
     embed: Callable[[list[str]], Awaitable[list[list[float]]]] | None = None,
     store: QdrantStore | None = None,
+    extraction_service: Any | None = None,
 ) -> dict:
     """Drive one :class:`KbIngestJob` through the pipeline stages.
 
@@ -1010,8 +1033,13 @@ def run_ingest_job(
     (``kb_chunks`` + ``kb_chunk_embeddings``) and :func:`advance_job`
     transitions (``queued -> ... -> done|failed``). Terminal jobs stay
     immutable (re-run via reindex). ``embed``/``store`` default to the real
-    backends; tests inject fakes.
+    backends; ``extraction_service`` defaults to the ocr service client
+    (server-side internal token); tests inject fakes.
     """
+    from tollms.services.ocr.client import OcrClient
+
+    if extraction_service is None:
+        extraction_service = OcrClient()
     job = db.get(KbIngestJob, job_id)
     if job is None:
         raise NotFoundError("job not found")
@@ -1037,7 +1065,7 @@ def run_ingest_job(
     try:
         result = asyncio.run(ingestion_engine.ingest_document(
             filename=doc.filename, content_type=doc.mime, data=data,
-            doc_id=str(doc.id)))
+            doc_id=str(doc.id), extraction_service=extraction_service))
         ingestion_engine.require_indexable(result)
         config = chunking_engine.ChunkingConfig.from_mapping(
             kb.chunking_config)
@@ -1060,7 +1088,7 @@ def run_ingest_job(
         model_row = db.get(EmbeddingModel, kb.embedding_model_id)
         if model_row is None:
             raise ValidationError("kb embedding model is not configured")
-        model = EmbeddingModelInfo.from_mapping(model_row)
+        model = model_row  # registry row: model_key/dimensions/metric/is_active
         active_store = store or _default_qdrant_store()
         collection = active_store.ensure_collection(model)
         report = asyncio.run(indexing_engine.index_chunks(

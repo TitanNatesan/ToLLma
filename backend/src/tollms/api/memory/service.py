@@ -45,8 +45,7 @@ from tollms.services.embedding_mappings.mapping import (
     collection_name_for,
     queue_mapping,
 )
-from tollms.services.embeddings.resolution import resolve_embedding_model
-from tollms.services.embeddings.types import EmbeddingModelInfo
+from tollms.services.embeddings.errors import EmbeddingModelUnavailableError
 
 logger = logging.getLogger(__name__)
 
@@ -119,32 +118,26 @@ def _decode_cursor(cursor: str | None) -> tuple | None:
         raise ValidationError("invalid cursor") from None
 
 
-# --- embedding resolution (P3 engine, per-scope pin) --------------------------
+# --- embedding resolution (per-scope pin, rows not engine) --------------------------
 
 
-class _DictRegistry:
-    """Minimal RegistryLike over DB rows (engine reads model_key -> info)."""
-
-    def __init__(self, rows: list[EmbeddingModel]) -> None:
-        self._rows = {
-            r.model_key: EmbeddingModelInfo.from_mapping(r) for r in rows
-        }
-
-    def get(self, model_key: str):
-        return self._rows.get(model_key)
-
-    def all(self):
-        return list(self._rows.values())
+def _require_servable(row: EmbeddingModel, *, context: str) -> EmbeddingModel:
+    """Fail-closed servability gate (unknown/inactive/unverified never serve)."""
+    if row is None:
+        raise ValidationError(f"{context}: embedding model pin not found")
+    if not row.is_active or row.dimensions is None:
+        raise EmbeddingModelUnavailableError(
+            f"{context}: embedding model {row.model_key!r} is not servable")
+    return row
 
 
 def resolve_memory_model(
     db: Session, scope_type: str, scope_id: uuid.UUID
-) -> EmbeddingModelInfo:
+) -> EmbeddingModel:
     """Pin for one memory scope: agent version ``memory_config`` wins,
     else the platform default. Fails closed on unknown/inactive pins."""
     from tollms.core.config import get_settings
 
-    pin_key: str | None = None
     if scope_type == AGENT:
         agent = db.get(Agent, scope_id)
         if agent is not None and agent.active_version_id is not None:
@@ -158,32 +151,26 @@ def resolve_memory_model(
                     model_row = db.get(EmbeddingModel, uuid.UUID(str(model_id)))
                 except ValueError:
                     model_row = None
-                if model_row is None:
-                    raise ValidationError("memory embedding model pin not found")
-                pin_key = model_row.model_key
-    rows = list(db.scalars(select(EmbeddingModel)).all())
-    return resolve_embedding_model(
-        _DictRegistry(rows),
-        platform_default=get_settings().embedding_platform_default,
-        resource_pin=pin_key,
-    )
+                return _require_servable(
+                    model_row, context="memory embedding model pin")
+    default_key = get_settings().embedding_platform_default
+    row = db.scalar(
+        select(EmbeddingModel).where(EmbeddingModel.model_key == default_key))
+    return _require_servable(row, context="platform default embedding model")
 
 
 def _queue_initial_embed(db: Session, fact: MemoryFact) -> None:
     """Queue the fact's point row for its resolved space (best-effort:
     never blocks the write; failures mark the row, not the fact)."""
     try:
-        info = resolve_memory_model(db, fact.scope_type, fact.scope_id)
-        model_id = db.scalar(
-            select(EmbeddingModel.id).where(
-                EmbeddingModel.model_key == info.model_key)
-        )
+        row = resolve_memory_model(db, fact.scope_type, fact.scope_id)
+        model_id = row.id
         if model_id is None:
             return
         queue_mapping(
             db, MemoryFactEmbedding, ref_id=fact.id,
             model_id=model_id,
-            collection_name=collection_name_for(info.model_key, "memory_facts"),
+            collection_name=collection_name_for(row.model_key, "memory_facts"),
         )
     except Exception:
         logger.warning("memory initial embed queue failed: fact=%s",
@@ -488,12 +475,10 @@ def reembed_fact(
         raise NotFoundError("embedding model not found")
     if not target.is_active or target.dimensions is None:
         raise ValidationError("embedding model is not servable")
-    from tollms.services.embeddings.types import (
-        EmbeddingModelInfo,
-        model_supports,
-    )
-
-    if not model_supports(EmbeddingModelInfo.from_mapping(target), "text"):
+    modalities = target.modalities or ["text"]
+    supports_text = "text" in modalities or bool(
+        getattr(target, "supports_text_embeddings", False))
+    if not supports_text:
         raise ValidationError(
             "embedding model does not support text embeddings: "
             "refusing cross-space mix")
