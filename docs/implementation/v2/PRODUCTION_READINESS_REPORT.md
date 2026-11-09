@@ -1,0 +1,29 @@
+# Production Readiness Report (V2)
+
+Date: 2026-11-09. Branch `org`. Verdict: **READY WITH CONDITIONS** (not unconditional).
+
+## Green (evidence-backed)
+
+- All 6 phases implemented, reviewed, tested; single migration head `embd_owner_scope`; `alembic check` clean; OpenAPI 327 paths, zero dups.
+- Live-verified: Qdrant lifecycle/isolation/migration-rollback, MCP vs real server, E2E workflows, SSRF/upload/injection/credential/race/budget/outage/purge/audit behavior.
+- Money paths single-gated; spend fail-closed on all V2 session paths; secrets write-only with fixed mask; 404-oracle tenant isolation; audit tables append-only.
+- Full backend suite ~1900 passed; 494 vitest; Playwright green.
+
+## Conditions (must resolve before production traffic)
+
+1. **Live LLM provider**: no provider keys in any env — chat/streaming/agents never executed against a real model. BLOCKED. Provision + run smoke E2E.
+2. **Qdrant production**: verification used a scratch container; compose now includes qdrant service (fresh volume) — needs production sizing/persistence/backup sign-off.
+3. **embd/ocr model endpoints**: services healthy but adapter URLs unconfigured → all embedding paths fail closed. Configure real endpoints + verify before enabling KB/memory features.
+4. **Approval-resume semantics**: open architecture decision (see QUESTIONS_FOR_USER.md) — park/approve/resume works, but re-issued calls re-park; decide policy before relying on approvals in production flows.
+5. **Retention-sweep cron + durable eval-run worker**: helpers exist, not scheduled. Schedule or accept manual operation.
+6. **Agent-scoped traces + scoped idempotency UQ migration**: designed, deferred; derived-key shim in place and tested.
+
+## Accepted risks (documented, monitored)
+
+- Gateway limits fail-open on Valkey outage (pre-existing; counters + overbudget trip-flag monitored).
+- DNS-rebinding TOCTOU in egress checks (allowlist narrows; no pinning).
+- Qwen3-VL-Embedding-2B + Qwen-VL-OCR remain UNVERIFIED (fail-closed; never default-activated).
+
+## NOT_TESTED
+
+Live model inference quality, OCR model quality, live-MCP stateful sessions, multi-replica behavior, backup/restore procedures.

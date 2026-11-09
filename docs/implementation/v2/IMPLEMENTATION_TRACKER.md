@@ -27,3 +27,7 @@ Campaign started: 2026-11-08. Branch `org`. Authority: existing security behavio
 ## Phase 2–6
 
 Decomposed at phase entry. Canonical specs: `TOLLMA_V2_*.md` + `TOLLMA_V2_ARCHITECTURE_SUMMARY.json`.
+
+## Live campaign (2026-11-09)
+
+- Audit VERIFIED (L1/L2 fixed, L3 open). Qdrant/migration/isolation VERIFIED live. MCP VERIFIED live (+2 fixes). E2E 6/6 (model steps PLUMBING-ONLY). Security 17/17 (+2 race fixes). Reports: LIVE_INTEGRATION_REPORT.md, PRODUCTION_READINESS_REPORT.md (READY WITH CONDITIONS). Open: Q1 approval-resume decision.
