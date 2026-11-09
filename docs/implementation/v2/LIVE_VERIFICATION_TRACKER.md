@@ -47,3 +47,7 @@ All 6 phase commits exist; single head `memory_p6b_widen_checks`; OpenAPI 327 pa
 ## Stage 7 — Operational: PENDING
 
 ## Stage 8 — Reports: `LIVE_INTEGRATION_REPORT.md`, `PRODUCTION_READINESS_REPORT.md` PENDING
+
+## Infra campaign (2026-11-09)
+
+- embd exhaustive VERIFIED (63-test battery, CFG-E fixed). OCR exhaustive VERIFIED (43 tests; inference proven via vision endpoint, deployment config OPEN). E2E A-E + concurrency VERIFIED (15 tests, 2 fixes). Deliverables: EMBD_TEST_REPORT, OCR_TEST_REPORT, EMBD_OCR_SECURITY_REPORT, EMBD_OCR_E2E_REPORT, EMBD_OCR_DEFECT_REGISTER, EMBD_OCR_FINAL_READINESS_REPORT.
