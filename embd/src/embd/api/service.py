@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import os
 
+from embd.core.exceptions import InvalidConfigurationError
+
 from embd.engine.adapters import (
     CustomEndpointEmbeddingAdapter,
     EmbeddingAdapter,
@@ -51,7 +53,8 @@ def default_adapter_factory(row: EmbeddingModelInfo) -> EmbeddingAdapter:
         return OpenAICompatibleEmbeddingAdapter(base_url=base_url, api_key=api_key)
     if kind == "custom":
         return CustomEndpointEmbeddingAdapter(base_url=base_url, api_key=api_key)
-    raise ValueError(f"unknown EMBD_ADAPTER_KIND: {kind!r}")
+    raise InvalidConfigurationError(f"unknown EMBD_ADAPTER_KIND: {kind!r} "
+                                       f"(expected one of openai-compatible, custom)")
 
 
 def build_engine(registry: RegistryLike, platform_default: str | None,
