@@ -22,6 +22,9 @@ function useDarkMode(): boolean {
  * Theme-specific toast defaults: explicit fill + solid text colors per theme
  * (Sileo's `theme` fill alone leaves warning/info text low-contrast), keyed by
  * theme so a mid-session toggle remounts with the right palette.
+ *
+ * Screen-reader announcements are covered by Sileo's viewport, which renders
+ * `aria-live="polite"` — no wrapper live region needed (verified in sileo dist).
  */
 export function Toaster() {
   const dark = useDarkMode();

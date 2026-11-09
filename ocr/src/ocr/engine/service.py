@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,6 +28,10 @@ MAX_PAGES = 50
 MAX_BATCH = 10
 MIN_NATIVE_CHARS = 200
 MIN_ALPHA_RATIO = 0.30
+# Idempotency replay cache: bounded LRU (no unbounded process growth) with
+# a 24h entry TTL (stale content-hashes never replay forever).
+IDEM_CACHE_MAX = 1000
+IDEM_CACHE_TTL_S = 24 * 3600
 
 
 @dataclass(frozen=True)
@@ -90,7 +95,36 @@ class ExtractionService:
         self._max_pages = max_pages
         self._max_batch = max_batch
         # ponytail: in-process memo; persistent ledger when workers land
-        self._idem_store: dict[str, BatchItemResult] = {}
+        # (key -> (stored_at_epoch_s, item)); LRU-capped + TTL'd below.
+        self._idem_store: OrderedDict[str, tuple[float, BatchItemResult]] = (
+            OrderedDict()
+        )
+
+    def _idem_get(self, key: str) -> BatchItemResult | None:
+        """Fresh cached item (LRU touch), or None when absent/stale."""
+        import time as _time
+
+        hit = self._idem_store.get(key)
+        if hit is None:
+            return None
+        stored_at, item = hit
+        if _time.time() - stored_at > IDEM_CACHE_TTL_S:
+            try:
+                del self._idem_store[key]
+            except KeyError:
+                pass
+            return None
+        self._idem_store.move_to_end(key)
+        return item
+
+    def _idem_put(self, key: str, item: BatchItemResult) -> None:
+        """Store a replay; evict oldest past the cap (bounded memory)."""
+        import time as _time
+
+        self._idem_store[key] = (_time.time(), item)
+        self._idem_store.move_to_end(key)
+        while len(self._idem_store) > IDEM_CACHE_MAX:
+            self._idem_store.popitem(last=False)
 
     def _idem_key(self, key: str | None, doc: ExtractInput) -> str | None:
         return f"{key}:{doc.doc_id}:{doc.resolved_hash()}" if key else None
@@ -104,12 +138,14 @@ class ExtractionService:
         results: list[BatchItemResult] = []
         for doc in docs:
             key = self._idem_key(idempotency_key, doc)
-            if key and key in self._idem_store:  # idempotent replay
-                results.append(self._idem_store[key])
-                continue
+            if key:
+                cached = self._idem_get(key)
+                if cached is not None:  # idempotent replay
+                    results.append(cached)
+                    continue
             item = await self._extract_one(doc)
             if key and item.status == "ok":
-                self._idem_store[key] = item
+                self._idem_put(key, item)
             results.append(item)
         return results
 

@@ -52,10 +52,12 @@ def create_embd_app(rows: list[dict] | None = None, token: str | None = None,
                     adapter_factory=None) -> FastAPI:
     if rows is None:
         rows = _seed_rows()
+    # Fail-closed default: no hardcoded model fallback (the old qwen literal
+    # silently served whatever the registry happened to hold). An explicit
+    # ``EMBD_PLATFORM_DEFAULT`` is required; None fails closed in resolution
+    # ("no servable model") instead of guessing.
     if platform_default is None:
-        platform_default = os.environ.get(
-            "EMBD_PLATFORM_DEFAULT",
-            (rows or [{"model_key": "qwen3-vl-embedding-2b"}])[0]["model_key"])
+        platform_default = os.environ.get("EMBD_PLATFORM_DEFAULT")
     app = FastAPI(title="embd")
     register_handlers(app)
     registry = embd_service.InMemoryRegistry(rows)

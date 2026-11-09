@@ -29,7 +29,6 @@ from tollms.core.exceptions import (
 )
 from tollms.services.embeddings.errors import (
     EmbeddingCapabilityError,
-    EmbeddingDimensionError,
     EmbeddingModelUnavailableError,
 )
 from tollms.models.embedding_mappings import (
@@ -426,7 +425,6 @@ async def test_embedding(
     from tollms.services.budgets import pools as pools_engine
     from tollms.services.cache import keys as cache_keys
     from tollms.services.embeddings.client import EmbdClient
-    from tollms.services.embeddings.errors import EmbeddingDimensionError
 
     await rate_limit_engine.check_fixed_window(
         key=cache_keys.auth_rate_limit("embd_probe", str(user_id or "anon")),
@@ -477,10 +475,16 @@ async def test_embedding(
     start = time.perf_counter()
     result = await client.embed(model_key, [cleaned], kind="query")
     latency_ms = (time.perf_counter() - start) * 1000
-    dims = result["dimensions"]
+    # Malformed shapes and dims mismatches map to generic MODEL_UNAVAILABLE:
+    # upstream/config detail stays in server logs, never in client errors.
+    dims = result.get("dimensions") if isinstance(result, dict) else None
+    if not isinstance(dims, int) or isinstance(dims, bool):
+        logger.warning("embedding probe: malformed shape from %r", model_key)
+        raise EmbeddingModelUnavailableError("embedding service unavailable")
     if dims != row.dimensions:
-        raise EmbeddingDimensionError(
-            f"embd dims {dims} != registry dims {row.dimensions}")
+        logger.warning("embedding probe: dims %s != registry dims %s (%r)",
+                       dims, row.dimensions, model_key)
+        raise EmbeddingModelUnavailableError("embedding service unavailable")
     # Usage log (audit trail for the session-gated probe; no PII beyond ids).
     logger.info(
         "embedding test user_id=%s model_key=%s dims=%d latency_ms=%.1f",

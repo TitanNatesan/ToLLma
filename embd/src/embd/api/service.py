@@ -54,7 +54,7 @@ def default_adapter_factory(row: EmbeddingModelInfo) -> EmbeddingAdapter:
     raise ValueError(f"unknown EMBD_ADAPTER_KIND: {kind!r}")
 
 
-def build_engine(registry: RegistryLike, platform_default: str,
+def build_engine(registry: RegistryLike, platform_default: str | None,
                  adapter_factory=None) -> EmbeddingService:
     return EmbeddingService(
         registry, adapter_factory or default_adapter_factory,

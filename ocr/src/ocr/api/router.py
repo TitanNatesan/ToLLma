@@ -100,12 +100,19 @@ async def ready(
     request: Request,
     creds: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
 ) -> dict:
+    """Readiness regardless of auth: 503 when not ready, never 200-ok.
+
+    Unauthenticated probes get the verdict only (no model/detail — identity
+    stays Bearer-gated); /health stays the open liveness probe.
+    """
     from fastapi.responses import JSONResponse
 
-    if not await _authed(request, creds):
-        return {"status": "ok"}
+    authed = await _authed(request, creds)
     cfg = request.app.state.ocr_config
     confirmed = cfg.get("supports_ocr_extraction") is True
+    if not authed:
+        return JSONResponse(status_code=200 if confirmed else 503,
+                            content={"ready": confirmed})
     body = {"ready": confirmed, "model": cfg["model"],
             "detail": "" if confirmed else "OCR capability unconfirmed (UNVERIFIED)"}
     return JSONResponse(status_code=200 if confirmed else 503, content=body)

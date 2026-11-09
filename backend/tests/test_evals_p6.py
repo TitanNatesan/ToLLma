@@ -286,7 +286,7 @@ class _FakeEvalStore:
         return self.runs[rid]
 
     def get_run(self, rid, dataset_id=None, owner_user_id=None,
-                owner_org_id=None):
+                owner_org_id=None, allow_unscoped=False):
         return self.runs.get(rid)
 
     def list_runs(self, ds, limit):

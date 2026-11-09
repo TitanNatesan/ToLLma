@@ -80,6 +80,7 @@ def expire_zero_retention_logs(db: Session) -> int:
         )
         personal_hit = (
             PromptLog.user_id.is_not(None),
+            PromptLog.org_id.is_(None),  # personal policies never touch org rows
             PromptLog.user_id.in_(personal_zero),
         )
         org_hit = (

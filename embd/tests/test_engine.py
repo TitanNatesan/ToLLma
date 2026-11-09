@@ -275,15 +275,17 @@ def test_health_ready_open_models_gated():
     # Unauthenticated probes see liveness only — never inventory.
     assert client.get("/health").json() == {"status": "ok"}
     assert client.get("/v1/health").json() == {"status": "ok"}
-    assert client.get("/ready").json() == {"status": "ok"}
-    assert client.get("/v1/ready").json() == {"status": "ok"}
-    assert "model_keys" not in client.get("/ready").json()
+    # Ready registry: unauth verdict 200 without model_keys/detail.
+    assert client.get("/ready").json() == {"ready": True}
+    assert client.get("/v1/ready").json() == {"ready": True}
     # Bearer-gated callers see the full inventory/readiness.
     assert client.get("/health", headers=_auth()).json() == {
         "status": "ok", "model_keys": ["platform-default"]}
     assert client.get("/ready", headers=_auth()).status_code == 200
     client2 = TestClient(_app(rows=[]))
-    assert client2.get("/ready").json() == {"status": "ok"}
+    # Not ready: 503 regardless of auth, unauth body hides inventory.
+    assert client2.get("/ready").status_code == 503
+    assert client2.get("/ready").json() == {"ready": False}
     assert client2.get("/ready", headers=_auth()).status_code == 503
     assert client2.get("/v1/models", headers=_auth()).json() == []
 
@@ -317,3 +319,17 @@ def test_embed_validation_rejections():
                          "environment — real-inference test NOT_RUN, never fabricated.")
 def test_live_embedding_inference_blocked():
     raise AssertionError("must stay skipped without model access")
+
+
+def test_no_platform_default_fails_closed_never_hardcoded():
+    """No EMBD_PLATFORM_DEFAULT and no explicit key: no qwen fallback."""
+    import os
+
+    os.environ.pop("EMBD_PLATFORM_DEFAULT", None)
+    app = create_embd_app(rows=[{"model_key": "some-model", "dimensions": 4,
+                                 "modalities": ["text"], "is_active": True}],
+                          token="secret")  # no platform_default passed
+    assert app.state.engine._platform_default is None
+    from embd.engine.resolution import resolve_embedding_model
+    with pytest.raises(EmbeddingModelUnavailableError, match="no servable model"):
+        resolve_embedding_model(app.state.registry, platform_default=None)

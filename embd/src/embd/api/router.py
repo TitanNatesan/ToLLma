@@ -94,11 +94,17 @@ async def ready(
     request: Request,
     creds: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
 ) -> dict:
+    """Readiness regardless of auth: 503 when not ready, never 200-ok.
+
+    Unauthenticated probes get the verdict only (no model_keys/detail —
+    inventory stays Bearer-gated); /health stays the open liveness probe.
+    """
     from fastapi.responses import JSONResponse
 
-    if not await _authed(request, creds):
-        return {"status": "ok"}
+    authed = await _authed(request, creds)
     body, ok = _ready_body(request)
+    if not authed:
+        body = {"ready": body["ready"]}
     return JSONResponse(status_code=200 if ok else 503, content=body)
 
 

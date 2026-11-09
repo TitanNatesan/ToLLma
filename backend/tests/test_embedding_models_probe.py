@@ -107,3 +107,71 @@ def test_probe_pool_lookup_failure_503(client, db, user_factory, monkeypatch):
     monkeypatch.setattr("tollms.services.budgets.pools.matching_pools", _boom)
     r = client.post("/api/v1/embedding-models/e5-test/test", json={"text": "hi"})
     assert r.status_code == 503, r.text
+
+
+def test_probe_malformed_shape_maps_to_generic_503(client, db, user_factory,
+                                                   monkeypatch):
+    """Malformed embd payload: generic 503, never KeyError 500, no body leak."""
+    from tollms.services.embeddings.errors import EmbeddingModelUnavailableError
+
+    user_factory()
+    _row(db, key="e5-test")
+
+    class _MalformedClient:
+        async def embed(self, model_key, inputs, kind="document"):
+            raise EmbeddingModelUnavailableError("embedding service unavailable")
+
+    monkeypatch.setattr("tollms.services.embeddings.client.EmbdClient",
+                        _MalformedClient)
+    r = client.post("/api/v1/embedding-models/e5-test/test",
+                    json={"text": "hi"})
+    assert r.status_code == 503, r.text
+    assert "unavailable" in r.text.lower()
+
+
+def test_probe_dims_mismatch_maps_to_generic_503(client, db, user_factory,
+                                                 monkeypatch):
+    """Registry dims mismatch: generic MODEL_UNAVAILABLE, detail in logs only."""
+    user_factory()
+    _row(db, key="e5-test")
+
+    class _MismatchClient:
+        async def embed(self, model_key, inputs, kind="document"):
+            return {"embeddings": [[0.1] * 7 for _ in inputs],
+                    "dimensions": 7, "model_key": model_key, "tokens": 0}
+
+    monkeypatch.setattr("tollms.services.embeddings.client.EmbdClient",
+                        _MismatchClient)
+    r = client.post("/api/v1/embedding-models/e5-test/test",
+                    json={"text": "hi"})
+    assert r.status_code == 503, r.text
+    assert "!= " not in r.text and "registry dims" not in r.text
+
+
+def test_embd_client_malformed_wire_is_503_never_keyerror(monkeypatch):
+    """Wire-shape validation: missing/non-list embeddings or non-int dims
+    map to EmbeddingModelUnavailableError (503), never KeyError 500."""
+    import asyncio
+
+    import httpx
+
+    from tollms.services.embeddings.client import EmbdClient
+    from tollms.services.embeddings.errors import EmbeddingModelUnavailableError
+
+    async def _run(payload):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=payload)
+
+        client = EmbdClient(transport=httpx.MockTransport(handler))
+        return await client.embed("m", ["hi"])
+
+    for bad in ({"nope": 1},
+                {"embeddings": "flat", "dimensions": 4},
+                {"embeddings": [], "dimensions": 4},
+                {"embeddings": [[[1.0]]], "dimensions": 4},
+                {"embeddings": [[0.1]], "dimensions": "4"}):
+        try:
+            asyncio.run(_run(bad))
+        except EmbeddingModelUnavailableError:
+            continue
+        raise AssertionError(f"malformed shape accepted: {bad!r}")

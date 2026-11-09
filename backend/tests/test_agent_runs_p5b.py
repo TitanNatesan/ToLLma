@@ -578,8 +578,11 @@ def test_cross_tenant_same_key_isolated_runs(agent_tables):
     again_b, rep_b = executor.create_run(db, **_kwargs(agent_b, ver_b, owner_b, "tr-b2"))
     assert rep_a is True and again_a["id"] == run_a["id"]
     assert rep_b is True and again_b["id"] == run_b["id"]
-    unscoped = executor.get_run_by_key(db, "k-shared-cross-tenant")
-    assert unscoped is not None  # legacy unscoped read still works
+    unscoped = executor.get_run_by_key(db, "k-shared-cross-tenant",
+                                       allow_unscoped=True)
+    assert unscoped is not None  # explicit unscoped read still works
+    with pytest.raises(Exception, match="allow_unscoped"):
+        executor.get_run_by_key(db, "k-shared-cross-tenant")
 
 
 def test_session_spend_gate_fail_closed_on_lookup_error(agent_tables, monkeypatch):

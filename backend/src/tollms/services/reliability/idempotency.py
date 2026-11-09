@@ -61,8 +61,10 @@ _KEY_RE = re.compile(r"^[A-Za-z0-9:_\-.]{1,128}$")
 def normalize_key(raw: str | None) -> str | None:
     """Header value -> claim key, or None when absent.
 
-    Overlong keys raise 422 instead of truncating: silent truncation would
-    map distinct keys onto one claim and replay the wrong outcome.
+    Overlong or shape-bad keys raise 422 instead of truncating or silently
+    disabling dedup: silent truncation would map distinct keys onto one
+    claim and replay the wrong outcome, and silent dedup-disable would run
+    a duplicate the caller believed was guarded.
     """
     if raw is None:
         return None
@@ -76,6 +78,8 @@ def normalize_key(raw: str | None) -> str | None:
         raise ValidationError(
             f"idempotency key exceeds {MAX_KEY_LENGTH} characters"
         )
+    if not valid_key_shape(clean):
+        raise ValidationError("invalid idempotency key shape")
     return clean
 
 
@@ -124,10 +128,14 @@ async def begin(
     fingerprint_hex: str,
 ) -> Claim | None:
     """Claim the key or resolve a duplicate. None = execute without dedup
-    (no key supplied, bad shape, or cache unavailable — today's behavior)."""
+    (no key supplied or cache unavailable — today's behavior). Shape-bad
+    keys never reach here silently: ``normalize_key`` rejects them with
+    422 before the claim (the shape re-check below stays a backstop)."""
     normalized = normalize_key(idem_key)
-    if normalized is None or not valid_key_shape(normalized):
+    if normalized is None:
         return None
+    if not valid_key_shape(normalized):
+        raise ValidationError("invalid idempotency key shape")
     client = await _raw_client()
     if client is None:
         return None
@@ -153,11 +161,28 @@ async def begin(
         return Claim(status="replay", redis_key=redis_key, stored=stored)
     if stored.get("status") == "failed":
         # Winner died mid-request: allow one fresh execution by re-claiming.
+        # Bounded single retry (delete + one NX claim, no recursion): the NX
+        # stays the single-winner arbiter, a lost race falls through to wait
+        # instead of recursing unboundedly.
+        payload = encode({"status": "in-progress",
+                          "fingerprint": fingerprint_hex})
         try:
             await client.delete(redis_key)
         except Exception:
-            logger.warning("idempotency: stale claim clear failed", exc_info=True)
-        return await begin(key_id, normalized, fingerprint_hex)
+            logger.warning("idempotency: stale claim clear failed",
+                           exc_info=True)
+            return None
+        try:
+            claimed = await client.set(
+                redis_key, payload, ex=IN_PROGRESS_TTL, nx=True)
+        except Exception:
+            logger.warning("idempotency: re-claim failed (fail-open)",
+                           exc_info=True)
+            return None
+        if claimed:
+            return Claim(status="execute", redis_key=redis_key,
+                         fingerprint=fingerprint_hex)
+        return Claim(status="wait", redis_key=redis_key)
     return Claim(status="wait", redis_key=redis_key)
 
 

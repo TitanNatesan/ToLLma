@@ -76,9 +76,32 @@ def test_pins_restored_after_scope() -> None:
     assert socket.getaddrinfo is real
 
 
-def test_pin_dns_opt_out_preserves_legacy_path() -> None:
+def test_pin_dns_has_no_opt_out_fetch_stays_pinned() -> None:
+    """The ``pin_dns`` opt-out is removed: fetches always dial pinned answers."""
+    import inspect
+
+    assert "pin_dns" not in inspect.signature(sec.walk_redirects).parameters
+    seen: list[str] = []
+
     def _fetch(url: str):
+        infos = socket.getaddrinfo("good.example", None)
+        seen.extend(info[4][0] for info in infos)
         return 200, {}, {"output": "ok"}
+
     body, _ = sec.walk_redirects("http://good.example/x", fetch=_fetch,
-                                  resolve=_good_resolve, pin_dns=False)
+                                  resolve=_good_resolve)
     assert body == {"output": "ok"}
+    assert seen and all(ip == "93.184.216.1" for ip in seen), seen
+
+
+def test_pinned_dns_holds_module_lock_during_fetch() -> None:
+    """Pin+fetch is atomic: the module lock is held inside the scope body."""
+    with sec.pinned_dns({"good.example": ["93.184.216.1"]}):
+        assert sec._PIN_LOCK.locked()  # noqa: SLF001
+    assert not sec._PIN_LOCK.locked()  # noqa: SLF001
+
+
+def test_pinned_dns_emits_ipv6_4_tuple_sockaddr() -> None:
+    with sec.pinned_dns({"v6.example": ["2001:db8::1"]}):
+        infos = socket.getaddrinfo("v6.example", 443)
+    assert infos[0][4] == ("2001:db8::1", 443, 0, 0)

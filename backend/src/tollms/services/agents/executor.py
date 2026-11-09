@@ -112,18 +112,38 @@ def get_run(db: Session, run_id: uuid.UUID) -> dict | None:
     return None if row is None else dict(zip(RUN_KEYS, row))
 
 
+def _scope_matches(run: dict, owner_user_id, owner_org_id) -> bool:
+    """Owner-scope equality: personal (user set, org NULL) vs org.
+    Personal and org scopes never equal each other."""
+    if owner_user_id is not None:
+        return (run.get("owner_user_id") == owner_user_id
+                and run.get("owner_org_id") is None)
+    if owner_org_id is not None:
+        return (run.get("owner_org_id") == owner_org_id
+                and run.get("owner_user_id") is None)
+    return True
+
+
 def get_run_by_key(
     db: Session, idempotency_key: str, *,
     agent_id: uuid.UUID | None = None,
     owner_user_id: uuid.UUID | None = None,
     owner_org_id: uuid.UUID | None = None,
+    allow_unscoped: bool = False,
 ) -> dict | None:
     """Replay lookup for idempotent invoke.
 
-    Unscoped (legacy) callers keep the old global behavior. Invoke paths pass
-    ``agent_id`` + the agent's owner scope so one tenant's key can never
-    resolve another tenant's run (trace/cost stay in-scope).
+    Lookup is by ``(agent_id, key)``; the owner scope is then enforced
+    explicitly in Python (never a 500 on ownership change - a row from
+    another scope is not a replay here, the caller gets the 404 oracle).
+    Invoke paths pass ``agent_id`` + the agent's owner scope so one
+    tenant's key can never resolve another tenant's run (trace/cost stay
+    in-scope). Fully unscoped lookups require ``allow_unscoped=True``.
     """
+    if (agent_id is None and owner_user_id is None and owner_org_id is None
+            and not allow_unscoped):
+        raise ValidationError(
+            "unscoped run lookup requires allow_unscoped=True")
     query = ("SELECT id, agent_id, agent_version_id, owner_user_id, "
              "owner_org_id, initiated_by_user_id, api_key_id, conversation_id, "
              "trace_id, status, idempotency_key, total_tokens, total_cost_usd, "
@@ -133,14 +153,13 @@ def get_run_by_key(
     if agent_id is not None:
         query += " AND agent_id = :agent"
         params["agent"] = agent_id
-    if owner_user_id is not None:
-        query += " AND owner_user_id = :owner_user AND owner_org_id IS NULL"
-        params["owner_user"] = owner_user_id
-    elif owner_org_id is not None:
-        query += " AND owner_org_id = :owner_org AND owner_user_id IS NULL"
-        params["owner_org"] = owner_org_id
     row = db.execute(text(query), params).first()
-    return None if row is None else dict(zip(RUN_KEYS, row))
+    if row is None:
+        return None
+    run = dict(zip(RUN_KEYS, row))
+    if not _scope_matches(run, owner_user_id, owner_org_id):
+        return None  # another scope's row: not a replay here (404 oracle)
+    return run
 
 
 def _insert_run_row(
@@ -213,11 +232,15 @@ def create_run(
             api_key_id=api_key_id, conversation_id=conversation_id,
             trace_id=trace_id, store_key=idempotency_key, now=now)
     except IntegrityError:
-        # Racing twin committed first (same agent + key): replay it.
+        # Racing twin committed first (same agent + key): replay it - but
+        # only within this scope. A same-key row from another scope (agent
+        # ownership changed since) is not a replay: 404-oracle, never a 500.
         db.rollback()
         existing = get_run_by_key(db, idempotency_key, **scope)
         if existing is None:
-            raise
+            from tollms.core.exceptions import NotFoundError
+
+            raise NotFoundError("agent run not found") from None
         return existing, True
     run = get_run(db, run_id)
     assert run is not None

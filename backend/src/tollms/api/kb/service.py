@@ -55,6 +55,7 @@ from tollms.models.kb import (
 )
 from tollms.models.organization import Membership
 from tollms.services.embeddings.client import EmbdClient
+from tollms.services.embeddings.errors import EmbeddingModelUnavailableError
 from tollms.services.embedding_mappings.mapping import collection_name_for
 from tollms.services.kb import chunking as chunking_engine
 from tollms.services.kb import indexing as indexing_engine
@@ -873,12 +874,25 @@ def _embd_client() -> EmbdClient:
     return EmbdClient()
 
 
-def _check_dims(model: Any, vectors: list[list[float]]) -> None:
+def _check_dims(model: Any, vectors: Any) -> None:
+    """Dims guard on the embed response. Malformed shapes and mismatches map
+    to generic MODEL_UNAVAILABLE (503): upstream/config detail stays in
+    server logs, never in client errors."""
+    dims = getattr(model, "dimensions", None)
+    if not isinstance(dims, int) or isinstance(dims, bool):
+        logger.warning("kb embed: registry dims missing for %r",
+                       getattr(model, "model_key", "?"))
+        raise EmbeddingModelUnavailableError("embedding service unavailable")
+    if not isinstance(vectors, list) or not vectors:
+        logger.warning("kb embed: malformed embeddings shape from %r",
+                       getattr(model, "model_key", "?"))
+        raise EmbeddingModelUnavailableError("embedding service unavailable")
     for v in vectors:
-        if len(v) != model.dimensions:
-            raise ValidationError(
-                f"embd dims {len(v)} != registry dims {model.dimensions} "
-                f"({model.model_key!r})")
+        if not isinstance(v, list) or len(v) != dims:
+            got = len(v) if isinstance(v, list) else type(v).__name__
+            logger.warning("kb embed: dims %s != registry dims %s (%r)", got,
+                           dims, getattr(model, "model_key", "?"))
+            raise EmbeddingModelUnavailableError("embedding service unavailable")
 
 
 def _default_embed_query(
@@ -889,7 +903,7 @@ def _default_embed_query(
 
     async def _embed(query: str) -> list[float]:
         res = await client.embed(model.model_key, [query], kind="query")
-        _check_dims(model, res["embeddings"])
+        _check_dims(model, res.get("embeddings"))
         return res["embeddings"][0]
 
     return _embed
@@ -903,7 +917,7 @@ def _default_embed_batch(
 
     async def _embed(texts: list[str]) -> list[list[float]]:
         res = await client.embed(model.model_key, texts, kind="document")
-        _check_dims(model, res["embeddings"])
+        _check_dims(model, res.get("embeddings"))
         return res["embeddings"]
 
     return _embed

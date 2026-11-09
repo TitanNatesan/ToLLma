@@ -55,12 +55,18 @@ class PgTraceStore:
              "sid": scope_id}).mappings().first()
         return dict(row) if row else None
 
-    def fetch_spans(self, trace_id: str) -> list[dict]:
+    def fetch_spans(self, scope_type: str, scope_id: uuid.UUID,
+                    trace_id: str) -> list[dict]:
+        # Scope JOIN predicate: spans are readable only through their
+        # trace's scope (a forged trace_id in another scope yields none).
         rows = self._db.execute(text(
-            "SELECT span_id, trace_id, parent_span_id, kind, latency_ms, "
-            "       tokens, cost_usd, error_code, started_at, finished_at "
-            "FROM spans WHERE trace_id = :tid ORDER BY started_at"),
-            {"tid": trace_id}).mappings().all()
+            "SELECT s.span_id, s.trace_id, s.parent_span_id, s.kind, "
+            "       s.latency_ms, s.tokens, s.cost_usd, s.error_code, "
+            "       s.started_at, s.finished_at "
+            "FROM spans s JOIN traces t ON t.trace_id = s.trace_id "
+            "WHERE s.trace_id = :tid AND t.scope_type = :st "
+            "  AND t.scope_id = :sid ORDER BY s.started_at"),
+            {"tid": trace_id, "st": scope_type, "sid": scope_id}).mappings().all()
         return [dict(r) for r in rows]
 
 
@@ -70,7 +76,8 @@ def _scope(scope_type: str, scope_id: uuid.UUID) -> None:
 
 
 def _check_membership(db: Session, caller_id: uuid.UUID, scope_type: str,
-                      scope_id: uuid.UUID, membership=None) -> None:
+                      scope_id: uuid.UUID, membership=None,
+                      team_ids: tuple = ()) -> None:
     if scope_type == "org":
         if membership is not None:
             membership(caller_id, scope_id)
@@ -87,7 +94,7 @@ def _check_membership(db: Session, caller_id: uuid.UUID, scope_type: str,
         agent = get_agent(db, scope_id)
         if agent is None:
             raise NotFoundError("trace not found")
-        check_can_run(db, agent, caller_id)
+        check_can_run(db, agent, caller_id, team_ids)
     elif scope_id != caller_id:
         raise NotFoundError("trace not found")  # personal scope: self only
 
@@ -95,26 +102,30 @@ def _check_membership(db: Session, caller_id: uuid.UUID, scope_type: str,
 def list_traces(db: Session, caller_id: uuid.UUID, scope_type: str,
                 scope_id: uuid.UUID, status: str | None = None,
                 limit: int = 50, *, store: PgTraceStore | None = None,
-                membership=None) -> list[dict]:
+                membership=None, team_ids: tuple = ()) -> list[dict]:
     _scope(scope_type, scope_id)
     if status is not None and status not in STATUSES:
         raise ValidationError(f"bad status {status!r}")
-    _check_membership(db, caller_id, scope_type, scope_id, membership)
+    _check_membership(db, caller_id, scope_type, scope_id, membership,
+                       team_ids)
     return (store or PgTraceStore(db)).list_traces(
         scope_type, scope_id, status, limit)
 
 
 def get_trace(db: Session, caller_id: uuid.UUID, scope_type: str,
               scope_id: uuid.UUID, trace_id: str, *,
-              store: PgTraceStore | None = None, membership=None) -> dict:
+              store: PgTraceStore | None = None, membership=None,
+              team_ids: tuple = ()) -> dict:
     from tollms.services.tracing.inspector import get_trace as _assemble
 
     _scope(scope_type, scope_id)
-    _check_membership(db, caller_id, scope_type, scope_id, membership)
+    _check_membership(db, caller_id, scope_type, scope_id, membership,
+                       team_ids)
     st = store or PgTraceStore(db)
     detail = _assemble(
         lambda tid: st.fetch_trace(scope_type, scope_id, tid),
-        st.fetch_spans, trace_id[:128])
+        lambda tid: st.fetch_spans(scope_type, scope_id, tid),
+        trace_id[:128])
     if detail is None:
         raise NotFoundError("trace not found")  # 404 oracle
     return detail

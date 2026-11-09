@@ -28,6 +28,7 @@ import ipaddress
 import logging
 import re
 import socket
+import threading
 import uuid
 from typing import Any, Callable
 from urllib.parse import urljoin, urlparse
@@ -40,6 +41,11 @@ logger = logging.getLogger(__name__)
 
 MAX_REDIRECTS = 3
 MAX_OUTPUT_CHARS = 4000
+
+# Process-global getaddrinfo patch gate: pin+fetch stays atomic per request
+# so concurrent requests for other hosts cannot interleave a restore between
+# our validate and our fetch (rebinding window). Held across the fetch body.
+_PIN_LOCK = threading.Lock()
 
 _METADATA_NOTE = "metadata endpoints are never reachable from tools"
 
@@ -81,6 +87,10 @@ def pinned_dns(pins: dict[str, list[str]]):
 
     Pinned hosts resolve to exactly their validated IP set; every other
     host falls through to real DNS. Yields the pins. Restores on exit.
+
+    The module lock is held for the whole scope so the validate→fetch atom
+    survives concurrent requests: the patch is process-global while held.
+    IPv6 answers use the 4-tuple sockaddr form ``(ip, port, flow, scope)``.
     """
     real = socket.getaddrinfo
     table = {h.lower(): list(ips) for h, ips in pins.items()}
@@ -89,15 +99,23 @@ def pinned_dns(pins: dict[str, list[str]]):
         hit = table.get((host or "").lower())
         if hit is None:
             return real(host, port, *args, **kwargs)
-        fam = lambda ip: socket.AF_INET6 if ":" in ip else socket.AF_INET
-        return [(fam(ip), socket.SOCK_STREAM, socket.IPPROTO_TCP,
-                 "", (ip, port)) for ip in hit]
+        out = []
+        for ip in hit:
+            if ":" in ip:
+                out.append((socket.AF_INET6, socket.SOCK_STREAM,
+                            socket.IPPROTO_TCP, "", (ip, port, 0, 0)))
+            else:
+                out.append((socket.AF_INET, socket.SOCK_STREAM,
+                            socket.IPPROTO_TCP, "", (ip, port)))
+        return out
 
+    _PIN_LOCK.acquire()
     socket.getaddrinfo = _patched  # type: ignore[method-assign]
     try:
         yield dict(table)
     finally:
         socket.getaddrinfo = real  # type: ignore[method-assign]
+        _PIN_LOCK.release()
 
 
 def assert_url_allowed(url: str, *, allowlist: list[str] | None = None,
@@ -129,28 +147,24 @@ def assert_url_allowed(url: str, *, allowlist: list[str] | None = None,
 def walk_redirects(url: str, *, fetch: Callable[[str], tuple[int, dict, Any]],
                    allowlist: list[str] | None = None,
                    resolve: Callable[[str], list[str]] | None = None,
-                   max_redirects: int = MAX_REDIRECTS,
-                   pin_dns: bool = True) -> tuple[Any, str]:
+                   max_redirects: int = MAX_REDIRECTS) -> tuple[Any, str]:
     """GET-less redirect walk: every hop re-validated. Returns (body, final_url).
 
-    With ``pin_dns`` (default) each hop's validated answers pin
-    ``socket.getaddrinfo`` around that hop's fetch, closing the
-    validate-to-fetch rebinding gap without touching SNI/Host.
+    DNS is always pinned: each hop's validated answers pin
+    ``socket.getaddrinfo`` around that hop's fetch (module lock held for the
+    fetch body), closing the validate-to-fetch rebinding gap without
+    touching SNI/Host. No opt-out — unpinned fetches re-open rebinding.
     """
     pins: dict[str, list[str]] = {}
     current = assert_url_allowed(url, allowlist=allowlist, resolve=resolve,
-                                 _pins=pins if pin_dns else None)
+                                 _pins=pins)
     for _ in range(max_redirects + 1):
-        if pin_dns:
-            with pinned_dns(pins):
-                status, headers, body = fetch(current)
-        else:
+        with pinned_dns(pins):
             status, headers, body = fetch(current)
         if status in (301, 302, 303, 307, 308) and headers.get("location"):
             current = assert_url_allowed(
                 urljoin(current, headers["location"]),
-                allowlist=allowlist, resolve=resolve,
-                _pins=pins if pin_dns else None)
+                allowlist=allowlist, resolve=resolve, _pins=pins)
             continue
         return body, current
     raise ForbiddenError("egress_blocked: too many redirects")

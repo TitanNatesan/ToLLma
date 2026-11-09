@@ -26,7 +26,7 @@ import logging
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from tollms.api.memory.schemas import (
@@ -403,14 +403,21 @@ def recall_preview(
                     "zero-retention scope: recall-preview refused "
                     "without content-view permission")
     now = datetime.now(timezone.utc)
+    stmt = select(MemoryFact).where(
+        MemoryFact.scope_type == data.scope_type,
+        MemoryFact.scope_id == data.scope_id,
+        MemoryFact.status == ACTIVE,
+        (MemoryFact.expires_at.is_(None))
+        | (MemoryFact.expires_at > now),
+    )
+    if not (data.include_sensitive and data.consent):
+        # Sensitive rows never leave PG without re-affirmed consent: filter
+        # in SQL before decrypt (the per-row Python check below stays as a
+        # backstop; behavior identical either way).
+        sensitive = MemoryFact.provenance["sensitive"].astext
+        stmt = stmt.where(or_(sensitive.is_(None), sensitive != "true"))
     rows = list(db.scalars(
-        select(MemoryFact).where(
-            MemoryFact.scope_type == data.scope_type,
-            MemoryFact.scope_id == data.scope_id,
-            MemoryFact.status == ACTIVE,
-            (MemoryFact.expires_at.is_(None))
-            | (MemoryFact.expires_at > now),
-        ).order_by(MemoryFact.importance.desc())
+        stmt.order_by(MemoryFact.importance.desc())
     ).all())
     hits: list[RecallHit] = []
     # ponytail: linear decrypt scan; vector recall via Qdrant when facts scale.
@@ -435,10 +442,18 @@ def recall_preview(
 # --- expiry sweeper (scheduler hook) ---------------------------------------------
 
 
-def sweep_expired_memory(db: Session) -> int:
-    """Flip past-``expires_at`` active facts to ``deleted``. Qdrant point
-    drops follow via the mapping rows' ``point_id`` read-back (sweeper
-    owns the vector side; PG tombstone fail-closes reads immediately)."""
+def sweep_expired_memory(db: Session, *, store=None) -> int:
+    """Flip past-``expires_at`` active facts to ``deleted`` AND drop their
+    Qdrant points (canonical sweeper path — the scheduler job delegates
+    here, no duplicated literals elsewhere).
+
+    Vector drops follow the mapping rows' ``point_id`` read-back grouped by
+    ``collection_name`` (same seam shape as the KB purge path). The PG
+    tombstone commits first so reads fail closed immediately; point drops
+    are best-effort after (mapping rows survive for sweeper retry, and a
+    later pass finds no active facts left to re-tombstone). Failures are
+    loud in logs but never un-expire facts.
+    """
     now = datetime.now(timezone.utc)
     try:
         rows = list(db.scalars(
@@ -451,11 +466,61 @@ def sweep_expired_memory(db: Session) -> int:
         for fact in rows:
             fact.status = DELETED
         db.commit()
-        return len(rows)
     except Exception:
         db.rollback()
         logger.warning("memory expiry sweep failed", exc_info=True)
         raise
+    if not rows:
+        return 0
+    _drop_fact_points(db, [f.id for f in rows], store=store)
+    return len(rows)
+
+
+def _drop_fact_points(db: Session, fact_ids: list, *, store=None) -> int:
+    """Delete Qdrant points for expired facts (mapping read-back)."""
+    import asyncio
+
+    try:
+        mappings = list(db.scalars(
+            select(MemoryFactEmbedding).where(
+                MemoryFactEmbedding.fact_id.in_(fact_ids),
+                MemoryFactEmbedding.point_id.is_not(None),
+            )
+        ).all())
+    except Exception:
+        logger.warning("memory sweep: mapping read-back failed", exc_info=True)
+        return 0
+    by_collection: dict[str, list[str]] = {}
+    for row in mappings:
+        try:
+            by_collection.setdefault(row.collection_name, []).append(
+                str(row.point_id))
+        except Exception:
+            continue
+    if not by_collection:
+        return 0
+    active = store
+    if active is None:
+        try:
+            from tollms.services.kb.qdrant_store import HttpQdrantStore
+
+            active = HttpQdrantStore()
+        except Exception:
+            logger.warning("memory sweep: qdrant store unavailable",
+                           exc_info=True)
+            return 0
+    dropped = 0
+    for collection, point_ids in by_collection.items():
+        try:
+            asyncio.run(active.delete_points(collection, point_ids))
+            dropped += len(point_ids)
+        except Exception:
+            # Tombstones already fail reads closed; retry next pass.
+            logger.warning("memory sweep: qdrant drop failed (%s, %d points)",
+                           collection, len(point_ids), exc_info=True)
+    if dropped:
+        logger.info("memory sweep dropped %d vector points", dropped)
+    return dropped
 
 
 # --- re-embed + rollback (mapping-ledger moves, ADR-15) ---------------------------

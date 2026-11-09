@@ -5,6 +5,7 @@ import uuid
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
+from tollms.api.agent_runs import service as runs_service
 from tollms.api.traces import service
 from tollms.api.traces.schemas import SpanNode, TraceDetail, TraceList, TraceRead
 from tollms.core.deps import get_db
@@ -32,7 +33,8 @@ def list_traces(
     user: User = Depends(require_active_user),
 ) -> TraceList:
     rows = service.list_traces(db, user.id, scope_type, scope_id or user.id,
-                               status=status, limit=limit)
+                               status=status, limit=limit,
+                               team_ids=runs_service.caller_team_ids(db, user.id))
     return TraceList(items=[_read(r) for r in rows])
 
 
@@ -45,7 +47,8 @@ def get_trace(
     user: User = Depends(require_active_user),
 ) -> TraceDetail:
     detail = service.get_trace(db, user.id, scope_type, scope_id or user.id,
-                               trace_id)
+                               trace_id,
+                               team_ids=runs_service.caller_team_ids(db, user.id))
     return TraceDetail(trace=_read(detail["trace"]),
                        spans=[SpanNode(**n) for n in detail["spans"]],
                        span_count=detail["span_count"])

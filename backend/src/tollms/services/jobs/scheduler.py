@@ -417,15 +417,12 @@ def _deletion_job() -> None:
 def _memory_sweep_job() -> None:
     """Expire past-``expires_at`` memory facts (active -> deleted).
 
-    Inline update (no api import: services/ never imports tollms.api);
-    canonical logic lives in ``api.memory.service.sweep_expired_memory``.
-    Qdrant point drops follow via mapping ``point_id`` read-back.
+    Delegates to the canonical ``api.memory.service.sweep_expired_memory``
+    (single implementation - PG tombstone + Qdrant point drops by mapping
+    ``point_id`` read-back; no duplicated literals here). The lazy import
+    keeps the services/api layering at module scope.
     """
-    from datetime import datetime, timezone
-
-    from sqlalchemy import select
-
-    from tollms.models.memory import MemoryFact
+    from tollms.api.memory import service as memory_service
 
     with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
         if not acquired:
@@ -433,19 +430,9 @@ def _memory_sweep_job() -> None:
             return
         db = SessionLocal()
         try:
-            rows = db.scalars(
-                select(MemoryFact).where(
-                    MemoryFact.status == "active",
-                    MemoryFact.expires_at.is_not(None),
-                    MemoryFact.expires_at <= datetime.now(timezone.utc),
-                )
-            ).all()
-            for fact in rows:
-                fact.status = "deleted"
-            db.commit()
-            logger.info("memory sweep finished: %d facts expired", len(rows))
+            count = memory_service.sweep_expired_memory(db)
+            logger.info("memory sweep finished: %d facts expired", count)
         except Exception:
-            db.rollback()
             logger.exception("memory sweep crashed")
         finally:
             db.close()

@@ -256,9 +256,12 @@ def test_ocr_health_open_models_gated():
 
 
 def test_ocr_readiness_reflects_capability_confirmation():
-    # Unauthenticated probes see liveness only — never the model identity.
-    assert TestClient(_app(capable=True)).get("/ready").json() == {"status": "ok"}
-    assert TestClient(_app(capable=None)).get("/ready").json() == {"status": "ok"}
+    # Unauthenticated probes see the verdict only — never the model identity,
+    # and never 200-ok when not ready.
+    assert TestClient(_app(capable=True)).get("/ready").json() == {"ready": True}
+    r = TestClient(_app(capable=None)).get("/ready")
+    assert r.status_code == 503
+    assert r.json() == {"ready": False}
     assert TestClient(_app(capable=True)).get(
         "/ready", headers=_auth()).status_code == 200
     r = TestClient(_app(capable=None)).get("/ready", headers=_auth())
@@ -292,3 +295,29 @@ def test_ocr_batch_limit_rejected():
                          "— real-inference test NOT_RUN, never fabricated.")
 def test_live_ocr_inference_blocked():
     raise AssertionError("must stay skipped without model access")
+
+
+def test_idem_store_bounded_lru_with_ttl():
+    """Replay cache: LRU-capped at 1000 entries, 24h TTL expiry."""
+    import asyncio
+    import time as _time
+
+    from ocr.engine import service as engine_service
+
+    svc = _svc()
+    doc = ExtractInput(doc_id="d1", native_text=GOOD_NATIVE)
+    asyncio.run(svc.extract_documents([doc], idempotency_key="k1"))
+    assert len(svc._idem_store) == 1
+    # TTL expiry: stale entries never replay.
+    key = next(iter(svc._idem_store))
+    stored_at, item = svc._idem_store[key]
+    svc._idem_store[key] = (stored_at - engine_service.IDEM_CACHE_TTL_S - 1,
+                            item)
+    assert svc._idem_get(key) is None
+    assert key not in svc._idem_store
+    # LRU cap: oldest evicted past the max.
+    for i in range(engine_service.IDEM_CACHE_MAX + 5):
+        svc._idem_put(f"k{i}", item)
+    assert len(svc._idem_store) == engine_service.IDEM_CACHE_MAX
+    assert "k0" not in svc._idem_store
+    assert svc._idem_get(f"k{engine_service.IDEM_CACHE_MAX + 4}") is item

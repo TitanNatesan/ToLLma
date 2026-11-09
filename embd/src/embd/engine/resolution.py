@@ -21,7 +21,7 @@ from embd.engine.types import (
 def resolve_embedding_model(
     registry: RegistryLike,
     *,
-    platform_default: str,
+    platform_default: str | None,
     org_default: str | None = None,
     user_override: str | None = None,
     resource_pin: str | None = None,
@@ -36,7 +36,14 @@ def resolve_embedding_model(
     row raises ``EmbeddingModelUnavailableError``. Missing capability for
     ``modality`` raises ``EmbeddingCapabilityError`` (422).
     """
-    selected_key = resource_pin or user_override or org_default or platform_default
+    selected_key = (resource_pin or user_override or org_default
+                    or platform_default)
+    if not selected_key:
+        # No explicit key and no EMBD_PLATFORM_DEFAULT: fail closed ("no
+        # servable model") instead of falling back to a hardcoded default.
+        raise EmbeddingModelUnavailableError(
+            "no servable model: set an explicit model key or EMBD_PLATFORM_DEFAULT"
+        )
     explicit = selected_key != platform_default or (
         resource_pin is not None or user_override is not None or org_default is not None
     )

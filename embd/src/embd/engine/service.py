@@ -34,7 +34,7 @@ class EmbeddingService:
         self,
         registry: RegistryLike,
         adapter_factory,  # (row: EmbeddingModelInfo) -> EmbeddingAdapter
-        platform_default: str,
+        platform_default: str | None,
     ) -> None:
         self._registry = registry
         self._adapters = adapter_factory
@@ -71,8 +71,20 @@ class EmbeddingService:
         except Exception as exc:  # adapter contract says normalized; backstop anyway
             logger.exception("embedding adapter leaked unnormalized error")
             raise EmbeddingError(str(exc)) from exc
-        dims = len(vectors[0]) if vectors else 0
-        if dims != row.dimensions:
+        if (not isinstance(vectors, list) or not vectors
+                or not all(isinstance(v, list) and v
+                           and all(isinstance(x, (int, float)) for x in v)
+                           for v in vectors)):
+            # Malformed adapter payload (empty / ragged / non-numeric):
+            # 503, never an IndexError/KeyError 500.
+            logger.warning("embedding adapter %r returned malformed vectors",
+                           row.model_key)
+            from embd.engine.types import EmbeddingModelUnavailableError
+            raise EmbeddingModelUnavailableError(
+                f"embedding model {row.model_key!r} returned malformed output"
+            )
+        dims = len(vectors[0])
+        if not isinstance(dims, int) or dims != row.dimensions:
             raise EmbeddingDimensionError(
                 f"provider returned dims={dims} for {row.model_key!r}, "
                 f"registry pins dims={row.dimensions}"

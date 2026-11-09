@@ -136,7 +136,7 @@ export function ChatHeader() {
               aria-label="Open sidebar"
               data-testid="left-sidebar-toggle"
             >
-              <PanelLeftOpen className="size-4" />
+              <PanelLeftOpen className="size-4" aria-hidden="true" />
             </Button>
           </Tooltip>
         )}
@@ -154,8 +154,8 @@ export function ChatHeader() {
               onChange={(e) => setTitleInput(e.target.value)}
               onBlur={handleSaveRename}
               onKeyDown={(e) => e.key === "Escape" && setRenaming(false)}
-              autoFocus
-              className="h-7 rounded border border-zinc-300 bg-white px-2 text-xs font-semibold text-zinc-900 outline-none focus:border-zinc-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+              aria-label="Conversation title"
+              className="h-7 rounded border border-zinc-300 bg-white px-2 text-xs font-semibold text-zinc-900 outline-none focus:border-zinc-500 focus-visible:ring-2 focus-visible:ring-[var(--glass-focus-ring,rgba(6,110,9,0.6))] dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
             />
           </form>
         ) : (
@@ -171,11 +171,11 @@ export function ChatHeader() {
                 data-testid="branch-chip"
                 title={branchTree?.current.branch_name ?? "Branch"}
               >
-                <GitBranch className="size-3" />
+                <GitBranch className="size-3" aria-hidden="true" />
                 {branchTree?.parent ? "branch" : `${branchTree?.children.length ?? 0} branches`}
               </span>
             )}
-            <Pencil className="size-3 opacity-0 text-zinc-400 group-hover:opacity-100 transition-opacity" />
+            <Pencil className="size-3 opacity-0 text-zinc-400 group-hover:opacity-100 transition-opacity" aria-hidden="true" />
           </button>
         )}
 
@@ -194,7 +194,7 @@ export function ChatHeader() {
         <div className="hidden sm:flex min-w-0 items-center gap-1.5 ml-2">
           {activeModel && (
             <Badge variant="secondary" className="gap-1 text-[10px] font-medium font-mono">
-              <Sparkles className="size-2.5 text-zinc-400" />
+              <Sparkles className="size-2.5 text-zinc-400" aria-hidden="true" />
               <span>{activeModel.name}</span>
             </Badge>
           )}
@@ -234,7 +234,7 @@ export function ChatHeader() {
               }}
               aria-label="New chat"
             >
-              <Plus className="size-3.5 text-zinc-500" />
+              <Plus className="size-3.5 text-zinc-500" aria-hidden="true" />
             </Button>
           </Tooltip>
 
@@ -243,28 +243,28 @@ export function ChatHeader() {
             <DropdownMenuTrigger asChild>
               <Button
                 data-testid="conversation-menu" size="sm" variant="ghost" className="h-8 w-8 p-0" aria-label="More actions">
-                <MoreVertical className="size-3.5 text-zinc-500" />
+                <MoreVertical className="size-3.5 text-zinc-500" aria-hidden="true" />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-44 p-1 text-xs shadow-lg">
               <DropdownMenuItem onClick={() => void handleExport("pdf")} className="gap-2" data-testid="export-pdf">
-                <FileText className="size-3.5" />
+                <FileText className="size-3.5" aria-hidden="true" />
                 <span>Export as PDF</span>
               </DropdownMenuItem>
               <DropdownMenuItem onClick={() => setShareOpen(true)} className="gap-2" data-testid="header-share">
-                <Share2 className="size-3.5" />
+                <Share2 className="size-3.5" aria-hidden="true" />
                 <span>Share conversation…</span>
               </DropdownMenuItem>
               <DropdownMenuItem onClick={handleStartRename} className="gap-2">
-                <Pencil className="size-3.5 text-zinc-400" />
+                <Pencil className="size-3.5 text-zinc-400" aria-hidden="true" />
                 <span>Rename Chat</span>
               </DropdownMenuItem>
               <DropdownMenuItem onClick={() => void handleExport("md")} className="gap-2" data-testid="export-md">
-                <FileText className="size-3.5 text-zinc-400" />
+                <FileText className="size-3.5 text-zinc-400" aria-hidden="true" />
                 <span>Export as Markdown</span>
               </DropdownMenuItem>
               <DropdownMenuItem onClick={() => void handleExport("json")} className="gap-2" data-testid="export-json">
-                <FileJson className="size-3.5 text-zinc-400" />
+                <FileJson className="size-3.5 text-zinc-400" aria-hidden="true" />
                 <span>Export as JSON</span>
               </DropdownMenuItem>
               {activeConversationId && (
@@ -275,7 +275,7 @@ export function ChatHeader() {
                   data-testid="delete-chat"
                   className="gap-2 text-red-600 dark:text-red-400 focus:text-red-600 dark:focus:text-red-400"
                 >
-                  <Trash2 className="size-3.5" />
+                  <Trash2 className="size-3.5" aria-hidden="true" />
                   <span>Delete Chat</span>
                 </DropdownMenuItem>
               )}
@@ -291,7 +291,7 @@ export function ChatHeader() {
               aria-label="View benchmarks"
               data-testid="benchmarks-open"
             >
-              <FlaskConical className="size-4" />
+              <FlaskConical className="size-4" aria-hidden="true" />
             </Button>
           </Tooltip>
 
@@ -306,7 +306,7 @@ export function ChatHeader() {
                 aria-label="Show intelligence panel"
                 data-testid="right-sidebar-toggle"
               >
-                <PanelRightOpen className="size-4" />
+                <PanelRightOpen className="size-4" aria-hidden="true" />
               </Button>
             </Tooltip>
           )}

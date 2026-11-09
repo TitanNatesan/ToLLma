@@ -10,6 +10,7 @@ import os
 from typing import Any
 
 import httpx
+import logging
 
 from tollms.services.embeddings.errors import (
     EmbeddingKind,
@@ -18,6 +19,8 @@ from tollms.services.embeddings.errors import (
     normalize_embedding_error,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def _base_url() -> str:
     return os.environ.get("EMBD_URL", "http://embd:8002").rstrip("/")
@@ -25,6 +28,24 @@ def _base_url() -> str:
 
 def _token() -> str | None:
     return os.environ.get("INTERNAL_EMBED_TOKEN") or None
+
+
+def _check_wire_shape(body: Any, model_key: str) -> None:
+    """Validate the embd wire response: embeddings list + int dims.
+
+    Malformed payloads map to 503 (never a KeyError/TypeError 500); the raw
+    shape stays in server logs only.
+    """
+    embeddings = body.get("embeddings") if isinstance(body, dict) else None
+    dims = body.get("dimensions") if isinstance(body, dict) else None
+    if (not isinstance(embeddings, list) or not embeddings
+            or not all(isinstance(v, list) and v
+                       and all(isinstance(x, (int, float)) for x in v)
+                       for v in embeddings)
+            or not isinstance(dims, int) or isinstance(dims, bool)):
+        logger.warning("embd model %r returned malformed shape: %r",
+                       model_key, str(body)[:500])
+        raise EmbeddingModelUnavailableError("embedding service unavailable")
 
 
 class EmbdClient:
@@ -49,8 +70,11 @@ class EmbdClient:
         if r.status_code == 401:
             raise EmbeddingModelUnavailableError("embd internal auth rejected (401)")
         if r.status_code >= 400:
+            # Upstream bodies never reach callers: generic code, detail in logs.
+            logger.warning("embd %s error %s: %s", path, r.status_code,
+                           r.text[:500])
             raise normalize_embedding_error(
-                RuntimeError(f"embd error {r.status_code}: {r.text[:300]}"))
+                RuntimeError(f"embd error {r.status_code}"))
         return r.json()
 
     async def embed(self, model_key: str, inputs: list[str],
@@ -67,11 +91,22 @@ class EmbdClient:
         except Exception as exc:
             raise normalize_embedding_error(exc) from exc
         if r.status_code == 404:
-            raise EmbeddingModelNotFoundError(r.text[:300])
+            logger.warning("embd model %r not found", model_key)
+            raise EmbeddingModelNotFoundError(
+                f"embedding model {model_key!r} not found")
         if r.status_code >= 400:
+            logger.warning("embd embed error %s: %s", r.status_code,
+                           r.text[:500])
             raise normalize_embedding_error(
-                RuntimeError(f"embd error {r.status_code}: {r.text[:300]}"))
-        return r.json()
+                RuntimeError(f"embd error {r.status_code}"))
+        try:
+            body = r.json()
+        except ValueError as exc:
+            logger.warning("embd returned non-JSON", exc_info=True)
+            raise EmbeddingModelUnavailableError(
+                "embedding service unavailable") from exc
+        _check_wire_shape(body, model_key)
+        return body
 
     async def models(self) -> Any:
         return await self._get("/v1/models")

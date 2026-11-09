@@ -130,7 +130,7 @@ export function getModelCapabilities(model: AIModel | null | undefined): ModelCa
   const supportsReasoning = model.supports_reasoning === true;
   const reasoningControl = getReasoningControl(model);
   return {
-    supportsText: model.supports_text !== false,
+    supportsText: model.supports_text === true,
     supportsVision: model.supports_vision === true,
     supportsFiles: metaBool(model, "supports_files"),
     supportsAudioInput: model.supports_audio_input === true,
@@ -321,6 +321,8 @@ export function preferredReasoningLevel(
   return resolveReasoningValue(caps, null, preferred);
 }
 
+/** UX-only file→kind hint for picker/drop gating. The backend is the source
+ *  of truth and re-validates every upload — never gate security on this. */
 export function kindForFile(file: File): AttachmentKind | null {
   const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
   if (file.type.startsWith("image/") || IMAGE_EXTS.includes(ext)) return "image";

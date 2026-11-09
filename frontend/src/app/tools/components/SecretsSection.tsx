@@ -26,6 +26,12 @@ import { parseApiError, toastApiError } from "@/lib/errors";
 import { useSecretAccessEvents, useSecretMutations, useSecrets } from "@/hooks/useAgents";
 import { isAgentUnavailable, type SecretMeta } from "@/services/agents";
 
+const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
+const dateTimeFormat = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
 /**
  * Secrets console. Write-only material: create/rotate collect it in password
  * inputs, send it once, then clear it. Reads and this entire component only
@@ -46,7 +52,7 @@ export function SecretsSection({ ownerOrgId }: { ownerOrgId: string | null }) {
     <Card data-testid="secrets-section">
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-sm">
-          <KeyRound className="size-4" aria-hidden />
+          <KeyRound className="size-4" aria-hidden="true" />
           Secrets
           <Button
             size="sm"
@@ -55,7 +61,7 @@ export function SecretsSection({ ownerOrgId }: { ownerOrgId: string | null }) {
             onClick={() => setCreateOpen(true)}
             data-testid="secret-new"
           >
-            <Plus className="size-3.5" />
+            <Plus className="size-3.5" aria-hidden="true" />
             New secret
           </Button>
         </CardTitle>
@@ -125,7 +131,7 @@ export function SecretsSection({ ownerOrgId }: { ownerOrgId: string | null }) {
                 header: "Expires",
                 render: (r) => (
                   <span className="text-zinc-500">
-                    {r.expires_at ? new Date(r.expires_at).toLocaleDateString("en-US") : "never"}
+                    {r.expires_at ? dateFormat.format(new Date(r.expires_at)) : "never"}
                   </span>
                 ),
               },
@@ -134,7 +140,7 @@ export function SecretsSection({ ownerOrgId }: { ownerOrgId: string | null }) {
                 header: "Actions",
                 align: "right",
                 render: (r) => (
-                  <span className="flex justify-end gap-1" onClick={(e) => e.stopPropagation()}>
+                  <span className="flex justify-end gap-1">
                     <Button
                       size="sm"
                       variant="ghost"
@@ -448,7 +454,7 @@ function AccessEventsDialog({ secret, onClose }: { secret: SecretMeta; onClose: 
                   className="rounded-md bg-zinc-50 px-2 py-1.5 text-xs dark:bg-zinc-900"
                   data-testid={`access-event-${e.id}`}
                 >
-                  <div className="text-zinc-500">{new Date(e.created_at).toLocaleString("en-US")}</div>
+                  <div className="text-zinc-500">{dateTimeFormat.format(new Date(e.created_at))}</div>
                   <div className="font-mono text-[11px] text-zinc-600 dark:text-zinc-300">
                     {JSON.stringify(e.purpose).slice(0, 200)}
                   </div>

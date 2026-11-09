@@ -63,8 +63,13 @@ class HttpxMcpTransport:
 
     def __init__(self, base_url: str, *, secret: str | None = None,
                  timeout_s: float = 30.0):
-        security_engine.assert_url_allowed(base_url)
+        # Single getaddrinfo round: validate + pin from the same answer set.
+        # The pins are captured here and reused per call — a second resolve
+        # at call time could return a different (attacker-flipped) answer set.
+        pins: dict[str, list[str]] = {}
+        security_engine.assert_url_allowed(base_url, _pins=pins)
         self.base_url = base_url
+        self._pins = pins
         self.secret = secret
         self.timeout_s = timeout_s
 
@@ -76,10 +81,8 @@ class HttpxMcpTransport:
                    "Content-Type": "application/json"}
         if self.secret:
             headers["Authorization"] = f"Bearer {self.secret}"
-        pins: dict[str, list[str]] = {}
-        security_engine.assert_url_allowed(self.base_url, _pins=pins)
         try:
-            with security_engine.pinned_dns(pins):
+            with security_engine.pinned_dns(dict(self._pins)):
                 response = httpx.post(
                     self.base_url,
                     json={"jsonrpc": "2.0", "id": uuid.uuid4().hex,

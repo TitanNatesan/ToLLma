@@ -130,7 +130,11 @@ class _FakeTraceStore:
         return next((t for t in self.list_traces(scope_type, scope_id, None, 50)
                      if t["trace_id"] == trace_id), None)
 
-    def fetch_spans(self, trace_id):
+    def fetch_spans(self, scope_type, scope_id, trace_id):
+        # Mirror the production scope JOIN: spans surface only through a
+        # trace in the requested scope.
+        if self.fetch_trace(scope_type, scope_id, trace_id) is None:
+            return []
         return [s for s in self.spans if s["trace_id"] == trace_id]
 
 

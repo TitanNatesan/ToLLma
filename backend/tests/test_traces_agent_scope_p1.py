@@ -138,7 +138,7 @@ def test_get_trace_never_returns_bodies(db, user_factory) -> None:
                     "scope_id": scope_id, "root_kind": "agent_run",
                     "status": "succeeded"}
 
-        def fetch_spans(self, trace_id):
+        def fetch_spans(self, scope_type, scope_id, trace_id):
             return [{"span_id": "sp1", "trace_id": trace_id, "kind": "llm",
                      "prompt_text": "leaked?", "tokens": {"in": 2}}]
 
@@ -184,3 +184,45 @@ def test_router_agent_scope_and_oracle(client, db, user_factory) -> None:
     user_factory("t-router-stranger@tollma.ai")  # now authed as stranger
     assert client.get("/api/v1/traces", params={
         "scope_type": "agent", "scope_id": str(agent.id)}).status_code == 404
+
+
+def test_team_grant_flows_through_service_team_ids(db, user_factory) -> None:
+    """Grant UX: a team runner grant authorizes agent-scoped trace reads
+    once the caller's team ids are passed (router passes them)."""
+    from sqlalchemy import select as _select
+
+    from tollms.models.organization import (
+        Membership, MembershipState, Organization, Team, TeamMembership)
+
+    owner = uuid.UUID(user_factory("t-team-owner@tollma.ai")["id"])
+    runner = uuid.UUID(user_factory("t-team-runner@tollma.ai")["id"])
+    org = Organization(name="Trace Team Org",
+                       slug=f"trace-team-{uuid.uuid4().hex[:8]}",
+                       root_user_id=runner)
+    db.add(org)
+    db.flush()
+    db.add(Membership(org_id=org.id, user_id=runner, is_root=True,
+                      state=MembershipState.ACTIVE.value))
+    db.flush()
+    team = Team(org_id=org.id, name="runners")
+    db.add(team)
+    db.flush()
+    mem = db.scalars(_select(Membership).where(
+        Membership.org_id == org.id,
+        Membership.user_id == runner)).one()
+    db.add(TeamMembership(team_id=team.id, membership_id=mem.id))
+    # Personal agent: the runner is neither owner nor org-visible.
+    agent = _agent(db, owner_user_id=owner)
+    trace = _trace(db, "agent", agent.id)
+    db.add(AgentGrant(agent_id=agent.id, grantee_team_id=team.id,
+                      role="runner"))
+    db.commit()
+
+    # Without team ids the runner is a stranger: 404 oracle.
+    with pytest.raises(NotFoundError):
+        trace_service.get_trace(db, runner, "agent", agent.id,
+                                trace.trace_id)
+    # With team ids (what the router now passes) the grant authorizes.
+    detail = trace_service.get_trace(db, runner, "agent", agent.id,
+                                     trace.trace_id, team_ids=(team.id,))
+    assert detail["trace"]["trace_id"] == trace.trace_id

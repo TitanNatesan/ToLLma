@@ -157,7 +157,12 @@ class PgEvalStore:
 
     def get_run(self, run_id: uuid.UUID, dataset_id: uuid.UUID | None = None,
                 owner_user_id: uuid.UUID | None = None,
-                owner_org_id: uuid.UUID | None = None) -> dict | None:
+                owner_org_id: uuid.UUID | None = None,
+                allow_unscoped: bool = False) -> dict | None:
+        if ((owner_user_id is None and owner_org_id is None)
+                and not allow_unscoped):
+            raise ValidationError(
+                "unscoped eval run lookup requires allow_unscoped=True")
         filt = ("AND r.dataset_id = :ds" if dataset_id is not None else "")
         scope = ("AND (d.owner_user_id = :uid OR d.owner_org_id = :oid)"
                  if owner_user_id is not None or owner_org_id is not None
@@ -329,7 +334,7 @@ def start_run(db: Session, caller_id: uuid.UUID, dataset_id: uuid.UUID,
     # ck_eval_runs_status carries all three plus queued/running.
     persisted, aggregate = embed_summary(summary)
     st.complete_run(str(run["id"]), persisted, aggregate)
-    return st.get_run(run["id"]) or run
+    return st.get_run(run["id"], allow_unscoped=True) or run
 
 
 def get_run(db: Session, caller_id: uuid.UUID, run_id: uuid.UUID,
