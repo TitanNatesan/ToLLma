@@ -199,7 +199,7 @@ def test_migration_head_is_guardrails() -> None:
 
     cfg = Config("alembic.ini")
     heads = ScriptDirectory.from_config(cfg).get_heads()
-    assert list(heads) == ["agents_p5"], heads  # single head: Phase 5 agents/tools/secrets
+    assert list(heads) == ["memory_p6b_widen_checks"], heads  # single head: P6 + widened CHECKs
 
 
 def test_monitor_failure_is_fallback_continued(db: Session, user_factory) -> None:

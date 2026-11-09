@@ -8,7 +8,7 @@ import uuid
 import pytest
 from sqlalchemy import select
 
-from tests.conftest import seed_kb_chunk_id
+from tests.conftest import seed_kb_chunk_id, seed_memory_fact_id
 
 from tollms.models.embedding_mappings import (
     KbChunkEmbedding,
@@ -329,7 +329,7 @@ def test_mapping_unique_per_space_and_stale(db) -> None:
         db, KbChunkEmbedding, ref_id=chunk, model_id=m2.id,
         collection_name="kb_chunks__k2")
     # Facts live in their own table (allowed), with their own UQ.
-    fact = uuid.uuid4()
+    fact = seed_memory_fact_id(db)
     mapping_helpers.queue_mapping(
         db, MemoryFactEmbedding, ref_id=fact, model_id=m1.id,
         collection_name="memory_facts__k1")

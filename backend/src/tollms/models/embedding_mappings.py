@@ -4,7 +4,7 @@ Vectors live ONLY in Qdrant; these rows map PG content to per-model points so
 embedding upgrades migrate by dual-write + backfill + cutover + retire
 (never in-place swaps, never mixed spaces).
 
-``fact_id`` is a bare UUID until the memory-fact table lands (P5).
+``fact_id`` is a CASCADE FK into ``memory_facts`` (tightened in P6).
 ``chunk_id`` / ``kb_id`` became real FKs (CASCADE) with the KB tables
 (Phase 4). ``*_model_id`` refs ARE real FKs (RESTRICT: never delete a
 model with live mappings).
@@ -154,8 +154,12 @@ class MemoryFactEmbedding(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
-    # Bare UUID until memory_facts lands (P5).
-    fact_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    fact_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("memory_facts.id", name="fk_memory_fact_embeddings_fact",
+                   ondelete="CASCADE"),
+        nullable=False,
+    )
     embedding_model_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("embedding_models.id", ondelete="RESTRICT"),
@@ -172,3 +176,5 @@ class MemoryFactEmbedding(Base):
     indexed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+    fact: Mapped["MemoryFact"] = relationship(back_populates="embeddings")

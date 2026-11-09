@@ -359,18 +359,39 @@ def upload_document(
     digest = hashlib.sha256(data).hexdigest()
     key = idempotency_key or f"kbdoc-{uuid.uuid4().hex}"
 
-    replay = db.scalar(
-        select(KbIngestJob).where(KbIngestJob.idempotency_key == key))
-    if replay is not None:
-        replay_doc = db.get(KbDocument, replay.doc_id)
-        if replay_doc is None or replay_doc.kb_id != kb.id:
+    def _scoped_replay(store_key: str) -> dict | None:
+        """Replay ONLY within this KB's scope. A client key owned by another
+        scope never resolves here (no cross-scope job/trace leak); the 409
+        below fires within this scope only."""
+        hit = db.scalar(
+            select(KbIngestJob)
+            .join(KbDocument, KbIngestJob.doc_id == KbDocument.id)
+            .where(KbIngestJob.idempotency_key == store_key,
+                   KbDocument.kb_id == kb.id))
+        if hit is None:
+            return None
+        hit_doc = db.get(KbDocument, hit.doc_id)
+        if hit_doc is None or hit_doc.kb_id != kb.id:
             raise NotFoundError("kb not found")
-        if replay_doc.content_hash != digest:
+        if hit_doc.content_hash != digest:
             raise ConflictError(
                 "idempotency key already used for different content")
-        return {"document_id": replay_doc.id,
-                "version_no": replay_doc.version_no,
-                "job_id": replay.id, "status": replay_doc.status}
+        return {"document_id": hit_doc.id,
+                "version_no": hit_doc.version_no,
+                "job_id": hit.id, "status": hit_doc.status}
+
+    replayed = _scoped_replay(key)
+    if replayed is not None:
+        return replayed
+    if idempotency_key is not None and db.scalar(
+            select(KbIngestJob.id).where(
+                KbIngestJob.idempotency_key == idempotency_key)) is not None:
+        # Foreign scope owns this key (global UQ, no migration): isolate onto
+        # a deterministic per-KB derived key instead of resolving their job.
+        key = f"{idempotency_key}::kb={kb.id}"
+        replayed = _scoped_replay(key)
+        if replayed is not None:
+            return replayed
 
     dup = db.scalar(
         select(KbDocument).where(KbDocument.kb_id == kb.id,

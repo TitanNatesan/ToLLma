@@ -131,7 +131,8 @@ def test_upload_rejects_bad_type_mismatch_and_empty(client: TestClient, provider
 def test_upload_rejects_oversize(client: TestClient, provider_factory, _storage, monkeypatch) -> None:
     provider_factory("Mock")
     monkeypatch.setattr(get_settings(), "max_upload_mb", 0)
-    assert _upload(client, "big.txt", b"x", "text/plain").status_code == 422
+    # Oversize is capped at the edge (413) before the service 422 path.
+    assert _upload(client, "big.txt", b"x", "text/plain").status_code == 413
 
 
 def test_upload_requires_auth(db: Session) -> None:
@@ -362,3 +363,15 @@ def test_unknown_attachment_id_404s(client: TestClient, db: Session, provider_fa
         raise AssertionError("expected NotFoundError")
     except NotFoundError:
         pass
+
+
+def test_upload_oversize_rejected_413(client: TestClient, provider_factory, _storage, monkeypatch) -> None:
+    """H3: oversize bodies are 413-capped before the full read; valid uploads unchanged."""
+    provider_factory("Mock")
+    monkeypatch.setattr(get_settings(), "max_upload_mb", 1)
+    big = b"\x89PNG\r\n\x1a\n" + b"\x00" * (2 * 1024 * 1024)
+    r = _upload(client, "big.png", big, "image/png")
+    assert r.status_code == 413, r.text
+    r = _upload(client, "cat.png", PNG, "image/png")
+    assert r.status_code == 201, r.text
+    assert r.json()["size"] == len(PNG)

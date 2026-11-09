@@ -210,3 +210,25 @@ def seed_kb_chunk_id(db: Session, embedding_model_id) -> "uuid.UUID":
     db.add(chunk)
     db.flush()
     return chunk.id
+
+
+def seed_memory_fact_id(db: Session) -> "uuid.UUID":
+    """Real fact row for mapping-table tests.
+
+    ``memory_fact_embeddings.fact_id`` is a CASCADE FK to ``memory_facts.id``
+    (Phase 6 tightened the P3 bare UUID), so mapping tests must seed a live
+    fact instead of random UUIDs.
+    """
+    import uuid as _uuid
+
+    from tollms.models.memory import MemoryFact
+    from tollms.models.user import User
+
+    user = User(email=f"seed-{_uuid.uuid4().hex}@tollma.ai")
+    db.add(user)
+    db.flush()
+    fact = MemoryFact(scope_type="user", scope_id=user.id,
+                      content_cipher="seed", provenance={})
+    db.add(fact)
+    db.flush()
+    return fact.id

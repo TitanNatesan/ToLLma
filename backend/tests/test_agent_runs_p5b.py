@@ -549,3 +549,78 @@ def test_approval_comment_round_trip_shows_decision_note(
     single = client.get(f"/api/v1/agent-runs/approvals/{approval_id}")
     assert single.status_code == 200, single.text
     assert single.json()["decision_note"] == "looks good"
+
+
+def test_cross_tenant_same_key_isolated_runs(agent_tables):
+    """H1: one client key in two scopes -> two runs, no trace/cost leak."""
+    db = agent_tables
+    owner_a = _user_id(db)
+    owner_b = _user_id(db)
+    agent_a, ver_a = _agent(db, owner_a)
+    agent_b, ver_b = _agent(db, owner_b)
+
+    def _kwargs(agent, version, owner, trace):
+        return dict(
+            agent_id=agent["id"], agent_version_id=version["id"],
+            owner_user_id=owner, owner_org_id=None,
+            initiated_by_user_id=owner, trace_id=trace,
+            idempotency_key="k-shared-cross-tenant")
+
+    run_a, replayed_a = executor.create_run(db, **_kwargs(agent_a, ver_a, owner_a, "tr-a"))
+    assert replayed_a is False
+    run_b, replayed_b = executor.create_run(db, **_kwargs(agent_b, ver_b, owner_b, "tr-b"))
+    assert replayed_b is False  # isolated: never another tenant's run
+    assert run_b["id"] != run_a["id"]
+    assert run_a["trace_id"] == "tr-a" and run_b["trace_id"] == "tr-b"
+    assert run_b["total_cost_usd"] == 0  # no foreign cost leaks in
+    # Same-scope replays still resolve to the own run.
+    again_a, rep_a = executor.create_run(db, **_kwargs(agent_a, ver_a, owner_a, "tr-a2"))
+    again_b, rep_b = executor.create_run(db, **_kwargs(agent_b, ver_b, owner_b, "tr-b2"))
+    assert rep_a is True and again_a["id"] == run_a["id"]
+    assert rep_b is True and again_b["id"] == run_b["id"]
+    unscoped = executor.get_run_by_key(db, "k-shared-cross-tenant")
+    assert unscoped is not None  # legacy unscoped read still works
+
+
+def test_session_spend_gate_fail_closed_on_lookup_error(agent_tables, monkeypatch):
+    """H2: unreadable pool position denies (503), never allows unseen spend."""
+    from tollms.core.exceptions import ServiceUnavailableError
+
+    db = agent_tables
+    owner = _user_id(db)
+    agent, version = _agent(db, owner)
+    run, _ = executor.create_run(
+        db, agent_id=agent["id"], agent_version_id=version["id"],
+        owner_user_id=owner, owner_org_id=None, initiated_by_user_id=owner,
+        trace_id="tr-gate-fc", idempotency_key="k-gate-fc")
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("pool store down")
+
+    monkeypatch.setattr("tollms.services.budgets.pools.matching_pools", _boom)
+    with pytest.raises(ServiceUnavailableError):
+        runs_service._session_spend_gate(db, run)(Decimal("0.01"))
+
+
+def test_session_spend_gate_pool_breach_denies(agent_tables):
+    """H2: breached user pool denies the session step (429)."""
+    from decimal import Decimal as _Decimal
+
+    from tollms.core.exceptions import TooManyRequestsError
+    from tollms.models.budgets import BudgetPool
+    from tollms.services.budgets import holds as holds_engine
+
+    db = agent_tables
+    owner = _user_id(db)
+    agent, version = _agent(db, owner)
+    db.add(BudgetPool(scope_type="user", scope_id=owner, window="rolling",
+                      limit_usd=_Decimal("0.01"), notify_at_pct=80))
+    db.commit()
+    holds_engine.create_hold(
+        db, scope_type="user", scope_id=owner, amount_usd=_Decimal("1.00"))
+    run, _ = executor.create_run(
+        db, agent_id=agent["id"], agent_version_id=version["id"],
+        owner_user_id=owner, owner_org_id=None, initiated_by_user_id=owner,
+        trace_id="tr-gate-breach", idempotency_key="k-gate-breach")
+    with pytest.raises(TooManyRequestsError):
+        runs_service._session_spend_gate(db, run)(_Decimal("0.01"))

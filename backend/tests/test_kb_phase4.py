@@ -354,3 +354,35 @@ def test_version_scoped_delete(client, db, user_factory) -> None:
     assert r.status_code == 204, r.text
     assert db.get(KbDocument, uuid.UUID(v1["document_id"])).status == "purged"
     assert db.get(KbDocument, uuid.UUID(v2["document_id"])).status == "uploaded"
+
+
+def test_idempotency_key_scoped_per_kb(client, db, user_factory) -> None:
+    """H1: one client key in two KB scopes -> two isolated jobs, no leak.
+
+    Same-scope replay still resolves; same-scope content mismatch still 409s.
+    """
+    uid = user_factory()["id"]
+    model = _model(client, db, uid)
+    kb_a = _kb(client, model["id"], name="kb-scope-a")["id"]
+    kb_b = _kb(client, model["id"], name="kb-scope-b")["id"]
+    key = "shared-scope-key-1"
+    headers = {"Idempotency-Key": key}
+
+    first = _upload(client, kb_a, content=b"same bytes", filename="k.txt",
+                    headers=headers)
+    assert first.status_code == 202, first.text
+    second = _upload(client, kb_b, content=b"same bytes", filename="k.txt",
+                     headers=headers)
+    assert second.status_code == 202, second.text
+    assert second.json()["job_id"] != first.json()["job_id"]
+    assert second.json()["document_id"] != first.json()["document_id"]
+
+    # Job reads stay scoped: each job resolves through its own KB only.
+    assert client.get(f"/api/v1/kb/jobs/{first.json()['job_id']}").status_code == 200
+    other = _upload(client, kb_b, content=b"same bytes", filename="k.txt",
+                    headers=headers).json()
+    assert other["job_id"] == second.json()["job_id"]  # own-scope replay
+
+    # Same-scope content mismatch -> 409 (within own scope only).
+    assert _upload(client, kb_a, content=b"other bytes", filename="k.txt",
+                   headers=headers).status_code == 409

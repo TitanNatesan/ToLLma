@@ -47,7 +47,10 @@ from tollms.api.security.router import router as security_router
 from tollms.api.governance.router import router as governance_router
 from tollms.api.incidents.router import router as incidents_router
 from tollms.api.exports.router import router as exports_router
+from tollms.api.evals.router import router as evals_router
+from tollms.api.traces.router import router as traces_router
 from tollms.api.messages.router import router as messages_router
+from tollms.api.memory.router import router as memory_router
 from tollms.api.request_logs.router import router as request_logs_router
 from tollms.api.search.router import router as search_router
 from tollms.api.shares.router import router as shares_router
@@ -220,8 +223,11 @@ def create_app() -> FastAPI:
     app.include_router(settings_router)
     app.include_router(search_router)
     app.include_router(exports_router)
+    app.include_router(evals_router)
+    app.include_router(traces_router)
     app.include_router(shares_router)
     app.include_router(messages_router)
+    app.include_router(memory_router)
     app.include_router(request_logs_router)
     app.include_router(admin_router)
     app.include_router(keys_router)

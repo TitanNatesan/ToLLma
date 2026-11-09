@@ -168,6 +168,50 @@ def check_pools(db: Session, ctx, estimated_cost: Decimal) -> tuple[str, uuid.UU
     return None
 
 
+def check_pools_closed(
+    db: Session, *, key_id=None, user_id=None, org_id=None,
+    estimated_cost: Decimal,
+) -> tuple[str, uuid.UUID] | None:
+    """Fail-CLOSED pool check for NEW session-billed paths (agent session
+    runs, embedding probe). Same breach semantics as :func:`check_pools`, but
+    any lookup failure raises 503 instead of allowing unseen spend — a pool
+    position that cannot be read must deny, never permit. :func:`check_pools`
+    keeps its pre-existing fail-open behavior (gateway legacy); new paths opt
+    in here. Breach still appends one ``threshold_exceeded`` event (best
+    effort: a failed event write never un-denies the breach).
+    """
+    from tollms.core.exceptions import ServiceUnavailableError
+
+    try:
+        pools = matching_pools(
+            db, key_id=key_id, user_id=user_id, org_id=org_id)
+    except Exception:
+        logger.warning("budgets: pool lookup failed (fail-closed)", exc_info=True)
+        raise ServiceUnavailableError("budget pool check unavailable") from None
+    estimate = usd_to_micros(estimated_cost or 0)
+    for pool in sorted(pools, key=lambda p: (p.scope_type, str(p.scope_id))):
+        try:
+            spent = pool_spent_micros(db, pool)
+        except Exception:
+            logger.warning("budgets: pool spend lookup failed (fail-closed)",
+                           exc_info=True)
+            raise ServiceUnavailableError("budget pool check unavailable") from None
+        if spent + estimate > usd_to_micros(pool.limit_usd):
+            try:
+                db.add(BudgetEvent(pool_id=pool.id, kind="threshold_exceeded"))
+                db.commit()
+            except Exception:
+                logger.warning("budgets: breach event write failed", exc_info=True)
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+            logger.info("budgets: pool breached (fail-closed): %s (%s)",
+                        pool.id, pool.scope_type)
+            return f"pool_limit_exceeded:{pool.scope_type}", pool.id
+    return None
+
+
 def record_reset(db: Session, pool_id: uuid.UUID) -> BudgetEvent:
     """Append a `reset` event (window rollover marker)."""
     event = BudgetEvent(pool_id=pool_id, kind="reset")

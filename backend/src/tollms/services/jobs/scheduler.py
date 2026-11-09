@@ -414,6 +414,43 @@ def _deletion_job() -> None:
 # /api/v1/conversations/{id} (existing API). Hidden empty conversations stay
 # hidden via the message_count filter (frontend behavior, untouched).
 
+def _memory_sweep_job() -> None:
+    """Expire past-``expires_at`` memory facts (active -> deleted).
+
+    Inline update (no api import: services/ never imports tollms.api);
+    canonical logic lives in ``api.memory.service.sweep_expired_memory``.
+    Qdrant point drops follow via mapping ``point_id`` read-back.
+    """
+    from datetime import datetime, timezone
+
+    from sqlalchemy import select
+
+    from tollms.models.memory import MemoryFact
+
+    with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
+        if not acquired:
+            logger.warning("memory sweep skipped: lock held")
+            return
+        db = SessionLocal()
+        try:
+            rows = db.scalars(
+                select(MemoryFact).where(
+                    MemoryFact.status == "active",
+                    MemoryFact.expires_at.is_not(None),
+                    MemoryFact.expires_at <= datetime.now(timezone.utc),
+                )
+            ).all()
+            for fact in rows:
+                fact.status = "deleted"
+            db.commit()
+            logger.info("memory sweep finished: %d facts expired", len(rows))
+        except Exception:
+            db.rollback()
+            logger.exception("memory sweep crashed")
+        finally:
+            db.close()
+
+
 def _promptlog_cleanup_job() -> None:
     """Expire prompt-log bodies past their per-row expires_at (metadata kept)."""
     from tollms.services.prompt_logging import retention as retention_engine
@@ -473,6 +510,12 @@ JOB_DEFS: tuple[dict, ...] = (
         "trigger": "interval",
         "days": 1,
     },
+    {
+        "id": "memory-sweep",
+        "func": _memory_sweep_job,
+        "trigger": "interval",
+        "days": 1,
+    },
 )
 
 
@@ -490,7 +533,7 @@ def start() -> None:
         sched.add_job(func, trigger, id=job_id, replace_existing=True, **options)
     sched.start()
     _scheduler = sched
-    logger.info("operations scheduler started (holds 5m, health 24h, rollup 1h, cleanup 1d, deletion 1d, promptlog 1d)")
+    logger.info("operations scheduler started (holds 5m, health 24h, rollup 1h, cleanup 1d, deletion 1d, promptlog 1d, memory 1d)")
 
 
 def shutdown() -> None:

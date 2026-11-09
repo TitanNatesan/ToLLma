@@ -2,7 +2,8 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile
+from fastapi import (APIRouter, Depends, File, Form, HTTPException,
+                     Request, UploadFile)
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
@@ -11,7 +12,7 @@ from tollms.core.security import require_active_user
 from tollms.models.user import User
 from tollms.api.attachments import service
 from tollms.api.attachments.schemas import AttachmentRead, AttachmentUploadResponse
-from tollms.services.gateway.attachments import storage_root
+from tollms.services.gateway.attachments import max_bytes, storage_root
 
 router = APIRouter(prefix="/api/v1/chat/attachments", tags=["attachments"])
 
@@ -20,10 +21,30 @@ router = APIRouter(prefix="/api/v1/chat/attachments", tags=["attachments"])
 async def upload(
     file: UploadFile = File(...),
     conversation_id: uuid.UUID | None = Form(default=None),
+    request: Request = None,  # type: ignore[assignment]
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
 ) -> AttachmentUploadResponse:
-    data = await file.read()
+    # Cap BEFORE the full read (same cap the service enforces): Content-Length
+    # short-circuits oversize bodies, then a chunked read enforces the same
+    # cap on lying clients — an unbounded ``await file.read()`` is an OOM.
+    cap = max_bytes()
+    try:
+        declared = int((request.headers.get("content-length", "0")
+                        if request is not None else "0") or "0")
+    except ValueError:
+        declared = 0
+    if declared > cap:
+        raise HTTPException(status_code=413, detail="file too large")
+    body = bytearray()
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        body.extend(chunk)
+        if len(body) > cap:
+            raise HTTPException(status_code=413, detail="file too large")
+    data = bytes(body)
     row = service.upload_attachment(
         db,
         user_id=user.id,

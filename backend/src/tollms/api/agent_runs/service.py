@@ -202,19 +202,33 @@ def _session_spend_gate(db: Session, run: dict) -> Callable[[Decimal], None]:
     then fails, same as the public budget path). Usage itself is recorded on
     the run ledger — the executor rolls tokens/cost into ``agent_runs`` per
     step — so there is deliberately no Valkey hold mirror here (no key to
-    reserve against; session spend never touches the key ledgers). Pool
-    lookup failures fail open, inherited from ``check_pools``.
+    reserve against; session spend never touches the key ledgers).
+
+    Fail-CLOSED: the pool position comes from ``check_pools_closed`` — a
+    pool lookup that cannot be evaluated denies (503) instead of allowing
+    unseen spend. The pre-existing fail-open in ``services.gateway.limits``
+    (a Valkey outage allows public key-authed traffic) is deliberately
+    untouched: accepted pre-existing risk for the key-authed plane, while
+    these NEW V2 session paths never spend they cannot see.
     """
-    from types import SimpleNamespace
+    from tollms.core.exceptions import ServiceUnavailableError
 
     from tollms.services.budgets import pools as pools_engine
 
-    ctx = SimpleNamespace(key_id=None, user_id=run["owner_user_id"],
-                          org_id=run["owner_org_id"])
+    ids = {"key_id": None, "user_id": run["owner_user_id"],
+           "org_id": run["owner_org_id"]}
 
     def _gate(total: Decimal) -> None:
         del total
-        hit = pools_engine.check_pools(db, ctx, Decimal("0.01"))
+        try:
+            hit = pools_engine.check_pools_closed(
+                db, estimated_cost=Decimal("0.01"), **ids)
+        except ServiceUnavailableError:
+            raise
+        except Exception:
+            logger.warning("agent_runs: session pool check failed (fail-closed)",
+                           exc_info=True)
+            raise ServiceUnavailableError("budget pool check unavailable") from None
         if hit is not None:
             raise TooManyRequestsError(hit[0])
 
@@ -264,6 +278,11 @@ def _start_run(
     spend_gate_factory: Callable[[dict], Callable[[Decimal], None] | None] | None = None,
     grant_check: Callable[[], bool] | None = None,
 ) -> tuple[dict, bool]:
+    """Invoke contract: callers authorize FIRST (``test_invoke`` runs
+    ``check_can_run``; ``public_invoke`` runs the key-owner/grant checks, both
+    404-oracle before any replay read), then ``create_run`` replays only
+    within this agent's owner scope — a client key from another tenant can
+    never resolve (or leak trace/cost from) a foreign run."""
     run, replayed = executor_engine.create_run(
         db, agent_id=agent["id"], agent_version_id=version["id"],
         owner_user_id=agent["owner_user_id"], owner_org_id=agent["owner_org_id"],

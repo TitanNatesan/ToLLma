@@ -114,6 +114,9 @@ from tollms.models.embedding_mappings import (  # noqa: F401
     KbEmbeddingMigration,
     MemoryFactEmbedding,
 )
+from tollms.models.memory import MemoryFact  # noqa: F401
+from tollms.models.tracing import Span, Trace  # noqa: F401
+from tollms.models.evals import EvalDataset, EvalItem, EvalRun  # noqa: F401
 from tollms.models.secrets import (  # noqa: F401
     Secret,
     SecretAccessEvent,

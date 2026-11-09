@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from decimal import Decimal
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -19,6 +20,7 @@ from tollms.api.embedding_models.schemas import EmbeddingModelIn, EmbeddingModel
 from tollms.core.config import get_settings
 from tollms.core.exceptions import (
     ConflictError,
+    ForbiddenError,
     NotFoundError,
     ValidationError,
 )
@@ -218,13 +220,41 @@ async def test_embedding(
 
     Gates: session auth (router-level ``require_active_user`` — rows are a
     platform-global catalog with no owner column, so the read perm IS an
-    active session, same as list/get) + fixed char cap (schema) + usage log
-    below. Budget holds / API-key gates are deliberately NOT enforced here:
-    one tiny probe is abuse-bounded by auth, while full budget enforcement
-    lives on the real generation path (gateway dispatch).
+    active session, same as list/get) + fixed char cap (schema) + per-user
+    probe throttle (30/min, Valkey fixed-window: 429 past the cap, 503
+    fail-closed when Valkey cannot be evaluated) + user-scope pool-cap check
+    (fail-closed: an unreadable pool position denies with 503, a breached
+    pool denies with 403) + usage log below. Full key-policy budget holds
+    stay on the real generation path (gateway dispatch); this probe never
+    spends it cannot see.
     """
     from tollms.api.embd import service as embd_service
+    from tollms.core import rate_limit as rate_limit_engine
+    from tollms.services.budgets import pools as pools_engine
+    from tollms.services.cache import keys as cache_keys
     from tollms.services.embeddings.service import EmbeddingService
+
+    await rate_limit_engine.check_fixed_window(
+        key=cache_keys.auth_rate_limit("embd_probe", str(user_id or "anon")),
+        limit=30, window_seconds=60, scope="embd_probe")
+    if user_id is not None:
+        try:
+            probe_uid = uuid.UUID(str(user_id))
+        except (ValueError, AttributeError, TypeError):
+            probe_uid = None
+        if probe_uid is not None:
+            try:
+                hit = pools_engine.check_pools_closed(
+                    db, user_id=probe_uid, estimated_cost=Decimal("0.01"))
+            except Exception:
+                logger.warning("embedding probe: pool check failed (fail-closed)",
+                               exc_info=True)
+                from tollms.core.exceptions import ServiceUnavailableError
+
+                raise ServiceUnavailableError(
+                    "budget pool check unavailable") from None
+            if hit is not None:
+                raise ForbiddenError(hit[0])
 
     cleaned = text.strip()
     if not cleaned:

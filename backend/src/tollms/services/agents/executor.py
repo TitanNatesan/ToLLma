@@ -112,17 +112,75 @@ def get_run(db: Session, run_id: uuid.UUID) -> dict | None:
     return None if row is None else dict(zip(RUN_KEYS, row))
 
 
-def get_run_by_key(db: Session, idempotency_key: str) -> dict | None:
-    """Replay lookup for idempotent invoke."""
-    row = db.execute(text(
-        "SELECT id, agent_id, agent_version_id, owner_user_id, owner_org_id, "
-        "initiated_by_user_id, api_key_id, conversation_id, trace_id, status, "
-        "idempotency_key, total_tokens, total_cost_usd, latency_ms, "
-        "started_at, finished_at, error_code, cancelled_by, created_at, "
-        "updated_at FROM agent_runs WHERE idempotency_key = :key"),
-        {"key": idempotency_key},
-    ).first()
+# No-migration UQ shim: ``uq_agent_runs_key`` is global, so two scopes may
+# own the same client-supplied key. Scoped lookups below never replay a
+# foreign row; a foreign-owned key isolates onto ``_fallback_key`` instead.
+_SCOPE_SEP = "::tenant="
+
+
+def get_run_by_key(
+    db: Session, idempotency_key: str, *,
+    agent_id: uuid.UUID | None = None,
+    owner_user_id: uuid.UUID | None = None,
+    owner_org_id: uuid.UUID | None = None,
+) -> dict | None:
+    """Replay lookup for idempotent invoke.
+
+    Unscoped (legacy) callers keep the old global behavior. Invoke paths pass
+    ``agent_id`` + the agent's owner scope so one tenant's key can never
+    resolve another tenant's run (trace/cost stay in-scope).
+    """
+    query = ("SELECT id, agent_id, agent_version_id, owner_user_id, "
+             "owner_org_id, initiated_by_user_id, api_key_id, conversation_id, "
+             "trace_id, status, idempotency_key, total_tokens, total_cost_usd, "
+             "latency_ms, started_at, finished_at, error_code, cancelled_by, "
+             "created_at, updated_at FROM agent_runs WHERE idempotency_key = :key")
+    params: dict = {"key": idempotency_key}
+    if agent_id is not None:
+        query += " AND agent_id = :agent"
+        params["agent"] = agent_id
+    if owner_user_id is not None:
+        query += " AND owner_user_id = :owner_user AND owner_org_id IS NULL"
+        params["owner_user"] = owner_user_id
+    elif owner_org_id is not None:
+        query += " AND owner_org_id = :owner_org AND owner_user_id IS NULL"
+        params["owner_org"] = owner_org_id
+    row = db.execute(text(query), params).first()
     return None if row is None else dict(zip(RUN_KEYS, row))
+
+
+def _fallback_key(
+    idempotency_key: str, *, agent_id: uuid.UUID,
+    owner_user_id: uuid.UUID | None, owner_org_id: uuid.UUID | None,
+) -> str:
+    """Deterministic per-scope key when the raw key is foreign-owned."""
+    scope = (f"user:{owner_user_id}" if owner_user_id is not None
+             else f"org:{owner_org_id}")
+    return f"{idempotency_key}{_SCOPE_SEP}{scope}:agent:{agent_id}"
+
+
+def _insert_run_row(
+    db: Session, *, run_id: uuid.UUID, agent_id: uuid.UUID,
+    agent_version_id: uuid.UUID, owner_user_id: uuid.UUID | None,
+    owner_org_id: uuid.UUID | None, initiated_by_user_id: uuid.UUID,
+    api_key_id: uuid.UUID | None, conversation_id: uuid.UUID | None,
+    trace_id: str, store_key: str, now,
+) -> None:
+    db.execute(text(
+        "INSERT INTO agent_runs (id, agent_version_id, agent_id, "
+        "owner_user_id, owner_org_id, initiated_by_user_id, api_key_id, "
+        "conversation_id, trace_id, status, idempotency_key, "
+        "total_tokens, total_cost_usd, started_at, created_at, updated_at)"
+        " VALUES (:id, :version, :agent, :owner_user, :owner_org, "
+        ":initiated_by, :api_key, :conversation, :trace, 'queued', "
+        ":key, 0, 0, :now, :now, :now)"),
+        {"id": run_id, "version": agent_version_id, "agent": agent_id,
+         "owner_user": owner_user_id, "owner_org": owner_org_id,
+         "initiated_by": initiated_by_user_id, "api_key": api_key_id,
+         "conversation": conversation_id, "trace": trace_id,
+         "key": store_key, "now": now},
+    )
+    db.commit()
 
 
 def create_run(
@@ -152,33 +210,54 @@ def create_run(
         idempotency_key=idempotency_key, api_key_id=api_key_id,
         conversation_id=conversation_id,
     )
-    existing = get_run_by_key(db, idempotency_key)
+    scope = {"agent_id": agent_id, "owner_user_id": owner_user_id,
+             "owner_org_id": owner_org_id}
+    existing = get_run_by_key(db, idempotency_key, **scope)
     if existing is not None:
         return existing, True
+    # Foreign-owned key (global UQ, no migration): isolate onto a
+    # deterministic per-scope derived key — never replay their run.
+    store_key = idempotency_key
+    if get_run_by_key(db, idempotency_key) is not None:
+        store_key = _fallback_key(idempotency_key, **scope)
+        existing = get_run_by_key(db, store_key, **scope)
+        if existing is not None:
+            return existing, True
     run_id = uuid.uuid4()
     now = _utcnow()
     try:
-        db.execute(text(
-            "INSERT INTO agent_runs (id, agent_version_id, agent_id, "
-            "owner_user_id, owner_org_id, initiated_by_user_id, api_key_id, "
-            "conversation_id, trace_id, status, idempotency_key, "
-            "total_tokens, total_cost_usd, started_at, created_at, updated_at)"
-            " VALUES (:id, :version, :agent, :owner_user, :owner_org, "
-            ":initiated_by, :api_key, :conversation, :trace, 'queued', "
-            ":key, 0, 0, :now, :now, :now)"),
-            {"id": run_id, "version": agent_version_id, "agent": agent_id,
-             "owner_user": owner_user_id, "owner_org": owner_org_id,
-             "initiated_by": initiated_by_user_id, "api_key": api_key_id,
-             "conversation": conversation_id, "trace": trace_id,
-             "key": idempotency_key, "now": now},
-        )
-        db.commit()
+        _insert_run_row(
+            db, run_id=run_id, agent_id=agent_id,
+            agent_version_id=agent_version_id, owner_user_id=owner_user_id,
+            owner_org_id=owner_org_id, initiated_by_user_id=initiated_by_user_id,
+            api_key_id=api_key_id, conversation_id=conversation_id,
+            trace_id=trace_id, store_key=store_key, now=now)
     except IntegrityError:
         db.rollback()
-        existing = get_run_by_key(db, idempotency_key)
-        if existing is None:
+        existing = get_run_by_key(db, store_key, **scope)
+        if existing is not None:
+            return existing, True
+        if store_key != idempotency_key:
             raise
-        return existing, True
+        # Lost a same-instant race against a foreign scope: isolate once.
+        store_key = _fallback_key(idempotency_key, **scope)
+        existing = get_run_by_key(db, store_key, **scope)
+        if existing is not None:
+            return existing, True
+        try:
+            _insert_run_row(
+                db, run_id=run_id, agent_id=agent_id,
+                agent_version_id=agent_version_id, owner_user_id=owner_user_id,
+                owner_org_id=owner_org_id,
+                initiated_by_user_id=initiated_by_user_id,
+                api_key_id=api_key_id, conversation_id=conversation_id,
+                trace_id=trace_id, store_key=store_key, now=now)
+        except IntegrityError:
+            db.rollback()
+            existing = get_run_by_key(db, store_key, **scope)
+            if existing is None:
+                raise
+            return existing, True
     run = get_run(db, run_id)
     assert run is not None
     assert_attribution_complete(run)

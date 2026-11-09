@@ -4,6 +4,38 @@ export const API = "http://localhost:8000";
 // Backend runs in a container; the mock LLM runs on the host.
 export const MOCK_URL = "http://host.docker.internal:4899";
 
+/**
+ * Mock the session bootstrap for fully-hermetic specs.
+ *
+ * The Shell gates on a presence cookie (`tollma_session`, set by real auth)
+ * then loads `/auth/me` from the browser. Browser-side API calls are
+ * origin-bound (backend CORS), so specs running against a dev server on a
+ * non-allowlisted port mock `/auth/me` instead. Pair with `apiLoginAs`
+ * (which plants the real cookies); feature APIs stay page.route-mocked.
+ * In CI (same-origin :3000) the mock simply wins deterministically.
+ */
+export async function mockAuthUser(page: Page): Promise<void> {
+  await page.route("**/auth/me", async (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: "11111111-1111-1111-1111-111111111111",
+        email: "mocked@tollma.ai",
+        full_name: null,
+        username: null,
+        email_verified: true,
+        platform_role: "user",
+        auth_provider: "EMAIL",
+        provider: "local",
+        pending_email: null,
+        avatar_url: null,
+        created_at: "2026-01-01T00:00:00Z",
+      }),
+    }),
+  );
+}
+
 /** Sign up + verify a fresh user in the page's context (cookies persist for UI + page.request). */
 export async function apiLoginAs(page: Page, tag: string): Promise<{ email: string }> {
   const email = `pw-${tag}-${Date.now()}@tollma.ai`;

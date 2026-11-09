@@ -3,12 +3,15 @@
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import {
+  Activity,
   BarChart3,
   BookOpen,
+  Brain,
   Building2,
   Cpu,
   Database,
   FileText,
+  FlaskConical,
   KeyRound,
   LayoutDashboard,
   MessageSquare,
@@ -27,7 +30,7 @@ import { useOrg, useOrgs } from "@/hooks/useOrgs";
 export type OrgSection =
   | "overview" | "chat" | "members" | "teams" | "sets" | "providers" | "guardrails" | "operations"
   | "budgets" | "analytics" | "audit" | "settings" | "docs"
-  | "prompt-logs" | "prompts" | "knowledge"
+  | "prompt-logs" | "prompts" | "knowledge" | "memory" | "evals" | "traces"
   // Legacy sections: no nav item; the page redirects them to operations+tab.
   | "keys" | "requests" | "invitations";
 
@@ -51,6 +54,9 @@ const ITEMS: Item[] = [
   { id: "guardrails", label: "Guardrails", icon: ShieldCheck },
   { id: "prompts", label: "Prompts", icon: FileText },
   { id: "knowledge", label: "Knowledge", icon: Database },
+  { id: "memory", label: "Memory", icon: Brain },
+  { id: "evals", label: "Evals", icon: FlaskConical },
+  { id: "traces", label: "Traces", icon: Activity },
   { id: "prompt-logs", label: "Prompt Logs", icon: ScrollText },
   { id: "keys", label: "API Keys", icon: KeyRound },
   { id: "analytics", label: "Analytics", icon: BarChart3 },
@@ -71,6 +77,9 @@ const UNIFIED_HREF: Partial<Record<OrgSection, string>> = {
   prompts: "/prompts",
   knowledge: "/knowledge",
   "prompt-logs": "/prompt-logs",
+  memory: "/memory",
+  evals: "/evals",
+  traces: "/traces",
   keys: "/api-keys",
   analytics: "/analytics",
   docs: "/docs",
