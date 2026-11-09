@@ -434,17 +434,29 @@ def upload_document(
         content_hash=digest, version_no=version_no, provenance=provenance,
     )
     db.add(doc)
-    db.flush()  # assigns doc.id for the storage key
     from tollms.services.gateway.attachments import safe_name
 
-    doc.storage_uri = f"kb://{kb.id}/{doc.id}/{safe_name(filename)}"
     try:
+        db.flush()  # assigns doc.id for the storage key
+        doc.storage_uri = f"kb://{kb.id}/{doc.id}/{safe_name(filename)}"
         purge.store_object(doc.storage_uri, data, mime)
         job = KbIngestJob(doc_id=doc.id, idempotency_key=key)
         db.add(job)
         db.commit()
     except IntegrityError as exc:
         db.rollback()
+        # Content/key race lost: our object URI is unique per attempt, so
+        # best-effort removal cannot touch the winner's bytes.
+        try:
+            if doc.storage_uri:
+                purge.delete_object(doc.storage_uri)
+        except Exception:
+            pass
+        # Winner committed first: replay their row instead of 500ing. A
+        # same-key/different-content collision stays 409 via _scoped_replay.
+        replayed = _scoped_replay(key)
+        if replayed is not None:
+            return replayed
         raise ConflictError("duplicate ingest (race); retry") from exc
     out: DocumentUploadOut = DocumentUploadOut(
         document_id=doc.id, version_no=doc.version_no,

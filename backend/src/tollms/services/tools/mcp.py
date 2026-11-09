@@ -69,8 +69,13 @@ class HttpxMcpTransport:
         self.timeout_s = timeout_s
 
     def __call__(self, method: str, params: dict) -> dict:
-        headers = ({"Authorization": f"Bearer {self.secret}"}
-                   if self.secret else {})
+        # MCP streamable-HTTP requires the client to accept both JSON and
+        # SSE; without it spec-compliant servers answer 406 (verified live
+        # against FastMCP 1.28.1, which returns a JSON-RPC error body).
+        headers = {"Accept": "application/json, text/event-stream",
+                   "Content-Type": "application/json"}
+        if self.secret:
+            headers["Authorization"] = f"Bearer {self.secret}"
         try:
             response = httpx.post(
                 self.base_url,
@@ -224,6 +229,17 @@ def prepare_call(db: Session, tool: Tool, args: dict, *,
             raise
         except Exception as exc:
             raise ConnectionError(f"mcp call failed: {exc}") from exc
+        # MCP signals tool failure inside result.isError (HTTP stays 200);
+        # without this check failed tools would audit as succeeded.
+        if isinstance(result, dict) and result.get("isError"):
+            detail = ""
+            content = result.get("content")
+            if isinstance(content, list) and content:
+                first = content[0]
+                if isinstance(first, dict) and isinstance(
+                        first.get("text"), str):
+                    detail = f": {first['text'][:200]}"
+            raise ConnectionError(f"mcp tool error{detail}")
         return TransportResponse(status=200, body=result)
 
     return _call, TransportRequest(

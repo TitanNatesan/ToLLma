@@ -216,9 +216,16 @@ def create_run(
     if existing is not None:
         return existing, True
     # Foreign-owned key (global UQ, no migration): isolate onto a
-    # deterministic per-scope derived key — never replay their run.
+    # deterministic per-scope derived key — never replay their run. A
+    # same-scope row observed here is a racing twin's commit: replay it
+    # instead of forking a second execution onto the fallback key.
     store_key = idempotency_key
-    if get_run_by_key(db, idempotency_key) is not None:
+    raw = get_run_by_key(db, idempotency_key)
+    if raw is not None:
+        if (raw.get("agent_id") == agent_id
+                and raw.get("owner_user_id") == owner_user_id
+                and raw.get("owner_org_id") == owner_org_id):
+            return raw, True
         store_key = _fallback_key(idempotency_key, **scope)
         existing = get_run_by_key(db, store_key, **scope)
         if existing is not None:
