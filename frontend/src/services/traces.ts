@@ -18,13 +18,8 @@ import { getAccessToken, useAuthStore } from "@/store/auth";
 
 export const TRACES_BASE = "/api/v1/traces";
 
-/**
- * Backend-validated trace scopes. The traces `_scope` gate allows only
- * user|org (agent → 422).
- * NOTE: agent-scoped traces are future work — re-add "agent" here once the
- * backend grows an agent trace leg.
- */
-export const TRACE_SCOPES = ["user", "org"] as const;
+/** Backend-validated trace scopes (traces `_scope` gate: user|org|agent). */
+export const TRACE_SCOPES = ["user", "org", "agent"] as const;
 export type TraceScopeType = (typeof TRACE_SCOPES)[number];
 
 export interface TraceSummary {

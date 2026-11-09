@@ -2,12 +2,16 @@
 
 import type { ComponentType } from "react";
 import {
+  ArrowDownUp,
   Brain,
   Database,
   Eye,
   FileText,
   Image as ImageIcon,
+  Layers,
   Mic,
+  ScanText,
+  Video,
   Volume2,
   Wrench,
   Zap,
@@ -21,10 +25,15 @@ export type CapabilityKey =
   | "supports_audio_input"
   | "supports_audio_output"
   | "supports_image_generation"
+  | "supports_video_generation"
   | "supports_tool_calling"
   | "supports_reasoning"
   | "supports_streaming"
-  | "supports_embeddings";
+  | "supports_embeddings"
+  | "supports_ocr_extraction"
+  | "supports_text_embeddings"
+  | "supports_multimodal_embeddings"
+  | "supports_reranking";
 
 interface CapMeta {
   label: string;
@@ -82,11 +91,41 @@ export const CAPABILITY_CONFIG: Record<CapabilityKey, CapMeta> = {
     icon: Zap,
     description: "Supports progressive server-sent event (SSE) streaming",
   },
+  supports_video_generation: {
+    label: "Video Gen",
+    shortLabel: "Video",
+    icon: Video,
+    description: "Can generate video",
+  },
   supports_embeddings: {
     label: "Embeddings",
     shortLabel: "Embed",
     icon: Database,
-    description: "Can generate high-dimensional vector embeddings",
+    description: "Can generate high-dimensional vector embeddings (legacy aggregate)",
+  },
+  supports_ocr_extraction: {
+    label: "OCR",
+    shortLabel: "OCR",
+    icon: ScanText,
+    description: "Can extract text from documents and images (OCR)",
+  },
+  supports_text_embeddings: {
+    label: "Text Embed",
+    shortLabel: "Txt-Emb",
+    icon: Layers,
+    description: "Text-input-only embedding models",
+  },
+  supports_multimodal_embeddings: {
+    label: "Multi Embed",
+    shortLabel: "Multi-Emb",
+    icon: Layers,
+    description: "Image, audio, video, or PDF-input embedding models",
+  },
+  supports_reranking: {
+    label: "Rerank",
+    shortLabel: "Rerank",
+    icon: ArrowDownUp,
+    description: "Reranking models",
   },
 };
 

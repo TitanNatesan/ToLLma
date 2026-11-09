@@ -4,8 +4,8 @@
  * Session test-invoke, run/step inspector reads, SSE event stream, cancel,
  * and approval approve/reject/list. Approve resumes the run; reject parks it
  * terminal (backend `decide_or_404`). The `comment` reason is sent on every
- * decision — the backend accepts but currently ignores it (recorded client-side
- * in the inbox UI instead).
+ * decision and the backend persists it as `decision_note` (read back on the
+ * list/single reads; the inbox renders the backend note whenever present).
  *
  * Authz is server-owned (404-oracle); this client never gates on roles.
  */
@@ -122,9 +122,8 @@ export function rejectRunApproval(id: string, comment?: string | null): Promise<
 }
 
 /**
- * Single-approval read (`GET /api/v1/agent-runs/approvals/{approval_id}`).
- * NOTE: the backend does not expose this route yet (only approve/reject POST
- * + per-run list, which returns pending rows) — callers must tolerate 404.
+ * Single-approval read (`GET /api/v1/agent-runs/approvals/{approval_id}`,
+ * incl. `decision_note`). Callers must still tolerate 404 (oracle-hidden).
  */
 export function getRunApproval(id: string): Promise<AgentRunApproval> {
   return apiRequest<AgentRunApproval>(

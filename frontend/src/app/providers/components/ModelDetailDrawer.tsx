@@ -31,16 +31,21 @@ interface ModelDetailDrawerProps {
   orgId?: string;
 }
 
-const CAPS_LIST = [
+export const CAPS_LIST = [
   "supports_text",
   "supports_vision",
   "supports_audio_input",
   "supports_audio_output",
   "supports_image_generation",
+  "supports_video_generation",
   "supports_tool_calling",
   "supports_reasoning",
   "supports_embeddings",
   "supports_streaming",
+  "supports_ocr_extraction",
+  "supports_text_embeddings",
+  "supports_multimodal_embeddings",
+  "supports_reranking",
 ] as const;
 
 export function ModelDetailDrawer({

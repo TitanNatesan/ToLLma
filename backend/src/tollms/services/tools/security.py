@@ -9,16 +9,21 @@ restricts further to named hosts. Redirects are walked manually (max 3)
 so every hop is re-validated — never delegate to a client that follows
 redirects silently.
 
-Residual: validation resolves the hostname and the fetch re-resolves it,
-so a hostile DNS that flips answers between the two (DNS rebinding)
-could steer the socket elsewhere. There is no DNS pinning available at
-this layer (no custom resolver with pinned answers), so short-TTL
-hostile domains are an accepted known residual; the allowlist narrows it
-to named hosts when set.
+DNS rebinding: every validated hostname→IPs answer is pinned for the
+request duration (``pinned_dns`` scopes ``socket.getaddrinfo``), so the
+fetch dials only the validated answer set — a hostile DNS that flips
+answers mid-request cannot steer the socket. Pinning covers the full
+validated set (failover across answers preserved), keeps SNI/Host
+untouched (no cert breakage), and re-resolves per request (no stale TTL).
+The ``pinned_dns`` patch is process-global while held: concurrent
+requests for *other* hosts fall through to real DNS, and overlapping pins
+for the same host each held validated-public answers, so the worst case
+dials a validated-public IP. The allowlist still narrows to named hosts.
 """
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import logging
 import re
@@ -70,8 +75,34 @@ def _ip_denied(ip: str) -> str | None:
     return None
 
 
+@contextlib.contextmanager
+def pinned_dns(pins: dict[str, list[str]]):
+    """Scope ``socket.getaddrinfo`` to validated answers (rebinding guard).
+
+    Pinned hosts resolve to exactly their validated IP set; every other
+    host falls through to real DNS. Yields the pins. Restores on exit.
+    """
+    real = socket.getaddrinfo
+    table = {h.lower(): list(ips) for h, ips in pins.items()}
+
+    def _patched(host, port, *args, **kwargs):  # type: ignore[no-untyped-def]
+        hit = table.get((host or "").lower())
+        if hit is None:
+            return real(host, port, *args, **kwargs)
+        fam = lambda ip: socket.AF_INET6 if ":" in ip else socket.AF_INET
+        return [(fam(ip), socket.SOCK_STREAM, socket.IPPROTO_TCP,
+                 "", (ip, port)) for ip in hit]
+
+    socket.getaddrinfo = _patched  # type: ignore[method-assign]
+    try:
+        yield dict(table)
+    finally:
+        socket.getaddrinfo = real  # type: ignore[method-assign]
+
+
 def assert_url_allowed(url: str, *, allowlist: list[str] | None = None,
-                       resolve: Callable[[str], list[str]] | None = None) -> str:
+                       resolve: Callable[[str], list[str]] | None = None,
+                       _pins: dict[str, list[str]] | None = None) -> str:
     """Validate an outbound tool/MCP URL. Returns the URL or raises 403."""
     parsed = urlparse(url or "")
     if parsed.scheme not in ("http", "https"):
@@ -86,6 +117,8 @@ def assert_url_allowed(url: str, *, allowlist: list[str] | None = None,
         ips = [host]
     except ValueError:
         ips = (resolve or _default_resolve)(host)
+    if _pins is not None:
+        _pins[host] = list(ips)
     for ip in ips:
         reason = _ip_denied(ip)
         if reason is not None:
@@ -96,15 +129,28 @@ def assert_url_allowed(url: str, *, allowlist: list[str] | None = None,
 def walk_redirects(url: str, *, fetch: Callable[[str], tuple[int, dict, Any]],
                    allowlist: list[str] | None = None,
                    resolve: Callable[[str], list[str]] | None = None,
-                   max_redirects: int = MAX_REDIRECTS) -> tuple[Any, str]:
-    """GET-less redirect walk: every hop re-validated. Returns (body, final_url)."""
-    current = assert_url_allowed(url, allowlist=allowlist, resolve=resolve)
+                   max_redirects: int = MAX_REDIRECTS,
+                   pin_dns: bool = True) -> tuple[Any, str]:
+    """GET-less redirect walk: every hop re-validated. Returns (body, final_url).
+
+    With ``pin_dns`` (default) each hop's validated answers pin
+    ``socket.getaddrinfo`` around that hop's fetch, closing the
+    validate-to-fetch rebinding gap without touching SNI/Host.
+    """
+    pins: dict[str, list[str]] = {}
+    current = assert_url_allowed(url, allowlist=allowlist, resolve=resolve,
+                                 _pins=pins if pin_dns else None)
     for _ in range(max_redirects + 1):
-        status, headers, body = fetch(current)
+        if pin_dns:
+            with pinned_dns(pins):
+                status, headers, body = fetch(current)
+        else:
+            status, headers, body = fetch(current)
         if status in (301, 302, 303, 307, 308) and headers.get("location"):
             current = assert_url_allowed(
                 urljoin(current, headers["location"]),
-                allowlist=allowlist, resolve=resolve)
+                allowlist=allowlist, resolve=resolve,
+                _pins=pins if pin_dns else None)
             continue
         return body, current
     raise ForbiddenError("egress_blocked: too many redirects")

@@ -25,7 +25,12 @@ from tollms.models.embedding_mappings import (
 MODEL_CLASSES = (KbChunkEmbedding, MemoryFactEmbedding)
 COLLECTION_PREFIXES = {"kb_chunks": KbChunkEmbedding, "memory_facts": MemoryFactEmbedding}
 
-_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_.\-]{0,127}$")
+# Model keys may carry ":" tags (e.g. the seeded platform key
+# `nomic-embed-text:latest`), but the Qdrant REST layer rejects ":"
+# in collection path params (live 422). Sanitize in this one
+# function so PG rows and Qdrant stay consistent; valid keys map
+# identically (no existing collection renames).
+_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_.:\-]{0,127}$")
 
 
 def collection_name_for(model_key: str, kind: str = "kb_chunks") -> str:
@@ -34,7 +39,7 @@ def collection_name_for(model_key: str, kind: str = "kb_chunks") -> str:
         raise ValidationError(f"unknown embedding collection kind: {kind!r}")
     if not _KEY_RE.match(model_key or ""):
         raise ValidationError(f"invalid embedding model key: {model_key!r}")
-    return f"{kind}__{model_key}"
+    return f"{kind}__{model_key.replace(':', '-')}"
 
 
 def _ref_col(model_cls: type) -> str:

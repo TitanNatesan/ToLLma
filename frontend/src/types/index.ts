@@ -147,10 +147,15 @@ export interface AIModel {
   supports_audio_input: boolean;
   supports_audio_output: boolean;
   supports_image_generation: boolean;
+  supports_video_generation?: boolean;
   supports_tool_calling: boolean;
   supports_reasoning: boolean;
   supports_embeddings: boolean;
   supports_streaming: boolean;
+  supports_ocr_extraction?: boolean;
+  supports_text_embeddings?: boolean;
+  supports_multimodal_embeddings?: boolean;
+  supports_reranking?: boolean;
   reasoning_options?: ReasoningOption[] | null;
   context_window: number | null;
   max_output_tokens: number | null;

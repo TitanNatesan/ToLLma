@@ -76,13 +76,16 @@ class HttpxMcpTransport:
                    "Content-Type": "application/json"}
         if self.secret:
             headers["Authorization"] = f"Bearer {self.secret}"
+        pins: dict[str, list[str]] = {}
+        security_engine.assert_url_allowed(self.base_url, _pins=pins)
         try:
-            response = httpx.post(
-                self.base_url,
-                json={"jsonrpc": "2.0", "id": uuid.uuid4().hex,
-                      "method": method, "params": params},
-                headers=headers, timeout=self.timeout_s,
-                follow_redirects=False)
+            with security_engine.pinned_dns(pins):
+                response = httpx.post(
+                    self.base_url,
+                    json={"jsonrpc": "2.0", "id": uuid.uuid4().hex,
+                          "method": method, "params": params},
+                    headers=headers, timeout=self.timeout_s,
+                    follow_redirects=False)
         except httpx.TimeoutException as exc:
             raise TimeoutError(f"mcp timed out: {exc}") from exc
         except httpx.HTTPError as exc:

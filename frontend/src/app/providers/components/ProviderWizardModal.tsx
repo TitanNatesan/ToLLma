@@ -282,7 +282,7 @@ export function getModelScope(
   return null;
 }
 
-const CAP_FILTERS: Array<[string, string]> = [
+export const CAP_FILTERS: Array<[string, string]> = [
   ["supports_text", "text"],
   ["supports_vision", "vision"],
   ["supports_audio_input", "audio-in"],
@@ -291,6 +291,7 @@ const CAP_FILTERS: Array<[string, string]> = [
   ["supports_video_generation", "video-gen"],
   ["supports_tool_calling", "tools"],
   ["supports_reasoning", "reasoning"],
+  ["supports_embeddings", "embeddings"],
   ["supports_streaming", "streaming"],
   ["supports_ocr_extraction", "ocr"],
   ["supports_text_embeddings", "text-embed"],

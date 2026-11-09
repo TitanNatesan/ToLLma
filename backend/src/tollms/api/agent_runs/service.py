@@ -480,7 +480,7 @@ def caller_team_ids(db: Session, user_id: uuid.UUID) -> tuple:
     try:
         from sqlalchemy import select
 
-        from tollms.models.organization import Membership, TeamMembership
+        from tollms.models.organization import Membership, MembershipState, TeamMembership
 
         membership_ids = select(Membership.id).where(
             Membership.user_id == user_id,
