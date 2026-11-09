@@ -60,6 +60,12 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # LOSSY: dropping ``kb_ingest_jobs.kb_id`` destroys the scope the scoped
+    # uniqueness depends on. After downgrade, same-key rows that lived in
+    # different KBs collide under the restored global UQ (the create above
+    # aborts untouched on violation - resolve by re-scoping those keys
+    # first), and per-KB replay attribution is unrecoverable from the DB
+    # alone (re-upload to rebuild). No data rows are deleted by this path.
     op.drop_constraint(
         "uq_kb_ingest_jobs_kb_key", "kb_ingest_jobs", type_="unique")
     op.drop_index("ix_kb_ingest_jobs_kb", table_name="kb_ingest_jobs")
