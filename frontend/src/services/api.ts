@@ -35,6 +35,7 @@ import type {
   MessageHistory,
   ModelSort,
   Provider,
+  ProviderReliability,
   PublicShare,
   RegisterResult,
   RepositoryLookup,
@@ -197,6 +198,9 @@ export const validateProvider = (id: string) => post<ValidationResult>(`/api/v1/
 export const discoverProviderModels = (id: string) => post<DiscoveryResult>(`/api/v1/providers/${id}/discover`, {});
 export const draftValidateProvider = (body: { provider_type: string; credentials: Record<string, unknown> }) =>
   post<DraftValidation>("/api/v1/providers/draft-validate", body);
+/** Breaker + health read for one provider (never probes). */
+export const getProviderReliability = (id: string) =>
+  get<ProviderReliability>(`/api/v1/providers/${id}/reliability`);
 export const registerProvider = (body: Record<string, unknown>) => post<RegisterResult>("/api/v1/providers/register", body);
 
 // --- Models ---

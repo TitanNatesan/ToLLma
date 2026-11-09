@@ -112,6 +112,56 @@ Qdrant is unreachable); `frontend` has no healthcheck (liveness = HTTP 307
 on `/`). "All 8 healthy" therefore means: 6× `healthy` + qdrant serving
 `/collections` + frontend serving `/`.
 
+### 3a. Liveness vs functional readiness (which endpoint each probe hits)
+
+Liveness (`/health` → always 200 `{"status":"ok"}`) only proves the process
+answers. Compose probes hit the **readiness** endpoints so `healthy` means
+the service can actually do its job:
+
+| Service | Probe | Ready verdict | Unready verdict |
+|---|---|---|---|
+| `backend` | `GET :8000/health/ready` | 200 `database: reachable` (live `SELECT 1`) | **503** `database: unreachable` |
+| `embd` | `GET :8002/ready` (open minimal, no secret) | 200 `ready:true` + servable model keys | **503** `ready:false` (`no active model with verified dimensions`) |
+| `ocr` | `GET :8003/ready` (open minimal, no secret) | 200 `ready:true` (capability confirmed) | **503** `ready:false` (`OCR capability unconfirmed`) |
+| `qdrant` | none in-container; probe from backend net: `GET http://qdrant:6333/collections` → 200 | collections listed | connection refused / non-2xx (backend fails closed) |
+| `laya` | `GET :8001/health` | `model_loaded:true` (allow ~30s load) | process down |
+| `valkey` | `valkey-cli ping` → PONG | PONG | connection refused |
+| `postgres` | `pg_isready` | accepting connections | not accepting |
+
+Notes:
+
+- embd/ocr readiness verdicts are open (no Bearer needed); model inventory
+  stays Bearer-gated. A 503 there never leaks keys.
+- `backend` `depends_on` embd/ocr/qdrant is `service_started`, not
+  `service_healthy`, so a cold embd/ocr (still 503 `/ready`) can never
+  deadlock backend boot; the backend fails closed per-call until they
+  report ready.
+- Operator one-liners (from the host; embd/ocr have no host ports, so run
+  the equivalent from inside `tollms-backend` with base `http://embd:8002`
+  / `http://ocr:8003`):
+  `curl -sf http://localhost:8000/health/ready`.
+
+### 3b. Suggested alerting thresholds
+
+No metrics pipeline ships in compose; wire these into whatever watches the
+deployment (Uptime-Kuma / Prometheus / PagerDuty — thresholds, not tooling):
+
+| Signal | Warn | Page | Why |
+|---|---|---|---|
+| `backend /health/ready` non-200 for > 2 min | — | yes | Postgres unreachable: app is read/write-down |
+| `backend` 5xx rate (per 5 min) | > 0.5% | > 2% | Gateway/budget paths must stay near-zero 5xx |
+| `backend` p95 latency (per 5 min) | > 2 s | > 5 s | Upstream/provider stall or pool exhaustion |
+| `embd /ready` 503 for > 5 min | yes | — | KB ingest + memory recall degraded (fail-closed) |
+| `ocr /ready` 503 for > 5 min | yes | — | OCR extraction path down |
+| `qdrant /collections` non-200 from backend net | yes | > 10 min | Vector recall/ingest down (backend fails closed) |
+| `valkey` `used_memory_human` | > 70% `maxmemory` | > 90% | Evictions/latency; backend treats cache as bypassable |
+| Host disk (`postgres_data`, `qdrant_data` volumes) | > 70% | > 85% | Snapshot/restore headroom + WAL growth |
+| Scheduler silence: no `operations scheduler started` / sweep `finished` log lines for > 26 h | yes | — | Retention/eval sweeps stalled (holds/events/logs/KB rows accumulate) |
+
+Rationale for the page/warn split: cache, embd, ocr, and qdrant outages
+degrade (fail-closed paths) but the core request path still answers;
+database-down and 5xx/latency blowouts do not.
+
 Restart one service at a time; run the functional probe before moving on.
 Backend goes LAST so every dependency restart is observed through a live
 backend; after the backend restart, verify boot + head + downstream reach.
@@ -153,6 +203,23 @@ one chunk per call (`services/kb/indexing.py`). Do not "fix" by batching
 indexer calls until the provider supports OpenAI-shape batch input; the
 per-vector cost below already reflects the sequential path.
 
+## 5a. Compose resource caps (conservative, qdrant/embd/ocr only)
+
+`docker-compose.yml` sets `mem_limit`/`cpus` on exactly three services.
+`backend`/`frontend`/`postgres` are deliberately uncapped — no production
+memory profile was measured for them, and a wrong cap OOM-kills the
+write path. Revisit only with measured RSS/p95 data.
+
+| Service | `mem_limit` | `cpus` | Basis |
+|---|---|---|---|
+| `qdrant` | 4g | 2.0 | Memory-mapped vector index needs headroom; data itself lives on `qdrant_data` |
+| `embd` | 1g | 1.0 | Thin FastAPI proxy over the external provider (no local weights); bounded batch sizes |
+| `ocr` | 2g | 2.0 | Local image decode/pixel buffers spike per request |
+
+`docker compose config -q` passes with these in place. Caps are headroom,
+not targets: alert on sustained > 70% of cap before raising, never
+pre-emptively.
+
 ## 6. DNS-rebinding pinning (implemented 2026-11-09)
 
 `services/tools/security.py::pinned_dns` scopes `socket.getaddrinfo` to the
@@ -180,3 +247,29 @@ Covered by `backend/tests/test_tool_dns_pinning.py` (5 tests).
 
 Do not claim multi-replica readiness: no second backend replica was run and
 no sticky-session routing was configured or verified.
+
+Single-instance requirements (must hold before any replica is added):
+
+- **One scheduler owner.** The operations scheduler (`services/jobs/
+  scheduler.py`: holds 5m, eval 5m, rollups 1h, cleanup/deletion/promptlog/
+  memory/retention 1d) is a per-process `BackgroundScheduler` with Valkey
+  `LOCK_SCHEDULER` guards. Two backends would double-run every sweep
+  window (locks reduce but do not eliminate overlap); the supported shape
+  is exactly one backend running `scheduler.start()`.
+- **In-process generation registry.** `services/generation.py::
+  GenerationService._active` (SSE streams + subscriber queues) lives in
+  process memory — reattach/subscribe only works on the replica that
+  started the generation. Requires sticky sessions at minimum.
+- **In-process prompt-logging queue.** `services/prompt_logging/queue.py`
+  drains a module-global queue on one worker thread per process; safe
+  today only via the DB partial unique index
+  `uq_prompt_logs_request_delivery` + sync fallback.
+- **Eval worker claims are replica-safe** (`UPDATE ... FOR UPDATE SKIP
+  LOCKED`, idempotent rerun-tested) — the worker is the one sweep that
+  would survive a second replica, but it rides the same single scheduler,
+  so this buys nothing until the scheduler itself is externalized.
+
+Scaling story if load ever demands it: put a sticky-session router in
+front, externalize the scheduler (single elected owner or cron-like
+trigger), and move generation pub/sub + the logging queue onto Valkey
+streams. Until then: **one backend replica, vertical scaling only.**

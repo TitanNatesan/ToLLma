@@ -481,6 +481,7 @@ def publish_version(db: Session, agent_id: uuid.UUID, version_no: int,
         tool_ids=[b.tool_id for b in version.tool_bindings],
         kb_ids=[b.kb_id for b in version.kb_bindings],
         policy_ids=[b.policy_id for b in version.guardrail_bindings]))
+    _validate_prompt_slots(db, version.id)
     if version.status == DRAFT:
         version.status = PUBLISHED
         version.published_at = datetime.now(timezone.utc)
@@ -502,6 +503,7 @@ def rollback_version(db: Session, agent_id: uuid.UUID, version_no: int,
         tool_ids=[b.tool_id for b in version.tool_bindings],
         kb_ids=[b.kb_id for b in version.kb_bindings],
         policy_ids=[b.policy_id for b in version.guardrail_bindings]))
+    _validate_prompt_slots(db, version.id)
     agent.active_version_id = version.id
     db.commit()
     db.refresh(agent)
@@ -523,6 +525,16 @@ def archive_version(db: Session, agent_id: uuid.UUID, version_no: int,
     db.refresh(version)
     return _read_version(db, version)
 
+
+
+
+def _validate_prompt_slots(db: Session, agent_version_id: uuid.UUID) -> None:
+    """Agent pre-publish gate for prompt slot bindings (PRM-05): every
+    bound slot must still resolve to a live published prompt version.
+    Lazy import: prompts owns the ledger, agents owns the gate."""
+    from tollms.api.prompts import service as prompt_service
+
+    prompt_service.validate_agent_slot_bindings(db, agent_version_id)
 
 # --- grants ---------------------------------------------------------------
 

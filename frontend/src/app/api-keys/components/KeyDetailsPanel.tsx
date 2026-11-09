@@ -1,20 +1,22 @@
 "use client";
 
 import { memo, useState } from "react";
-import { Activity, KeyRound, Network, Pencil } from "lucide-react";
+import { Activity, KeyRound, Network, Pencil, Route } from "lucide-react";
 import { Badge, Button, DetailPanel } from "@/components/ui";
 import { cn } from "@/lib/utils";
 import { KeyAnalytics } from "./KeyAnalytics";
 import { ModelPermissionChips } from "./ModelPermissionChips";
 import { NetworkPanel } from "./NetworkPanel";
+import { RoutingPanel } from "./RoutingPanel";
 import { ApiKeyStatusPill, fmtDateTime, keyStatus } from "./StatusPill";
 import type { ApiKey } from "@/types/apiKeys";
 
-type Tab = "analytics" | "network";
+type Tab = "analytics" | "network" | "routing";
 
 const TABS: ReadonlyArray<{ id: Tab; label: string; icon: typeof Activity }> = [
   { id: "analytics", label: "Analytics", icon: Activity },
   { id: "network", label: "Network", icon: Network },
+  { id: "routing", label: "Routing", icon: Route },
 ];
 
 function Meta({ label, value }: { label: string; value: React.ReactNode }) {
@@ -34,6 +36,11 @@ const AnalyticsSlot = memo(function AnalyticsSlot({ keyId }: { keyId: string }) 
 /** Memoized slot so tab switches and drawer state don't refetch network data. */
 const NetworkSlot = memo(function NetworkSlot({ keyId }: { keyId: string }) {
   return <NetworkPanel keyId={keyId} />;
+});
+
+/** Memoized slot so tab switches and drawer state don't refetch routing data. */
+const RoutingSlot = memo(function RoutingSlot({ keyId }: { keyId: string }) {
+  return <RoutingPanel keyId={keyId} />;
 });
 
 /** Read-only model allowlist chips; empty means the key may use any model. */
@@ -180,7 +187,7 @@ const KeyDetailsContent = memo(function KeyDetailsContent({
         <div
           role="tablist"
           aria-label="Key observability"
-          className="grid grid-cols-1 gap-0.5 rounded-lg border border-zinc-200 bg-zinc-50/60 p-0.5 dark:border-zinc-800 dark:bg-zinc-900/60 sm:grid-cols-2"
+          className="grid grid-cols-1 gap-0.5 rounded-lg border border-zinc-200 bg-zinc-50/60 p-0.5 dark:border-zinc-800 dark:bg-zinc-900/60 sm:grid-cols-3"
         >
           {TABS.map((item) => {
             const Icon = item.icon;
@@ -209,6 +216,7 @@ const KeyDetailsContent = memo(function KeyDetailsContent({
 
         {tab === "analytics" && <AnalyticsSlot keyId={apiKey.id} />}
         {tab === "network" && <NetworkSlot keyId={apiKey.id} />}
+        {tab === "routing" && <RoutingSlot keyId={apiKey.id} />}
       </div>
     </DetailPanel>
   );

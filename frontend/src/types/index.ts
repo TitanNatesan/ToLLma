@@ -115,6 +115,25 @@ export interface ValidationResult {
   latency_ms: number;
 }
 
+/** Circuit-breaker snapshot for one provider (read-only, in-process). */
+export interface ProviderBreaker {
+  state: string;
+  failures: number;
+  open: boolean;
+  threshold: number;
+  open_ttl_seconds: number;
+}
+
+/** Breaker + health read for one provider. Never probes the provider. */
+export interface ProviderReliability {
+  provider_id: string;
+  breaker: ProviderBreaker;
+  validation_status: string;
+  validation_message: string | null;
+  last_validated_at: string | null;
+  timeout_seconds: number;
+}
+
 /** Models.dev reasoning control passthrough (backend frozen contract).
  *  Null when the model has none; absent in older responses — readers must
  *  treat undefined as unknown and hide reasoning UI (null-safe, never crash).

@@ -410,3 +410,45 @@ export interface ApiKeyAnalyticsQuery {
   /** ISO date (YYYY-MM-DD); required when `preset` is `custom`. */
   end?: string;
 }
+
+// --- per-key routing (`/api/v1/keys/{id}/routing*`) --------------------------
+
+/** Routing strategies accepted by the backend selector. */
+export type RoutingStrategy = "cost" | "quality" | "latency";
+
+/** Per-key routing switch. Null from GET = never configured. */
+export interface KeyRoutingConfig {
+  id: string;
+  api_key_id: string;
+  enabled: boolean;
+  default_model: Record<string, unknown> | null;
+  prefs: Record<string, unknown>;
+  strategy: string;
+  allow_user_override: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KeyRoutingConfigInput {
+  enabled: boolean;
+  default_model?: Record<string, unknown> | null;
+  prefs?: Record<string, unknown>;
+  strategy: RoutingStrategy;
+  allow_user_override?: boolean;
+}
+
+/** One deterministic selection audit row (newest first). */
+export interface KeyRoutingDecision {
+  id: string;
+  api_key_id: string;
+  request_id: string;
+  candidates: unknown[];
+  excluded: unknown[];
+  selected_model: string | null;
+  selected_provider: string | null;
+  strategy: string;
+  override: Record<string, unknown> | null;
+  reasons: Record<string, unknown>;
+  latency_ms: number;
+  created_at: string;
+}

@@ -49,6 +49,7 @@ import {
 import type { AIModel, DiscoveredModelInfo, Provider, ProviderType } from "@/types";
 import { CatalogBrowserDialog } from "./components/CatalogBrowser";
 import { EmbeddingSection, OcrSection, PlatformDefaultsSection } from "./components/CapabilitySections";
+import { ReliabilityCard } from "./components/ReliabilityCard";
 import {
   CheckCircle2,
   Cpu,
@@ -575,6 +576,9 @@ function ProvidersPageInner() {
                     {discoverMsg[selected.id]}
                   </div>
                 )}
+
+                {/* Breaker + health snapshot (personal scope; never probes). */}
+                {!isOrg && <ReliabilityCard key={selected.id} providerId={selected.id} />}
 
                 {/* Discovery statistics */}
                 <div

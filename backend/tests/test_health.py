@@ -15,5 +15,8 @@ def test_liveness() -> None:
 
 def test_readiness_shape() -> None:
     response = client.get("/health/ready")
-    assert response.status_code == 200
-    assert response.json()["status"] in ("ok", "degraded")
+    # 200 when Postgres is reachable, 503 (never 200-ok) when degraded.
+    assert response.status_code in (200, 503)
+    body = response.json()
+    assert body["status"] in ("ok", "degraded")
+    assert (response.status_code == 200) == (body["status"] == "ok")

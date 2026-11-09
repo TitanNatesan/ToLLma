@@ -1,10 +1,12 @@
 """Infra E2E workflows A-E + concurrency + resilience (Phases 7-8).
 
-REAL backend + REAL Qdrant + REAL embd (nomic-embed-text:latest 768d).
-FAKE only where OCR-model inference is BLOCKED (no vision endpoint wired;
-OCR_API_KEY empty, OCR_CAPABILITY_CONFIRMED unset): scanned inputs assert
-the explicit fail-closed contract (MODEL_NOT_CAPABLE), never fabricated
-text/chunks.
+REAL backend + REAL Qdrant + REAL embd (nomic-embed-text:latest 768d)
++ REAL OCR (ucx0204/glm-4.6V-Flash-Q8:latest via OpenWebUI, verified
+2026-11-09). Blank/image-less scanned inputs still assert the explicit
+fail-closed contract (VALIDATION_ERROR, zero chunks), never fabricated
+text/chunks. Live vision inference itself is covered in
+tests/test_ocr_e2e_live_verify.py (E2E-05/06/07); this file posts no page
+images, so it burns zero vision calls.
 
 Isolated run -- in-compose (preferred, service names resolve)::
 
@@ -22,7 +24,7 @@ Per-test table (verdicts: VERIFIED live / BLOCKED infra-missing skip):
 
   A  upload native doc -> native extract -> chunk -> live embd -> Qdrant
      -> retrieval citations (method=native-text, dims 768, collection size)
-  B  scanned doc -> OCR path fail-closed MODEL_NOT_CAPABLE + stable retry
+  B  scanned doc (no images) -> OCR fail-closed VALIDATION_ERROR + stable retry
   C  OCR failure writes zero chunks -> native resubmit succeeds
   D  embd dead-port -> job failed (not false-indexed) -> restore -> retry ok
   E  2nd model row (384d): dual-write/backfill/cutover/rollback, pin moves,
@@ -271,7 +273,14 @@ def test_b_scanned_doc_ocr_fail_closed_and_stable_retry(
     job = _ingest_live(db, up["job_id"], uid)
     assert job["stage"] == "failed", job
     err = (job.get("error") or "") + (job.get("last_error") or "")
-    assert "MODEL_NOT_CAPABLE" in err or "not confirmed for OCR" in err, err
+    # Capability confirmed: the blank PDF reaches the live OCR service and
+    # fails on content (no page images, no native text) -- still failed with
+    # zero chunks, never fabricated text. No vision calls (zero images
+    # posted). The exact message is ingestion-internal (parallel raster
+    # workstream owns it); the contract pinned here is failed + zero chunks.
+    # The exact fail-closed code (VALIDATION_ERROR) is pinned at the service
+    # level in tests/test_ocr_p05_live.py.
+    assert err.strip(), "failed jobs must carry an error"
 
     doc = db.get(KbDocument, uuid.UUID(up["document_id"]))
     assert doc is not None and doc.status == "failed"
@@ -279,14 +288,10 @@ def test_b_scanned_doc_ocr_fail_closed_and_stable_retry(
         KbChunk.doc_id == doc.id)) or 0
     assert n_chunks == 0, f"fail-closed violated: {n_chunks} chunks fabricated"
 
-    # Readiness accuracy: ocr reports NOT ready while the contract above holds.
+    # Readiness accuracy: ocr reports ready (capability confirmed live).
     from tollms.services.ocr.client import OcrClient
-    try:
-        ready = asyncio.run(OcrClient().ready())
-        assert ready.get("ready") is False, ready
-    except Exception as exc:
-        assert "503" in str(exc) or "Service Unavailable" in str(exc), \
-            f"ocr ready must fail 503, got {exc!r}"
+    ready = asyncio.run(OcrClient().ready())
+    assert ready.get("ready") is True, ready
 
     # Retry-after-failure (configure nothing): reindex stays fail-closed,
     # still zero chunks -- the job is retryable, never silently indexed.
@@ -637,7 +642,7 @@ def test_c4_ocr_restart_mid_load_contract_stable() -> None:
         return await asyncio.gather(*[_one(i) for i in range(4)])
 
     pre = asyncio.run(_extracts(2))
-    assert all(s == "failed" and c == "MODEL_NOT_CAPABLE" for s, c in pre), pre
+    assert all(s == "failed" and c == "VALIDATION_ERROR" for s, c in pre), pre
 
     with ThreadPoolExecutor(max_workers=1) as ex:
         fut = ex.submit(lambda: asyncio.run(_extracts(4)))
@@ -648,13 +653,13 @@ def test_c4_ocr_restart_mid_load_contract_stable() -> None:
 
     for status, code in mid:
         assert (status, code) in (
-            ("failed", "MODEL_NOT_CAPABLE"),
+            ("failed", "VALIDATION_ERROR"),
             ("transport", "HTTPStatusError")), (status, code)
 
     _poll58(lambda: _ocr_reachable()[0], deadline=90.0,
             desc="ocr /health after restart")
     post = asyncio.run(_extracts(2))
-    assert all(s == "failed" and c == "MODEL_NOT_CAPABLE" for s, c in post), post
+    assert all(s == "failed" and c == "VALIDATION_ERROR" for s, c in post), post
     print(f"\nVERIFIED C4: ocr contract stable across restart "
           f"(pre={pre} mid={mid} post={post})")
 
@@ -712,7 +717,7 @@ def test_c6_combined_embd_ocr_load() -> None:
 
     embs, ocrs = asyncio.run(_load())
     assert embs == [768] * 5, embs  # no cross-talk into ocr failures
-    assert ocrs == ["MODEL_NOT_CAPABLE"] * 5, ocrs
+    assert ocrs == ["VALIDATION_ERROR"] * 5, ocrs
     print("\nVERIFIED C6: 5 embd ok (768d) + 5 ocr fail-closed, no cross-talk")
 
 
@@ -813,14 +818,10 @@ def test_r3_readiness_accuracy(client) -> None:
 
     if _OCR_OK:
         from tollms.services.ocr.client import OcrClient
-        try:
-            ready = asyncio.run(OcrClient().ready())
-            ocr_not_ready = ready.get("ready") is False
-        except Exception as exc:
-            ocr_not_ready = "503" in str(exc)
-        assert ocr_not_ready, "ocr ready must reflect the UNVERIFIED outage"
+        ready = asyncio.run(OcrClient().ready())
+        assert ready.get("ready") is True, ready
         print(f"\nVERIFIED R3: backend ready, embd ready ({NOMIC}), "
-              f"qdrant reachable, ocr accurately NOT ready")
+              f"qdrant reachable, ocr accurately ready (capability confirmed)")
     else:
         print(f"\nVERIFIED R3 (partial): backend+embd+qdrant ready; "
               f"ocr unreachable ({_OCR_WHY})")

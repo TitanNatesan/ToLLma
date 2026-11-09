@@ -42,6 +42,7 @@ from tollms.models.prompts import (
     ARCHIVED,
     DRAFT,
     PUBLISHED,
+    PromptAssociation,
     PromptTemplate,
     PromptVersion,
 )
@@ -261,6 +262,8 @@ def create_version(
     db: Session, template_id: uuid.UUID, data: VersionIn, user_id: uuid.UUID,
 ) -> dict:
     template = get_template(db, template_id, user_id)
+    if data.agent_version_id is not None:
+        _require_agent_version_visible(db, data.agent_version_id, user_id)
     if db.scalar(
         select(PromptVersion.id).where(
             PromptVersion.template_id == template.id,
@@ -391,12 +394,173 @@ def render_prompt(
         if unmet:
             raise ValidationError(f"missing required variables: {', '.join(unmet)}")
 
+    rendered = _render_version(version, variables)
+    return {
+        "system_text": rendered["system_text"],
+        "user_text": rendered["user_text"],
+        "missing": missing,
+    }
+
+
+# --- agent slot bindings (PromptAssociation ledger) ------------------------
+
+def _normalize_slot(slot: str | None) -> str:
+    name = (slot or "default").strip()
+    if not name:
+        raise ValidationError("slot must not be blank")
+    if len(name) > 64:
+        raise ValidationError("slot must be at most 64 characters")
+    return name
+
+
+def _require_agent_version_visible(
+    db: Session, agent_version_id: uuid.UUID, user_id: uuid.UUID,
+):
+    """404-oracle: the agent version must exist and its agent must be
+    visible to the caller. Never 403, never leaks other scopes."""
+    from tollms.api.agents import service as agent_service
+    from tollms.models.agents import AgentVersion
+
+    version = db.get(AgentVersion, agent_version_id)
+    if version is None:
+        raise NotFoundError("agent version not found")
+    agent_service.get_agent(db, version.agent_id, user_id)
+    return version
+
+
+def _live_bound_version(
+    db: Session, agent_version_id: uuid.UUID, slot: str,
+) -> tuple[PromptVersion, PromptTemplate]:
+    """Latest binding for one agent-version slot, fail-closed: the bound
+    version must still be published and its template must still be live."""
+    row = db.scalar(
+        select(PromptAssociation)
+        .where(PromptAssociation.agent_version_id == agent_version_id,
+               PromptAssociation.slot == slot)
+        .order_by(PromptAssociation.created_at.desc(),
+                  PromptAssociation.id.desc())
+    )
+    if row is None:
+        raise NotFoundError("no prompt bound to this agent slot")
+    version = db.get(PromptVersion, row.prompt_version_id)
+    if version is None:
+        raise ValidationError(
+            f"agent slot '{slot}' references an unknown prompt version")
+    template = db.get(PromptTemplate, version.template_id)
+    if template is None or template.is_deleted:
+        raise ValidationError(
+            f"agent slot '{slot}' references an unknown prompt template")
+    if version.status != PUBLISHED:
+        raise ValidationError(
+            f"agent slot '{slot}' is bound to an unpublished prompt version")
+    return version, template
+
+
+def bind_agent_slot(
+    db: Session, *, prompt_version_id: uuid.UUID,
+    agent_version_id: uuid.UUID, slot: str | None, user_id: uuid.UUID,
+) -> dict:
+    """Bind one published prompt version to one agent-version slot.
+
+    Unknown version/agent ids are 404 (oracle); unpublished versions and
+    cross-scope templates are 422/404. Re-binding the same triple conflicts;
+    binding a newer version appends a ledger row and the latest wins."""
+    name = _normalize_slot(slot)
+    version = db.get(PromptVersion, prompt_version_id)
+    if version is None:
+        raise NotFoundError("prompt version not found")
+    if version.status != PUBLISHED:
+        raise ValidationError(
+            "only published prompt versions can be bound to an agent slot")
+    template = get_template(db, version.template_id, user_id)
+    _require_agent_version_visible(db, agent_version_id, user_id)
+    if db.scalar(
+        select(PromptAssociation.id).where(
+            PromptAssociation.agent_version_id == agent_version_id,
+            PromptAssociation.prompt_version_id == version.id,
+            PromptAssociation.slot == name,
+        )
+    ) is not None:
+        raise ConflictError("this prompt version is already bound to the slot")
+    row = PromptAssociation(
+        agent_version_id=agent_version_id,
+        prompt_version_id=version.id, slot=name,
+    )
+    db.add(row)
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise ConflictError("slot binding write conflict; retry") from None
+    db.refresh(row)
+    return {
+        "agent_version_id": row.agent_version_id,
+        "prompt_version_id": row.prompt_version_id,
+        "template_id": template.id, "version_no": version.version_no,
+        "slot": row.slot, "version_status": version.status,
+        "created_at": row.created_at,
+    }
+
+
+def resolve_agent_slot(
+    db: Session, agent_version_id: uuid.UUID, slot: str | None,
+    user_id: uuid.UUID,
+) -> dict:
+    """Resolve one agent-version slot to its live bound version (read-only)."""
+    name = _normalize_slot(slot)
+    _require_agent_version_visible(db, agent_version_id, user_id)
+    version, template = _live_bound_version(db, agent_version_id, name)
+    _scope_check(db, template, user_id)
+    return {
+        "agent_version_id": agent_version_id,
+        "prompt_version_id": version.id,
+        "template_id": template.id, "version_no": version.version_no,
+        "slot": name, "version_status": version.status,
+        "created_at": version.created_at,
+    }
+
+
+def render_agent_slot(
+    db: Session, agent_version_id: uuid.UUID, slot: str | None,
+    variables: dict[str, str] | None, user_id: uuid.UUID,
+) -> dict:
+    """Render the live bound version for one agent-version slot."""
+    name = _normalize_slot(slot)
+    _require_agent_version_visible(db, agent_version_id, user_id)
+    version, template = _live_bound_version(db, agent_version_id, name)
+    _scope_check(db, template, user_id)
+    return _render_version(version, variables)
+
+
+def validate_agent_slot_bindings(db: Session, agent_version_id: uuid.UUID) -> None:
+    """Agent pre-publish gate: every slot binding must still resolve to a
+    live published version. Unknown/deleted templates fail the publish."""
+    rows = list(db.scalars(
+        select(PromptAssociation).where(
+            PromptAssociation.agent_version_id == agent_version_id)))
+    for row in rows:
+        version = db.get(PromptVersion, row.prompt_version_id)
+        template = (db.get(PromptTemplate, version.template_id)
+                    if version is not None else None)
+        if (version is None or template is None or template.is_deleted
+                or version.status != PUBLISHED):
+            raise ValidationError(
+                f"agent slot '{row.slot}' references an unknown or "
+                "unpublished prompt template")
+
+
+def _render_version(version: PromptVersion,
+                    variables: dict[str, str] | None) -> dict:
+    variables = dict(variables or {})
+
     def _fill(text: str | None) -> str:
         if not text:
             return ""
         return _VAR_RE.sub(
             lambda m: variables.get(m.group(1), m.group(0)), text)
 
+    names = _placeholders(version.system_text, version.user_template)
+    missing = [n for n in names if not (variables.get(n) or "").strip()]
     return {
         "system_text": _fill(version.system_text),
         "user_text": _fill(version.user_template),

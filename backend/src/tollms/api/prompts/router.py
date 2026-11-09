@@ -8,9 +8,12 @@ from sqlalchemy.orm import Session
 from tollms.api.prompts import service
 from tollms.api.prompts.schemas import (
     ArchiveVersionIn,
+    AssociationIn,
+    AssociationRead,
     CompareIn,
     PublishIn,
     RenderIn,
+    SlotRenderIn,
     TemplateIn,
     TemplatePatch,
     TemplateRead,
@@ -50,6 +53,36 @@ def list_templates(
     if next_cursor is not None:
         response.headers["X-Next-Cursor"] = next_cursor
     return [TemplateRead(**row) for row in rows]
+
+
+@router.post("/associations", response_model=AssociationRead, status_code=201)
+def bind_association(
+    data: AssociationIn, db: Session = Depends(get_db),
+    user: User = Depends(require_active_user),
+) -> AssociationRead:
+    return AssociationRead(**service.bind_agent_slot(
+        db, prompt_version_id=data.prompt_version_id,
+        agent_version_id=data.agent_version_id, slot=data.slot,
+        user_id=user.id))
+
+
+@router.get("/associations", response_model=AssociationRead)
+def resolve_association(
+    agent_version_id: uuid.UUID, slot: str = "default",
+    db: Session = Depends(get_db),
+    user: User = Depends(require_active_user),
+) -> AssociationRead:
+    return AssociationRead(**service.resolve_agent_slot(
+        db, agent_version_id, slot, user.id))
+
+
+@router.post("/agent-slots/render", response_model=RenderOut)
+def render_agent_slot(
+    data: SlotRenderIn, db: Session = Depends(get_db),
+    user: User = Depends(require_active_user),
+) -> RenderOut:
+    return RenderOut(**service.render_agent_slot(
+        db, data.agent_version_id, data.slot, data.variables, user.id))
 
 
 @router.get("/{template_id}", response_model=TemplateRead)

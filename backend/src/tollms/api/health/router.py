@@ -3,6 +3,7 @@
 import logging
 
 from fastapi import APIRouter
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from tollms.db.session import engine
@@ -18,14 +19,24 @@ def liveness() -> dict[str, str]:
 
 
 @router.get("/health/ready")
-def readiness() -> dict[str, str]:
+def readiness() -> JSONResponse:
+    """Functional readiness: 503 (never 200-ok) when Postgres is unreachable.
+
+    ``/health`` stays the open liveness probe; compose probes this endpoint
+    so an unreachable database reports unhealthy instead of hiding behind
+    a 200 + ``degraded`` body.
+    """
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
     except Exception:
         logger.exception("readiness check: database unreachable")
-        return {"status": "degraded", "database": "unreachable"}
-    return {"status": "ok", "database": "reachable"}
+        return JSONResponse(status_code=503,
+                            content={"status": "degraded",
+                                     "database": "unreachable"})
+    return JSONResponse(status_code=200,
+                        content={"status": "ok",
+                                 "database": "reachable"})
 
 
 @router.get("/health/cache")

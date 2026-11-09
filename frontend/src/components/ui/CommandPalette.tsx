@@ -201,6 +201,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
     { label: "Guardrails", description: "Policy enforcement", href: "/guardrails", keywords: "go to guardrails policies enforcement", Icon: ShieldCheck, testId: "cmd-nav-guardrails" },
     { label: "Prompt Logs", description: "Request history", href: "/prompt-logs", keywords: "go to prompt logs requests history", Icon: ScrollText, testId: "cmd-nav-prompt-logs" },
     { label: "API Docs", description: "Integration reference", href: "/docs", keywords: "go to api docs reference", Icon: BookOpen, testId: "cmd-nav-docs" },
+    { label: "Budgets", description: "Spend caps and usage", href: "/budgets", keywords: "go to budgets spending caps pools", Icon: Wallet, testId: "cmd-nav-budgets" },
     ...(isOrg
       ? [
           { label: "Organization overview", description: "Org dashboard and stats", href: `/organizations/${context.orgId}`, keywords: "go to organization overview dashboard", Icon: Building2, testId: "cmd-nav-org-overview" },

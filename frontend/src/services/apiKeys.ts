@@ -30,6 +30,9 @@ import type {
   ApiKeySecretResponse,
   ApiKeyTimeseries,
   ApiKeyUpdateInput,
+  KeyRoutingConfig,
+  KeyRoutingConfigInput,
+  KeyRoutingDecision,
 } from "@/types/apiKeys";
 
 const BASE = "/api/v1/keys";
@@ -230,4 +233,25 @@ export function getKeyInsights(
   params: ApiKeyAnalyticsQuery,
 ): Promise<ApiKeyInsightsResponse> {
   return get<ApiKeyInsightsResponse>(`${analyticsPath(id)}/insights?${analyticsParams(params)}`);
+}
+
+// --- per-key routing --------------------------------------------------------
+// Display + config only: secrets never appear here, and the decisions list
+// is an audit trail (newest first), never request payloads.
+
+/** Routing switch for one key; null when never configured. */
+export function getKeyRouting(id: string): Promise<KeyRoutingConfig | null> {
+  return get<KeyRoutingConfig | null>(`${keyPath(id)}/routing`);
+}
+
+/** Upsert the routing switch (strategy + enabled + override flag). */
+export function putKeyRouting(id: string, body: KeyRoutingConfigInput): Promise<KeyRoutingConfig> {
+  return patch<KeyRoutingConfig>(`${keyPath(id)}/routing`, body);
+}
+
+/** Decision audit trail for one key (newest first, owner-scoped). */
+export function listKeyRoutingDecisions(id: string, limit = 50): Promise<KeyRoutingDecision[]> {
+  // Mirror the backend clamp (1..200) so callers cannot build a rejected URL.
+  const clamped = Math.max(1, Math.min(Math.floor(limit), 200));
+  return get<KeyRoutingDecision[]>(`${keyPath(id)}/routing/decisions?limit=${clamped}`);
 }

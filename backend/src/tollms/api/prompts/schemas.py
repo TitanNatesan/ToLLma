@@ -103,3 +103,25 @@ class CompareIn(BaseModel):
 class CompareOut(BaseModel):
     a: TestOut
     b: TestOut
+
+
+class AssociationIn(BaseModel):
+    prompt_version_id: uuid.UUID
+    agent_version_id: uuid.UUID
+    slot: str = Field(default="default", min_length=1, max_length=64)
+
+
+class AssociationRead(BaseModel):
+    agent_version_id: uuid.UUID
+    prompt_version_id: uuid.UUID
+    template_id: uuid.UUID
+    version_no: int
+    slot: str
+    version_status: str
+    created_at: datetime
+
+
+class SlotRenderIn(BaseModel):
+    agent_version_id: uuid.UUID
+    slot: str = Field(default="default", min_length=1, max_length=64)
+    variables: dict[str, str] = Field(default_factory=dict)
