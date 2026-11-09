@@ -163,6 +163,42 @@ def refund_hold(
     return hold
 
 
+#: Terminal hold rows older than this are hard-purged by the retention
+#: sweep (audit ledgers — usage aggregates, prompt logs — carry the history).
+HOLD_TERMINAL_RETENTION_DAYS = 90
+
+
+def purge_terminal(db: Session, *, older_than_days: int = HOLD_TERMINAL_RETENTION_DAYS,
+                   now: datetime | None = None) -> int:
+    """Hard-purge terminal holds (settled/refunded/expired) past retention.
+
+    Open (held) rows are never touched; the reconciler owns those. Idempotent
+    (deleted rows stay deleted), fail-open 0 on error.
+    """
+    from datetime import timedelta
+
+    from sqlalchemy import delete
+
+    moment = now or datetime.now(timezone.utc)
+    cutoff = moment - timedelta(days=max(1, older_than_days))
+    try:
+        result = db.execute(
+            delete(BudgetHold).where(
+                BudgetHold.status.in_(("settled", "refunded", "expired")),
+                BudgetHold.created_at < cutoff,
+            )
+        )
+        db.commit()
+        count = result.rowcount or 0
+        if count:
+            logger.info("budgets: purged %d terminal holds", count)
+        return count
+    except Exception:
+        db.rollback()
+        logger.warning("budgets: terminal hold purge failed", exc_info=True)
+        return 0
+
+
 def reconcile_expired(db: Session, *, now: datetime | None = None) -> int:
     """Close orphan holds: stale `held` -> `expired`. Returns rows closed.
 

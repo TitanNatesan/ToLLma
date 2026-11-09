@@ -112,12 +112,6 @@ def get_run(db: Session, run_id: uuid.UUID) -> dict | None:
     return None if row is None else dict(zip(RUN_KEYS, row))
 
 
-# No-migration UQ shim: ``uq_agent_runs_key`` is global, so two scopes may
-# own the same client-supplied key. Scoped lookups below never replay a
-# foreign row; a foreign-owned key isolates onto ``_fallback_key`` instead.
-_SCOPE_SEP = "::tenant="
-
-
 def get_run_by_key(
     db: Session, idempotency_key: str, *,
     agent_id: uuid.UUID | None = None,
@@ -147,16 +141,6 @@ def get_run_by_key(
         params["owner_org"] = owner_org_id
     row = db.execute(text(query), params).first()
     return None if row is None else dict(zip(RUN_KEYS, row))
-
-
-def _fallback_key(
-    idempotency_key: str, *, agent_id: uuid.UUID,
-    owner_user_id: uuid.UUID | None, owner_org_id: uuid.UUID | None,
-) -> str:
-    """Deterministic per-scope key when the raw key is foreign-owned."""
-    scope = (f"user:{owner_user_id}" if owner_user_id is not None
-             else f"org:{owner_org_id}")
-    return f"{idempotency_key}{_SCOPE_SEP}{scope}:agent:{agent_id}"
 
 
 def _insert_run_row(
@@ -196,7 +180,11 @@ def create_run(
     api_key_id: uuid.UUID | None = None,
     conversation_id: uuid.UUID | None = None,
 ) -> tuple[dict, bool]:
-    """Insert a queued run. Replay-safe: the UQ on ``idempotency_key`` wins races.
+    """Insert a queued run. Replay-safe: ``uq_agent_runs_agent_key`` wins races.
+
+    Scoped uniqueness (P1.4): the same client key in another agent's scope
+    is a distinct row, never a replay — no derived-key fallback. Legacy
+    derived rows (``::tenant=`` era) keep replaying as ordinary keys.
 
     Returns ``(run, replayed)``; ``replayed`` is True when the key already
     existed (no new row, no new side effects).
@@ -215,21 +203,6 @@ def create_run(
     existing = get_run_by_key(db, idempotency_key, **scope)
     if existing is not None:
         return existing, True
-    # Foreign-owned key (global UQ, no migration): isolate onto a
-    # deterministic per-scope derived key — never replay their run. A
-    # same-scope row observed here is a racing twin's commit: replay it
-    # instead of forking a second execution onto the fallback key.
-    store_key = idempotency_key
-    raw = get_run_by_key(db, idempotency_key)
-    if raw is not None:
-        if (raw.get("agent_id") == agent_id
-                and raw.get("owner_user_id") == owner_user_id
-                and raw.get("owner_org_id") == owner_org_id):
-            return raw, True
-        store_key = _fallback_key(idempotency_key, **scope)
-        existing = get_run_by_key(db, store_key, **scope)
-        if existing is not None:
-            return existing, True
     run_id = uuid.uuid4()
     now = _utcnow()
     try:
@@ -238,33 +211,14 @@ def create_run(
             agent_version_id=agent_version_id, owner_user_id=owner_user_id,
             owner_org_id=owner_org_id, initiated_by_user_id=initiated_by_user_id,
             api_key_id=api_key_id, conversation_id=conversation_id,
-            trace_id=trace_id, store_key=store_key, now=now)
+            trace_id=trace_id, store_key=idempotency_key, now=now)
     except IntegrityError:
+        # Racing twin committed first (same agent + key): replay it.
         db.rollback()
-        existing = get_run_by_key(db, store_key, **scope)
-        if existing is not None:
-            return existing, True
-        if store_key != idempotency_key:
+        existing = get_run_by_key(db, idempotency_key, **scope)
+        if existing is None:
             raise
-        # Lost a same-instant race against a foreign scope: isolate once.
-        store_key = _fallback_key(idempotency_key, **scope)
-        existing = get_run_by_key(db, store_key, **scope)
-        if existing is not None:
-            return existing, True
-        try:
-            _insert_run_row(
-                db, run_id=run_id, agent_id=agent_id,
-                agent_version_id=agent_version_id, owner_user_id=owner_user_id,
-                owner_org_id=owner_org_id,
-                initiated_by_user_id=initiated_by_user_id,
-                api_key_id=api_key_id, conversation_id=conversation_id,
-                trace_id=trace_id, store_key=store_key, now=now)
-        except IntegrityError:
-            db.rollback()
-            existing = get_run_by_key(db, store_key, **scope)
-            if existing is None:
-                raise
-            return existing, True
+        return existing, True
     run = get_run(db, run_id)
     assert run is not None
     assert_attribution_complete(run)

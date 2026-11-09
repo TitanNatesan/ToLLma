@@ -65,7 +65,7 @@ class PgTraceStore:
 
 
 def _scope(scope_type: str, scope_id: uuid.UUID) -> None:
-    if scope_type not in ("user", "org"):
+    if scope_type not in ("user", "org", "agent"):
         raise ValidationError(f"bad scope_type {scope_type!r}")
 
 
@@ -78,6 +78,16 @@ def _check_membership(db: Session, caller_id: uuid.UUID, scope_type: str,
             from tollms.api.orgs.common.guards import _member_org
 
             _member_org(db, scope_id, caller_id)
+    elif scope_type == "agent":
+        # Agent scope: owner scope or runner grant (same oracle as runs).
+        # Strangers — including other orgs' members — get the 404 oracle.
+        from tollms.api.agent_runs.service import get_agent
+        from tollms.services.agents.attribution import check_can_run
+
+        agent = get_agent(db, scope_id)
+        if agent is None:
+            raise NotFoundError("trace not found")
+        check_can_run(db, agent, caller_id)
     elif scope_id != caller_id:
         raise NotFoundError("trace not found")  # personal scope: self only
 

@@ -377,14 +377,16 @@ def upload_document(
     key = idempotency_key or f"kbdoc-{uuid.uuid4().hex}"
 
     def _scoped_replay(store_key: str) -> dict | None:
-        """Replay ONLY within this KB's scope. A client key owned by another
-        scope never resolves here (no cross-scope job/trace leak); the 409
-        below fires within this scope only."""
+        """Replay ONLY within this KB's scope (``uq_kb_ingest_jobs_kb_key``).
+
+        A client key owned by another KB is a distinct row there, never a
+        replay here (no cross-scope job/trace leak); the 409 below fires
+        within this scope only. Legacy ``::kb=`` derived rows keep
+        replaying as ordinary keys."""
         hit = db.scalar(
-            select(KbIngestJob)
-            .join(KbDocument, KbIngestJob.doc_id == KbDocument.id)
-            .where(KbIngestJob.idempotency_key == store_key,
-                   KbDocument.kb_id == kb.id))
+            select(KbIngestJob).where(
+                KbIngestJob.kb_id == kb.id,
+                KbIngestJob.idempotency_key == store_key))
         if hit is None:
             return None
         hit_doc = db.get(KbDocument, hit.doc_id)
@@ -400,15 +402,6 @@ def upload_document(
     replayed = _scoped_replay(key)
     if replayed is not None:
         return replayed
-    if idempotency_key is not None and db.scalar(
-            select(KbIngestJob.id).where(
-                KbIngestJob.idempotency_key == idempotency_key)) is not None:
-        # Foreign scope owns this key (global UQ, no migration): isolate onto
-        # a deterministic per-KB derived key instead of resolving their job.
-        key = f"{idempotency_key}::kb={kb.id}"
-        replayed = _scoped_replay(key)
-        if replayed is not None:
-            return replayed
 
     dup = db.scalar(
         select(KbDocument).where(KbDocument.kb_id == kb.id,
@@ -419,7 +412,7 @@ def upload_document(
             select(KbIngestJob).where(KbIngestJob.doc_id == dup.id)
             .order_by(KbIngestJob.created_at.desc(), KbIngestJob.id.desc()))
         if job is None:
-            job = KbIngestJob(doc_id=dup.id, idempotency_key=key)
+            job = KbIngestJob(doc_id=dup.id, kb_id=kb.id, idempotency_key=key)
             db.add(job)
             db.commit()
         return {"document_id": dup.id, "version_no": dup.version_no,
@@ -440,7 +433,7 @@ def upload_document(
         db.flush()  # assigns doc.id for the storage key
         doc.storage_uri = f"kb://{kb.id}/{doc.id}/{safe_name(filename)}"
         purge.store_object(doc.storage_uri, data, mime)
-        job = KbIngestJob(doc_id=doc.id, idempotency_key=key)
+        job = KbIngestJob(doc_id=doc.id, kb_id=kb.id, idempotency_key=key)
         db.add(job)
         db.commit()
     except IntegrityError as exc:
@@ -487,7 +480,7 @@ def reindex_document(
         raise ValidationError("purged documents cannot be reindexed")
     doc.status = "uploaded"
     doc.error = None
-    job = KbIngestJob(doc_id=doc.id,
+    job = KbIngestJob(doc_id=doc.id, kb_id=kb.id,
                        idempotency_key=f"reindex-{uuid.uuid4().hex}")
     db.add(job)
     db.commit()

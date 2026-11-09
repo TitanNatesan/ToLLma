@@ -225,5 +225,35 @@ def pool_balance_micros(db: Session, pool: BudgetPool) -> int:
     return usd_to_micros(pool.limit_usd) - pool_spent_micros(db, pool)
 
 
+#: Threshold/reset event rows older than this are hard-purged by the
+#: retention sweep (pool caps themselves are never touched).
+EVENT_RETENTION_DAYS = 180
+
+
+def purge_old_events(db: Session, *, older_than_days: int = EVENT_RETENTION_DAYS,
+                     now: datetime | None = None) -> int:
+    """Hard-purge budget events past retention. Idempotent, fail-open 0."""
+    from datetime import timedelta
+
+    from sqlalchemy import delete
+
+    moment = now or _utcnow()
+    if now is not None and moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    cutoff = moment - timedelta(days=max(1, older_than_days))
+    try:
+        result = db.execute(
+            delete(BudgetEvent).where(BudgetEvent.created_at < cutoff))
+        db.commit()
+        count = result.rowcount or 0
+        if count:
+            logger.info("budgets: purged %d old events", count)
+        return count
+    except Exception:
+        db.rollback()
+        logger.warning("budgets: event purge failed", exc_info=True)
+        return 0
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)

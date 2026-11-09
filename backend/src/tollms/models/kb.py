@@ -222,14 +222,22 @@ class KbIngestJob(TimestampedModel):
             "'index', 'done', 'failed')",
             name="ck_kb_ingest_jobs_stage",
         ),
-        UniqueConstraint("idempotency_key", name="uq_kb_ingest_jobs_key"),
+        UniqueConstraint(
+            "kb_id", "idempotency_key", name="uq_kb_ingest_jobs_kb_key"
+        ),
         Index("ix_kb_ingest_jobs_stage_updated", "stage", "updated_at"),
         Index("ix_kb_ingest_jobs_doc", "doc_id"),
+        Index("ix_kb_ingest_jobs_kb", "kb_id"),
     )
 
     doc_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("kb_documents.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    kb_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("knowledge_bases.id", ondelete="CASCADE"),
         nullable=False,
     )
     stage: Mapped[str] = mapped_column(Text, default=JOB_QUEUED, nullable=False)
@@ -238,6 +246,7 @@ class KbIngestJob(TimestampedModel):
     idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
 
     doc: Mapped["KbDocument"] = relationship(back_populates="jobs")
+    kb: Mapped["KnowledgeBase"] = relationship("KnowledgeBase")
 
     # ERD-named aliases so ingestion/retrieval callers can use either name.
     @property

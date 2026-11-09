@@ -288,9 +288,14 @@ const CAP_FILTERS: Array<[string, string]> = [
   ["supports_audio_input", "audio-in"],
   ["supports_audio_output", "audio-out"],
   ["supports_image_generation", "img-gen"],
+  ["supports_video_generation", "video-gen"],
   ["supports_tool_calling", "tools"],
   ["supports_reasoning", "reasoning"],
   ["supports_streaming", "streaming"],
+  ["supports_ocr_extraction", "ocr"],
+  ["supports_text_embeddings", "text-embed"],
+  ["supports_multimodal_embeddings", "multi-embed"],
+  ["supports_reranking", "rerank"],
 ];
 
 interface Draft {

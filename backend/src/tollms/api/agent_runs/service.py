@@ -485,7 +485,7 @@ def caller_team_ids(db: Session, user_id: uuid.UUID) -> tuple:
         membership_ids = select(Membership.id).where(
             Membership.user_id == user_id,
             Membership.is_deleted.is_(False),
-            Membership.state == "ACTIVE",
+            Membership.state == MembershipState.ACTIVE.value,
         )
         return tuple(db.scalars(select(TeamMembership.team_id).where(
             TeamMembership.team_id.is_not(None),

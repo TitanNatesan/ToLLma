@@ -129,14 +129,14 @@ def check_can_run(
         if agent["owner_user_id"] == user_id:
             return
     elif agent.get("owner_org_id") is not None:
-        from tollms.models.organization import Membership
+        from tollms.models.organization import Membership, MembershipState
 
         try:
             hit = db.scalar(select(Membership.org_id).where(
                 Membership.org_id == agent["owner_org_id"],
                 Membership.user_id == user_id,
                 Membership.is_deleted.is_(False),
-                Membership.state == "ACTIVE",
+                Membership.state == MembershipState.ACTIVE.value,
             ).limit(1))
         except Exception:
             logger.warning("attribution: membership lookup failed", exc_info=True)

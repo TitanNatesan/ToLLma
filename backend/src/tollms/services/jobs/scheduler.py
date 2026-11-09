@@ -452,7 +452,9 @@ def _memory_sweep_job() -> None:
 
 
 def _promptlog_cleanup_job() -> None:
-    """Expire prompt-log bodies past their per-row expires_at (metadata kept)."""
+    """Expire prompt-log bodies: per-row expires_at TTL, then the
+    zero-retention retroactive pass (leftover bodies under live
+    zero-retention scopes). Metadata rows are never deleted."""
     from tollms.services.prompt_logging import retention as retention_engine
 
     with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
@@ -462,9 +464,67 @@ def _promptlog_cleanup_job() -> None:
         db = SessionLocal()
         try:
             count = retention_engine.expire_due_logs(db)
-            logger.info("promptlog cleanup finished: %d rows expired", count)
+            zero = retention_engine.expire_zero_retention_logs(db)
+            logger.info(
+                "promptlog cleanup finished: %d rows expired, %d zero-retention",
+                count, zero)
         except Exception:
             logger.exception("promptlog cleanup crashed")
+        finally:
+            db.close()
+
+
+def _retention_purge_job() -> None:
+    """Hard-purge terminal retention rows past their windows (daily).
+
+    Budget holds (settled/refunded/expired), budget events, and terminal KB
+    ingest jobs (done/failed). Open/live rows are never touched — each engine
+    filters to terminal states only. Lock-guarded, fail-open, idempotent
+    (deleted rows stay deleted; a rerun purges zero).
+    """
+    from tollms.services.budgets import holds as hold_engine
+    from tollms.services.budgets import pools as pools_engine
+    from tollms.services.kb import sweeper as sweeper_engine
+
+    with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
+        if not acquired:
+            logger.warning("retention purge skipped: lock held")
+            return
+        db = SessionLocal()
+        try:
+            holds = hold_engine.purge_terminal(db)
+            events = pools_engine.purge_old_events(db)
+            jobs = sweeper_engine.purge_terminal_jobs(db)
+            logger.info(
+                "retention purge finished: %d holds, %d events, %d kb jobs",
+                holds, events, jobs)
+        except Exception:
+            logger.exception("retention purge crashed")
+        finally:
+            db.close()
+
+
+def _eval_worker_job() -> None:
+    """Drive queued eval runs to terminal (durable worker, no new infra).
+
+    Reclaims stalled ``running`` rows (restart recovery), claims queued rows
+    with attempt tracking (failure/retry), and executes each via the default
+    fail-closed executor — operators wire a live backend at the injected
+    seam; unwired runs fail visibly instead of rotting as queued.
+    Lock-guarded, fail-open, skipped under pytest like every other job.
+    """
+    from tollms.services.evals import worker as worker_engine
+
+    with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
+        if not acquired:
+            logger.warning("eval worker skipped: lock held")
+            return
+        db = SessionLocal()
+        try:
+            report = worker_engine.run_worker_pass(db)
+            logger.info("eval worker finished: %s", report)
+        except Exception:
+            logger.exception("eval worker crashed")
         finally:
             db.close()
 
@@ -516,6 +576,18 @@ JOB_DEFS: tuple[dict, ...] = (
         "trigger": "interval",
         "days": 1,
     },
+    {
+        "id": "retention-purge",
+        "func": _retention_purge_job,
+        "trigger": "interval",
+        "days": 1,
+    },
+    {
+        "id": "eval-worker",
+        "func": _eval_worker_job,
+        "trigger": "interval",
+        "minutes": 5,
+    },
 )
 
 
@@ -533,7 +605,7 @@ def start() -> None:
         sched.add_job(func, trigger, id=job_id, replace_existing=True, **options)
     sched.start()
     _scheduler = sched
-    logger.info("operations scheduler started (holds 5m, health 24h, rollup 1h, cleanup 1d, deletion 1d, promptlog 1d, memory 1d)")
+    logger.info("operations scheduler started (holds 5m, eval 5m, health 24h, rollup 1h, cleanup 1d, deletion 1d, promptlog 1d, memory 1d, retention 1d)")
 
 
 def shutdown() -> None:

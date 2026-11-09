@@ -12,7 +12,7 @@ revisit if compliance ever needs per-org proof of job runs.
 import logging
 from datetime import datetime, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from tollms.models.prompt_logging import PromptLog
@@ -43,6 +43,63 @@ def expire_due_logs(db: Session, *, now: datetime | None = None) -> int:
     except Exception:
         db.rollback()
         logger.warning("promptlog retention failed", exc_info=True)
+        return 0
+
+
+#: Data category governed by the zero-retention retroactive pass.
+ZERO_RETENTION_CATEGORY = "prompt_logs"
+
+
+def expire_zero_retention_logs(db: Session) -> int:
+    """Null bodies captured BEFORE a zero-retention policy was set.
+
+    Capture-time suppression stops new rows, but rows written while capture
+    was allowed keep their ciphers until per-row ``expires_at``. Flipping a
+    scope to zero-retention must promptly expire those leftovers: any
+    still-sealed row whose owner scope carries a live zero-retention policy
+    for ``prompt_logs`` is expired here (metadata kept, same shape as the TTL
+    pass). Idempotent (``content_expired`` flag), fail-open 0 on error.
+    """
+    from tollms.models.privacy import RetentionPolicy
+
+    try:
+        personal_zero = (
+            select(RetentionPolicy.user_id)
+            .where(RetentionPolicy.is_deleted.is_(False),
+                   RetentionPolicy.zero_retention.is_(True),
+                   RetentionPolicy.data_category == ZERO_RETENTION_CATEGORY,
+                   RetentionPolicy.user_id.is_not(None),
+                   RetentionPolicy.org_id.is_(None))
+        )
+        org_zero = (
+            select(RetentionPolicy.org_id)
+            .where(RetentionPolicy.is_deleted.is_(False),
+                   RetentionPolicy.zero_retention.is_(True),
+                   RetentionPolicy.data_category == ZERO_RETENTION_CATEGORY,
+                   RetentionPolicy.org_id.is_not(None))
+        )
+        personal_hit = (
+            PromptLog.user_id.is_not(None),
+            PromptLog.user_id.in_(personal_zero),
+        )
+        org_hit = (
+            PromptLog.org_id.is_not(None),
+            PromptLog.org_id.in_(org_zero),
+        )
+        result = db.execute(
+            update(PromptLog)
+            .where(PromptLog.content_expired.is_(False))
+            .where(or_(and_(*personal_hit), and_(*org_hit)))
+            .values(input_cipher=None, output_cipher=None,
+                    content_expired=True))
+        db.commit()
+        count = result.rowcount or 0
+        if count:
+            logger.info("promptlog zero-retention expired %d rows", count)
+        return count
+    except Exception:
+        db.rollback()
+        logger.warning("promptlog zero-retention pass failed", exc_info=True)
         return 0
 
 

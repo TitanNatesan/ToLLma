@@ -42,7 +42,7 @@ class Trace(Base):
     __tablename__ = "traces"
     __table_args__ = (
         CheckConstraint(
-            "scope_type IN ('user', 'org')",
+            "scope_type IN ('user', 'org', 'agent')",
             name="ck_traces_scope_type",
         ),
         CheckConstraint(

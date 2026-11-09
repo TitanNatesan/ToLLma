@@ -255,7 +255,9 @@ class AgentRun(TimestampedModel):
             "'cancelled', 'succeeded', 'failed')",
             name="ck_agent_runs_status",
         ),
-        UniqueConstraint("idempotency_key", name="uq_agent_runs_key"),
+        UniqueConstraint(
+            "agent_id", "idempotency_key", name="uq_agent_runs_agent_key"
+        ),
         Index("ix_agent_runs_version_created", "agent_version_id", "created_at"),
         Index("ix_agent_runs_conversation", "conversation_id"),
         Index("ix_agent_runs_status_created", "status", "created_at"),

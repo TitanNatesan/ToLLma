@@ -23,6 +23,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+from sqlalchemy.orm import Session
+
 from tollms.core.exceptions import ValidationError
 from tollms.services.kb.qdrant_store import QdrantStore
 from tollms.services.observability import events as obs_events
@@ -132,3 +134,42 @@ async def purge_document(
     except Exception:
         pass
     return report
+
+
+#: Terminal ingest-job rows older than this are hard-purged by the retention
+#: sweep (the parent document row carries the durable status history).
+JOB_TERMINAL_RETENTION_DAYS = 30
+
+
+def purge_terminal_jobs(db: Session, *,
+                        older_than_days: int = JOB_TERMINAL_RETENTION_DAYS,
+                        now=None) -> int:
+    """Hard-purge done/failed ingest jobs past retention.
+
+    Live (queued..index) rows are never touched; the pipeline owns those.
+    Idempotent (deleted rows stay deleted), fail-open 0 on error.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import delete
+
+    from tollms.models.kb import JOB_DONE, JOB_FAILED, KbIngestJob
+
+    moment = now or datetime.now(timezone.utc)
+    cutoff = moment - timedelta(days=max(1, older_than_days))
+    try:
+        result = db.execute(
+            delete(KbIngestJob).where(
+                KbIngestJob.stage.in_((JOB_DONE, JOB_FAILED)),
+                KbIngestJob.created_at < cutoff,
+            )
+        )
+        db.commit()
+        count = result.rowcount or 0
+        if count:
+            logger.info("kb: purged %d terminal ingest jobs", count)
+        return count
+    except Exception:
+        db.rollback()
+        logger.warning("kb: terminal job purge failed", exc_info=True)
+        return 0

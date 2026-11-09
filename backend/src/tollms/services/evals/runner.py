@@ -41,6 +41,23 @@ class EvalStore(Protocol):
     def complete_run(self, run_id: str, status: str, aggregate: dict[str, Any]) -> None: ...
 
 
+MAX_EMBEDDED_CASES = 500
+
+
+def embed_summary(summary: RunSummary) -> tuple[str, dict[str, Any]]:
+    """Terminal status + persisted aggregate for one finished run.
+
+    The case list embeds inline (truncated) so ref-less runs still read back
+    via ``results``; per-case Score rows (attribution) sink separately via
+    ``record_score``. Shared by the inline path (api service) and the
+    scheduler worker — one shape, no drift.
+    """
+    aggregate = {**summary.aggregate, "engine_status": summary.status,
+                 "cases": summary.cases[:MAX_EMBEDDED_CASES],
+                 "cases_truncated": len(summary.cases) > MAX_EMBEDDED_CASES}
+    return summary.status, aggregate
+
+
 def run_eval(
     store: EvalStore,
     execute_case,  # (target_type, target_id, item) -> CaseOutcome

@@ -30,12 +30,28 @@ def build_tree(spans: list[dict[str, Any]]) -> list[SpanTree]:
     return roots
 
 
+# Read-side redaction (defense in depth): only these refs may leave via
+# the inspector. Bodies live in PromptLog — a legacy/dirty row carrying
+# content keys never survives this filter, even if the write-time
+# ``sanitize_span`` gate was bypassed.
+SAFE_SPAN_KEYS = frozenset({
+    "span_id", "trace_id", "parent_span_id", "kind", "latency_ms",
+    "tokens", "cost_usd", "error_code", "prompt_log_id",
+    "started_at", "finished_at",
+})
+
+
+def scrub_span(span: dict[str, Any]) -> dict[str, Any]:
+    """Project one span onto the safe ref columns (drop body-ish keys)."""
+    return {k: v for k, v in span.items() if k in SAFE_SPAN_KEYS}
+
+
 def get_trace(fetch_trace, fetch_spans, trace_id: str) -> dict[str, Any] | None:
     """Fetch header + spans via injected callables, return tree (or None)."""
     trace = fetch_trace(trace_id)
     if trace is None:
         return None
-    spans = fetch_spans(trace_id)
+    spans = [scrub_span(dict(s)) for s in fetch_spans(trace_id)]
     return {"trace": trace,
             "spans": [n.to_dict() for n in build_tree(list(spans))],
             "span_count": len(spans)}

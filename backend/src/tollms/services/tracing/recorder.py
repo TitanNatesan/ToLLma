@@ -73,7 +73,7 @@ class SpanRecorder:
 
     def start_trace(self, *, scope_type: str, scope_id: str,
                     root_kind: str, trace_id: str | None = None) -> str:
-        if scope_type not in ("user", "org"):
+        if scope_type not in ("user", "org", "agent"):
             raise ValueError(f"bad scope_type {scope_type!r}")
         if root_kind not in ROOT_KINDS:
             raise ValueError(f"bad root_kind {root_kind!r}")

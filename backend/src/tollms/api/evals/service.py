@@ -31,7 +31,8 @@ from tollms.core.exceptions import NotFoundError, ValidationError
 logger = logging.getLogger(__name__)
 
 MAX_BULK_ITEMS = 500
-MAX_EMBEDDED_CASES = 500
+# Re-exported from the runner (single shape for inline + worker persistence).
+from tollms.services.evals.runner import MAX_EMBEDDED_CASES
 
 
 def check_target(target_type: str, target_id: str) -> None:
@@ -145,10 +146,10 @@ class PgEvalStore:
                    target_id: str) -> dict:
         row = self._db.execute(text(
             "INSERT INTO eval_runs (id, dataset_id, target_type, target_id, "
-            " status, created_at, updated_at) "
-            "VALUES (:id, :ds, :tt, :tid, 'queued', now(), now()) "
+            " status, attempts, last_error, created_at, updated_at) "
+            "VALUES (:id, :ds, :tt, :tid, 'queued', 0, NULL, now(), now()) "
             "RETURNING id, dataset_id, target_type, target_id, status, "
-            "          aggregate, created_at, updated_at"),
+            "          aggregate, attempts, last_error, created_at, updated_at"),
             {"id": uuid.uuid4(), "ds": dataset_id, "tt": target_type,
              "tid": target_id}).mappings().one()
         self._db.commit()
@@ -318,7 +319,7 @@ def start_run(db: Session, caller_id: uuid.UUID, dataset_id: uuid.UUID,
         raise
     if execute_case is None:
         return run  # worker path: stays queued
-    from tollms.services.evals.runner import run_eval
+    from tollms.services.evals.runner import embed_summary, run_eval
 
     summary = run_eval(st, execute_case, run_id=str(run["id"]),
                        dataset_id=str(dataset_id),
@@ -326,10 +327,7 @@ def start_run(db: Session, caller_id: uuid.UUID, dataset_id: uuid.UUID,
     # Run status vs case results are different levels: the engine's
     # terminal status (succeeded | failed | partial) persists verbatim —
     # ck_eval_runs_status carries all three plus queued/running.
-    persisted = summary.status
-    aggregate = {**summary.aggregate, "engine_status": summary.status,
-                 "cases": summary.cases[:MAX_EMBEDDED_CASES],
-                 "cases_truncated": len(summary.cases) > MAX_EMBEDDED_CASES}
+    persisted, aggregate = embed_summary(summary)
     st.complete_run(str(run["id"]), persisted, aggregate)
     return st.get_run(run["id"]) or run
 

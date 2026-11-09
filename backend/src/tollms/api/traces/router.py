@@ -24,7 +24,7 @@ def _read(row: dict) -> TraceRead:
 
 @router.get("", response_model=TraceList)
 def list_traces(
-    scope_type: str = Query(pattern="^(user|org)$"),
+    scope_type: str = Query(pattern="^(user|org|agent)$"),
     scope_id: uuid.UUID | None = None,
     status: str | None = Query(default=None, pattern="^(running|succeeded|failed)$"),
     limit: int = Query(default=50, ge=1, le=200),
@@ -39,7 +39,7 @@ def list_traces(
 @router.get("/{trace_id}", response_model=TraceDetail)
 def get_trace(
     trace_id: str,
-    scope_type: str = Query(pattern="^(user|org)$"),
+    scope_type: str = Query(pattern="^(user|org|agent)$"),
     scope_id: uuid.UUID | None = None,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
