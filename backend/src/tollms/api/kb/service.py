@@ -1033,9 +1033,18 @@ class _PgMappingStore:
                     error: str) -> None:
         from tollms.services.embedding_mappings import mapping as mapping_helpers
 
-        row = mapping_helpers.get_mapping(
-            self._db, KbChunkEmbedding, ref_id=uuid.UUID(chunk_id),
-            model_id=self._model_id)
+        try:
+            row = mapping_helpers.get_mapping(
+                self._db, KbChunkEmbedding, ref_id=uuid.UUID(chunk_id),
+                model_id=self._model_id)
+        except NotFoundError:
+            # Embed threw before queue (e.g. embd unreachable): the row was
+            # never created, so mint it now -- failures stay recorded as
+            # retryable rows instead of vanishing into a "lost" warning.
+            row = mapping_helpers.queue_mapping(
+                self._db, KbChunkEmbedding,
+                ref_id=uuid.UUID(chunk_id), model_id=self._model_id,
+                collection_name=collection_name_for(model.model_key))
         mapping_helpers.mark_failed(self._db, row, error)
 
 
@@ -1091,6 +1100,24 @@ def run_ingest_job(
         chunks = chunking_engine.chunk_text(
             result.text, config, doc_id=str(doc.id),
             version_no=doc.version_no, method=result.method or "native-text")
+        # Retry (reindex) of a doc whose previous attempt wrote chunk rows:
+        # a failed attempt indexes nothing, so its rows are safe to replace;
+        # rows with live Qdrant points refuse (purge first, never orphan).
+        prior_ids = list(db.scalars(
+            select(KbChunk.id).where(KbChunk.doc_id == doc.id)))
+        if prior_ids:
+            n_live = db.scalar(select(func.count()).where(
+                KbChunkEmbedding.chunk_id.in_(prior_ids),
+                KbChunkEmbedding.indexing_status == "indexed")) or 0
+            if n_live:
+                raise ValidationError(
+                    "document already indexed; purge before re-ingest")
+            db.query(KbChunkEmbedding).filter(
+                KbChunkEmbedding.chunk_id.in_(prior_ids)
+            ).delete(synchronize_session=False)
+            db.query(KbChunk).filter(
+                KbChunk.id.in_(prior_ids)).delete(synchronize_session=False)
+            db.flush()
         for chunk in chunks:
             row_id = uuid.uuid4()
             chunk.metadata_["chunk_id"] = str(row_id)
