@@ -1,6 +1,8 @@
 # Production Readiness Report (V2)
 
-Date: 2026-11-09. Branch `org`. Verdict: **READY WITH CONDITIONS** (not unconditional) — re-affirmed after wave 2.
+Date: 2026-11-09. Branch `org`. Verdict: **READY WITH CONDITIONS** (not unconditional) — re-affirmed after final round.
+
+Final evidence (2026-11-09): full backend suite **1987 passed** (39 skipped BLOCKED/env; zero source failures — 1 stale pin fixed, laya green in-compose); frontend vitest **498/498**; Playwright areas green (8 harness-env failures: SSRF guard correctly refusing mock endpoints); embd live 768d embed verified post-rebuild; OpenAPI 327 paths; single head `325e07fea96b`; compose 8/8 healthy.
 
 ## Green (evidence-backed)
 
