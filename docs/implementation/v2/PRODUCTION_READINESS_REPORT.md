@@ -1,6 +1,6 @@
 # Production Readiness Report (V2)
 
-Date: 2026-11-09. Branch `org`. Verdict: **READY WITH CONDITIONS** (not unconditional).
+Date: 2026-11-09. Branch `org`. Verdict: **READY WITH CONDITIONS** (not unconditional) — re-affirmed after wave 2.
 
 ## Green (evidence-backed)
 
@@ -14,7 +14,7 @@ Date: 2026-11-09. Branch `org`. Verdict: **READY WITH CONDITIONS** (not uncondit
 1. **Live LLM provider**: no provider keys in any env — chat/streaming/agents never executed against a real model. BLOCKED. Provision + run smoke E2E.
 2. **Qdrant production**: verification used a scratch container; compose now includes qdrant service (fresh volume) — needs production sizing/persistence/backup sign-off.
 3. **embd/ocr model endpoints**: services healthy but adapter URLs unconfigured → all embedding paths fail closed. Configure real endpoints + verify before enabling KB/memory features.
-4. **Approval-resume semantics**: open architecture decision (see QUESTIONS_FOR_USER.md) — park/approve/resume works, but re-issued calls re-park; decide policy before relying on approvals in production flows.
+4. **Approval-resume semantics**: DECIDED status quo + documented (Q1 2026-11-09) (see QUESTIONS_FOR_USER.md) — park/approve/resume works, but re-issued calls re-park; decide policy before relying on approvals in production flows.
 5. **Retention-sweep cron + durable eval-run worker**: helpers exist, not scheduled. Schedule or accept manual operation.
 6. **Agent-scoped traces + scoped idempotency UQ migration**: designed, deferred; derived-key shim in place and tested.
 
@@ -27,3 +27,10 @@ Date: 2026-11-09. Branch `org`. Verdict: **READY WITH CONDITIONS** (not uncondit
 ## NOT_TESTED
 
 Live model inference quality, OCR model quality, live-MCP stateful sessions, multi-replica behavior, backup/restore procedures.
+
+## Wave-2 changes (2026-11-09)
+
+- embd live with verified model (condition 2 partially lifted for embeddings; adapter URL + seed configured).
+- DNS-rebinding ACCEPTED_RISK retired via pinning.
+- Q1 decided. New defects D2/D6/D7/D8/D9/D10/D11 fixed + pinned.
+- Remaining conditions: live LLM provider keys (/operators responsibility), Qdrant prod sizing/backup sign-off, OCR model endpoint, retention cron scheduling (implemented, needs schedule enablement), eval worker enablement.

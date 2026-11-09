@@ -39,3 +39,13 @@ docker compose exec -e TOLLMS_TEST_DB=tollms_test_mcp -e VALKEY_DB=12 backend py
 TOLLMS_TEST_DB=tollms_test_e2e VALKEY_DB=14 ... pytest tests/test_live_e2e_sweep.py -s -q  # 6 passed
 docker compose exec -e TOLLMS_TEST_DB=tollms_test_sec -e VALKEY_DB=15 backend pytest tests/test_live_sec_reliability_org.py -q  # 17 passed
 ```
+
+## Wave-2 update (2026-11-09)
+
+- embd seeded with verified `nomic-embed-text:latest` (768d); `/ready=true`, live single-embed 768d finite. Bulk N>1 fails at provider (D2, fail-closed); bare model id without `:latest` 500s (root-caused, seed fixed).
+- E2E B–F: 6/6 live (`test_live_wf_bcdef.py` in-compose with real OpenWebUI creds); model steps live via gpt-oss:20b (no fakes needed except where noted). D OCR-step BLOCKED, rest live.
+- P2.5 security: 29/29 + ~409 reuse green, zero defects (2 by-design cleared).
+- Frontend: 498 vitest + 33 Playwright green; CAP_FILTERS fixed to 14 flags + drift-guard test.
+- Ops: backup/restore VERIFIED (PG 100/100 tables + Qdrant snapshot round-trip); baselines recorded; all 8 services restarted one-by-one healthy; DNS pinning IMPLEMENTED (D10); logs clean.
+- P1: retention sweeps, eval worker, agent traces, scoped idempotency (shim removed) — all VERIFIED; 3 migrations, single head `325e07fea96b`.
+- Q1 approval-resume: answered (status quo + document).
