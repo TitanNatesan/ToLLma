@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import AliasChoices, Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -150,7 +150,35 @@ class Settings(BaseSettings):
 
     # Embedding registry (V2 Phase 3, 3.6): platform default model key.
     # Resolved by name against the embedding_models table; never a seed row.
-    embedding_platform_default: str = "qwen3-vl-embedding-2b"
+    # The local default is the bge-small text space (sanitized key) (served by the separate
+    # embd service; dimensions verified only via live probe/status, never
+    # hardcoded here). Operator override via EMBEDDING_MODEL (canonical) or
+    # the legacy EMBEDDING_PLATFORM_DEFAULT; both resolve to the same key.
+    embedding_platform_default: str = Field(
+        default="baai-bge-small-en-v1.5",
+        validation_alias=AliasChoices(
+            "EMBEDDING_MODEL", "EMBEDDING_PLATFORM_DEFAULT"),
+    )
+
+    # RAG wiring (internal services; fail closed when unreachable, never a
+    # silent switch to a third-party adapter — those stay explicit configs).
+    embedding_provider: str = "internal"
+    embedding_base_url: str = "http://embd:8002"
+    ocr_provider: str = "internal"
+    ocr_base_url: str = "http://ocr:8003"
+    # Pinned local OCR bundle id (PP-OCRv5 mobile det+rec, served by the
+    # separate ocr service; provenance rows record the service response).
+    ocr_model: str = "pp-ocrv5-mobile"
+
+    @field_validator("embedding_base_url", "ocr_base_url", mode="before")
+    @classmethod
+    def _empty_url_uses_default(cls, v: object, info) -> object:
+        # The shared .env keeps legacy third-party URL slots that may be
+        # present-but-empty (e.g. OCR_BASE_URL=); empty never overrides the
+        # internal default — empty still means "local default".
+        if isinstance(v, str) and not v.strip():
+            return cls.model_fields[info.field_name].default
+        return v
 
     # Logging
     log_level: str = "INFO"

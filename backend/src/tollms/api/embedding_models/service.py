@@ -473,7 +473,8 @@ async def test_embedding(
             f"embedding model {model_key!r} does not support text embeddings")
     client = embd_client_factory() if embd_client_factory else EmbdClient()
     start = time.perf_counter()
-    result = await client.embed(model_key, [cleaned], kind="query")
+    embd_model_id = row.deployment_ref or row.model_key
+    result = await client.embed_texts(embd_model_id, [cleaned], kind="query")
     latency_ms = (time.perf_counter() - start) * 1000
     # Malformed shapes and dims mismatches map to generic MODEL_UNAVAILABLE:
     # upstream/config detail stays in server logs, never in client errors.

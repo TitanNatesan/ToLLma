@@ -151,10 +151,10 @@ def test_ocr_inference_config_missing_fail_closed(monkeypatch):
 
 
 def test_infra_ocr_reports_verified_and_ready():
-    """Production wiring (verified 2026-11-09, see
-    docs/implementation/v2/OCR_PRODUCTION_CONFIGURATION.md): the INFRA ocr
-    service serves the confirmed OpenWebUI vision model with capability True
-    and /ready 200. No vision calls here (identity + readiness only)."""
+    """Local PaddleOCR wiring: the INFRA ocr service serves the local
+    pp-ocrv5-mobile bundle (adapter paddleocr-local) with capability True
+    and /ready 200 after warmup (verified=True once the engine warmed).
+    No extraction calls here (identity + readiness only)."""
     base = _discover_ocr_base()
     if base is None:
         pytest.skip("INFRA ocr unreachable from host")
@@ -162,10 +162,10 @@ def test_infra_ocr_reports_verified_and_ready():
     assert tok, "INTERNAL_OCR_TOKEN required to query INFRA ocr"
     models = httpx.get(base + "/v1/models",
                        headers={"Authorization": f"Bearer {tok}"}, timeout=10).json()
-    assert models[0]["model"] == "ucx0204/glm-4.6V-Flash-Q8:latest"
-    assert models[0]["adapter"] == "qwen-vl-ocr"
+    assert models[0]["model"] == "pp-ocrv5-mobile"
+    assert models[0]["adapter"] == "paddleocr-local"
     assert models[0]["supports_ocr_extraction"] is True  # OCR_CAPABILITY_CONFIRMED=true
-    assert models[0]["verified"] is False  # static code marker, not the readiness signal
+    assert models[0]["verified"] is True  # warmup-verified local engine
     r = httpx.get(base + "/ready", headers={"Authorization": f"Bearer {tok}"}, timeout=10)
     assert r.status_code == 200 and r.json()["ready"] is True
 
@@ -315,6 +315,38 @@ def test_ocr_service_down_raises_and_indexes_nothing():
     with pytest.raises(Exception, match="(?i)connect|refused|unreachable"):
         _run(filename="scan.pdf", content_type="application/pdf",
              data=_blank_pdf(), extraction_service=client)
+
+
+def test_live_auth_and_validation_edges():
+    """Live security edges on the local OCR service: auth required, corrupt
+    images fail per-item, oversized batches 422 -- all fail-closed."""
+    import base64 as _b64
+    base = _discover_ocr_base()
+    if base is None:
+        pytest.skip("INFRA ocr unreachable from host")
+    tok = _internal_token()
+    assert tok, "INTERNAL_OCR_TOKEN required to query INFRA ocr"
+    doc = {"doc_id": "sec-1", "images_b64": [],
+           "mime_type": "image/png", "native_text": "",
+           "content_hash": "sec-1"}
+    r = httpx.post(base + "/v1/extract", json={"documents": [doc]}, timeout=10)
+    assert r.status_code == 401, r.status_code  # no token
+    r = httpx.post(base + "/v1/extract", json={"documents": [doc]}, timeout=10,
+                   headers={"Authorization": "Bearer wrong-token"})
+    assert r.status_code == 401, r.status_code  # bad token
+    corrupt = dict(doc, doc_id="sec-corrupt",
+                   images_b64=[_b64.b64encode(b"not-an-image" * 4).decode()])
+    r = httpx.post(base + "/v1/extract", json={"documents": [corrupt]},
+                   timeout=30, headers={"Authorization": f"Bearer {tok}"})
+    assert r.status_code == 200, r.status_code
+    item = r.json()["results"][0]
+    assert item["status"] == "failed" and item.get("error_code") == "VALIDATION_ERROR"
+    many = [dict(doc, doc_id=f"sec-{i}") for i in range(11)]
+    r = httpx.post(base + "/v1/extract", json={"documents": many},
+                   timeout=30, headers={"Authorization": f"Bearer {tok}"})
+    assert r.status_code == 422, r.status_code  # over the 10-doc batch cap
+    print("\nVERIFIED SEC: ocr no/bad token 401, corrupt VALIDATION_ERROR, "
+          "11-doc batch 422")
 
 
 def test_client_has_fixed_timeout_and_no_retry():

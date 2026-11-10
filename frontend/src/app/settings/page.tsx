@@ -7,6 +7,7 @@ import {
   SETTINGS_SECTION_IDS,
 } from "@/components/Sidebar/SidebarSettings";
 import { useHashSection } from "@/hooks/useHashSection";
+import { useAuthStore } from "@/store/auth";
 import { SettingsCard } from "./components/SettingsCard";
 import { AgeConfirmBanner } from "./components/AgeConfirmBanner";
 import { PrivacyConsentsSection } from "./components/PrivacyConsentsSection";
@@ -20,6 +21,7 @@ import { DangerZoneSection } from "./components/DangerZoneSection";
 import { SessionsSection } from "./components/SessionsSection";
 import { PromptLogsSettings } from "@/app/prompt-logs/components/PromptLogsSettings";
 import { OrganizationsSection } from "./components/OrganizationsSection";
+import { EmbeddingServiceSection } from "./components/embeddings/EmbeddingServiceSection";
 
 /** Settings: profile, appearance, chat prefs, password, sessions. Content order
  *  follows SETTINGS_SECTIONS in SidebarSettings (providers removed). */
@@ -27,6 +29,7 @@ export default function SettingsPage() {
   // The URL hash is the single source of truth for the highlighted section.
   // Deep links (`/settings#appearance`) and sidebar clicks both drive it.
   const activeId = useHashSection(SETTINGS_SECTION_IDS, "profile");
+  const isAdmin = useAuthStore((s) => s.user?.platform_role === "platform_admin");
 
   // Deep links and hash changes scroll the card into view inside the
   // scrollable main container (scroll-margin on the cards clears the header).
@@ -145,6 +148,18 @@ export default function SettingsPage() {
           >
             <OrganizationsSection />
           </SettingsCard>
+
+          {isAdmin && (
+            <SettingsCard
+              id="embeddings"
+              active={activeId === "embeddings"}
+              title="Embedding service"
+              description="Active model, configuration, downloads and benchmark. Platform administrators only."
+              testId="settings-section-embeddings"
+            >
+              <EmbeddingServiceSection />
+            </SettingsCard>
+          )}
 
           <SettingsCard
             id="danger-zone"

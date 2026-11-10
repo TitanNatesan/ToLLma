@@ -162,9 +162,10 @@ def test_index_partial_failure_and_skips():
     ]
 
     async def flaky(texts: list[str]) -> list[list[float]]:
+        # Batched contract: one vector per input; the bad chunk fails alone.
         if texts == ["boom"]:
             raise RuntimeError("embd exploded")
-        return [vec(2)]
+        return [([] if t == "boom" else vec(2)) for t in texts]
 
     async def go():
         return await X.index_chunks(
@@ -174,8 +175,10 @@ def test_index_partial_failure_and_skips():
 
     rep = asyncio.run(go())
     assert (rep.indexed, rep.failed, rep.skipped) == (1, 1, 1)
-    assert rep.outcomes[1].status == "skipped"
-    assert "embd exploded" in rep.outcomes[2].error
+    by_no = {o.chunk_no: o for o in rep.outcomes}
+    assert by_no[1].status == "skipped"
+    assert by_no[0].status == "indexed" and by_no[0].point_id
+    assert by_no[2].status == "failed" and "no vector" in by_no[2].error
 
 
 def test_index_dims_mismatch_fails_chunk_not_batch():

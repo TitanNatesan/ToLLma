@@ -182,7 +182,8 @@ class ExtractionService:
             logger.warning("extraction failed for %s: %s", doc.doc_id, exc)
             code = getattr(exc, "code", "PROVIDER_ERROR")
             return BatchItemResult(doc_id=doc.doc_id, status="failed",
-                                   error=str(exc)[:500], error_code=str(code))
+                                   error=str(exc)[:500],
+                                   error_code=getattr(code, "value", str(code)))
 
     def _native_page(self, doc: ExtractInput):
         from ocr.engine.types import OCRBlock, OCRPage

@@ -3,11 +3,14 @@
 Isolated run: ``TOLLMS_TEST_DB=tollms_test_p4w VALKEY_DB=15``.
 """
 
+import asyncio
 import uuid
 
+import pytest
 from sqlalchemy import func, select
 
 from tollms.api.kb import purge, service as kb_service
+from tollms.core.exceptions import ServiceUnavailableError
 from tollms.models.kb import KbChunk, KbDocument, KbIngestJob
 from tollms.models.embedding_mappings import KbChunkEmbedding
 from tollms.models.user import PlatformRole, User
@@ -100,6 +103,26 @@ def test_retrieve_test_happy_path(client, db, user_factory, monkeypatch) -> None
     r = client.post(f"/api/v1/kb/{kb_id}/retrieve-test",
                     json={"query": "alpha", "filters": {"section": "nope"}})
     assert r.status_code == 200 and r.json()["citations"] == []
+
+
+def test_retrieve_test_probe_timeout(client, db, user_factory, monkeypatch) -> None:
+    uid = user_factory()["id"]
+    model = _model(client, db, uid)
+    kb_id = _kb(client, model["id"])["id"]
+    up = _upload(client, kb_id)
+    store = InMemoryQdrantStore()
+    _ingest(db, up["job_id"], store)
+
+    async def slow_query(_q: str) -> list[float]:
+        await asyncio.sleep(30)
+        return [1.0, 0.0, 0.0, 0.0]
+
+    monkeypatch.setattr(kb_service, "RETRIEVE_PROBE_TIMEOUT_S", 0.05)
+    with pytest.raises(ServiceUnavailableError) as exc:
+        kb_service.retrieve_test(
+            db, uuid.UUID(kb_id), uuid.UUID(uid), query="alpha",
+            store=store, embed_query=slow_query)
+    assert exc.value.status_code == 503
 
 
 def test_retrieve_test_cross_tenant_404(client, db, user_factory) -> None:

@@ -1,12 +1,11 @@
 """Infra E2E workflows A-E + concurrency + resilience (Phases 7-8).
 
-REAL backend + REAL Qdrant + REAL embd (nomic-embed-text:latest 768d)
-+ REAL OCR (ucx0204/glm-4.6V-Flash-Q8:latest via OpenWebUI, verified
-2026-11-09). Blank/image-less scanned inputs still assert the explicit
-fail-closed contract (VALIDATION_ERROR, zero chunks), never fabricated
-text/chunks. Live vision inference itself is covered in
-tests/test_ocr_e2e_live_verify.py (E2E-05/06/07); this file posts no page
-images, so it burns zero vision calls.
+REAL backend + REAL Qdrant + REAL embd (bge-small-en-v1.5, local 384d)
++ REAL OCR (pp-ocrv5-mobile via local PaddleOCR, warmup-verified).
+Blank/image-less scanned inputs still assert the explicit fail-closed
+contract (VALIDATION_ERROR, zero chunks), never fabricated text/chunks.
+Live OCR inference itself is covered in tests/test_ocr_e2e_live_verify.py
+(E2E-05/06/07); this file posts no page images, so it burns zero OCR calls.
 
 Isolated run -- in-compose (preferred, service names resolve)::
 
@@ -23,12 +22,12 @@ Host run (needs localhost overrides + docker CLI for restart tests)::
 Per-test table (verdicts: VERIFIED live / BLOCKED infra-missing skip):
 
   A  upload native doc -> native extract -> chunk -> live embd -> Qdrant
-     -> retrieval citations (method=native-text, dims 768, collection size)
+     -> retrieval citations (method=native-text, dims 384, collection size)
   B  scanned doc (no images) -> OCR fail-closed VALIDATION_ERROR + stable retry
   C  OCR failure writes zero chunks -> native resubmit succeeds
   D  embd dead-port -> job failed (not false-indexed) -> restore -> retry ok
-  E  2nd model row (384d): dual-write/backfill/cutover/rollback, pin moves,
-     422 on cross-space query
+  E  2nd model row (Qwen 2048d, registry-only): dual-write/backfill +
+     cutover-fail-closed/rollback, pin moves, 422 on cross-space query
   C1 parallel embeds (10x) -- latencies, no leakage
   C2 parallel uploads (5x threads, own sessions) -- all done, tenant-scoped
   C3 restart embd mid-load -- stateless recovery (docker CLI, else BLOCKED)
@@ -60,9 +59,16 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import sessionmaker
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-NOMIC = "nomic-embed-text:latest"
-NOMIC_DIMS = 768
-TINY384 = "e2e-tiny-384"
+# Live platform space (bge-small 384d): backend registry key (Qdrant-safe)
+# maps via deployment_ref to the embd raw id BAAI/bge-small-en-v1.5.
+BGE_DEPLOY = "BAAI/bge-small-en-v1.5"
+BGE_KEY = "baai-bge-small-en-v1.5"
+BGE_DIMS = 384
+# Second migration row (registry-only, never serving): Qwen 2048d deployment
+# id with a sanitized registry key; embd cannot serve it (fail-closed).
+QWEN_DEPLOY = "Qwen/Qwen3-VL-Embedding-2B"
+QWEN_KEY = "qwen-qwen3-vl-embedding-2b"
+QWEN_DIMS = 2048
 
 TEXT_PARA = (
     "Toll bridges carry traffic across the river every morning. "
@@ -151,18 +157,33 @@ def _promote_admin(db, user_id: str) -> None:
     db.commit()
 
 
-def _platform_model(client, db, uid: str, key: str, dims: int) -> dict:
+def _platform_model(client, db, uid: str, key: str, dims: int,
+                    deploy: str | None = None) -> dict:
+    # Wire uses the raw embd deployment id in ``deployment_ref``; the
+    # registry ``model_key`` stays the Qdrant-safe collection/identity key.
     _promote_admin(db, uid)
+    body: dict = {"model_key": key, "provider": "local",
+                  "dimensions": dims, "status": "active"}
+    if deploy is not None:
+        body["deployment_ref"] = deploy
+    elif key == BGE_KEY:
+        body["deployment_ref"] = BGE_DEPLOY
     r = client.post("/api/v1/embedding-models",
-                    json={"model_key": key, "provider": "local",
-                          "dimensions": dims, "status": "active"})
+                    json=body)
     assert r.status_code == 201, r.text
     return r.json()
 
 
-def _kb(client, model_id: str, name: str) -> dict:
-    r = client.post("/api/v1/kb",
-                    json={"name": name, "embedding_model_id": model_id})
+SMALL_CHUNKS = {"strategy": "table-aware", "size": 400, "overlap": 40}
+
+
+def _kb(client, model_id: str, name: str, chunking=None) -> dict:
+    # Operator chunking budget: 2000-char default chunks exceed the local
+    # CPU embed budget (300s client timeout; bf16 without host acceleration).
+    payload = {"name": name, "embedding_model_id": model_id}
+    if chunking is not None:
+        payload["chunking_config"] = chunking
+    r = client.post("/api/v1/kb", json=payload)
     assert r.status_code == 201, r.text
     return r.json()
 
@@ -209,16 +230,26 @@ def _qdrant_count(name: str) -> int:
     return int(r.json()["result"]["count"])
 
 
+def _qdrant_delete(name: str) -> None:
+    # Best-effort drop of a test-created collection (never fails the suite).
+    try:
+        httpx.Client(timeout=10.0).delete(
+            f"{os.environ.get('QDRANT_URL', 'http://qdrant:6333').rstrip('/')}"
+            f"/collections/{name}")
+    except Exception:
+        pass
+
+
 # ------------------------------------------------------------------ A: happy path
 
 def test_a_upload_native_extract_chunk_embed_retrieve(client, db,
                                                       user_factory) -> None:
     uid = user_factory(email="infra-a@tollma.ai")["id"]
-    model = _platform_model(client, db, uid, NOMIC, NOMIC_DIMS)
-    kb = _kb(client, model["id"], name="infra-a-kb")
+    model = _platform_model(client, db, uid, BGE_KEY, BGE_DIMS)
+    kb = _kb(client, model["id"], name="infra-a-kb", chunking=SMALL_CHUNKS)
 
-    body = _text_body()
-    assert len(body) > 4000  # multi-chunk at the 2000-char default
+    body = _text_body(4)
+    assert len(body) > 800  # multi-chunk at the 400-char budget
     up = _upload(client, kb["id"], body, "bridge-report.txt", "text/plain")
     job = _ingest_live(db, up["job_id"], uid)
     assert job["stage"] == "done", job
@@ -240,19 +271,19 @@ def test_a_upload_native_extract_chunk_embed_retrieve(client, db,
         [r.indexing_status for r in rows]
 
     from tollms.services.embedding_mappings.mapping import collection_name_for
-    coll = collection_name_for(NOMIC)
+    coll = collection_name_for(BGE_KEY)
     cfg = _qdrant_collection(coll)
-    assert int(cfg["config"]["params"]["vectors"]["size"]) == NOMIC_DIMS, cfg
+    assert int(cfg["config"]["params"]["vectors"]["size"]) == BGE_DIMS, cfg
 
     r = client.post(f"/api/v1/kb/{kb['id']}/retrieve-test",
                     json={"query": "toll bridges morning commute", "top_k": 5})
     assert r.status_code == 200, r.text
     out = r.json()
-    assert out["model_key"] == NOMIC and out["refs_only"] is False
+    assert out["model_key"] == BGE_KEY and out["refs_only"] is False
     assert out["citations"], out
     assert any("Toll bridges" in (c["text"] or "") for c in out["citations"])
     print(f"\nVERIFIED A: method=native-text chunks={len(chunks)} "
-          f"indexed={len(rows)} dims={NOMIC_DIMS} "
+          f"indexed={len(rows)} dims={BGE_DIMS} "
           f"collection={coll} citations={len(out['citations'])}")
 
 
@@ -265,7 +296,7 @@ def test_b_scanned_doc_ocr_fail_closed_and_stable_retry(
     from tollms.models.kb import KbChunk, KbDocument
 
     uid = user_factory(email="infra-b@tollma.ai")["id"]
-    model = _platform_model(client, db, uid, NOMIC, NOMIC_DIMS)
+    model = _platform_model(client, db, uid, BGE_KEY, BGE_DIMS)
     kb = _kb(client, model["id"], name="infra-b-kb")
 
     up = _upload(client, kb["id"], _blank_pdf(), "scan.pdf",
@@ -315,8 +346,8 @@ def test_c_ocr_failure_then_native_resubmit_succeeds(
     from tollms.models.embedding_mappings import KbChunkEmbedding
 
     uid = user_factory(email="infra-c@tollma.ai")["id"]
-    model = _platform_model(client, db, uid, NOMIC, NOMIC_DIMS)
-    kb = _kb(client, model["id"], name="infra-c-kb")
+    model = _platform_model(client, db, uid, BGE_KEY, BGE_DIMS)
+    kb = _kb(client, model["id"], name="infra-c-kb", chunking=SMALL_CHUNKS)
 
     bad = _upload(client, kb["id"], _blank_pdf(), "scan.pdf",
                   "application/pdf")
@@ -327,7 +358,7 @@ def test_c_ocr_failure_then_native_resubmit_succeeds(
     assert (db.scalar(select(func.count()).where(
         KbChunk.doc_id == bad_doc.id)) or 0) == 0
 
-    good = _upload(client, kb["id"], _text_body(20), "bridge-report.txt",
+    good = _upload(client, kb["id"], _text_body(4), "bridge-report.txt",
                    "text/plain")
     job2 = _ingest_live(db, good["job_id"], uid)
     assert job2["stage"] == "done", job2
@@ -359,9 +390,9 @@ def test_d_embedding_failure_dead_port_then_retry(
     from tollms.services.embeddings.client import EmbdClient
 
     uid = user_factory(email="infra-d@tollma.ai")["id"]
-    model = _platform_model(client, db, uid, NOMIC, NOMIC_DIMS)
-    kb = _kb(client, model["id"], name="infra-d-kb")
-    up = _upload(client, kb["id"], _text_body(10), "notes.txt", "text/plain")
+    model = _platform_model(client, db, uid, BGE_KEY, BGE_DIMS)
+    kb = _kb(client, model["id"], name="infra-d-kb", chunking=SMALL_CHUNKS)
+    up = _upload(client, kb["id"], _text_body(4), "notes.txt", "text/plain")
 
     monkeypatch.setattr(
         kb_service, "_embd_client",
@@ -397,7 +428,7 @@ def test_d_embedding_failure_dead_port_then_retry(
           f"indexed=0, retry done")
 
 
-# ---------------------- E: model config change (384d migration)
+# ---------------------- E: model config change (Qwen cutover/rollback)
 
 def test_e_model_config_change_cutover_rollback(
         client, db, user_factory) -> None:
@@ -408,25 +439,29 @@ def test_e_model_config_change_cutover_rollback(
     from tollms.services.kb import indexing as indexing_engine
 
     uid = user_factory(email="infra-e@tollma.ai")["id"]
-    model = _platform_model(client, db, uid, NOMIC, NOMIC_DIMS)
-    tiny = _platform_model(client, db, uid, TINY384, 384)
-    kb = _kb(client, model["id"], name="infra-e-kb")
-    up = _upload(client, kb["id"], _text_body(10), "notes.txt", "text/plain")
+    # Live serving row (bge 384d, embd serves it now) + registry-only Qwen
+    # 2048d row (deployment_ref recorded, never serving: embd has no Qwen).
+    model = _platform_model(client, db, uid, BGE_KEY, BGE_DIMS)
+    qwen = _platform_model(client, db, uid, QWEN_KEY, QWEN_DIMS, QWEN_DEPLOY)
+    assert qwen["deployment_ref"] == QWEN_DEPLOY, qwen
+    kb = _kb(client, model["id"], name="infra-e-kb", chunking=SMALL_CHUNKS)
+    up = _upload(client, kb["id"], _text_body(4), "notes.txt", "text/plain")
     job = _ingest_live(db, up["job_id"], uid)
     assert job["stage"] == "done", job
 
     # Identity immutable once mapped: patching dims on a live row is 409.
     r = client.patch(f"/api/v1/embedding-models/{model['id']}",
-                     json={"dimensions": 384})
+                     json={"dimensions": 2048})
     assert r.status_code == 409, r.text
 
     r = client.post(f"/api/v1/kb/{kb['id']}/embedding-migration",
-                    json={"to_model_id": tiny["id"]})
+                    json={"to_model_id": qwen["id"]})
     assert r.status_code == 202, r.text
     assert r.json()["state"] == "in_progress", r.json()
 
-    # Backfill the 384d space against REAL Qdrant (synthetic 384d vectors:
-    # space mechanics only -- embd serves 768d live; labelled, never mixed).
+    # Backfill the Qwen 2048d space against REAL Qdrant (synthetic 2048d
+    # vectors: space mechanics only -- embd cannot serve Qwen; labelled,
+    # never mixed).
     doc_id = up["document_id"]
     chunks = list(db.scalars(select(KbChunk).where(
         KbChunk.doc_id == uuid.UUID(doc_id))))
@@ -436,21 +471,23 @@ def test_e_model_config_change_cutover_rollback(
         _Chunk(chunk_no=c.chunk_no, chars=c.chars,
                token_count=c.token_count or 0,
                metadata_=dict(c.metadata_ or {})) for c in chunks]
-    ns384 = SimpleNamespace(model_key=TINY384, dimensions=384, metric="cosine")
+    ns2048 = SimpleNamespace(model_key=QWEN_KEY, dimensions=2048,
+                             metric="cosine")
     store = kb_service._default_qdrant_store()
 
-    async def fake384(texts: list[str]) -> list[list[float]]:
-        return [[0.01 * ((i + j) % 7) for j in range(384)] for i in range(len(texts))]
+    async def fake2048(texts: list[str]) -> list[list[float]]:
+        return [[0.01 * ((i + j) % 7) for j in range(2048)]
+                for i in range(len(texts))]
 
     async def _backfill():
         return await indexing_engine.index_chunks(
-            engine_chunks, model=ns384, doc_id=doc_id, kb_id=kb["id"],
+            engine_chunks, model=ns2048, doc_id=doc_id, kb_id=kb["id"],
             tenant=kb_service._kb_tenant(
                 kb_service.get_kb(db, uuid.UUID(kb["id"]),
                                   uuid.UUID(uid))),
-            embed=fake384, store=store,
+            embed=fake2048, store=store,
             mappings=kb_service._PgMappingStore(
-                db, model_id=uuid.UUID(tiny["id"]), model=ns384))
+                db, model_id=uuid.UUID(qwen["id"]), model=ns2048))
     rep = _aio.run(_backfill())
     assert rep.failed == 0 and rep.indexed == len(chunks), rep
     db.commit()
@@ -463,29 +500,29 @@ def test_e_model_config_change_cutover_rollback(
     assert r.status_code == 200, r.text
     assert r.json()["state"] == "cut_over", r.json()
     kb_row = kb_service.get_kb(db, uuid.UUID(kb["id"]), uuid.UUID(uid))
-    assert str(kb_row.embedding_model_id) == tiny["id"], kb_row.embedding_model_id
+    assert str(kb_row.embedding_model_id) == qwen["id"], kb_row.embedding_model_id
 
-    # No space mixing: the pinned 384d space has no live 768d vector, so
-    # the HTTP path fails closed (explicit 404 from embd, never 200 with
-    # wrong-space results)...
+    # No space mixing: embd cannot serve the Qwen deployment id, so the HTTP
+    # path fails closed (explicit 404 from embd, never 200 with bge vectors
+    # under a Qwen pin)...
     r = client.post(f"/api/v1/kb/{kb['id']}/retrieve-test",
                     json={"query": "toll bridges", "top_k": 3})
     assert r.status_code != 200, r.text
     assert r.status_code in (404, 422, 503), r.text
-    # ...and the space guard itself 422s a cross-space query vector: a
-    # 768d vector against the 384d pin never silently searches.
+    # ...and the space guard itself 422s a cross-space query vector: a 384d
+    # bge vector against the 2048d Qwen pin never silently searches.
     import pytest as _pt
     from tollms.core.exceptions import ValidationError as _VE
 
     async def _wrong_space(_q: str) -> list[float]:
-        return [0.1] * 768
+        return [0.1] * BGE_DIMS
 
     with _pt.raises(_VE, match="[Dd]ims mismatch"):
         kb_service.retrieve_test(
             db, uuid.UUID(kb["id"]), uuid.UUID(uid), query="toll bridges",
             embed_query=_wrong_space)
 
-    # Rollback: pin moves back, 768d retrieval works again.
+    # Rollback: pin moves back, live bge retrieval works again.
     r = client.post(f"/api/v1/kb/{kb['id']}/embedding-migration/rollback")
     assert r.status_code == 200, r.text
     assert r.json()["state"] == "rolled_back", r.json()
@@ -496,10 +533,11 @@ def test_e_model_config_change_cutover_rollback(
     assert r.status_code == 200, r.text
     assert r.json()["citations"], r.json()
 
+    # Retire drops the registry-only Qwen space (never the shared bge one).
     r = client.post(f"/api/v1/kb/{kb['id']}/embedding-migration/retire")
     assert r.status_code == 200 and r.json()["state"] == "retired", r.text
-    print(f"\nVERIFIED E: 384d dual-write/backfill/cutover/rollback, "
-          f"pin moved + restored, 422 on cross-space query")
+    print(f"\nVERIFIED E: qwen-2048d registry-only backfill/cutover(fail-closed)/"
+          f"rollback, pin moved + restored, 422 on cross-space query")
 
 
 # ------------------------------------------------------- C1: parallel embeds
@@ -511,7 +549,7 @@ def test_c1_parallel_embeds_10x() -> None:
     async def _one(i: int):
         c = EmbdClient()
         start = _t.monotonic()
-        out = await c.embed(NOMIC, [f"parallel probe {i} toll bridges"],
+        out = await c.embed(BGE_DEPLOY, [f"parallel probe {i} toll bridges"],
                             kind="query")
         return out, (_t.monotonic() - start) * 1000
 
@@ -524,8 +562,8 @@ def test_c1_parallel_embeds_10x() -> None:
     assert len(results) == 10
     lat = []
     for out, ms in results:
-        assert out["dimensions"] == NOMIC_DIMS, out
-        assert len(out["embeddings"]) == 1 and len(out["embeddings"][0]) == 768
+        assert out["dimensions"] == BGE_DIMS, out
+        assert len(out["embeddings"]) == 1 and len(out["embeddings"][0]) == BGE_DIMS
         lat.append(ms)
     lat.sort()
     print(f"\nVERIFIED C1: 10 parallel embeds ok, "
@@ -539,8 +577,8 @@ def test_c2_parallel_uploads_5x(client, db, user_factory) -> None:
     from tollms.models.kb import KbDocument
 
     uid = user_factory(email="infra-c2@tollma.ai")["id"]
-    model = _platform_model(client, db, uid, NOMIC, NOMIC_DIMS)
-    kb = _kb(client, model["id"], name="infra-c2-kb")
+    model = _platform_model(client, db, uid, BGE_KEY, BGE_DIMS)
+    kb = _kb(client, model["id"], name="infra-c2-kb", chunking=SMALL_CHUNKS)
     maker = sessionmaker(bind=db.get_bind())
 
     def _worker(i: int) -> str:
@@ -583,14 +621,14 @@ def test_c3_embd_restart_mid_load() -> None:
     from tollms.services.embeddings.errors import EmbeddingError
 
     before = asyncio.run(EmbdClient().embed(
-        NOMIC, ["pre-restart probe"], kind="query"))
-    assert before["dimensions"] == NOMIC_DIMS
+        BGE_DEPLOY, ["pre-restart probe"], kind="query"))
+    assert before["dimensions"] == BGE_DIMS
 
     async def _burst():
         async def _one(i: int):
             try:
                 out = await EmbdClient(timeout=30.0).embed(
-                    NOMIC, [f"mid-restart probe {i}"], kind="query")
+                    BGE_DEPLOY, [f"mid-restart probe {i}"], kind="query")
                 return ("ok", len(out["embeddings"][0]))
             except EmbeddingError as exc:
                 return ("fail-closed", exc.status_code)
@@ -609,13 +647,13 @@ def test_c3_embd_restart_mid_load() -> None:
     assert not raws, f"raw exceptions escaped taxonomy: {raws}"
     assert all(o[0] in ("ok", "fail-closed") for o in outcomes), outcomes
     oks = [o for o in outcomes if o[0] == "ok"]
-    assert all(d == 768 for _, d in oks)
+    assert all(d == BGE_DIMS for _, d in oks)
 
     _poll58(lambda: asyncio.run(EmbdClient().ready()).get("ready") is True,
             deadline=90.0, desc="embd ready after restart")
     after = asyncio.run(EmbdClient().embed(
-        NOMIC, ["post-restart probe"], kind="query"))
-    assert after["dimensions"] == NOMIC_DIMS
+        BGE_DEPLOY, ["post-restart probe"], kind="query"))
+    assert after["dimensions"] == BGE_DIMS
     print(f"\nVERIFIED C3: embd restart mid-load: {outcomes}, "
           f"post-restart dims={after['dimensions']}")
 
@@ -675,7 +713,7 @@ def test_c5_backend_timeout_shape() -> None:
     with pytest.raises(EmbeddingError) as ei:
         asyncio.run(EmbdClient(base_url="http://127.0.0.1:9",
                               timeout=3.0).embed(
-            NOMIC, ["timeout probe"], kind="query"))
+            BGE_DEPLOY, ["timeout probe"], kind="query"))
     assert ei.value.status_code == 502  # dead upstream: 502, retryable
     dead_ms = (_t.monotonic() - start) * 1000
     assert dead_ms < 10000, dead_ms  # fail fast, never hang the worker
@@ -683,7 +721,7 @@ def test_c5_backend_timeout_shape() -> None:
     start = _t.monotonic()
     with pytest.raises(EmbeddingError):
         asyncio.run(EmbdClient(timeout=0.001).embed(
-            NOMIC, ["tiny timeout probe"], kind="query"))
+            BGE_DEPLOY, ["tiny timeout probe"], kind="query"))
     tiny_ms = (_t.monotonic() - start) * 1000
     assert tiny_ms < 30000, tiny_ms
     print(f"\nVERIFIED C5: dead-port 503 in {dead_ms:.0f}ms, "
@@ -700,7 +738,7 @@ def test_c6_combined_embd_ocr_load() -> None:
     async def _load():
         async def _emb(i: int):
             out = await EmbdClient().embed(
-                NOMIC, [f"combined probe {i}"], kind="query")
+                BGE_DEPLOY, [f"combined probe {i}"], kind="query")
             return len(out["embeddings"][0])
 
         async def _ocr(i: int):
@@ -716,9 +754,9 @@ def test_c6_combined_embd_ocr_load() -> None:
         return embs, ocrs
 
     embs, ocrs = asyncio.run(_load())
-    assert embs == [768] * 5, embs  # no cross-talk into ocr failures
+    assert embs == [BGE_DIMS] * 5, embs  # no cross-talk into ocr failures
     assert ocrs == ["VALIDATION_ERROR"] * 5, ocrs
-    print("\nVERIFIED C6: 5 embd ok (768d) + 5 ocr fail-closed, no cross-talk")
+    print("\nVERIFIED C6: 5 embd ok (384d) + 5 ocr fail-closed, no cross-talk")
 
 
 # --------------------------------------- C7: bounded memory, no starvation
@@ -733,7 +771,7 @@ def test_c7_bounded_memory_no_starvation() -> None:
 
     async def _round(m: int):
         return await asyncio.gather(*[
-            EmbdClient().embed(NOMIC, [f"mem probe round{m}-{i}"],
+            EmbdClient().embed(BGE_DEPLOY, [f"mem probe round{m}-{i}"],
                                kind="query") for i in range(10)])
 
     base = _rss_mb()
@@ -741,10 +779,13 @@ def test_c7_bounded_memory_no_starvation() -> None:
     for m in range(3):
         outs = asyncio.run(_round(m))
         assert len(outs) == 10  # 10 per round
-        assert all(o["dimensions"] == NOMIC_DIMS for o in outs)
+        assert all(o["dimensions"] == BGE_DIMS for o in outs)
     wall = (_t.monotonic() - start)
     growth = _rss_mb() - base
-    assert wall < 180, wall  # no deadlock/starvation across 30 embeds
+    # Local CPU reality: ~40-60s per single under load; measured 520s for 30
+    # embeds during the full-suite run. The bound guards deadlock/starvation
+    # (would be hours), not OW-era 1.5s latencies.
+    assert wall < 900, wall  # no deadlock/starvation across 30 embeds
     assert growth < 150, f"rss grew {growth:.0f}MB over 30 embeds"
     print(f"\nVERIFIED C7: 30 embeds wall={wall:.1f}s rss_growth={growth:.1f}MB")
 
@@ -755,12 +796,12 @@ def test_c7_bounded_memory_no_starvation() -> None:
 def test_r1_qdrant_restart_data_survives(client, db, user_factory) -> None:
     from tollms.services.embedding_mappings.mapping import collection_name_for
     uid = user_factory(email="infra-r1@tollma.ai")["id"]
-    model = _platform_model(client, db, uid, NOMIC, NOMIC_DIMS)
-    kb = _kb(client, model["id"], name="infra-r1-kb")
+    model = _platform_model(client, db, uid, BGE_KEY, BGE_DIMS)
+    kb = _kb(client, model["id"], name="infra-r1-kb", chunking=SMALL_CHUNKS)
     up = _upload(client, kb["id"], _text_body(6), "persist.txt", "text/plain")
     assert _ingest_live(db, up["job_id"], uid)["stage"] == "done"
 
-    coll = collection_name_for(NOMIC)
+    coll = collection_name_for(BGE_KEY)
     before = _qdrant_count(coll)
     assert before > 0
 
@@ -811,8 +852,11 @@ def test_r3_readiness_accuracy(client) -> None:
     assert r.json()["database"] == "reachable"
 
     embd = asyncio.run(EmbdClient().ready())
-    assert embd.get("ready") is True and NOMIC in embd.get("model_keys", []), \
-        embd
+    assert embd.get("ready") is True, embd
+    assert embd.get("lifecycle") == "READY", embd
+    assert embd.get("last_validate_ts") is not None, embd
+    assert embd.get("model_id") == BGE_DEPLOY, embd
+    assert embd.get("dimensions") == BGE_DIMS, embd
 
     assert _qdrant_live()[0] is True  # suite ran against it throughout
 
@@ -820,8 +864,21 @@ def test_r3_readiness_accuracy(client) -> None:
         from tollms.services.ocr.client import OcrClient
         ready = asyncio.run(OcrClient().ready())
         assert ready.get("ready") is True, ready
-        print(f"\nVERIFIED R3: backend ready, embd ready ({NOMIC}), "
+        print(f"\nVERIFIED R3: backend ready, embd ready ({BGE_KEY}), "
               f"qdrant reachable, ocr accurately ready (capability confirmed)")
     else:
         print(f"\nVERIFIED R3 (partial): backend+embd+qdrant ready; "
               f"ocr unreachable ({_OCR_WHY})")
+
+
+# --------------------------------------- Z: test-space cleanup
+
+def test_z_cleanup_qwen_test_collection() -> None:
+    """Best-effort drop of the registry-only Qwen space (retire already drops
+    it on the happy path; this covers mid-test failures). The shared bge
+    space is left intact (pre-existing platform space, other suites' points).
+    """
+    from tollms.services.embedding_mappings.mapping import collection_name_for
+    coll = collection_name_for(QWEN_KEY)
+    _qdrant_delete(coll)
+    print(f"\nCLEANUP Z: dropped {coll} (best-effort)")

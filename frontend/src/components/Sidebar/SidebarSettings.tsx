@@ -1,9 +1,11 @@
 "use client";
 
 import Link from "next/link";
+import { useAuthStore } from "@/store/auth";
 import type { ComponentType, MouseEvent } from "react";
 import {
   AlertTriangle,
+  Boxes,
   Building2,
   Cookie,
   FileDown,
@@ -38,6 +40,7 @@ export const SETTINGS_SECTIONS = [
   { hash: "cookies", label: "Cookies", icon: Cookie },
   { hash: "data-rights", label: "Data rights", icon: FileDown },
   { hash: "organizations", label: "Organizations", icon: Building2 },
+  { hash: "embeddings", label: "Embeddings", icon: Boxes },
   { hash: "danger-zone", label: "Danger zone", icon: AlertTriangle },
 ] as const satisfies readonly SettingsSectionDef[];
 
@@ -64,6 +67,9 @@ function navigate(event: MouseEvent<HTMLAnchorElement>, hash: SettingsSectionId)
 
 /** Settings context: section shortcuts anchor into the Settings page sections. */
 export function SidebarSettings({ activeId }: { activeId: SettingsSectionId }) {
+  // Embedding management is platform-admin-only; hide the shortcut otherwise.
+  const isAdmin = useAuthStore((s) => s.user?.platform_role === "platform_admin");
+  const visible = SETTINGS_SECTIONS.filter((s) => s.hash !== "embeddings" || isAdmin);
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden" aria-label="Settings">
       <div className="flex items-center gap-1.5 px-3 py-2">
@@ -75,7 +81,7 @@ export function SidebarSettings({ activeId }: { activeId: SettingsSectionId }) {
       <div className="flex-1 overflow-y-auto overlay-scroll px-2 pb-2">
         <nav aria-label="Settings sections" data-testid="sidebar-settings-sections">
           <div className="space-y-0.5">
-            {SETTINGS_SECTIONS.map((s) => {
+            {visible.map((s) => {
               const Icon = s.icon;
               const active = s.hash === activeId;
               return (

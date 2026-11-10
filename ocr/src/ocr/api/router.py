@@ -54,6 +54,7 @@ async def extract(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> ExtractOut:
     ocr_service.check_batch_size(len(data.documents))
+    ocr_service.check_batch_bytes(data.documents)
     engine = request.app.state.engine
     docs, decode_errors = [], {}
     for doc in data.documents:
@@ -80,9 +81,10 @@ async def extract(
             dependencies=[Depends(require_internal_token)])
 async def list_models(request: Request) -> list[dict]:
     cfg = request.app.state.ocr_config
+    warmed = bool(getattr(request.app.state.extractor, "warmed_up", False))
     return [{"model": cfg["model"], "adapter": cfg["adapter"],
              "supports_ocr_extraction": cfg.get("supports_ocr_extraction"),
-             "verified": bool(cfg.get("verified", False))}]
+             "verified": bool(cfg.get("verified", False) or warmed)}]
 
 
 @router.get("/health")
@@ -110,12 +112,21 @@ async def ready(
     authed = await _authed(request, creds)
     cfg = request.app.state.ocr_config
     confirmed = cfg.get("supports_ocr_extraction") is True
+    # Local adapters additionally gate on a successful startup warmup
+    # (legacy/third-party extractors report no warmup state → treated ready).
+    warmed = bool(getattr(request.app.state.extractor, "warmed_up", True))
+    ready = confirmed and warmed
     if not authed:
-        return JSONResponse(status_code=200 if confirmed else 503,
-                            content={"ready": confirmed})
-    body = {"ready": confirmed, "model": cfg["model"],
-            "detail": "" if confirmed else "OCR capability unconfirmed (UNVERIFIED)"}
-    return JSONResponse(status_code=200 if confirmed else 503, content=body)
+        return JSONResponse(status_code=200 if ready else 503,
+                            content={"ready": ready})
+    if ready:
+        detail = ""
+    elif warmed:
+        detail = "OCR capability unconfirmed (UNVERIFIED)"
+    else:
+        detail = "local OCR warmup has not succeeded"
+    body = {"ready": ready, "model": cfg["model"], "detail": detail}
+    return JSONResponse(status_code=200 if ready else 503, content=body)
 
 
 @router.get("/v1/ready", include_in_schema=False)

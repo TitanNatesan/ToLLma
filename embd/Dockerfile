@@ -7,9 +7,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /srv/embd
 
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+# CPU-only box: torch + torchvision from the CPU wheel index (no CUDA).
+# torchvision MUST come from this index: the default-PyPI wheel is built
+# against a different torch ABI and its ops fail to register (measured).
+# Weights download at FIRST RUN into the /models volume (see download
+# script), never baked into the image. Default model BAAI/bge-small-en-v1.5
+# (~127MB); the Qwen 2B cache layout is reused as-is when switching back.
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.8,<3" "torchvision>=0.23,<1" \
+    && pip install --no-cache-dir -r requirements.txt
 
 COPY src/ ./src/
+COPY scripts/ ./scripts/
 
 EXPOSE 8002
 

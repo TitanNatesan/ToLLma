@@ -213,7 +213,7 @@ def _run(coro):
 # --- Phase 1: config audit ---
 
 def test_T101_defaults_fail_closed(monkeypatch):
-    """Missing OCR_* config must stay UNVERIFIED (never silently capable)."""
+    """Missing OCR_* config must stay fail-closed (never silently capable)."""
     if not OCR_PKG:
         pytest.skip("needs ocr service package")
     from ocr.engine import defaults as D
@@ -222,7 +222,11 @@ def test_T101_defaults_fail_closed(monkeypatch):
     cfg = D.ocr_config()
     assert cfg["supports_ocr_extraction"] is None
     assert cfg["verified"] is False
-    assert "UNVERIFIED" in cfg.get("note", "")
+    # The default local adapter is unconfirmed until the operator confirms
+    # capability (note names the confirm gate; legacy third-party adapters
+    # keep the UNVERIFIED marker instead).
+    note = cfg.get("note", "")
+    assert ("CONFIRMED" in note) or ("UNVERIFIED" in note)
 
 
 # --- Phase 2: positive battery, REAL inference ---

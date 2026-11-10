@@ -19,9 +19,12 @@ class _FakeClient:
     def __init__(self, *args, **kwargs):
         pass
 
-    async def embed(self, model_key, inputs, kind="document"):
+    async def embed_texts(self, model, inputs, kind="document"):
         return {"embeddings": [[0.25] * 4 for _ in inputs],
-                "dimensions": 4, "model_key": model_key, "tokens": 0}
+                "dimensions": 4, "model": model, "tokens": 0}
+
+    async def embed(self, model_key, inputs, kind="document"):
+        return await self.embed_texts(model_key, inputs, kind=kind)
 
 
 def test_probe_requires_session(client):
@@ -118,8 +121,11 @@ def test_probe_malformed_shape_maps_to_generic_503(client, db, user_factory,
     _row(db, key="e5-test")
 
     class _MalformedClient:
-        async def embed(self, model_key, inputs, kind="document"):
+        async def embed_texts(self, model, inputs, kind="document"):
             raise EmbeddingModelUnavailableError("embedding service unavailable")
+
+        async def embed(self, model_key, inputs, kind="document"):
+            return await self.embed_texts(model_key, inputs, kind=kind)
 
     monkeypatch.setattr("tollms.services.embeddings.client.EmbdClient",
                         _MalformedClient)
@@ -136,9 +142,12 @@ def test_probe_dims_mismatch_maps_to_generic_503(client, db, user_factory,
     _row(db, key="e5-test")
 
     class _MismatchClient:
-        async def embed(self, model_key, inputs, kind="document"):
+        async def embed_texts(self, model, inputs, kind="document"):
             return {"embeddings": [[0.1] * 7 for _ in inputs],
-                    "dimensions": 7, "model_key": model_key, "tokens": 0}
+                    "dimensions": 7, "model": model, "tokens": 0}
+
+        async def embed(self, model_key, inputs, kind="document"):
+            return await self.embed_texts(model_key, inputs, kind=kind)
 
     monkeypatch.setattr("tollms.services.embeddings.client.EmbdClient",
                         _MismatchClient)

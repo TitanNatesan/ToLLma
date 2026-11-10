@@ -1,4 +1,4 @@
-"""Reusable embedding engine (registry-driven, provider-agnostic)."""
+"""Reusable embedding engine (manager-driven, model-agnostic)."""
 
 from embd.engine.types import (  # noqa: F401
     EmbeddingAuthError,
@@ -17,18 +17,19 @@ from embd.engine.types import (  # noqa: F401
     normalize_embedding_error,
 )
 from embd.engine.adapters import (  # noqa: F401
-    ADAPTER_KINDS,
     AdapterHealth,
     AdapterMetadata,
-    CustomEndpointEmbeddingAdapter,
     EmbeddingAdapter,
-    OpenAICompatibleEmbeddingAdapter,
-    build_adapter,
+    LocalQwen3VLEmbeddingAdapter,
+    decode_image_b64,
 )
-from embd.engine.resolution import (  # noqa: F401
-    resolve_embedding_model,
+
+from embd.engine.catalog import (  # noqa: F401
+    CATALOG,
+    DEFAULT_MODEL_ID,
+    DEFAULT_REVISION,
+    ModelSpec,
+    get_spec,
 )
-from embd.engine.service import (  # noqa: F401
-    EmbedResult,
-    EmbeddingService,
-)
+from embd.engine.config import EmbdConfig, load_config  # noqa: F401
+from embd.engine.manager import ActiveModel, ModelManager  # noqa: F401

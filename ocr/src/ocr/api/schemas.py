@@ -5,7 +5,9 @@ from pydantic import BaseModel, Field
 
 class ExtractDocIn(BaseModel):
     doc_id: str = Field(min_length=1)
-    images_b64: list[str] = Field(default_factory=list)
+    # Item cap mirrors the engine page cap (OCR_MAX_PAGES=50): one b64 image
+    # per page, so a doc can never carry more pages than the engine extracts.
+    images_b64: list[str] = Field(default_factory=list, max_length=50)
     mime_type: str = "image/png"
     native_text: str | None = None
     content_hash: str = ""

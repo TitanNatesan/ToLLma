@@ -31,6 +31,7 @@ from tollms.api.orgs.router import router as orgs_router
 from tollms.api.prompt_logging.router import router as prompt_logging_router
 from tollms.api.prompts.router import router as prompts_router
 from tollms.api.embedding_models.router import router as embedding_models_router
+from tollms.api.embedding_service.router import router as embedding_service_router
 from tollms.api.agents.router import router as agents_router
 from tollms.api.agents.router import secrets_router
 from tollms.api.kb.router import router as kb_router
@@ -237,6 +238,7 @@ def create_app() -> FastAPI:
     app.include_router(public_gateway_router)
     app.include_router(prompts_router)
     app.include_router(embedding_models_router)
+    app.include_router(embedding_service_router)
     app.include_router(kb_router)
     app.include_router(agents_router)
     app.include_router(secrets_router)

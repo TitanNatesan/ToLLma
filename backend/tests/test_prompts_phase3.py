@@ -260,7 +260,9 @@ def test_registry_crud_and_validation(client, db, user_factory) -> None:
     assert client.post("/api/v1/embedding-models", json=bad).status_code == 422
 
     # Active status requires verified dimensions.
-    unverified = dict(base, model_key="qwen3-vl-embedding-2b",
+    from tollms.core.config import get_settings
+    default_key = get_settings().embedding_platform_default
+    unverified = dict(base, model_key=default_key,
                       dimensions=None, status="active")
     assert client.post("/api/v1/embedding-models", json=unverified).status_code == 422
     unverified["status"] = "disabled"
@@ -271,7 +273,7 @@ def test_registry_crud_and_validation(client, db, user_factory) -> None:
 
     # Platform default resolves by config key.
     r = client.get("/api/v1/embedding-models/default")
-    assert r.status_code == 200 and r.json()["model_key"] == "qwen3-vl-embedding-2b"
+    assert r.status_code == 200 and r.json()["model_key"] == default_key
 
     r = client.get("/api/v1/embedding-models")
     assert r.status_code == 200 and len(r.json()) == 2

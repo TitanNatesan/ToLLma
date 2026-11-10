@@ -65,6 +65,20 @@ from tollms.services.kb.qdrant_store import HttpQdrantStore, QdrantStore
 
 logger = logging.getLogger(__name__)
 
+# Outer deadlines: per-chunk sequential embeds can hold a worker 10+ min.
+# Generous caps fail closed (503) instead of hanging the worker forever.
+INGEST_STEP_TIMEOUT_S = 600.0
+RETRIEVE_PROBE_TIMEOUT_S = 120.0
+
+
+def _run_capped(coro: Awaitable[Any], timeout_s: float, step: str) -> Any:
+    # Run one blocking pipeline step with an outer deadline (fail-closed 503).
+    try:
+        return asyncio.run(asyncio.wait_for(coro, timeout_s))
+    except TimeoutError as exc:
+        raise ServiceUnavailableError(
+            f"{step} timed out after {timeout_s:g}s") from exc
+
 # MIME allowlist mirrors the ingestion engine (single source of truth);
 # the API enforces the same 20MB cap before the engine's own limits.
 ALLOWED_MIMES = ingestion_engine.ALLOWED_MIME
@@ -874,6 +888,15 @@ def _embd_client() -> EmbdClient:
     return EmbdClient()
 
 
+def _embd_model_id(model: Any) -> str:
+    """embd deployment id for the wire: raw HF id in ``deployment_ref``.
+
+    The registry ``model_key`` is the sanitized collection/identity key;
+    embd only serves raw deployment ids (404 MODEL_NOT_FOUND otherwise).
+    """
+    return getattr(model, "deployment_ref", None) or model.model_key
+
+
 def _check_dims(model: Any, vectors: Any) -> None:
     """Dims guard on the embed response. Malformed shapes and mismatches map
     to generic MODEL_UNAVAILABLE (503): upstream/config detail stays in
@@ -902,7 +925,7 @@ def _default_embed_query(
     client = _embd_client()
 
     async def _embed(query: str) -> list[float]:
-        res = await client.embed(model.model_key, [query], kind="query")
+        res = await client.embed_texts(_embd_model_id(model), [query], kind="query")
         _check_dims(model, res.get("embeddings"))
         return res["embeddings"][0]
 
@@ -916,7 +939,7 @@ def _default_embed_batch(
     client = _embd_client()
 
     async def _embed(texts: list[str]) -> list[list[float]]:
-        res = await client.embed(model.model_key, texts, kind="document")
+        res = await client.embed_texts(_embd_model_id(model), texts, kind="document")
         _check_dims(model, res.get("embeddings"))
         return res["embeddings"]
 
@@ -977,12 +1000,13 @@ def retrieve_test(
     req = retrieval_engine.RetrievalRequest(
         query=query, kb_id=str(kb.id), top_k=top_k,
         score_threshold=score_threshold, filters=dict(filters or {}))
-    res = asyncio.run(retrieval_engine.retrieve_test(
+    res = _run_capped(retrieval_engine.retrieve_test(
         req, model=model, collection=collection, tenant=tenant, kb_ids=kb_ids,
         authorized_chunks=authorized_chunks, load_texts=load_texts,
         embed_query=embed_query or _default_embed_query(model),
         store=store or _default_qdrant_store(),
-        can_view_content=can_view_content))
+        can_view_content=can_view_content),
+        RETRIEVE_PROBE_TIMEOUT_S, "retrieve-test probe")
     return {"kb_id": str(kb.id),
             "citations": [c.to_dict() for c in res.citations],
             "latency_ms": res.latency_ms, "model_key": res.model_key,
@@ -1091,15 +1115,17 @@ def run_ingest_job(
     advance_job(db, job.id, "extract",
                 user_id=user_id)
     try:
-        result = asyncio.run(ingestion_engine.ingest_document(
+        result = _run_capped(ingestion_engine.ingest_document(
             filename=doc.filename, content_type=doc.mime, data=data,
-            doc_id=str(doc.id), extraction_service=extraction_service))
+            doc_id=str(doc.id), extraction_service=extraction_service),
+            INGEST_STEP_TIMEOUT_S, "ingest extract")
         ingestion_engine.require_indexable(result)
         config = chunking_engine.ChunkingConfig.from_mapping(
             kb.chunking_config)
         chunks = chunking_engine.chunk_text(
             result.text, config, doc_id=str(doc.id),
-            version_no=doc.version_no, method=result.method or "native-text")
+            version_no=doc.version_no, method=result.method or "native-text",
+            pages=result.pages)
         # Retry (reindex) of a doc whose previous attempt wrote chunk rows:
         # a failed attempt indexes nothing, so its rows are safe to replace;
         # rows with live Qdrant points refuse (purge first, never orphan).
@@ -1137,13 +1163,14 @@ def run_ingest_job(
         model = model_row  # registry row: model_key/dimensions/metric/is_active
         active_store = store or _default_qdrant_store()
         collection = active_store.ensure_collection(model)
-        report = asyncio.run(indexing_engine.index_chunks(
+        report = _run_capped(indexing_engine.index_chunks(
             chunks, model=model, doc_id=str(doc.id), kb_id=str(kb.id),
             tenant=_kb_tenant(kb),
             embed=embed or _default_embed_batch(model),
             store=active_store,
             mappings=_PgMappingStore(db, model_id=model_row.id,
-                                     model=model)))
+                                     model=model)),
+            INGEST_STEP_TIMEOUT_S, "ingest index")
         report.raise_on_total_failure()
     except Exception as exc:
         return advance_job(db, job.id, "failed", error=str(exc)[:500],

@@ -39,6 +39,16 @@ OW_KEY = os.environ.get("OPENWEBUI_API_KEY", "")
 CHAT_MODEL = "gpt-oss:20b"
 NOMIC = "nomic-embed-text:latest"
 NOMIC_DIMS = 768
+# Local platform embedding (real infra): Qwen3-VL-Embedding-2B, 2048d.
+# NOMIC_* above stays for the OpenWebUI-gated probes (B/E/F), which SKIP
+# without live OpenWebUI creds and never touch the local service.
+QWEN = "qwen3-vl-embedding-2b"  # dropped legacy alias: 404 + hint (never served)
+QWEN_DIMS = 2048
+# Live platform space (bge-small 384d): backend registry key (Qdrant-safe) maps
+# via deployment_ref to embd raw id BAAI/bge-small-en-v1.5. C/D run live here.
+BGE_KEY = "baai-bge-small-en-v1.5"
+BGE_DEPLOY = "BAAI/bge-small-en-v1.5"
+BGE_DIMS = 384
 LIVE_PY = "/tmp/opencode/venv-live/bin/python"
 CACHE_DIR = "/tmp/fastembed_cache"
 BGE_SMALL = "BAAI/bge-small-en-v1.5"  # 384d local fastembed (host only)
@@ -78,11 +88,26 @@ def _promote_admin(db, user_id: str) -> None:
     db.commit()
 
 
-def _platform_model(client, db, uid: str, key: str, dims: int) -> dict:
+def _live_dims(model_key: str) -> int:
+    """Dims of whatever embd serves now (never a hardcoded default)."""
+    from tollms.services.embeddings.client import EmbdClient
+    out = asyncio.run(EmbdClient().embed_texts(model_key, ["ok"],
+                                               kind="query"))
+    dims = out.get("dimensions")
+    assert isinstance(dims, int), out
+    return dims
+
+
+def _platform_model(client, db, uid: str, key: str, dims: int,
+                    deploy: str | None = None) -> dict:
     _promote_admin(db, uid)
-    r = client.post("/api/v1/embedding-models",
-                    json={"model_key": key, "provider": "local",
-                          "dimensions": dims, "status": "active"})
+    body: dict = {"model_key": key, "provider": "local",
+                  "dimensions": dims, "status": "active"}
+    if deploy is not None:
+        body["deployment_ref"] = deploy
+    elif key == BGE_KEY:
+        body["deployment_ref"] = BGE_DEPLOY
+    r = client.post("/api/v1/embedding-models", json=body)
     assert r.status_code == 201, r.text
     return r.json()
 
@@ -138,7 +163,8 @@ async def _embd_aembed(model_key: str, text: str,
     """REAL single-text embed via the live in-compose embd service."""
     from tollms.services.embeddings.client import EmbdClient
     out = await EmbdClient().embed(model_key, [text], kind=kind)
-    assert out["dimensions"] == NOMIC_DIMS
+    # Dims asserted by callers (BGE 384 live; NOMIC probe falls back).
+    assert out.get("dimensions") == len(out.get("embeddings", [[]])[0]), out
     return out["embeddings"][0]
 
 
@@ -287,16 +313,15 @@ def test_wf_b_owui_row_to_retrieval(client, db, user_factory) -> None:
 
 # --- C: platform nomic row -> org KB pin -> live embd -> Qdrant -> retrieve
 def test_wf_c_embd_orgkb_to_retrieval(client, db, user_factory) -> None:
-    ow = _ow_ok()
     qb = _qdrant_ok()
     ready, why = _embd_ready()
-    if ow or qb or not ready:
-        pytest.skip(f"BLOCKED C: {ow or ''} {qb or ''} {'' if ready else why}".strip())
+    if qb or not ready:
+        pytest.skip(f"BLOCKED C: {qb or ''} {'' if ready else why}".strip())
     from tollms.api.kb import service as kb_service
     from tollms.services.kb.qdrant_store import HttpQdrantStore
     tag = uuid.uuid4().hex[:8]
     me = user_factory(email=f"wfc-{tag}@tollma.ai")
-    emb = _platform_model(client, db, me["id"], NOMIC, NOMIC_DIMS)
+    emb = _platform_model(client, db, me["id"], BGE_KEY, BGE_DIMS)
     assert emb["status"] == "active"
     r = client.post("/api/v1/orgs", json={"name": f"wf-c-org-{tag}"})
     assert r.status_code == 201, r.text
@@ -314,25 +339,25 @@ def test_wf_c_embd_orgkb_to_retrieval(client, db, user_factory) -> None:
                     files={"file": ("c.txt", body, "text/plain")})
     assert r.status_code == 202, r.text
     # embd needs no per-test config: server-side internal token, platform key
-    vecs = [_embd_embed_one(NOMIC, t) for t in texts]
-    assert all(len(v) == NOMIC_DIMS for v in vecs)
+    vecs = [_embd_embed_one(BGE_DEPLOY, t) for t in texts]
+    assert all(len(v) == BGE_DIMS for v in vecs)
     store = HttpQdrantStore(base_url=QDRANT)
     tenant = {"user_id": "", "org_id": oid}
     chunks, doc, coll = _chunk_and_index(
-        db, store, kb["id"], tenant, NOMIC, uuid.UUID(emb["id"]), texts, vecs)
+        db, store, kb["id"], tenant, BGE_KEY, uuid.UUID(emb["id"]), texts, vecs)
     async def _q(q: str) -> list[float]:
-        return await _embd_aembed(NOMIC, q, kind="query")
+        return await _embd_aembed(BGE_DEPLOY, q, kind="query")
     out = kb_service.retrieve_test(
         db, uuid.UUID(kb["id"]), uuid.UUID(me["id"]),
         query="toll bridge alpha river", store=store, embed_query=_q)
-    assert out["citations"] and out["model_key"] == NOMIC
+    assert out["citations"] and out["model_key"] == BGE_KEY
     assert "toll bridge" in json.dumps(out["citations"]).lower()
     cfg = httpx.Client(timeout=10.0).get(f"{QDRANT}/collections/{coll}").json()
-    assert cfg["result"]["config"]["params"]["vectors"]["size"] == NOMIC_DIMS
+    assert cfg["result"]["config"]["params"]["vectors"]["size"] == BGE_DIMS
     # org stranger (non-member) gets oracle 404
     user_factory(email=f"c-stranger-{tag}@tollma.ai")
     assert client.get(f"/api/v1/kb/{kb['id']}").status_code == 404
-    print(f"\nVERIFIED C live (embd {NOMIC}): org-kb={kb['id']} coll={coll} "
+    print(f"\nVERIFIED C live (embd {BGE_KEY}): org-kb={kb['id']} coll={coll} "
           f"citations={len(out['citations'])}")
     httpx.Client(timeout=10.0).delete(f"{QDRANT}/collections/{coll}")
 
@@ -380,7 +405,7 @@ def test_wf_d_ocr_blocked_native_rag_live(client, db, user_factory) -> None:
     print(f"\nD OCR-step fail-closed ({res.error_code}), "
           f"no vectors indexed)")
     # native doc -> full live RAG on the platform nomic space
-    emb = _platform_model(client, db, me["id"], NOMIC, NOMIC_DIMS)
+    emb = _platform_model(client, db, me["id"], BGE_KEY, BGE_DIMS)
     r = client.post("/api/v1/kb", json={"name": f"wf-d-kb-{tag}",
                                         "embedding_model_id": emb["id"]})
     assert r.status_code == 201, r.text
@@ -395,13 +420,13 @@ def test_wf_d_ocr_blocked_native_rag_live(client, db, user_factory) -> None:
     assert ing.status == "ready" and ing.method == "native-text", ing.error
     assert "toll bridge alpha" in ing.text.lower()
     texts = [ing.text[i:i + 400] for i in range(0, min(len(ing.text), 1200), 400)]
-    vecs = [_embd_embed_one(NOMIC, t) for t in texts]
+    vecs = [_embd_embed_one(BGE_DEPLOY, t) for t in texts]
     store = HttpQdrantStore(base_url=QDRANT)
     tenant = {"user_id": me["id"], "org_id": ""}
     chunks, doc, coll = _chunk_and_index(
-        db, store, kb["id"], tenant, NOMIC, uuid.UUID(emb["id"]), texts, vecs)
+        db, store, kb["id"], tenant, BGE_KEY, uuid.UUID(emb["id"]), texts, vecs)
     async def _q(q: str) -> list[float]:
-        return await _embd_aembed(NOMIC, q, kind="query")
+        return await _embd_aembed(BGE_DEPLOY, q, kind="query")
     out = kb_service.retrieve_test(
         db, uuid.UUID(kb["id"]), uuid.UUID(me["id"]),
         query="toll bridge alpha", store=store, embed_query=_q)
@@ -579,7 +604,8 @@ def test_wf_f_memory_eval_traces_live(client, db, user_factory) -> None:
     # platform-default row: the memory initial-embed queue resolves it
     from tollms.core.config import get_settings
     _platform_model(client, db, me["id"],
-                    get_settings().embedding_platform_default, NOMIC_DIMS)
+                    get_settings().embedding_platform_default,
+                    _live_dims(get_settings().embedding_platform_default))
     # user-scoped memory
     r = client.post("/api/v1/memory", json={
         "scope_type": "user", "scope_id": me["id"],

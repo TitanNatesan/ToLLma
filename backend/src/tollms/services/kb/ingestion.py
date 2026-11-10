@@ -3,8 +3,9 @@
 Pipeline per document: file validation (empty/size/magic) + type detection
 (reuses the attachment engine — one implementation, no duplicate sniffing)
 → source metadata (filename/mime/size/sha256) → native-text extraction for
-native kinds → OCR routing (text-sufficiency check; Qwen-VL-OCR service from
-P3, independently configured via ``OCR_*`` env — never ``EMBD_*``) →
+native kinds → OCR routing (text-sufficiency check; local PaddleOCR service
+(PP-OCRv5 mobile bundle ``pp-ocrv5-mobile``), independently configured via
+``OCR_*`` env — never ``EMBD_*``) →
 extraction validation → normalization → structured preservation.
 
 Fail-closed contract: empty or corrupt content NEVER flows to chunking or

@@ -6,13 +6,14 @@ Run INSIDE compose backend (ocr + embd + qdrant over compose DNS)::
   docker compose exec -e TOLLMS_TEST_DB=tollms_test_ocre2e -e VALKEY_DB=13 \\
     backend python -m pytest tests/test_ocr_e2e_live_verify.py -s -q
 
-Isolated DB (tollms_test_ocre2e) + Valkey DB 13. Costs: 4 vision calls total
+Isolated DB (tollms_test_ocre2e) + Valkey DB 13. Costs: 4 local OCR pages
 (E-05: 2 pages, E-06: 1 page, E-07: 1 retry) + ~10 single-text live embeds.
+All inference is local (PaddleOCR + Qwen3-VL-Embedding-2B): zero external calls.
 Nothing here prints key material (latencies, dims, CER/WER, counts only).
 
 - E-05 VERIFIED/BLOCKED: scanned PDF (image-only pages, pypdf reads ~nothing)
   -> fitz raster @150dpi -> real OcrClient extract -> structured pages in
-  order -> chunk -> live embd (nomic-embed-text:latest 768d) -> Qdrant ->
+  order -> chunk -> live embd (qwen3-vl-embedding-2b local 2048d) -> Qdrant ->
   retrieve_test citations. CER/WER recorded vs ground truth.
 - E-06: mixed PDF (native text page + scanned image page + native text page)
   -> per-page routing (native vs OCR), combined in order, no dup chunks,
@@ -41,8 +42,8 @@ except ImportError:
 needs_fitz = pytest.mark.skipif(fitz is None, reason="pymupdf unavailable")
 
 QDRANT = os.environ.get("QDRANT_URL", "http://qdrant:6333").rstrip("/")
-NOMIC = "nomic-embed-text:latest"
-NOMIC_DIMS = 768
+QWEN = "qwen3-vl-embedding-2b"
+QWEN_DIMS = 2048
 
 GT_P1 = ("TOLL BRIDGE ALPHA crossing the wide river channel at dawn. "
          "Heavy trucks pay plaza rates posted on sign 42. Ledger entry 1998. ")
@@ -118,10 +119,8 @@ def _cer_wer(hyp: str, ref: str) -> tuple[float, float]:
 def _extract(pngs: list[bytes], max_attempts: int = 3, **kw) -> list[dict]:
     """Extract, one doc per page (mirrors per-page routing).
 
-    The live vision model nondeterministically emits empty/prose output
-    instead of the requested JSON (provider property; the service
-    fail-closes per item and retries once internally). The test re-posts
-    only failed docs (up to ``max_attempts``) and records the attempts.
+    Local PaddleOCR is deterministic; the retry loop re-posts only failed
+    docs (up to ``max_attempts``) and records the attempts.
     """
     from tollms.services.ocr.client import OcrClient
     docs = [{"doc_id": f"p{i + 1}",
@@ -173,8 +172,8 @@ def _platform_model(client, db, uid: str, key: str, dims: int) -> dict:
 async def _aembd_vec(text: str, kind: str = "document") -> list[float]:
     """Async core: awaited directly inside a running loop (retrieve_test)."""
     from tollms.services.embeddings.client import EmbdClient
-    out = await EmbdClient().embed(NOMIC, [text], kind=kind)
-    assert out["dimensions"] == NOMIC_DIMS, out
+    out = await EmbdClient().embed(QWEN, [text], kind=kind)
+    assert out["dimensions"] == QWEN_DIMS, out
     return out["embeddings"][0]
 
 
@@ -201,11 +200,11 @@ def _index_texts(db, kb_id: str, tenant: dict, model_uuid: uuid.UUID,
         KbDocument.kb_id == _u.UUID(kb_id)))
     assert doc is not None
     doc.status = "ready"
-    model_ns = SimpleNamespace(model_key=NOMIC, dimensions=NOMIC_DIMS,
+    model_ns = SimpleNamespace(model_key=QWEN, dimensions=QWEN_DIMS,
                                metric="cosine")
     store = HttpQdrantStore(base_url=QDRANT)
     coll = store.ensure_collection(model_ns)
-    assert coll == collection_name(NOMIC)
+    assert coll == collection_name(QWEN)
     rows = [KbChunk(doc_id=doc.id, chunk_no=i, chars=t,
                     token_count=max(1, len(t) // 4))
             for i, t in enumerate(texts)]
@@ -218,7 +217,7 @@ def _index_texts(db, kb_id: str, tenant: dict, model_uuid: uuid.UUID,
     pts = [{"id": str(m.point_id), "vector": v,
             "payload": {"org_id": tenant["org_id"], "user_id": tenant["user_id"],
                         "kb_id": str(kb_id), "doc_id": str(doc.id),
-                        "chunk_id": str(c.id), "embedding_model_id": NOMIC}}
+                        "chunk_id": str(c.id), "embedding_model_id": QWEN}}
            for m, c, v in zip(maps, rows,
                               [_embd_vec(t) for t in texts])]
     n = asyncio.run(store.upsert(coll, pts))
@@ -257,7 +256,7 @@ def _coll_exists(coll: str) -> bool:
 @needs_fitz
 def test_e05_scanned_pdf_ocr_to_citations(client, db, user_factory) -> None:
     me = user_factory(email=f"e05-{uuid.uuid4().hex[:8]}@tollma.ai")
-    emb = _platform_model(client, db, me["id"], NOMIC, NOMIC_DIMS)
+    emb = _platform_model(client, db, me["id"], QWEN, QWEN_DIMS)
     r = client.post("/api/v1/kb", json={"name": f"e05-kb-{uuid.uuid4().hex[:6]}",
                                         "embedding_model_id": emb["id"]})
     assert r.status_code == 201, r.text
@@ -279,7 +278,7 @@ def test_e05_scanned_pdf_ocr_to_citations(client, db, user_factory) -> None:
         assert item["status"] == "ok", item
         res = item["result"]
         assert res["method"] == "ocr", res
-        assert res["model"] == "ucx0204/glm-4.6V-Flash-Q8:latest", res["model"]
+        assert res["model"] == "pp-ocrv5-mobile", res["model"]
         assert [p["page_no"] for p in res["pages"]] == [1]
         assert res["reading_order"] == [1]
         cer, wer = _cer_wer(res["text"], ref)
@@ -298,7 +297,7 @@ def test_e05_scanned_pdf_ocr_to_citations(client, db, user_factory) -> None:
         assert "toll bridge" in json.dumps(out["citations"]).lower()
         top0 = json.dumps(out["citations"][0]).lower()
         assert "toll" in top0, f"top-1 off-topic: {top0[:160]}"
-        assert out["model_key"] == NOMIC
+        assert out["model_key"] == QWEN
         print(f"VERIFIED E-05 live: pages=2 chunks={len(rows)} "
               f"citations={len(out['citations'])} coll={coll}")
     finally:
@@ -309,7 +308,7 @@ def test_e05_scanned_pdf_ocr_to_citations(client, db, user_factory) -> None:
 def test_e06_mixed_pdf_per_page_routing(client, db, user_factory) -> None:
     from tollms.services.ocr.routing import route_input
     me = user_factory(email=f"e06-{uuid.uuid4().hex[:8]}@tollma.ai")
-    emb = _platform_model(client, db, me["id"], NOMIC, NOMIC_DIMS)
+    emb = _platform_model(client, db, me["id"], QWEN, QWEN_DIMS)
     r = client.post("/api/v1/kb", json={"name": f"e06-kb-{uuid.uuid4().hex[:6]}",
                                         "embedding_model_id": emb["id"]})
     assert r.status_code == 201, r.text
@@ -364,7 +363,7 @@ def test_e06_mixed_pdf_per_page_routing(client, db, user_factory) -> None:
 @needs_fitz
 def test_e07_break_config_fail_closed_then_retry(client, db, user_factory) -> None:
     me = user_factory(email=f"e07-{uuid.uuid4().hex[:8]}@tollma.ai")
-    emb = _platform_model(client, db, me["id"], NOMIC, NOMIC_DIMS)
+    emb = _platform_model(client, db, me["id"], QWEN, QWEN_DIMS)
     r = client.post("/api/v1/kb", json={"name": f"e07-kb-{uuid.uuid4().hex[:6]}",
                                         "embedding_model_id": emb["id"]})
     assert r.status_code == 201, r.text
@@ -382,7 +381,7 @@ def test_e07_break_config_fail_closed_then_retry(client, db, user_factory) -> No
     with pytest.raises(Exception):
         _extract(pages, base_url="http://127.0.0.1:9")
     from tollms.services.kb.qdrant_store import collection_name
-    assert not _coll_exists(collection_name(NOMIC)), \
+    assert not _coll_exists(collection_name(QWEN)), \
         "break left indexed vectors behind"
     print("\nE-07 break: 401 + connect-fail both fail-closed, zero vectors indexed")
     # FIX: live client retry of the same page succeeds

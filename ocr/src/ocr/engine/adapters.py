@@ -15,6 +15,8 @@ import asyncio
 import base64
 import json
 import logging
+import os
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -283,3 +285,267 @@ def _assemble(pages: list[OCRPage], *, model: str, adapter: str,
             method=method, model=model, adapter=adapter,  # type: ignore[arg-type]
             page_count=len(pages), truncated=truncated),
     )
+
+
+# --- Local PaddleOCR extractor (default adapter) -------------------------------
+#
+# Runs PP-OCRv5 mobile det+rec fully on CPU inside this service: no external
+# calls on
+# the extraction path. Pinned bundle id (``OCR_MODEL`` default) maps to exact
+# upstream model names; model mismatch and unknown bundles fail closed, never
+# silently substituted. Images are decoded with PIL and passed to
+# ``predict`` as in-memory numpy arrays — zero temp files by construction.
+
+PINNED_LOCAL_MODEL = "pp-ocrv5-mobile"
+PINNED_DET_MODEL = "PP-OCRv5_mobile_det"
+PINNED_REC_MODEL = "PP-OCRv5_mobile_rec"
+PINNED_BUNDLES = {PINNED_LOCAL_MODEL: (PINNED_DET_MODEL, PINNED_REC_MODEL)}
+
+LOCAL_ADAPTER_NAME = "paddleocr-local"
+
+# Validation caps, enforced BEFORE any inference (recorded in README).
+LOCAL_MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB per page image
+LOCAL_MAX_IMAGE_DIM = 6000  # px per side
+LOCAL_SUPPORTED_MIME = frozenset({
+    "image/png", "image/jpeg", "image/jpg", "image/webp",
+    "image/bmp", "image/tiff", "image/tif",
+})
+
+
+def validate_local_image(data: bytes, mime_type: str):
+    """Fail-closed image validation. Returns the decoded PIL RGB image.
+
+    Raises :class:`ValidationError` (code ``VALIDATION_ERROR``) on empty,
+    oversized, unsupported, corrupt, or over-dimensioned input — always
+    before any model is loaded or inference runs.
+    """
+    from io import BytesIO
+
+    from PIL import Image
+
+    from ocr.core.exceptions import ValidationError
+
+    if not data:
+        raise ValidationError("empty image (0 bytes)")
+    if len(data) > LOCAL_MAX_IMAGE_BYTES:
+        raise ValidationError(
+            f"image exceeds byte cap ({len(data)} > {LOCAL_MAX_IMAGE_BYTES} bytes)")
+    mime = (mime_type or "").lower()
+    if mime not in LOCAL_SUPPORTED_MIME:
+        raise ValidationError(f"unsupported image mime type: {mime_type!r}")
+    try:
+        img = Image.open(BytesIO(data))
+        img.load()  # force full decode: catches truncated/corrupt payloads
+    except Exception as exc:
+        raise ValidationError(
+            f"corrupt image: cannot decode ({exc.__class__.__name__})") from exc
+    width, height = img.size
+    if max(width, height) > LOCAL_MAX_IMAGE_DIM:
+        raise ValidationError(
+            f"image dimensions {width}x{height} exceed cap "
+            f"({LOCAL_MAX_IMAGE_DIM}px per side)")
+    return img.convert("RGB")
+
+
+def _warmup_fixture_png() -> bytes:
+    """Synthetic warmup fixture: large black-on-white print, in memory."""
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (1200, 400), "white")
+    draw = ImageDraw.Draw(img)
+    for i, line in enumerate(("warmup fixture line one 0123456789",
+                              "warmup fixture line two ABCDEFGHIJ",
+                              "warmup fixture line three KLMNOPQRST")):
+        draw.text((60, 60 + i * 100), line, fill="black")
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class PaddleOCRExtractor(DocumentExtractor):
+    """Local CPU extractor (PaddleOCR PP-OCRv5 det+rec, ``paddleocr-local``).
+
+    Models load lazily from the persistent cache (``OCR_MODEL_CACHE``) on
+    first inference — construction never touches disk or network. The single
+    ``PaddleOCR`` instance is shared under a lock; blocking inference runs
+    in a worker thread (see :meth:`extract`). ``require_ocr``/``health``
+    stay false until :meth:`warmup` proves end-to-end extraction on the
+    synthetic fixture.
+    """
+
+    def __init__(self, model: str = PINNED_LOCAL_MODEL,
+                 model_cache_dir: str | None = None,
+                 name: str = LOCAL_ADAPTER_NAME) -> None:
+        self._model = model
+        self._cache_dir = (
+            model_cache_dir or os.environ.get("OCR_MODEL_CACHE", ""))
+        if self._cache_dir:
+            # PaddleX reads its cache home once at import; bridge our
+            # OCR_MODEL_CACHE before the lazy paddle import below.
+            os.environ.setdefault("PADDLE_PDX_CACHE_HOME", self._cache_dir)
+        self._lock = threading.Lock()
+        self._infer_lock = threading.Lock()
+        self._ocr = None
+        self._warmed_up = False
+        self.metadata = ExtractorMetadata(name=name)
+
+    @property
+    def warmed_up(self) -> bool:
+        return self._warmed_up
+
+    def require_ocr(self) -> None:
+        if not self._warmed_up:
+            raise ExtractionNotCapableError(
+                f"local OCR model {self._model!r} is not warmed up "
+                "(warmup extraction must succeed before serving traffic)")
+
+    def _load(self):
+        """Singleton ``PaddleOCR`` instance, loaded once under a lock."""
+        if self._ocr is not None:
+            return self._ocr
+        with self._lock:
+            if self._ocr is not None:
+                return self._ocr
+            try:
+                det_name, rec_name = PINNED_BUNDLES[self._model]
+            except KeyError:
+                raise ExtractionError(
+                    f"unknown local OCR model {self._model!r}; "
+                    "never silently substitute OCR models") from None
+            from paddleocr import PaddleOCR
+
+            params = {
+                "text_detection_model_name": det_name,
+                "text_recognition_model_name": rec_name,
+                # Skip heavy optional submodules: plain print/table OCR only.
+                "use_doc_orientation_classify": False,
+                "use_doc_unwarping": False,
+                "use_textline_orientation": False,
+            }
+            try:
+                import inspect as _inspect
+
+                accepted = set(_inspect.signature(PaddleOCR.__init__).parameters)
+                params = {k: v for k, v in params.items() if k in accepted}
+                # Plain Paddle CPU mode: oneDNN lacks kernels for PP-OCRv5
+                # ops on some CPUs (fails closed at inference). Override
+                # only for Intel boxes where oneDNN is proven working.
+                mkldnn = os.environ.get("OCR_ENABLE_MKLDNN", "false").lower()
+                params["enable_mkldnn"] = mkldnn == "true"
+                params["cpu_threads"] = int(
+                    os.environ.get("OCR_CPU_THREADS", "4"))
+                self._ocr = PaddleOCR(**params)
+            except Exception as exc:
+                logger.warning("local OCR model load failed: %s", exc)
+                raise ExtractionUnavailableError(
+                    f"local OCR model load failed: {exc}") from exc
+            return self._ocr
+
+    def _page_from_result(self, result, page_no: int,
+                          width: int, height: int) -> OCRPage:
+        res = result[0] if isinstance(result, (list, tuple)) else result
+
+        def _get(key: str, default):
+            try:
+                value = res[key]
+                return default if value is None else value
+            except Exception:
+                return default
+
+        texts = [str(t or "") for t in (_get("rec_texts", []) or [])]
+        raw_scores = _get("rec_scores", []) or []
+        raw_boxes = _get("rec_boxes", None)
+        boxes = None
+        try:
+            import numpy as _np
+
+            boxes = _np.asarray(raw_boxes).reshape(-1, 4) if raw_boxes is not None else None
+            if boxes is not None and len(boxes) != len(texts):
+                boxes = None
+        except Exception:
+            boxes = None
+        blocks: list[OCRBlock] = []
+        for i, text in enumerate(texts):
+            score = None
+            try:
+                score = float(raw_scores[i]) if i < len(raw_scores) else None
+            except (TypeError, ValueError):
+                score = None
+            bbox = None
+            if boxes is not None and width > 0 and height > 0:
+                try:
+                    x0, y0, x1, y1 = (float(v) for v in boxes[i])
+                    bbox = BBox(x0=max(0.0, x0 / width),
+                                y0=max(0.0, y0 / height),
+                                x1=min(1.0, x1 / width),
+                                y1=min(1.0, y1 / height))
+                except (TypeError, ValueError, IndexError):
+                    bbox = None
+            # Only real PaddleOCR scores are reported; missing → omitted.
+            blocks.append(OCRBlock(kind="line", text=text, page_no=page_no,
+                                   bbox=bbox, confidence=score))
+        text = "\n".join(texts)
+        scores = [b.confidence for b in blocks if b.confidence is not None]
+        return OCRPage(page_no=page_no, text=text, blocks=blocks,
+                       width=width, height=height,
+                       confidence=(sum(scores) / len(scores)) if scores else None)
+
+    def _extract_sync(self, images: list[bytes], *, model: str,
+                      mime_type: str = "image/png") -> ExtractionResult:
+        if model != self._model:
+            raise ExtractionError(
+                f"extractor configured for {self._model!r}, asked for {model!r}; "
+                "never silently substitute OCR models")
+        if not images:
+            raise ExtractionError("no pages to extract")
+        # ALL validation first: hermetic failures never load models or infer.
+        decoded = [validate_local_image(data, mime_type) for data in images]
+        ocr = self._load()
+        try:
+            import numpy as _np
+
+            with self._infer_lock:  # one Paddle instance: serialize inference
+                raw = [ocr.predict(_np.asarray(img)) for img in decoded]
+        except ExtractionError:
+            raise
+        except Exception as exc:
+            logger.warning("local ocr inference failed: %s", exc)
+            raise ExtractionUnavailableError(str(exc)[:300]) from exc
+        pages = [self._page_from_result(r, i + 1, *img.size)
+                 for i, (r, img) in enumerate(zip(raw, decoded))]
+        if not any(p.text.strip() for p in pages):
+            raise ExtractionError(
+                f"no text detected in {len(pages)} page(s)")
+        return _assemble(pages, model=self._model, adapter=self.metadata.name)
+
+    async def extract(self, images: list[bytes], *, model: str,
+                      mime_type: str = "image/png") -> ExtractionResult:
+        return await asyncio.to_thread(
+            self._extract_sync, images, model=model, mime_type=mime_type)
+
+    async def health(self) -> ExtractorHealth:
+        start = time.monotonic()
+        ok = self._warmed_up
+        return ExtractorHealth(
+            ok=ok, latency_ms=(time.monotonic() - start) * 1000,
+            detail="" if ok else "local OCR warmup has not succeeded")
+
+    def warmup(self) -> bool:
+        """Load models + prove extraction on the synthetic fixture.
+
+        Idempotent and safe to call at startup and from the pre-pull script.
+        Returns True only when extraction yields non-empty text.
+        """
+        if self._warmed_up:
+            return True
+        try:
+            result = self._extract_sync(
+                [_warmup_fixture_png()], model=self._model,
+                mime_type="image/png")
+            if result.text.strip():
+                self._warmed_up = True
+        except Exception as exc:
+            logger.warning("local OCR warmup failed: %s", exc)
+        return self._warmed_up

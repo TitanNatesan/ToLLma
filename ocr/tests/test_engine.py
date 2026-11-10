@@ -291,6 +291,25 @@ def test_ocr_batch_limit_rejected():
                        headers=_auth()).status_code == 422
 
 
+def test_ocr_doc_page_cap_rejected():
+    client = TestClient(_app())
+    docs = [{"doc_id": "d0", "images_b64": ["aGk="] * 51}]
+    assert client.post("/v1/extract", json={"documents": docs},
+                       headers=_auth()).status_code == 422
+
+
+def test_ocr_batch_bytes_rejected_pre_decode(monkeypatch):
+    import ocr.api.service as ocr_service
+
+    monkeypatch.setattr(ocr_service, "MAX_EXTRACT_B64_CHARS", 10)
+    app = _app()
+    client = TestClient(app)
+    docs = [{"doc_id": "d0", "images_b64": ["a" * 11]}]
+    r = client.post("/v1/extract", json={"documents": docs}, headers=_auth())
+    assert r.status_code == 422, r.text
+    assert app.state.engine._extractor.calls == 0  # rejected pre-decode
+
+
 @pytest.mark.skip(reason="BLOCKED: no live OCR model access in this environment "
                          "— real-inference test NOT_RUN, never fabricated.")
 def test_live_ocr_inference_blocked():
@@ -354,3 +373,24 @@ def test_qwen_adapter_null_payload_is_unparseable_not_unavailable(monkeypatch, b
     assert item.error_code.endswith("PROVIDER_ERROR"), item.error_code
     assert "unparseable output" in item.error, item.error
     assert len(calls) == 2, "exactly one retry, then fail closed"
+
+
+def test_error_code_is_bare_value_never_enum_repr():
+    """str-enum codes must serialize as ``.value`` (``VALIDATION_ERROR``),
+    never ``str(code)`` (``ErrorCode.VALIDATION_ERROR``)."""
+    import asyncio
+
+    from ocr.core.exceptions import ErrorCode
+    from ocr.engine.types import ExtractionPageLimitError
+
+    async def boom(images, *, model, mime_type="image/png"):
+        raise ExtractionPageLimitError("too many pages")
+
+    extractor = _FakeExtractor()
+    extractor.extract = boom  # type: ignore[method-assign]
+    svc = ExtractionService(extractor, model="m", supports_ocr_extraction=True)
+    (item,) = asyncio.run(svc.extract_documents(
+        [ExtractInput(doc_id="d", images=[b"i"])]))
+    assert item.status == "failed"
+    assert item.error_code == ErrorCode.VALIDATION_ERROR.value == "VALIDATION_ERROR"
+    assert "ErrorCode." not in item.error_code

@@ -116,19 +116,24 @@ def _pack_units(units: list[tuple[str, dict[str, Any]]], size: int, overlap: int
     start = 0
 
     def flush(end: int) -> None:
-        nonlocal buf, buf_len, hints, order, start
+        nonlocal buf, buf_len, hints, order, start, buf_methods
         if not buf:
             return
         text = "\n".join(buf).strip()
         if text:
+            # Per-page fidelity: uniform buffered method wins; a chunk
+            # spanning methods is honestly "mixed"; no hints → doc default.
+            chunk_method = (next(iter(buf_methods)) if len(buf_methods) == 1
+                            else "mixed" if buf_methods else method)
             meta = _provenance(doc_id=doc_id, version_no=version_no,
                                page_no=hints.get("page_no"),
                                section=hints.get("section"),
                                reading_order=order, start=start, end=end,
-                               strategy=strategy, method=method)
+                               strategy=strategy, method=chunk_method)
             chunks.append(Chunk(chunk_no=len(chunks), chars=text,
                                token_count=estimate_tokens(text), metadata_=meta))
             order += 1
+            buf_methods = set()
         if overlap and text:
             tail = text[-overlap:]
             buf, buf_len, start = [tail], len(tail), max(start, end - overlap)
@@ -136,6 +141,7 @@ def _pack_units(units: list[tuple[str, dict[str, Any]]], size: int, overlap: int
             buf, buf_len, start = [], 0, end
 
     cursor = 0
+    buf_methods: set[str] = set()
     for text, hint in units:
         text = text.strip()
         if not text:
@@ -143,6 +149,8 @@ def _pack_units(units: list[tuple[str, dict[str, Any]]], size: int, overlap: int
         hints.update({k: v for k, v in hint.items() if v is not None})
         if buf_len + len(text) + 1 > size and buf:
             flush(cursor)
+        if hint.get("method"):
+            buf_methods.add(hint["method"])
         buf.append(text)
         buf_len += len(text) + 1
         cursor += len(text) + 1
@@ -268,12 +276,14 @@ def _chunk_table_aware(text: str, config: ChunkingConfig, *, doc_id: str,
             continue
         if "[[TABLE]]" in para:
             continue  # table placeholder: real table chunks appended below
-        page_no = next(
-            (p.get("page_no") for p in pages if para[:60] in (p.get("text") or "")),
+        page = next(
+            (p for p in pages if para[:60] in (p.get("text") or "")),
             None)
-        units.append((para, {"page_no": page_no}))
+        units.append((para, {"page_no": (page or {}).get("page_no"),
+                             "method": (page or {}).get("method")}))
     out = _pack_units(units, config.size, config.overlap, doc_id=doc_id,
                       version_no=version_no, strategy="table-aware", method=method)
+    page_method = {p.get("page_no"): p.get("method") for p in pages}
     for table in tables:
         tt = _table_text(table)
         if not tt:
@@ -282,7 +292,8 @@ def _chunk_table_aware(text: str, config: ChunkingConfig, *, doc_id: str,
             doc_id=doc_id, version_no=version_no,
             page_no=table.get("page_no"), section=None,
             reading_order=len(out), start=-1, end=-1,
-            strategy="table-aware", method=method,
+            strategy="table-aware",
+            method=page_method.get(table.get("page_no")) or method,
             extra={"table": True,
                    "oversized": len(tt) > config.size,
                    "rows": len(table.get("rows") or [])})

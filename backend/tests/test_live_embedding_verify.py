@@ -362,7 +362,12 @@ def test_c2_retrieve_fail_closed_dead_embd(client, db, user_factory,
 
     from tollms.models.kb import KbChunk, KbDocument
 
+    # Dead-embd simulation must shadow BOTH vars: the container sets the
+    # canonical EMBEDDING_BASE_URL (precedence in EmbdClient._base_url), so
+    # EMBD_URL alone no longer diverts the client (precedent:
+    # test_rag_local_pipeline.py pins EMBEDDING_BASE_URL the same way).
     monkeypatch.setenv("EMBD_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("EMBEDDING_BASE_URL", "http://127.0.0.1:9")
     user_factory("ext2@tollma.ai")
     uid = _uid(client)
     pid = _provider(client, name="emb-ext2")
