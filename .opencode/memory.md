@@ -5370,3 +5370,7 @@ Root-caused timeouts (RC-1..RC-4; model + single-worker + readiness-probe + seri
 ## 2026-11-11 - Flexible embd campaign closed: READY WITH CONDITIONS
 
 RC-1..4 + P-01..P-13 resolved. bge-small-en-v1.5 default (384d, MIT). V-series ported (V-05 fixed via per-page extraction_method stamping, not test relaxation). Dead engine removed (service/resolution/api-service/remote adapters/seed module; tests ported). Full backend 2186/0; embd 47/11; frontend 528 + Playwright 7+3; alembic clean; OpenAPI 336. Docs: root-cause, architecture, API contract, lifecycle, security, performance, cleanup, problem register, test matrix, readiness. Conditions: Qwen-2048 serving unverified (cached, switch proven via minilm), Gemma gated (license+token), English-only default, CPU-bounded box.
+
+## 2026-11-11 - Committed 498de83 (flexible embd campaign)
+
+101 files: agnostic embd + bge default + mgmt API/UI + P-01..13 fixes + V-series + per-page provenance + dead-code removal + 9 PART-14 docs. Verified: backend 2186/0, embd 47/11 (fresh image), frontend 528 + e2e 10/10 live-capable, alembic clean. Not pushed (no instruction). Verdict: READY WITH CONDITIONS (Qwen-2048 serving, Gemma license+token, English-only default, CPU bounds).
