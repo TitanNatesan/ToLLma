@@ -75,7 +75,7 @@ Any OpenAI-compatible base URL works as `CUSTOM` (LiteLLM, Ollama, vLLM, OpenWeb
 
 ## Installation
 
-Requirements: Docker + Docker Desktop (or compatible engine), ports 3000 / 8000 / 5432 / 6379 free.
+Requirements: Docker Engine (Linux native daemon), ports 3000 / 8000 / 5432 / 6379 free.
 
 ```bash
 cp .env.example .env

@@ -1,15 +1,14 @@
 # Docker Rules
 
-All services must run through docker-compose and use docker desktop.
+All services must run through docker-compose and use the Linux native Docker Engine.
 
 ---
 
-Always use Docker Desktop (the default docker context).
+Always use the `default` Docker context backed by `/var/run/docker.sock`.
 
-Never override DOCKER_HOST to point at another daemon
-(e.g. the native dockerd socket).
+Never override `DOCKER_HOST` or switch to another Docker context.
 
-Never run a second copy of the stack on another daemon:
+Never run a second copy of the stack on another daemon or context:
 duplicate stacks fight over host ports (5432/8000/3000)
 and diverge (separate images, volumes, databases).
 

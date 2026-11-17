@@ -5374,3 +5374,9 @@ RC-1..4 + P-01..P-13 resolved. bge-small-en-v1.5 default (384d, MIT). V-series p
 ## 2026-11-11 - Committed 498de83 (flexible embd campaign)
 
 101 files: agnostic embd + bge default + mgmt API/UI + P-01..13 fixes + V-series + per-page provenance + dead-code removal + 9 PART-14 docs. Verified: backend 2186/0, embd 47/11 (fresh image), frontend 528 + e2e 10/10 live-capable, alembic clean. Not pushed (no instruction). Verdict: READY WITH CONDITIONS (Qwen-2048 serving, Gemma license+token, English-only default, CPU bounds).
+Date: 2026-11-17
+Requirement: Use Linux native Docker only and stop all Docker services.
+Implementation Summary: Stopped running containers on the available Docker contexts and selected the native `default` context at `/var/run/docker.sock`. Updated Docker guidance and installation requirements to use Docker Engine instead of Docker Desktop.
+Files Changed: README.md, .opencode/rules/docker.md, .opencode/memory.md
+Testing Performed: Verified both Docker daemons had no running containers before the change; stopped containers defensively on both contexts; confirmed the selected context is `default` and native `docker ps` is empty.
+Architecture Notes: The compose configuration remains daemon-agnostic and continues to run through Docker Compose on the native Linux daemon.
