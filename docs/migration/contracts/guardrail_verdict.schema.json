@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GuardrailVerdict",
+  "type": "object",
+  "description": "S4->S1 POST /internal/v1/guardrail-eval result. Verdict keys from _verdict (guardrails/evaluation.py:249); action floor from effective_action (evaluation.py:272); failure_action (models/guardrail.py:127); excerpts redacted only (enforcement.py:33, deterministic.py:190, 500-char cap).",
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "allow",
+        "warn",
+        "block"
+      ]
+    },
+    "action": {
+      "type": "string",
+      "enum": [
+        "allowed",
+        "warned",
+        "blocked",
+        "fallback_continued"
+      ]
+    },
+    "failure_action": {
+      "type": "string",
+      "enum": [
+        "allow",
+        "block"
+      ]
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "categories": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "reason": {
+      "type": "string",
+      "maxLength": 500
+    },
+    "evaluator_type": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "failure_kind": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "latency_ms": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "positive": {
+      "type": "boolean"
+    },
+    "policy_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "policy_name": {
+      "type": "string"
+    },
+    "enforcement": {
+      "type": "string",
+      "enum": [
+        "monitor",
+        "warn",
+        "block"
+      ]
+    },
+    "stage": {
+      "type": "string",
+      "enum": [
+        "pre",
+        "post",
+        "both"
+      ]
+    },
+    "input_excerpt": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 2000
+    },
+    "output_excerpt": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 2000
+    }
+  },
+  "required": [
+    "verdict",
+    "action",
+    "failure_action",
+    "confidence",
+    "categories",
+    "positive",
+    "policy_id",
+    "policy_name",
+    "enforcement",
+    "stage"
+  ],
+  "additionalProperties": false
+}

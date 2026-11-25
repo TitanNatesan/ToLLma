@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BudgetReservation",
+  "type": "object",
+  "description": "S1->S3 hold create (holds.py:35 create_hold). amount_micros>0 (models/budgets.py:99).",
+  "properties": {
+    "scope_type": {
+      "type": "string",
+      "enum": [
+        "user",
+        "org",
+        "key",
+        "agent"
+      ],
+      "description": "ck_budget_holds_scope (models/budgets.py:95)."
+    },
+    "scope_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "request_id": {
+      "type": "string"
+    },
+    "amount_micros": {
+      "type": "integer",
+      "exclusiveMinimum": 0
+    },
+    "api_key_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "run_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "ttl_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 300,
+      "description": "DEFAULT_HOLD_TTL_SECONDS (holds.py:32)."
+    }
+  },
+  "required": [
+    "scope_type",
+    "scope_id",
+    "amount_micros",
+    "request_id"
+  ],
+  "additionalProperties": false
+}

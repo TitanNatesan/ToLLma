@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BudgetSettlement",
+  "type": "object",
+  "description": "held->settled (holds.py:102 settle_hold). Reconciles via record_usage path.",
+  "properties": {
+    "hold_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "actual_cost_usd": {
+      "type": "string",
+      "pattern": "^\\d+(\\.\\d+)?$"
+    },
+    "request_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "hold_id",
+    "tokens",
+    "actual_cost_usd",
+    "request_id"
+  ],
+  "additionalProperties": false
+}

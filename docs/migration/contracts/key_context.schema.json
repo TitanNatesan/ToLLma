@@ -1,0 +1,323 @@
+{
+  "$defs": {
+    "KeyPolicy": {
+      "properties": {
+        "max_budget_usd": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Budget Usd"
+        },
+        "budget_reset_days": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Budget Reset Days"
+        },
+        "expires_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expires At"
+        },
+        "rpm": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rpm"
+        },
+        "rph": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rph"
+        },
+        "rpd": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rpd"
+        },
+        "tpm": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tpm"
+        },
+        "tpd": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tpd"
+        },
+        "daily_spend_limit": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Daily Spend Limit"
+        },
+        "monthly_spend_limit": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Monthly Spend Limit"
+        }
+      },
+      "title": "KeyPolicy",
+      "type": "object"
+    },
+    "ModelPermission": {
+      "properties": {
+        "provider_id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Provider Id"
+        },
+        "model_id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Model Id"
+        },
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "max_budget": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Budget"
+        },
+        "rpm": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rpm"
+        },
+        "tpm": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tpm"
+        }
+      },
+      "required": [
+        "provider_id",
+        "model_id",
+        "enabled"
+      ],
+      "title": "ModelPermission",
+      "type": "object"
+    }
+  },
+  "description": "S3->S1 GET /internal/v1/key-context body. Verbatim KeyContext/KeyPolicy/ModelPermission (api_keys/keys.py:57,67,81). Cache TTL 30s (keys.py:27); tombstone 90s (keys.py:30).",
+  "properties": {
+    "key_id": {
+      "format": "uuid",
+      "title": "Key Id",
+      "type": "string"
+    },
+    "user_id": {
+      "format": "uuid",
+      "title": "User Id",
+      "type": "string"
+    },
+    "name": {
+      "title": "Name",
+      "type": "string"
+    },
+    "key_prefix": {
+      "title": "Key Prefix",
+      "type": "string"
+    },
+    "enabled": {
+      "title": "Enabled",
+      "type": "boolean"
+    },
+    "expires_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Expires At"
+    },
+    "policy": {
+      "$ref": "#/$defs/KeyPolicy"
+    },
+    "org_id": {
+      "anyOf": [
+        {
+          "format": "uuid",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Org Id"
+    },
+    "model_permissions": {
+      "items": {
+        "$ref": "#/$defs/ModelPermission"
+      },
+      "title": "Model Permissions",
+      "type": "array"
+    },
+    "allow_rules": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Allow Rules",
+      "type": "array"
+    },
+    "deny_rules": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Deny Rules",
+      "type": "array"
+    },
+    "owner_is_active": {
+      "default": true,
+      "title": "Owner Is Active",
+      "type": "boolean"
+    },
+    "owner_is_deleted": {
+      "default": false,
+      "title": "Owner Is Deleted",
+      "type": "boolean"
+    },
+    "owner_pending_deletion": {
+      "default": false,
+      "title": "Owner Pending Deletion",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "key_id",
+    "user_id",
+    "name",
+    "key_prefix",
+    "enabled",
+    "expires_at",
+    "policy"
+  ],
+  "title": "KeyContext",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

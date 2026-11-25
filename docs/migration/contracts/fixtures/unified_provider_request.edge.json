@@ -1,0 +1,1 @@
+{"credential_ref":{"expires_at":"2026-11-25T00:05:00+00:00","ref":"vault:s3-cred:00000000"},"deadline_ms":120000,"endpoint":"chat_completions","media_options":{},"messages":[],"model_identifier":"openai/gpt-4o-mini","prompt":"","raw":{},"request_id":"00000000-0000-4000-8000-000000000001","response_format":"openai","service_identity":"s1-gateway/0.1.0","stream":false}

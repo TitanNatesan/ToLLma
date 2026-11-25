@@ -32,11 +32,11 @@ A requirement is VERIFIED only after implementation + tests + integration + inde
 
 | ID | Description | Owner | Status |
 |---|---|---|---|
-| S1-01 | Contracts: UnifiedProviderRequest, StreamChunk, KeyContext, ModelEntry, PricingSnapshot, BudgetReservation/Settlement/Refund, GuardrailVerdict, LedgerAppend, Generation*, UsageRecord, RequestContext (+ X-Request-ID/X-Deadline-Ms) | contract engineer | IN_PROGRESS | spawned 2026-11-25 |
-| S1-02 | S1-Python extraction: ingress, UnifiedRequest orchestration, limits, key-policy, costing, deterministic guardrails, streaming lifecycle, breaker/health | python extraction engineer | NOT_STARTED |
-| S1-03 | S2 extraction: adapters+factory+dispatch+translators verbatim, `/internal/v1/invoke` + `/probe`, secure credential delivery | provider runtime engineer | NOT_STARTED |
-| S1-04 | S3+S4 logical split, one Python deployable: ownership enforced, no cross-service SQL, versioned internal APIs, service auth | platform + workspace engineers | NOT_STARTED |
-| S1-05 | Generation lifecycle design (who creates IDs, owns state, buffers, cancel propagation, reattach, restart, exactly-once finalize) | gateway + workspace engineers | NOT_STARTED |
+| S1-01 | Contracts + JSON Schemas + fixtures + ADR-01..14 | contract engineer | VERIFIED | 15 schemas, 10 fixtures (8/8 independent re-validation pass; stream fixtures use provider_stream_chunk naming), 14 ADRs; PricingSnapshot composite confirmed |
+| S1-02 | S1-Python extraction (apps/gateway_app; owns api/public_gateway, api/gateway, gateway engines, reliability, clients lib, generation driver) + S1-05 lifecycle seam | gateway engineer | IN_PROGRESS | spawned 2026-11-25 |
+| S1-03 | S2 extraction (apps/runtime_app; adapters/factory/dispatch/translators/provider_health verbatim, /internal/v1/*) — credential_ref BLOCKED on ADR-11 human approval, local-decrypt seam only | provider runtime engineer | IN_PROGRESS | spawned 2026-11-25 |
+| S1-04 | S3+S4 logical split, one Python deployable (apps/platform_app; platform pkgs + workspace pkgs; internal key-context/spend/budget APIs) | platform + workspace engineers | IN_PROGRESS | spawned 2026-11-25, disjoint file sets |
+| S1-05 | Generation lifecycle design (ADR-12 proposal as basis; seam interfaces, same-process Stage 1, HTTP cut points documented) | gateway engineer (with S1-02) | IN_PROGRESS | spawned 2026-11-25 |
 | S1-06 | Ledger/outbox: typed append per owner, idempotent settle/refund, transactional outbox + Valkey Streams | database engineer | NOT_STARTED |
 | S1-07 | Compose: gateway-py + runtime-py + platform-workspace-py + postgres + valkey + qdrant + embd + ocr + laya, health/ready each | devops engineer | NOT_STARTED |
 | S1-08 | Stage 1 tests: unit + service integration + contracts + E2E flows A–I + security + failure injection | testing engineer | NOT_STARTED |

@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RequestContext",
+  "type": "object",
+  "description": "End-to-end header/envelope contract (ADR-06). X-Request-ID + X-Deadline-Ms are NEW (today: local 8-hex access id main.py:182; ClientMeta.request_id uuid4 hex public_gateway/service.py:117). X-Deadline-Ms is REMAINING ms, decremented per hop.",
+  "properties": {
+    "x_request_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "x_deadline_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Remaining budget at send time."
+    },
+    "service_identity": {
+      "type": "string",
+      "pattern": "^s[1-4]-[a-z-]+/.+$",
+      "description": "e.g. 's1-gateway/0.1.0'. NEW."
+    },
+    "idempotency_key": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 128,
+      "description": "Opaque client key, shape idempotency.py:59."
+    },
+    "idempotency_fingerprint": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "sha256 over request shape (idempotency.py:94)."
+    },
+    "session_key": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 128,
+      "description": "x-tollma-session-key grouping (public_gateway/service.py:113)."
+    }
+  },
+  "required": [
+    "x_request_id",
+    "x_deadline_ms",
+    "service_identity"
+  ],
+  "additionalProperties": false
+}

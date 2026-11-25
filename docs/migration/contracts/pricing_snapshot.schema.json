@@ -1,0 +1,88 @@
+{
+  "description": "Per-1M Decimal-as-string prices. Core PriceSet (costing.py:58, per-1M); pricing_pin (costing.py:19) + priced (costing.py:37 is_priced; H1 NULL-when-unpriced).",
+  "properties": {
+    "input": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+          "type": "string"
+        }
+      ],
+      "default": "0",
+      "title": "Input"
+    },
+    "output": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+          "type": "string"
+        }
+      ],
+      "default": "0",
+      "title": "Output"
+    },
+    "cache_read": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+          "type": "string"
+        }
+      ],
+      "default": "0",
+      "title": "Cache Read"
+    },
+    "cache_write": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+          "type": "string"
+        }
+      ],
+      "default": "0",
+      "title": "Cache Write"
+    },
+    "reasoning": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+          "type": "string"
+        }
+      ],
+      "default": "0",
+      "title": "Reasoning"
+    },
+    "pricing_pin": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "'models.dev:<iso>' | 'registered-model' | null (costing.py:19)."
+    },
+    "priced": {
+      "type": "boolean",
+      "description": "False -> money fields MUST be null downstream (H1)."
+    }
+  },
+  "title": "PricingSnapshot",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "required": [
+    "priced",
+    "pricing_pin"
+  ]
+}

@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProviderError",
+  "type": "object",
+  "description": "Normalized error (exceptions.py:84 to_payload). code stays the taxonomy (exceptions.py:22); provider_status/provider_code are NEW additive fields \u2014 today the provider signal survives only inside message/classify_provider_failure (exceptions.py:207).",
+  "properties": {
+    "success": {
+      "const": false
+    },
+    "error": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "INVALID_CREDENTIALS",
+            "MODEL_NOT_FOUND",
+            "MODEL_UNAVAILABLE",
+            "RATE_LIMITED",
+            "TIMEOUT",
+            "PROVIDER_ERROR",
+            "STREAM_INTERRUPTED",
+            "GENERATION_CANCELLED",
+            "INVALID_CONFIGURATION",
+            "MESSAGE_TOO_LONG",
+            "FILE_NOT_SUPPORTED",
+            "MODEL_NOT_CAPABLE",
+            "VALIDATION_ERROR",
+            "DATABASE_ERROR",
+            "CACHE_ERROR",
+            "UNKNOWN_ERROR",
+            "NOT_FOUND",
+            "UNAUTHENTICATED",
+            "FORBIDDEN",
+            "EMAIL_VERIFICATION_REQUIRED",
+            "ACCOUNT_PENDING_DELETION",
+            "AGE_CONFIRMATION_REQUIRED",
+            "CONFLICT"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "retryable",
+        "timestamp"
+      ],
+      "additionalProperties": false
+    },
+    "provider_status": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "Raw upstream HTTP status (NEW)."
+    },
+    "provider_code": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Raw upstream error code string (NEW)."
+    },
+    "request_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "success",
+    "error",
+    "request_id"
+  ],
+  "additionalProperties": false
+}

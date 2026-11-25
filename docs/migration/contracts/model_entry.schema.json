@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ModelEntry",
+  "type": "object",
+  "description": "S4->S1 GET /internal/v1/model-entry body. Fields from AIModel (models/registered_model.py:107) merged with repository intelligence (services/model_repository/lookup.py:203 suggest_payload, per-token scaled x1M).",
+  "properties": {
+    "model_id": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "provider_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "provider_type": {
+      "type": "string"
+    },
+    "primary_endpoint": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "supported_endpoints": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "input_price": {
+      "type": "string",
+      "pattern": "^\\d+(\\.\\d+)?$"
+    },
+    "output_price": {
+      "type": "string",
+      "pattern": "^\\d+(\\.\\d+)?$"
+    },
+    "cache_read_price": {
+      "type": "string",
+      "pattern": "^\\d+(\\.\\d+)?$"
+    },
+    "cache_write_price": {
+      "type": "string",
+      "pattern": "^\\d+(\\.\\d+)?$"
+    },
+    "context_window": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "max_output_tokens": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "repository_model_key": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "pricing_pin": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "priced": {
+      "type": "boolean"
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "boolean"
+      }
+    }
+  },
+  "required": [
+    "model_id",
+    "name",
+    "input_price",
+    "output_price",
+    "priced"
+  ],
+  "additionalProperties": false
+}

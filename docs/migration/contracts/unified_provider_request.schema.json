@@ -1,0 +1,251 @@
+{
+  "$defs": {
+    "ChatMessage": {
+      "properties": {
+        "role": {
+          "title": "Role",
+          "type": "string"
+        },
+        "content": {
+          "title": "Content",
+          "type": "string"
+        },
+        "media": {
+          "items": {
+            "$ref": "#/$defs/MediaPart"
+          },
+          "title": "Media",
+          "type": "array"
+        },
+        "extra": {
+          "additionalProperties": true,
+          "title": "Extra",
+          "type": "object"
+        }
+      },
+      "required": [
+        "role",
+        "content"
+      ],
+      "title": "ChatMessage",
+      "type": "object"
+    },
+    "MediaPart": {
+      "description": "One non-text attachment payload. Gate on the adapter's supports_* flags.",
+      "properties": {
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "mime_type": {
+          "title": "Mime Type",
+          "type": "string"
+        },
+        "data_b64": {
+          "title": "Data B64",
+          "type": "string"
+        },
+        "filename": {
+          "default": "",
+          "title": "Filename",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "mime_type",
+        "data_b64"
+      ],
+      "title": "MediaPart",
+      "type": "object"
+    }
+  },
+  "description": "S1->S2 POST /internal/v1/invoke body. Core from UnifiedRequest (services/gateway/unified.py:15); envelope fields are NEW (no current source).",
+  "properties": {
+    "endpoint": {
+      "title": "Endpoint",
+      "type": "string"
+    },
+    "model_identifier": {
+      "title": "Model Identifier",
+      "type": "string"
+    },
+    "messages": {
+      "items": {
+        "$ref": "#/$defs/ChatMessage"
+      },
+      "title": "Messages",
+      "type": "array"
+    },
+    "stream": {
+      "default": false,
+      "title": "Stream",
+      "type": "boolean"
+    },
+    "system": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "System"
+    },
+    "max_tokens": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Max Tokens"
+    },
+    "temperature": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Temperature"
+    },
+    "top_p": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Top P"
+    },
+    "stop": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Stop"
+    },
+    "tools": {
+      "anyOf": [
+        {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Tools"
+    },
+    "tool_choice": {
+      "default": null,
+      "title": "Tool Choice"
+    },
+    "reasoning_level": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Reasoning Level"
+    },
+    "prompt": {
+      "default": "",
+      "title": "Prompt",
+      "type": "string"
+    },
+    "media_options": {
+      "additionalProperties": true,
+      "title": "Media Options",
+      "type": "object"
+    },
+    "raw": {
+      "additionalProperties": true,
+      "title": "Raw",
+      "type": "object"
+    },
+    "response_format": {
+      "default": "openai",
+      "title": "Response Format",
+      "type": "string"
+    },
+    "request_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "X-Request-ID, end-to-end. NEW header; today only local hex (main.py:182) + ClientMeta uuid4 hex (public_gateway/service.py:117)."
+    },
+    "deadline_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "REMAINING budget ms (X-Deadline-Ms, NEW). S2 must not exceed; provider_timeout family table caps it."
+    },
+    "credential_ref": {
+      "type": "object",
+      "description": "Opaque broker reference. Raw secrets NEVER on the wire (see ADR-11). NEW.",
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ref",
+        "expires_at"
+      ],
+      "additionalProperties": false
+    },
+    "idempotency_key": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 128,
+      "description": "Idempotency-Key passthrough (idempotency.py:61 normalize_key, 128 max)."
+    },
+    "service_identity": {
+      "type": "string",
+      "description": "Caller identity 's1-gateway/<version>' (NEW; S2 accepts only S1)."
+    }
+  },
+  "required": [
+    "credential_ref",
+    "deadline_ms",
+    "endpoint",
+    "model_identifier",
+    "request_id"
+  ],
+  "title": "UnifiedProviderRequest",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

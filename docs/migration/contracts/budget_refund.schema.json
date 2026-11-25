@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BudgetRefund",
+  "type": "object",
+  "description": "held->refunded (holds.py:135 refund_hold). 0/0 releases reservation.",
+  "properties": {
+    "hold_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "request_id": {
+      "type": "string"
+    },
+    "reason": {
+      "type": "string",
+      "enum": [
+        "cancel",
+        "fail",
+        "timeout",
+        "duplicate"
+      ]
+    }
+  },
+  "required": [
+    "hold_id",
+    "request_id",
+    "reason"
+  ],
+  "additionalProperties": false
+}
