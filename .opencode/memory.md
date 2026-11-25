@@ -5380,3 +5380,11 @@ Implementation Summary: Stopped running containers on the available Docker conte
 Files Changed: README.md, .opencode/rules/docker.md, .opencode/memory.md
 Testing Performed: Verified both Docker daemons had no running containers before the change; stopped containers defensively on both contexts; confirmed the selected context is `default` and native `docker ps` is empty.
 Architecture Notes: The compose configuration remains daemon-agnostic and continues to run through Docker Compose on the native Linux daemon.
+
+## 2026-11-24 - Backend architecture audit & polyglot microservice assessment (read-only)
+
+Requirement: architecture research only — assess ToLLma backend for Rust/Python polyglot decomposition; no source/DB/API/deploy modifications; deliver 8 docs in docs/architecture/audit/ + executive summary.
+Implemented: 4 parallel read-only subagent audits (API/services, DB/migrations, gateway runtime, config/tests/frontend) + direct verification (ARCHITECTURE.md, V2 target, pyproject, main.py router/gateway surface); wrote CURRENT_BACKEND_ARCHITECTURE, MODULE_AND_SERVICE_INVENTORY, RUST_VS_PYTHON_ASSESSMENT, PROPOSED_MICROSERVICE_ARCHITECTURE (10 mermaid flows), DATABASE_AND_EVENT_OWNERSHIP, TECH_STACK_RECOMMENDATION, MIGRATION_ROADMAP, ARCHITECTURE_DECISIONS (10 ADRs). Recommended Proposal B hybrid: Rust Gateway (S1) + Python Provider Runtime (S2) + Python Platform (S3) + Python Workspace+Intelligence (S4); sidecars unchanged.
+Files Changed: 8 new files under docs/architecture/audit/ only; git diff on tracked files empty (verified).
+Testing Performed: no code tests run (research task); evidence cross-checked across subagent reports + source greps; git status/diff verified read-only compliance.
+Architecture Notes: two request planes (session /api/v1/gateway + public /v1, no virtual-key fallback implemented); adapters raw-httpx except boto3/google-auth; single-head Alembic 325e07fea96b; LangGraph/ARQ/S3/webhooks NOT FOUND; Valkey reservations + dual ledgers are the money path; agents run sync in-request (durability before language).
