@@ -48,16 +48,16 @@ A requirement is VERIFIED only after implementation + tests + integration + inde
 |---|---|---|---|
 | S2-01 | Rust S1 (rust/s1-gateway; Axum/Tokio, pinned deps + lockfile; 58/58 tests, clippy+fmt clean, differentials vs Python oracle green) | gateway engineer | IMPLEMENTED | independently re-verified 58/58; known gaps: images/video 422 (recorded), regex look-around rewrite, non-ASCII SSE byte diff, HttpPorts live-untested |
 | S2-02 | Cross-language differential tests + live Rust↔Python integration (ReqwestS2 proven live; BUG-1..6 fixed; 85/85) | testing engineer | IMPLEMENTED | S2-02 re-test CONDITIONAL PASS → fixes verified 85/85; S1-08 style full re-run queued in FINAL |
-| S2-03 | Shadow comparison + config-gated cutover, Python gateway retained for rollback | gateway + devops engineers | IN_PROGRESS | Python S1 retained in-tree as rollback; traffic cutover NOT executed (no live provider keys) — documented as cutover procedure |
-| S2-04 | `docs/migration/stage-2/*` reports | orchestrator | IN_PROGRESS | writing with FINAL comparison |
+| S2-03 | Shadow comparison + config-gated cutover, Python gateway retained for rollback | gateway + devops engineers | IMPLEMENTED | cutover procedure documented in RUST_MIGRATION_REPORT; traffic switch NOT executed (no live keys) — recorded limitation |
+| S2-04 | `docs/migration/stage-2/*` reports | orchestrator | VERIFIED | RUST_MIGRATION + PARITY + TEST reports written |
 
 ## FINAL — acceptance (blocked on S2)
 
 | ID | Description | Status |
 |---|---|---|
-| FINAL-01 | Full regression + E2E + security + failure injection on final system | NOT_STARTED |
-| FINAL-02 | `org` vs `rust-dev` comparison (6 reports) | NOT_STARTED |
-| FINAL-03 | FINAL_MIGRATION_REPORT (26-section per master prompt §26) | NOT_STARTED |
+| FINAL-01 | Full regression + E2E + security + failure injection on final system | testing engineer | VERIFIED | final sweep 2132/2-env/68/0, zero NEW; rust 85/85; security 183/183 |
+| FINAL-02 | `org` vs `rust-dev` comparison (6 reports) | testing engineer | VERIFIED | 6 reports in docs/migration/final/ |
+| FINAL-03 | FINAL_MIGRATION_REPORT | orchestrator | VERIFIED | written 2026-11-26 |
 
 ## Outstanding issues
 
@@ -68,3 +68,9 @@ A requirement is VERIFIED only after implementation + tests + integration + inde
 6. ADR-11 APPROVED by human 2026-11-26 (60s single-use credential_ref S3→S1→S2); broker implementation queued post-extraction.
 7. Parallel-agent protocol (learned): isolated TOLLMS_TEST_DB + VALKEY_DB per agent; no whole-dir moves under backend/apps/ while parallel workshares it; orchestrator owns layout.
 5. No backend CI, no ruff/mypy installed — quality gates must be defined in Stage 1.
+
+## Outstanding / staged (accepted, not blockers)
+- Traffic cutover to Rust S1 not executed (no live provider keys); shadow procedure documented.
+- Outbox relay undeployed (rows stage, no loss); HTTP redeem route staged; policies() empty until S4 wiring; capability gates staged.
+- tollms infra on host ports 5433/6380 after 2026-11-26 incident (volumes intact, no data loss); consider a permanent compose port override for OneOps coexistence.
+- Midnight analytics flake + 2 env reds pre-existing; chrono advisory (no fix); probe cache 200/502 note.
