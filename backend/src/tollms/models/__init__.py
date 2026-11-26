@@ -128,3 +128,4 @@ from tollms.models.tools import (  # noqa: F401
     ToolCredential,
     ToolInvocation,
 )
+from tollms.models.outbox import OutboxEvent  # noqa: F401

@@ -2,7 +2,7 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/app/src \
+    PYTHONPATH=/app:/app/src \
     UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_LINK_MODE=copy \
     PATH="/opt/venv/bin:$PATH"
@@ -18,6 +18,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # Copy source and install project package
 COPY src/ ./src/
+COPY apps/ ./apps/
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --group dev
 
@@ -28,4 +29,10 @@ COPY tests/ ./tests/
 EXPOSE 8000
 
 # Development startup: apply migrations, then serve with hot reload.
+# Default CMD is the monolith (tollms.main:app). The Stage-1 deployables share
+# this image and override the command per service (see docker-compose.yml):
+#   gateway-py:  uvicorn apps.gateway_app.main:app --host 0.0.0.0 --port 8000
+#   runtime-py:  uvicorn apps.runtime_app.main:app --host 0.0.0.0 --port 8000
+#   platform-py: uvicorn apps.platform_app.main:app --host 0.0.0.0 --port 8000
+# PYTHONPATH covers both /app (apps.*) and /app/src (tollms.*).
 CMD ["sh", "-c", "alembic upgrade heads && exec uvicorn tollms.main:app --host 0.0.0.0 --port 8000 --reload"]

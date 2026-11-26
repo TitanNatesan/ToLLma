@@ -37,8 +37,8 @@ A requirement is VERIFIED only after implementation + tests + integration + inde
 | S1-03 | S2 extraction (apps/runtime_app; adapters/factory/dispatch/translators/provider_health verbatim, /internal/v1/*) — credential_ref BLOCKED on ADR-11 human approval, local-decrypt seam only | provider runtime engineer | IN_PROGRESS | spawned 2026-11-25 |
 | S1-04 | S3+S4 logical split, one Python deployable (apps/platform_app 347 paths incl 11 internal; S1-05 seam; ownership ratchet) | platform + workspace engineers | IMPLEMENTED | 750/751 platform + workspace suites green (1 env red); orchestrator mounted 3 remaining S4 internal routers |
 | S1-05 | Generation lifecycle (S4 creates IDs/owns rows, S1 owns SSE session/buffers; finalize via (request_id, idempotency_key)) | gateway engineer | IMPLEMENTED | PersistPort + lifecycle doc; suites green |
-| S1-06 | Ledger/outbox: typed append per owner, idempotent settle/refund, transactional outbox + Valkey Streams | database engineer | IN_PROGRESS | spawned 2026-11-26 |
-| S1-07 | Compose: gateway-py + runtime-py + platform-workspace-py + deps, health/ready each, local dev doc | devops engineer | IN_PROGRESS | spawned 2026-11-26 |
+| S1-06 | Ledger/outbox (outbox_events + relay + settle/refund once-semantics; single head 1cc5e1d21232) | database engineer | IMPLEMENTED | 8/8 new + 63/63 ledger suites green (independently re-verified 58/58); relay deployment = cutover item |
+| S1-07 | Compose (gateway-py 8101, runtime-py 8102, platform-py 8000; config parses; image builds) + MICROSERVICE_DEVELOPMENT.md | devops engineer | IMPLEMENTED | independently verified config + OpenAPI parity; services not started (cutover at S1-08) |
 | S1-08 | Stage 1 tests: unit + service integration + contracts + E2E flows A–I + security + failure injection | testing engineer | NOT_STARTED |
 | S1-09 | `docs/migration/stage-1/PYTHON_MICROSERVICE_COMPLETION_REPORT.md` + gate checklist | orchestrator | NOT_STARTED |
 

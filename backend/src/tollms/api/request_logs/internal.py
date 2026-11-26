@@ -47,6 +47,7 @@ from sqlalchemy.orm import Session
 
 from tollms.core.deps import get_db
 from tollms.core.exceptions import NotFoundError, ValidationError
+from tollms.services.outbox import append as _outbox
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,45 @@ def _dt(value: Any, field: str):
         return datetime.fromisoformat(str(value))
     except (ValueError, TypeError):
         raise ValidationError(f"invalid {field}: {value!r}") from None
+
+
+def _usage_payload(request_id: str, row: dict[str, Any], entry: Any) -> dict[str, Any]:
+    """usage.recorded payload per the UsageRecord contract (Decimal-as-string).
+
+    Only the ``request_logs`` branch emits this (single money authority per
+    request_id — the partial UQ would otherwise adopt across ledgers). The
+    ``api_request_logs`` branch is metadata-only and emits ledger.persisted.
+    """
+    tokens = {
+        "prompt": int(row.get("prompt_tokens") or 0),
+        "completion": int(row.get("completion_tokens") or 0),
+        "total": int(row.get("total_tokens") or 0),
+        "cache_read": int(row.get("cache_read_tokens") or 0),
+        "cache_write": int(row.get("cache_write_tokens") or 0),
+        "reasoning": int(row.get("reasoning_tokens") or 0),
+    }
+    costs = {
+        "input": str(row.get("input_cost") or "0"),
+        "output": str(row.get("output_cost") or "0"),
+        "total": str(row.get("total_cost") or "0"),
+    }
+    return {
+        "request_id": request_id,
+        "key_id": str(row.get("api_key_id")) if row.get("api_key_id") else None,
+        "user_id": str(row.get("user_id")) if row.get("user_id") else None,
+        "org_id": str(row.get("org_id")) if row.get("org_id") else None,
+        "provider": getattr(entry, "provider", None),
+        "model": getattr(entry, "model", None),
+        "tokens": tokens,
+        "costs_usd": costs,
+        "latency_ms": row.get("latency_ms"),
+        "streaming": bool(row.get("is_streaming", False)),
+        "estimated": bool(row.get("usage_estimated", False)),
+    }
+
+
+def _ledger_payload(target: str, request_id: str, row_id: str | None) -> dict[str, Any]:
+    return {"target": target, "request_id": request_id, "row_id": row_id}
 
 
 class LedgerAppendRequest(BaseModel):
@@ -176,6 +216,18 @@ def _append_api_log(db: Session, *, request_id: str, row: dict[str, Any]) -> tup
     saved = db.scalar(
         select(ApiRequestLog.id).where(ApiRequestLog.request_id == entry.request_id).order_by(ApiRequestLog.created_at.desc()).limit(1)
     )
+    # Outbox follows in its own commit (the engine owns its commit boundary;
+    # kept per "no transaction restructuring"). Ledger.persisted only — this
+    # branch is metadata-only; money authority stays with request_logs
+    # (single usage.recorded per request_id under the partial UQ).
+    _outbox.append_best_effort(db, [{
+        "aggregate": "api_request_log",
+        "aggregate_id": str(saved) if saved is not None else entry.request_id,
+        "type": "ledger.persisted",
+        "payload": _ledger_payload(
+            "api_request_logs", request_id, str(saved) if saved is not None else None),
+        "request_id": request_id,
+    }])
     return False, str(saved) if saved is not None else None
 
 
@@ -223,6 +275,18 @@ def _append_request_log(db: Session, *, request_id: str, row: dict[str, Any]) ->
     except TypeError as exc:
         raise ValidationError(f"invalid request_logs row: {exc}") from exc
     saved = _engine.record(db, entry)
+    # Same-transaction outbox: usage.recorded (single money authority per
+    # request_id — the partial UQ adopts cross-ledger replays) +
+    # ledger.persisted. Joins the owner commit below; failures roll back.
+    _outbox.append_event(
+        db, aggregate="request", aggregate_id=request_id, type="usage.recorded",
+        payload=_usage_payload(request_id, row, entry), request_id=request_id,
+    )
+    _outbox.append_event(
+        db, aggregate="request_log", aggregate_id=str(saved.id), type="ledger.persisted",
+        payload=_ledger_payload("request_logs", request_id, str(saved.id)),
+        request_id=request_id,
+    )
     db.commit()
     logger.info("ledger-append request_logs request_id=%s message_id=%s", request_id, message_id)
     return False, str(saved.id)
@@ -280,6 +344,14 @@ def _append_message_triplet(db: Session, *, request_id: str, row: dict[str, Any]
     pricing["request_id"] = request_id
     meta["pricing"] = pricing
     msg.metadata_ = meta
+    # Same-transaction outbox: ledger.persisted only (usage already counted
+    # via the request_logs branch; the triplet is the accounting mirror).
+    # Joins the owner commit below; failures roll back.
+    _outbox.append_event(
+        db, aggregate="message", aggregate_id=str(msg.id), type="ledger.persisted",
+        payload=_ledger_payload("messages", request_id, str(msg.id)),
+        request_id=request_id,
+    )
     db.commit()
     logger.info("ledger-append messages generation_id=%s status=%s", gid, status_raw)
     return False, str(msg.id)

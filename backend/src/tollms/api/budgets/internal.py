@@ -20,6 +20,7 @@ from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from tollms.core.deps import get_db
@@ -27,6 +28,7 @@ from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.models.budgets import SCOPES, BudgetHold
 from tollms.services.budgets import holds as hold_service
 from tollms.services.budgets import pools as pool_service
+from tollms.services.outbox import append as _outbox
 
 internal_router = APIRouter(prefix="/internal/v1", tags=["internal"])
 
@@ -123,6 +125,29 @@ def reserve_budget(body: BudgetReservationIn, db: Session = Depends(get_db)) -> 
     return _hold_out(hold)
 
 
+def _locked_hold(db: Session, hold_id: uuid.UUID) -> BudgetHold | None:
+    """Row-lock the hold: concurrent duplicates serialize here, then the
+    state-machine guard below (only held -> settled/refunded) makes the
+    replay return the current row instead of double-moving."""
+    return db.scalar(
+        select(BudgetHold).where(BudgetHold.id == hold_id).with_for_update()
+    )
+
+
+def _hold_payload(hold: BudgetHold, request_id: str, extra: dict | None = None) -> dict:
+    payload: dict = {
+        "hold_id": str(hold.id),
+        "scope_type": hold.scope_type,
+        "scope_id": str(hold.scope_id),
+        "amount_micros": hold.amount_micros,
+        "status": hold.status,
+        "request_id": request_id,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
 @internal_router.post("/budget-settle", response_model=BudgetHoldOut)
 def settle_budget(body: BudgetSettlementIn, db: Session = Depends(get_db)) -> BudgetHoldOut:
     """held -> settled (row guard `status == 'held'`; replay returns current row)."""
@@ -132,12 +157,30 @@ def settle_budget(body: BudgetSettlementIn, db: Session = Depends(get_db)) -> Bu
         raise ValidationError("actual_cost_usd must be a decimal string") from None
     if actual_cost < 0:
         raise ValidationError("actual_cost_usd must be >= 0")
+    hold = _locked_hold(db, body.hold_id)
+    if hold is None:
+        raise NotFoundError(f"hold {body.hold_id} not found")
+    if hold.status != "held":
+        # Replay or cross-transition (e.g. refund-after-settle): return the
+        # current row, never double-move, never emit a second event.
+        return _hold_out(hold)
     hold = hold_service.settle_hold(
         db, body.hold_id, tokens=body.tokens,
         actual_cost=actual_cost, request_id=body.request_id,
     )
-    if hold is None:
+    if hold is None:  # pragma: no cover - locked above, cannot vanish
         raise NotFoundError(f"hold {body.hold_id} not found")
+    # Outbox follows in its own commit (settle_hold owns its commit boundary;
+    # kept per "no transaction restructuring"). Emitted only on transition.
+    _outbox.append_best_effort(db, [{
+        "aggregate": "hold",
+        "aggregate_id": str(hold.id),
+        "type": "hold.settled",
+        "payload": _hold_payload(hold, body.request_id, {
+            "tokens": body.tokens, "actual_cost_usd": str(actual_cost),
+        }),
+        "request_id": body.request_id,
+    }])
     return _hold_out(hold)
 
 
@@ -148,7 +191,23 @@ def refund_budget(body: BudgetRefundIn, db: Session = Depends(get_db)) -> Budget
     `reason` is carried for S1-side audit; the hold row has no reason column
     (no migration in Stage 1), so it is accepted and not stored.
     """
-    hold = hold_service.refund_hold(db, body.hold_id, request_id=body.request_id)
+    hold = _locked_hold(db, body.hold_id)
     if hold is None:
         raise NotFoundError(f"hold {body.hold_id} not found")
+    if hold.status != "held":
+        # Replay or cross-transition (e.g. settle-after-refund): return the
+        # current row, never double-move, never emit a second event.
+        return _hold_out(hold)
+    hold = hold_service.refund_hold(db, body.hold_id, request_id=body.request_id)
+    if hold is None:  # pragma: no cover - locked above, cannot vanish
+        raise NotFoundError(f"hold {body.hold_id} not found")
+    # Outbox follows in its own commit (refund_hold owns its commit boundary;
+    # kept). Emitted only on transition.
+    _outbox.append_best_effort(db, [{
+        "aggregate": "hold",
+        "aggregate_id": str(hold.id),
+        "type": "hold.refunded",
+        "payload": _hold_payload(hold, body.request_id, {"reason": body.reason}),
+        "request_id": body.request_id,
+    }])
     return _hold_out(hold)

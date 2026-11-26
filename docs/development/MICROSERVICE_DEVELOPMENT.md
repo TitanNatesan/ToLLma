@@ -1,0 +1,142 @@
+# Microservice Development (Stage 1: Python deployables)
+
+Three Python deployables share the `backend/` build context (one image,
+three commands). The monolith service `backend` stays until cutover
+(after S1-08). **Never run `backend` and `platform-py` at the same time** —
+both host-map `BACKEND_PORT`.
+
+| Service      | App module               | Host port (default) | Container port |
+|--------------|--------------------------|---------------------|----------------|
+| `gateway-py` | `apps.gateway_app.main`  | `GATEWAY_PORT` 8101 | 8000           |
+| `runtime-py` | `apps.runtime_app.main`  | `RUNTIME_PORT` 8102 | 8000           |
+| `platform-py`| `apps.platform_app.main` | `BACKEND_PORT` 8000 | 8000           |
+
+All compose commands use the stock file and the existing project/volumes —
+never change `-p tollms`, never recreate `tollms-postgres`/`tollms-valkey`:
+
+```bash
+export COMPOSE="docker compose -p tollms -f docker-compose.yml"
+```
+
+## Start all (after S1-08 cutover only — do not start yet)
+
+```bash
+$COMPOSE up -d postgres valkey gateway-py runtime-py platform-py
+```
+
+## Start one service (without touching postgres/valkey)
+
+```bash
+$COMPOSE up -d gateway-py    # or: runtime-py | platform-py
+```
+
+## Local run without compose (hot reload, same code)
+
+From `backend/` (venv lives at `backend/.venv`):
+
+```bash
+cd backend
+.venv/bin/uvicorn apps.gateway_app.main:app --port 8101 --reload
+.venv/bin/uvicorn apps.runtime_app.main:app --port 8102 --reload
+.venv/bin/uvicorn apps.platform_app.main:app --port 8100 --reload
+```
+
+From the repo root instead:
+
+```bash
+PYTHONPATH=backend:backend/src backend/.venv/bin/python -m uvicorn apps.gateway_app.main:app --port 8101 --reload
+```
+
+## Tests
+
+From `backend/`:
+
+```bash
+cd backend
+.venv/bin/pytest tests/s2_contract -q          # one service (runtime/S2 wire)
+.venv/bin/pytest tests/s1_boundary -q          # one service (boundary)
+.venv/bin/pytest tests/ -q -x                  # all tests
+.venv/bin/pytest tests/test_infra_e2e.py tests/test_live_e2e_sweep.py -q   # integration / live sweep
+```
+
+## Parallel test runs (isolated Postgres + Valkey)
+
+The suite defaults to database `tollms_test` and Valkey DB 15
+(`tests/conftest.py` forces `VALKEY_DB=15` when it is `0`, so dev state on
+DB 0 is never flushed). Parallel runners isolate by setting **both** vars to
+unique values:
+
+```bash
+TOLLMS_TEST_DB=tollms_test_a VALKEY_DB=14 .venv/bin/pytest tests/ -q &
+TOLLMS_TEST_DB=tollms_test_b VALKEY_DB=13 .venv/bin/pytest tests/ -q &
+wait
+```
+
+Rules: each runner gets its own `TOLLMS_TEST_DB` name and its own non-zero
+`VALKEY_DB` (15, 14, 13, …). Never use `VALKEY_DB=0` for tests. The session
+fixture drops/recreates the named database, so names must not collide with
+`postgres` or the dev `tollms` database.
+
+## Rebuild (after Dockerfile / dependency changes only)
+
+Bind-mounts (`./backend:/app`) make rebuilds unnecessary for code edits.
+
+```bash
+$COMPOSE build gateway-py runtime-py platform-py
+$COMPOSE up -d --force-recreate gateway-py runtime-py platform-py
+```
+
+## Health
+
+```bash
+curl -s localhost:8101/health/ready; echo   # gateway-py
+curl -s localhost:8102/health/ready; echo   # runtime-py
+curl -s localhost:8000/health/ready; echo   # platform-py (or monolith pre-cutover)
+$COMPOSE ps gateway-py runtime-py platform-py
+```
+
+## Logs
+
+```bash
+$COMPOSE logs -f gateway-py    # or: runtime-py | platform-py
+$COMPOSE logs --tail=200 runtime-py
+```
+
+## Env wiring
+
+`GATEWAY_PORT` / `RUNTIME_PORT` live in `.env` (see `.env.example` for
+defaults); `BACKEND_PORT` is reused by `platform-py` so the frontend needs
+no URL change at cutover. Inter-service URLs default to compose DNS and can
+be overridden in `.env`:
+
+```bash
+S2_BASE_URL=http://runtime-py:8000
+S3_BASE_URL=http://platform-py:8000
+S4_BASE_URL=http://platform-py:8000
+```
+
+### INTERNAL_SERVICE_TOKEN (dev setup)
+
+Runtime internal routes (`/internal/v1/*`) require a shared Bearer token
+(`apps/runtime_app/auth.py` reads `INTERNAL_SERVICE_TOKEN`; empty in dev
+means "no token configured" — set one to exercise auth):
+
+```bash
+# .env (gitignored, local only — never commit real values)
+INTERNAL_SERVICE_TOKEN=$(python3 -c "import secrets; print(secrets.token_hex(32))")
+```
+
+Generate a fresh value per checkout (`secrets.token_hex(32)` ≥ 32 chars),
+share it across the three services via the single `.env` (compose
+`env_file` already injects it into all of them), and use the same value as
+the `Authorization: Bearer …` header when calling internal routes or
+writing contract tests (`tests/s2_contract/conftest.py` uses
+`monkeypatch.setenv` with a fake — no real token needed there).
+
+## Cutover note
+
+Pre-cutover the monolith `backend` owns `BACKEND_PORT=8000` and runs
+migrations on boot (`alembic upgrade heads`). The three `*-py` commands do
+**not** run migrations — keep `backend` starting (or run
+`$COMPOSE run --rm backend alembic upgrade heads`) until the orchestrator
+declares cutover.

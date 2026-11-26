@@ -45,6 +45,88 @@ services:
       retries: 5
       start_period: 2s
 
+  # Stage-1 Python deployables (S1-07). Same build context as `backend`
+  # (the backend image now bakes in apps/ with PYTHONPATH=/app:/app/src),
+  # same env_file, same dev bind-mount. Do NOT run these alongside `backend`
+  # + `platform-py` on the same host port: platform-py intentionally reuses
+  # BACKEND_PORT so the frontend needs no URL change at cutover; stop
+  # `backend` before starting `platform-py` (orchestrator cuts over after
+  # S1-08 — these services are defined but not started yet).
+  gateway-py:
+    build: { context: ./backend }
+    container_name: tollms-gateway-py
+    env_file: [ .env ]
+    restart: unless-stopped
+    ports: [ "${GATEWAY_PORT:-8101}:8000" ]
+    command: [ "uvicorn", "apps.gateway_app.main:app", "--host", "0.0.0.0", "--port", "8000" ]
+    mem_limit: 4g
+    cpus: 2.0
+    environment:
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
+      S2_BASE_URL: ${S2_BASE_URL:-http://runtime-py:8000}
+      S3_BASE_URL: ${S3_BASE_URL:-http://platform-py:8000}
+      S4_BASE_URL: ${S4_BASE_URL:-http://platform-py:8000}
+    depends_on:
+      postgres: { condition: service_healthy }
+      valkey: { condition: service_healthy }
+    volumes: [ "./backend:/app" ]
+    healthcheck:
+      test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)\"" ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 2s
+
+  runtime-py:
+    build: { context: ./backend }
+    container_name: tollms-runtime-py
+    env_file: [ .env ]
+    restart: unless-stopped
+    ports: [ "${RUNTIME_PORT:-8102}:8000" ]
+    command: [ "uvicorn", "apps.runtime_app.main:app", "--host", "0.0.0.0", "--port", "8000" ]
+    mem_limit: 4g
+    cpus: 2.0
+    environment:
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
+      S2_BASE_URL: ${S2_BASE_URL:-http://runtime-py:8000}
+      S3_BASE_URL: ${S3_BASE_URL:-http://platform-py:8000}
+      S4_BASE_URL: ${S4_BASE_URL:-http://platform-py:8000}
+    depends_on:
+      postgres: { condition: service_healthy }
+      valkey: { condition: service_healthy }
+    volumes: [ "./backend:/app" ]
+    healthcheck:
+      test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)\"" ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 2s
+
+  platform-py:
+    build: { context: ./backend }
+    container_name: tollms-platform-py
+    env_file: [ .env ]
+    restart: unless-stopped
+    ports: [ "${BACKEND_PORT:-8000}:8000" ]
+    command: [ "uvicorn", "apps.platform_app.main:app", "--host", "0.0.0.0", "--port", "8000" ]
+    mem_limit: 4g
+    cpus: 2.0
+    environment:
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
+      S2_BASE_URL: ${S2_BASE_URL:-http://runtime-py:8000}
+      S3_BASE_URL: ${S3_BASE_URL:-http://platform-py:8000}
+      S4_BASE_URL: ${S4_BASE_URL:-http://platform-py:8000}
+    depends_on:
+      postgres: { condition: service_healthy }
+      valkey: { condition: service_healthy }
+    volumes: [ "./backend:/app" ]
+    healthcheck:
+      test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)\"" ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 2s
+
   qdrant:
     image: qdrant/qdrant:v1.12.4
     container_name: tollms-qdrant
