@@ -15,6 +15,7 @@ Covers the canonical-first sync contract:
 import logging
 import os
 import subprocess
+import sys
 import uuid
 from decimal import Decimal
 from pathlib import Path
@@ -331,7 +332,7 @@ def test_alembic_upgrade_head_on_fresh_db() -> None:
         backend_root = Path(__file__).resolve().parents[1]
         env = dict(os.environ, POSTGRES_DB=dbname)
         proc = subprocess.run(
-            ["python", "-m", "alembic", "upgrade", "head"],
+            [sys.executable, "-m", "alembic", "upgrade", "head"],
             cwd=str(backend_root),
             env=env,
             capture_output=True,
