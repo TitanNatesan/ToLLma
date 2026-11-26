@@ -129,11 +129,13 @@ requirements must first be evaluated against the official Models.dev schema
 credentials, provider-specific model registration, runtime adapters, and
 authorization. Missing upstream fields must not be fabricated.
 
+Grandfathered: LiteLLM/OpenRouter adapters + repository sync shipped 2026-09-13 predate this policy and remain until an orchestrator-approved removal. New catalog sources must go through models.dev evaluation first.
+
 ## Invariants (CI-verifiable)
 
 - No `tollms.modules` package and no `tollms.modules.*` imports anywhere.
-- `docker compose exec backend pytest -q` passes (currently 683 tests).
-- `docker compose exec backend alembic check` reports no operations.
+- `docker compose exec backend pytest -q` passes (currently ~2130 tests on rust-dev; do not gate on exact count — gate on zero failures).
+- `docker compose exec backend alembic check` reports no operations (single head).
 - Every API module independently maintainable: no giant service files,
   no giant routers, no circular imports.
 - `python -c "from tollms.main import app; app.openapi()"` succeeds with no

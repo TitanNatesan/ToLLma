@@ -9,6 +9,9 @@ permissions:
     resource: "frontend/**/*.test.*"
     effect: allow
   - action: edit
+    resource: "frontend/tests/**"
+    effect: allow
+  - action: edit
     resource: "frontend/e2e/**"
     effect: allow
   - action: edit

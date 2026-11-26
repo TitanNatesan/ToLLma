@@ -5396,3 +5396,11 @@ Implemented: apps/gateway_app (19 paths), apps/runtime_app (/invoke /probe), app
 Files Changed: 3 app dirs, 7 internal routers, clients lib, generation/key_policy/pools seams, outbox model+service, 4 test dirs, compose/Dockerfile, migration docs.
 Testing Performed: full regression 2129 passed/5 explained (2 env, 1 pin fixed, 2 midnight flakes)/68 skipped/0 errors; inter-service HTTP green; security 183/183; failure injection green; fixtures 10/10.
 Architecture Notes: S3+S4 one deployable (ADR-02); shared PG schema-per-convention; REST+JSON first; Valkey Streams; deterministic guardrails snapshot to S1 in Stage 2. Open: probe 200/502 polarity, HTTP redeem endpoint, relay deploy, 422-vs-404 ruling.
+
+## 2026-11-26 - Stage 2 Rust S1 + migration close-out
+
+Requirement: selective Rust migration of S1, full verification, org-vs-rust-dev comparison, final report.
+Implemented: rust/s1-gateway (Axum/Tokio, 85/85 tests, clippy/fmt clean); review REJECT→fixed (4 blockers, 5 majors, 12 minors); live integration vs Python backends (ReqwestS2 proven, BUG-1..6 fixed); final backend sweep 2132/2-env/68/0 zero NEW; 6 comparison reports (zero API breaks, zero weakened tests); stage-2 + final reports; tracker closed (cutover unexecuted — no live keys).
+Files Changed: rust/s1-gateway (16 modules + 8 test targets), docs/migration/{stage-2,final,FINAL_MIGRATION_REPORT,REQUIREMENT_TRACKER}.
+Testing Performed: backend 2132/2/68/0; rust 85/85; security 183/183; fixtures 10/10; failure injection green; parity differentials green.
+Architecture Notes: Python S1 retained as rollback; outbox relay + redeem HTTP + traffic cutover staged; tollms infra moved to host 5433/6380 after external container removal (volumes intact, OneOps untouched).

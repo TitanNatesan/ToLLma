@@ -29,6 +29,7 @@ Before performing any task read:
 * .opencode/rules/test.md
 * .opencode/rules/docker.md
 * .opencode/rules/coding-standards.md
+* .opencode/rules/rust.md
 * frontend/AGENTS.md
 * .opencode/memory.md
 
@@ -43,6 +44,9 @@ If conflicts exist use priority:
 5. test.md
 6. docker.md
 7. coding-standards.md
+8. rust.md (applies to `rust/**` only)
+
+The `frontend/AGENTS.md` auto-generated Next.js block is Required Context outside the 1–7 chain; on Next.js-version mechanics it outranks `frontend.md`. Never remove it from a diff; commit it with the work.
 
 ---
 
@@ -273,7 +277,7 @@ Default to built-in tools. Load a skill or query an MCP server only when the tas
 |---|---|
 | Codebase structure, callers, dependency questions | graphify |
 | Current library docs (Next.js, FastAPI, SQLAlchemy, Pydantic) | context7 |
-| Live Postgres schema inspection | postgres (read-only by design, local dev DB only — never prod) |
+| Live Postgres schema inspection | postgres (read-only by design, local dev DB only — never prod; policy-level read-only — transport has no read-only flag, so `db`/`debugger` agents must not issue writes and the connection string must stay localhost dev) |
 | Git history, blame, diff beyond what shell needs | git |
 | Container inspection beyond docker compose shell | docker (always pass `service` explicitly; prefer compose shell for ps/logs) |
 | Real-browser verification, screenshots, interaction | agent-browser |
@@ -283,6 +287,7 @@ Rules:
 
 * If no trigger matches, use no skill and no MCP.
 * Skills and MCP servers stack only when each one independently matches.
+* Agent-frontmatter skill mandates (`backend`: fastapi/fba; `frontend`: vercel-react-best-practices/shadcn; `tester`: webapp-testing) count as pre-approved triggers for that agent's domain.
 
 ---
 
