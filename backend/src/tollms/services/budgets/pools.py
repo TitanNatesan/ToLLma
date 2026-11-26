@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -35,8 +35,14 @@ HELD_STATUSES = OPEN_HOLD_STATUSES
 
 
 def usd_to_micros(amount: Decimal | float | int | str) -> int:
-    """USD -> integer micro-USD (same unit as gateway limits)."""
-    return int((Decimal(str(amount)) * MICROS_PER_USD).to_integral_value())
+    """USD -> integer micro-USD, rounded up so a sub-micro estimate never under-counts.
+
+    Same ceiling polarity as gateway ``limits._to_micros``: the Valkey gate
+    reserves ``ceil`` while pools previously truncated (banker's), so a
+    fractional-micro estimate reserved 1 micro at the gate but counted 0 in
+    pool spend. Exact-micro values are unchanged by the ceiling.
+    """
+    return int((Decimal(str(amount)) * MICROS_PER_USD).to_integral_value(rounding=ROUND_CEILING))
 
 
 def window_start(pool: BudgetPool, *, now: datetime | None = None) -> datetime | None:
