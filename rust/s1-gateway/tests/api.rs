@@ -31,6 +31,7 @@ fn test_settings() -> Settings {
         s4_base_url: "http://s4".into(),
         default_deadline_ms: 120_000,
         evaluator_timeout_ms: 5000,
+        internal_service_token: "test-internal".into(),
         log_level: "INFO".into(),
     }
 }
@@ -81,15 +82,21 @@ fn app_with(s2: StubS2, mutate: impl Fn(&mut TestPorts)) -> axum::Router {
         ..Default::default()
     };
     ports.base.ctx = Some(key_ctx());
-    // Priced so money is non-null in assertions.
+    // Priced so money is non-null in assertions. BUG-1: a resolved provider
+    // UUID + canned broker ref, or enforce fails closed 503 before S2.
     ports.base.entry = Some(s1_gateway::providers::ModelEntry {
         model_id: "default/m".into(),
         name: "m".into(),
+        provider_id: Some("44444444-4444-4444-8444-444444444444".into()),
         input_price: Some(rust_decimal::Decimal::from_str("2.5").unwrap()),
         output_price: Some(rust_decimal::Decimal::from_str("10").unwrap()),
         priced: true,
         pricing_pin: Some("registered-model".into()),
         ..Default::default()
+    });
+    ports.base.credential_ref = Some(s1_gateway::s2::CredentialRef {
+        reference: "vault:s3-cred:test".into(),
+        expires_at: Some("2026-11-27T00:00:00+00:00".into()),
     });
     mutate(&mut ports);
     let state = std::sync::Arc::new(AppState {
@@ -218,18 +225,32 @@ async fn auth_and_policy_order() {
     )
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    // Disabled key → 404 oracle (never 403).
+    // Disabled key → 403 with the exact public-edge message (B2).
     let app = app_with(StubS2::with_chunks(chunks()), |p| {
         p.base.ctx.as_mut().unwrap().enabled = false;
     });
-    let (s, _, _) = post_json(
+    let (s, _, b) = post_json(
         app,
         "/v1/chat/completions",
         chat_body("default/m", false),
         &[("authorization", "Bearer tok")],
     )
     .await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(String::from_utf8_lossy(&b).contains("API key is disabled"));
+    // Expired key → 403 with the exact public-edge message (B2).
+    let app = app_with(StubS2::with_chunks(chunks()), |p| {
+        p.base.ctx.as_mut().unwrap().policy.expires_at = Some("2000-01-01T00:00:00Z".into());
+    });
+    let (s, _, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(String::from_utf8_lossy(&b).contains("API key is expired"));
     // Disallowed model → 403.
     let app = app_with(StubS2::with_chunks(chunks()), |p| {
         p.base.ctx.as_mut().unwrap().model_permissions =
@@ -421,4 +442,450 @@ fn ip_helper_matches_python_polarity() {
 #[test]
 fn unused_price_set_helper_compiles() {
     let _ = PriceSet::default();
+}
+
+#[tokio::test]
+async fn responses_format_payloads_match_python() {
+    // M1: /v1/responses serves the Responses shape (never OpenAI framing).
+    let app = app_with(StubS2::with_chunks(chunks()), |_| {});
+    let body = serde_json::json!({"model": "default/m", "input": "hi"});
+    let (s, _, b) = post_json(
+        app,
+        "/v1/responses",
+        body,
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["object"], "response");
+    assert_eq!(v["status"], "completed");
+    assert!(v["id"].as_str().unwrap().starts_with("resp_"));
+    assert_eq!(v["output"][0]["content"][0]["text"], "Hello world");
+    assert_eq!(v["output_text"], "Hello world");
+    assert_eq!(v["usage"]["total_tokens"], 15);
+
+    // Streaming: response.created / output_text.delta / response.completed.
+    let app = app_with(StubS2::with_chunks(chunks()), |_| {});
+    let body = serde_json::json!({"model": "default/m", "input": "hi", "stream": true});
+    let (s, _, b) = post_json(
+        app,
+        "/v1/responses",
+        body,
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let text = String::from_utf8(b).unwrap();
+    assert!(text.contains("event: response.created\n"));
+    assert!(text.contains("event: response.output_text.delta\n"));
+    assert!(text.contains("event: response.completed\n"));
+    assert!(
+        !text.contains("[DONE]"),
+        "responses streams never emit [DONE]"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_format_payloads_match_python() {
+    // M1: /v1/messages serves the Anthropic shape (never OpenAI framing).
+    let app = app_with(StubS2::with_chunks(chunks()), |_| {});
+    let body = serde_json::json!({
+        "model": "default/m", "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let (s, _, b) = post_json(
+        app,
+        "/v1/messages",
+        body,
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["type"], "message");
+    assert!(v["id"].as_str().unwrap().starts_with("msg_"));
+    assert_eq!(v["stop_reason"], "end_turn");
+    assert_eq!(v["content"][0]["text"], "Hello world");
+    assert_eq!(v["usage"]["input_tokens"], 10);
+
+    // Streaming: message_start / content_block_delta / message_stop.
+    let app = app_with(StubS2::with_chunks(chunks()), |_| {});
+    let body = serde_json::json!({
+        "model": "default/m", "max_tokens": 64, "stream": true,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let (s, _, b) = post_json(
+        app,
+        "/v1/messages",
+        body,
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let text = String::from_utf8(b).unwrap();
+    assert!(text.contains("event: message_start\n"));
+    assert!(text.contains("event: content_block_delta\n"));
+    assert!(text.contains("event: message_stop\n"));
+    assert!(
+        !text.contains("[DONE]"),
+        "anthropic streams never emit [DONE]"
+    );
+}
+
+#[tokio::test]
+async fn translator_rejects_bad_bodies_with_422() {
+    let app = app_with(StubS2::with_chunks(chunks()), |_| {});
+    // Missing model.
+    let (s, _, _) = post_json(
+        app.clone(),
+        "/v1/chat/completions",
+        serde_json::json!({"messages": []}),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    // Empty messages.
+    let (s, _, _) = post_json(
+        app.clone(),
+        "/v1/chat/completions",
+        serde_json::json!({"model": "default/m", "messages": []}),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    // Anthropic without max_tokens.
+    let (s, _, b) = post_json(
+        app,
+        "/v1/messages",
+        serde_json::json!({"model": "default/m", "messages": [{"role": "user", "content": "hi"}]}),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        String::from_utf8_lossy(&b)
+    );
+}
+
+#[tokio::test]
+async fn internal_gateway_chat_json_outcome() {
+    let app = app_with(StubS2::with_chunks(chunks()), |_| {});
+    let (s, _, b) = post_json(
+        app,
+        "/api/v1/gateway/chat",
+        serde_json::json!({"model": "default/m", "message": "hi"}),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["object"], "chat.completion");
+    assert_eq!(v["choices"][0]["message"]["content"], "Hello world");
+}
+
+#[tokio::test]
+async fn broker_failure_fails_closed_before_s2() {
+    // BUG-1: no broker ref ⇒ 503 before any S2 I/O, no reservation to settle.
+    let s2 = StubS2::with_chunks(chunks());
+    let calls = s2.calls.clone();
+    let app = app_with(s2, |p| {
+        p.base.credential_ref = None;
+    });
+    let (s, _, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        String::from_utf8_lossy(&b)
+    );
+    assert_eq!(
+        calls.lock().await.len(),
+        0,
+        "S2 must never be touched without a ref"
+    );
+}
+
+#[tokio::test]
+async fn unresolved_provider_fails_closed_before_s2() {
+    // BUG-1: model entry without a provider UUID cannot mint ⇒ 503.
+    let s2 = StubS2::with_chunks(chunks());
+    let calls = s2.calls.clone();
+    let app = app_with(s2, |p| {
+        p.base.entry.as_mut().unwrap().provider_id = None;
+    });
+    let (s, _, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        String::from_utf8_lossy(&b)
+    );
+    assert_eq!(calls.lock().await.len(), 0);
+}
+
+#[tokio::test]
+async fn ledger_failure_refunds_with_no_settle() {
+    // BUG-3 (strong form): failed ledger-append refunds the estimate
+    // reservation and appends nothing. Spend returns to pre-request zero.
+    use s1_gateway::routes::AppState;
+    use std::sync::Arc;
+    let s2 = StubS2::with_chunks(chunks());
+    let s2_calls = s2.calls.clone();
+    let mut ports = TestPorts {
+        s2,
+        ..Default::default()
+    };
+    ports.base.ctx = Some(key_ctx());
+    ports.base.entry = Some(s1_gateway::providers::ModelEntry {
+        model_id: "default/m".into(),
+        name: "m".into(),
+        provider_id: Some("44444444-4444-4444-8444-444444444444".into()),
+        input_price: Some(rust_decimal::Decimal::from_str("2.5").unwrap()),
+        output_price: Some(rust_decimal::Decimal::from_str("10").unwrap()),
+        priced: true,
+        pricing_pin: Some("registered-model".into()),
+        ..Default::default()
+    });
+    ports.base.credential_ref = Some(s1_gateway::s2::CredentialRef {
+        reference: "vault:s3-cred:test".into(),
+        expires_at: Some("2026-11-27T00:00:00+00:00".into()),
+    });
+    ports.base.fail_ledger = true;
+    let cache = MemoryCache::new();
+    let ledger = ports.base.ledger.clone();
+    let state = Arc::new(AppState {
+        cache: cache.clone(),
+        deps: ports,
+        breakers: s1_gateway::breaker::Breakers::new(),
+        config: Arc::new(test_settings()),
+    });
+    let app = s1_gateway::routes::app(state);
+    let (s, _, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        String::from_utf8_lossy(&b)
+    );
+    assert_eq!(s2_calls.lock().await.len(), 1);
+    assert!(
+        ledger.lock().await.is_empty(),
+        "no ledger row on failed append"
+    );
+    let spent = s1_gateway::limits::current_spend(&cache, &key_ctx(), &chrono::Utc::now()).await;
+    assert_eq!(
+        spent,
+        rust_decimal::Decimal::ZERO,
+        "estimate refunded, no settle"
+    );
+}
+
+#[tokio::test]
+async fn credential_ref_attached_to_s2_invoke() {
+    // BUG-1 handler-level proof: the minted ref rides the S2 body.
+    use s1_gateway::routes::AppState;
+    use std::sync::Arc;
+    let s2 = StubS2::with_chunks(chunks());
+    let s2_calls = s2.calls.clone();
+    let mut ports = TestPorts {
+        s2,
+        ..Default::default()
+    };
+    ports.base.ctx = Some(key_ctx());
+    ports.base.entry = Some(s1_gateway::providers::ModelEntry {
+        model_id: "default/m".into(),
+        name: "m".into(),
+        provider_id: Some("44444444-4444-4444-8444-444444444444".into()),
+        input_price: Some(rust_decimal::Decimal::from_str("2.5").unwrap()),
+        output_price: Some(rust_decimal::Decimal::from_str("10").unwrap()),
+        priced: true,
+        pricing_pin: Some("registered-model".into()),
+        ..Default::default()
+    });
+    ports.base.credential_ref = Some(s1_gateway::s2::CredentialRef {
+        reference: "vault:s3-cred:test".into(),
+        expires_at: Some("2026-11-27T00:00:00+00:00".into()),
+    });
+    let state = Arc::new(AppState {
+        cache: MemoryCache::new(),
+        deps: ports,
+        breakers: s1_gateway::breaker::Breakers::new(),
+        config: Arc::new(test_settings()),
+    });
+    let app = s1_gateway::routes::app(state);
+    let (s, _, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let sent = &s2_calls.lock().await[0];
+    let cref = sent.credential_ref.as_ref().expect("BUG-1: ref attached");
+    assert_eq!(cref.reference, "vault:s3-cred:test");
+    assert_eq!(
+        cref.expires_at.as_deref(),
+        Some("2026-11-27T00:00:00+00:00")
+    );
+    assert_eq!(sent.service_identity, "s1-gateway/0.1.0");
+    assert!(!sent.request_id.is_empty());
+}
+
+#[tokio::test]
+async fn stream_prebytes_failure_releases_and_fails_claim() {
+    // BUG-6: pre-bytes S2 failure on a stream must mirror the non-stream
+    // path — reservation released (0/0 refund) + idempotency claim failed,
+    // so a same-key retry never 409s on a stale in-progress claim.
+    use s1_gateway::routes::AppState;
+    use std::sync::Arc;
+    fn failing_ports() -> TestPorts {
+        let s2 = StubS2 {
+            error: Some("Rate limit exceeded".into()),
+            ..Default::default()
+        };
+        let mut ports = TestPorts {
+            s2,
+            ..Default::default()
+        };
+        ports.base.ctx = Some(key_ctx());
+        ports.base.entry = Some(s1_gateway::providers::ModelEntry {
+            model_id: "default/m".into(),
+            name: "m".into(),
+            provider_id: Some("44444444-4444-4444-8444-444444444444".into()),
+            input_price: Some(rust_decimal::Decimal::from_str("2.5").unwrap()),
+            output_price: Some(rust_decimal::Decimal::from_str("10").unwrap()),
+            priced: true,
+            pricing_pin: Some("registered-model".into()),
+            ..Default::default()
+        });
+        ports.base.credential_ref = Some(s1_gateway::s2::CredentialRef {
+            reference: "vault:s3-cred:test".into(),
+            expires_at: Some("2026-11-27T00:00:00+00:00".into()),
+        });
+        ports
+    }
+    let cache = MemoryCache::new();
+    let make_app = |cache: MemoryCache| {
+        s1_gateway::routes::app(Arc::new(AppState {
+            cache,
+            deps: failing_ports(),
+            breakers: s1_gateway::breaker::Breakers::new(),
+            config: Arc::new(test_settings()),
+        }))
+    };
+    let headers = [
+        ("authorization", "Bearer tok"),
+        ("idempotency-key", "stream-fail-1"),
+    ];
+    let (s, _, b) = post_json(
+        make_app(cache.clone()),
+        "/v1/chat/completions",
+        chat_body("default/m", true),
+        &headers,
+    )
+    .await;
+    // Streams surface provider errors as SSE error frames on 200.
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let text = String::from_utf8_lossy(&b).into_owned();
+    assert!(
+        text.contains("RATE_LIMITED"),
+        "error frame surfaced: {text}"
+    );
+    // Reservation released: spend back at pre-request zero.
+    let spent = s1_gateway::limits::current_spend(&cache, &key_ctx(), &chrono::Utc::now()).await;
+    assert_eq!(
+        spent,
+        rust_decimal::Decimal::ZERO,
+        "pre-bytes failure refunds the reservation"
+    );
+    // Same-key retry must not 409 on a stale in-progress claim: the claim
+    // was failed, so the duplicate resolves immediately (422 under the
+    // fail-drop fingerprint rule, never a 30s wait into 409).
+    let (s2, _, b2) = post_json(
+        make_app(cache.clone()),
+        "/v1/chat/completions",
+        chat_body("default/m", true),
+        &headers,
+    )
+    .await;
+    assert_ne!(
+        s2,
+        StatusCode::CONFLICT,
+        "retry must not 409: {}",
+        String::from_utf8_lossy(&b2)
+    );
+}
+
+#[tokio::test]
+async fn full_model_identifier_reaches_entry_and_ledger() {
+    // BUG-4 (orchestrator ruling: FULL identifier wins): with a slashed
+    // identifier the S4 model-entry call and the ledger row must carry the
+    // full form (service.py:1162, s4.py:42), never the split tail.
+    use s1_gateway::routes::AppState;
+    use std::sync::Arc;
+    let mut ports = TestPorts {
+        s2: StubS2::with_chunks(chunks()),
+        ..Default::default()
+    };
+    ports.base.ctx = Some(key_ctx());
+    ports.base.entry = Some(s1_gateway::providers::ModelEntry {
+        model_id: "openai/gpt-4o".into(),
+        name: "gpt-4o".into(),
+        provider_id: Some("44444444-4444-4444-8444-444444444444".into()),
+        input_price: Some(rust_decimal::Decimal::from_str("2.5").unwrap()),
+        output_price: Some(rust_decimal::Decimal::from_str("10").unwrap()),
+        priced: true,
+        pricing_pin: Some("registered-model".into()),
+        ..Default::default()
+    });
+    ports.base.credential_ref = Some(s1_gateway::s2::CredentialRef {
+        reference: "vault:s3-cred:test".into(),
+        expires_at: Some("2026-11-27T00:00:00+00:00".into()),
+    });
+    let ledger = ports.base.ledger.clone();
+    let state = Arc::new(AppState {
+        cache: MemoryCache::new(),
+        deps: ports,
+        breakers: s1_gateway::breaker::Breakers::new(),
+        config: Arc::new(test_settings()),
+    });
+    let app = s1_gateway::routes::app(state);
+    let (s, _, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("openai/gpt-4o", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let rows = ledger.lock().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "api_request_logs");
+    assert_eq!(
+        rows[0].2.get("model").and_then(|v| v.as_str()),
+        Some("openai/gpt-4o"),
+        "ledger model must be the full identifier"
+    );
 }

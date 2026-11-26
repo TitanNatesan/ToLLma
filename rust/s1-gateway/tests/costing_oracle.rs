@@ -1,6 +1,7 @@
 //! Oracle differential: precomputed Python `calculate` vectors
 //! (`tests/vectors/costing.json`, 24 vectors over 6 token shapes × 4 price
-//! sets). Numeric (Decimal) equality — formatting may differ, values must not.
+//! sets). Numeric AND wire-string equality — Rust `to_string` must match
+//! Python `str()` exactly (verified 0 diffs across all vectors/fields).
 
 use rust_decimal::Decimal;
 use s1_gateway::costing::{calculate, is_priced, PriceSet, UsageTokens};
@@ -46,6 +47,12 @@ fn costing_matches_python_oracle_on_all_vectors() {
         ] {
             let want = dec(v[field].as_str().unwrap_or(&v[field].to_string()));
             assert_eq!(got, want, "tokens={t:?} prices={p:?} field={field}");
+            // Wire-format parity: exact string match with Python str().
+            assert_eq!(
+                s1_gateway::costing::py_money_str(got),
+                v[field].as_str().unwrap_or(&v[field].to_string()),
+                "wire str tokens={t:?} prices={p:?} field={field}"
+            );
         }
         assert_eq!(is_priced(&prices), v["priced"].as_bool().unwrap());
     }

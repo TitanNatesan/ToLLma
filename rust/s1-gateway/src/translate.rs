@@ -1,0 +1,636 @@
+//! Ingress translators port (`services/gateway/translators.py`):
+//! `from_openai_chat` / `from_responses` / `from_anthropic_messages`.
+//!
+//! Validation messages are verbatim (422 parity). `raw` carries the full
+//! body. Media fingerprints are kind/mime/len only — bytes never leave the
+//! adapter path, and the idempotency fingerprint hashes the fingerprint.
+
+use crate::{
+    error::AppError,
+    s2::{InvokeMessage, MediaFingerprint},
+};
+use serde_json::Value;
+
+const OPENAI_TOOL_KEYS: [&str; 5] = [
+    "tool_calls",
+    "function_call",
+    "tool_call_id",
+    "name",
+    "call_id",
+];
+const TEXT_BLOCK_TYPES: [&str; 6] = [
+    "text",
+    "input_text",
+    "output_text",
+    "summary_text",
+    "thinking",
+    "tool_result",
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct Translated {
+    pub endpoint: String,
+    pub model_identifier: String,
+    pub messages: Vec<InvokeMessage>,
+    pub stream: bool,
+    pub system: Option<String>,
+    pub max_tokens: Option<i64>,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub stop: Option<Vec<String>>,
+    pub tools: Option<Value>,
+    pub tool_choice: Option<Value>,
+    pub reasoning_level: Option<String>,
+    pub prompt: String,
+    pub media_options: Value,
+    pub raw: Value,
+    pub response_format: String,
+}
+
+fn body_of(payload: &Value) -> Result<&serde_json::Map<String, Value>, AppError> {
+    payload
+        .as_object()
+        .ok_or_else(|| AppError::validation("request body must be a JSON object"))
+}
+
+fn required_str(body: &serde_json::Map<String, Value>, key: &str) -> Result<String, AppError> {
+    match body.get(key) {
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.trim().to_string()),
+        _ => Err(AppError::validation(format!("{key} is required"))),
+    }
+}
+
+fn optional_int(body: &serde_json::Map<String, Value>, key: &str) -> Result<Option<i64>, AppError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(_)) => Err(AppError::validation(format!("{key} must be an integer"))),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .map(Some)
+            .ok_or_else(|| AppError::validation(format!("{key} must be an integer"))),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| AppError::validation(format!("{key} must be an integer"))),
+        _ => Err(AppError::validation(format!("{key} must be an integer"))),
+    }
+}
+
+fn optional_float(
+    body: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<f64>, AppError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(_)) => Err(AppError::validation(format!("{key} must be a number"))),
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| AppError::validation(format!("{key} must be a number"))),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<f64>()
+            .map(Some)
+            .map_err(|_| AppError::validation(format!("{key} must be a number"))),
+        _ => Err(AppError::validation(format!("{key} must be a number"))),
+    }
+}
+
+fn stop_list(value: Option<&Value>, field: &str) -> Result<Option<Vec<String>>, AppError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(vec![s.clone()])),
+        Some(Value::Array(items)) => {
+            if items.iter().all(|i| i.is_string()) {
+                Ok(Some(
+                    items
+                        .iter()
+                        .filter_map(|i| i.as_str().map(str::to_string))
+                        .collect(),
+                ))
+            } else {
+                Err(AppError::validation(format!(
+                    "{field} must be a string or a list of strings"
+                )))
+            }
+        }
+        _ => Err(AppError::validation(format!(
+            "{field} must be a string or a list of strings"
+        ))),
+    }
+}
+
+fn tool_list(value: Option<&Value>) -> Result<Option<Value>, AppError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            if items.iter().all(|i| i.is_object()) {
+                Ok(Some(Value::Array(items.clone())))
+            } else {
+                Err(AppError::validation("tools entries must be objects"))
+            }
+        }
+        _ => Err(AppError::validation("tools must be a list")),
+    }
+}
+
+fn reasoning_level(body: &serde_json::Map<String, Value>) -> Result<Option<String>, AppError> {
+    match body.get("reasoning_level") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(if s.trim().is_empty() {
+            None
+        } else {
+            Some(s.trim().to_string())
+        }),
+        _ => Err(AppError::validation("reasoning_level must be a string")),
+    }
+}
+
+fn content_text(content: Option<&Value>, field: &str) -> Result<String, AppError> {
+    match content {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Array(blocks)) => {
+            let mut parts = vec![];
+            for (index, block) in blocks.iter().enumerate() {
+                match block {
+                    Value::String(s) => parts.push(s.clone()),
+                    Value::Object(_) => {
+                        let block_type = block.get("type").and_then(|v| v.as_str());
+                        match block_type {
+                            Some("image_url") | Some("input_image") => {} // media parts
+                            _ => {
+                                if let Some(Value::String(t)) =
+                                    block.get("text").or_else(|| block.get("content"))
+                                {
+                                    if block_type
+                                        .map(|t| TEXT_BLOCK_TYPES.contains(&t))
+                                        .unwrap_or(true)
+                                    {
+                                        parts.push(t.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(AppError::validation(format!(
+                            "{field}[{index}] must be a string or an object"
+                        )));
+                    }
+                }
+            }
+            Ok(parts
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        _ => Err(AppError::validation(format!(
+            "{field} must be a string or a list of content parts"
+        ))),
+    }
+}
+
+/// `media_parts_from_openai` parity: data-URL images only; `len` is the
+/// base64 payload length (never the bytes).
+fn media_from_openai(content: Option<&Value>) -> Vec<MediaFingerprint> {
+    let mut out = vec![];
+    if let Some(Value::Array(blocks)) = content {
+        for block in blocks {
+            let is_image = matches!(
+                block.get("type").and_then(|v| v.as_str()),
+                Some("image_url") | Some("input_image")
+            );
+            if !is_image {
+                continue;
+            }
+            let mut url = block.get("image_url");
+            if let Some(Value::Object(o)) = url {
+                url = o.get("url");
+            }
+            if let Some(Value::String(u)) = url {
+                if let Some(rest) = u.strip_prefix("data:") {
+                    if let Some((header, data)) = rest.split_once(',') {
+                        let mime = header.split(';').next().unwrap_or("").to_string();
+                        out.push(MediaFingerprint {
+                            kind: "image".into(),
+                            mime: if mime.is_empty() {
+                                "image/png".into()
+                            } else {
+                                mime
+                            },
+                            len: data.len() as i64,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn openai_message(item: &Value, index: usize) -> Result<InvokeMessage, AppError> {
+    let obj = item
+        .as_object()
+        .ok_or_else(|| AppError::validation(format!("messages[{index}] must be an object")))?;
+    let role = match obj.get("role") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => {
+            return Err(AppError::validation(format!(
+                "messages[{index}].role is required"
+            )))
+        }
+    };
+    let mut extra = serde_json::Map::new();
+    for key in OPENAI_TOOL_KEYS {
+        if let Some(v) = obj.get(key) {
+            if !v.is_null() {
+                extra.insert(key.into(), v.clone());
+            }
+        }
+    }
+    Ok(InvokeMessage {
+        role,
+        content: content_text(obj.get("content"), &format!("messages[{index}].content"))?,
+        extra: Value::Object(extra),
+        media: media_from_openai(obj.get("content")),
+    })
+}
+
+fn empty_obj() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+/// `POST /v1/chat/completions` body → unified fields (verbatim messages).
+pub fn from_openai_chat(payload: &Value) -> Result<Translated, AppError> {
+    let body = body_of(payload)?;
+    let model = required_str(body, "model")?;
+    let messages = body.get("messages");
+    let messages = match messages {
+        Some(Value::Array(items)) if !items.is_empty() => items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| openai_message(item, i))
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => return Err(AppError::validation("messages must be a non-empty list")),
+    };
+    let max_tokens = match optional_int(body, "max_tokens")? {
+        Some(n) => Some(n),
+        None => optional_int(body, "max_completion_tokens")?,
+    };
+    Ok(Translated {
+        endpoint: "chat_completions".into(),
+        model_identifier: model,
+        messages,
+        stream: body
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        max_tokens,
+        temperature: optional_float(body, "temperature")?,
+        top_p: optional_float(body, "top_p")?,
+        stop: stop_list(body.get("stop"), "stop")?,
+        tools: tool_list(body.get("tools"))?,
+        tool_choice: body.get("tool_choice").cloned(),
+        reasoning_level: reasoning_level(body)?,
+        // BUG-5: S2 `media_options: dict` rejects explicit null with 422;
+        // emit {} when the public body carries no media options.
+        media_options: empty_obj(),
+        raw: payload.clone(),
+        response_format: "openai".into(),
+        ..Default::default()
+    })
+}
+
+fn responses_item(item: &Value, index: usize) -> Result<Option<InvokeMessage>, AppError> {
+    if let Some(s) = item.as_str() {
+        return Ok(Some(InvokeMessage {
+            role: "user".into(),
+            content: s.to_string(),
+            extra: empty_obj(),
+            media: vec![],
+        }));
+    }
+    let obj = item.as_object().ok_or_else(|| {
+        AppError::validation(format!("input[{index}] must be a string or an object"))
+    })?;
+    match obj.get("type").and_then(|v| v.as_str()) {
+        Some("function_call") | Some("function_call_output") => {
+            let role = if obj.get("type").and_then(|v| v.as_str()) == Some("function_call") {
+                "assistant"
+            } else {
+                "tool"
+            };
+            return Ok(Some(InvokeMessage {
+                role: role.into(),
+                content: String::new(),
+                extra: serde_json::json!({"response_item": item}),
+                media: vec![],
+            }));
+        }
+        _ => {}
+    }
+    let role = match obj.get("role").and_then(|v| v.as_str()) {
+        Some(r) if !r.trim().is_empty() => r.trim().to_string(),
+        None => "user".to_string(),
+        _ => {
+            return Err(AppError::validation(format!(
+                "input[{index}].role must be a string"
+            )))
+        }
+    };
+    let content = obj.get("content").or_else(|| obj.get("text"));
+    let mut extra = serde_json::Map::new();
+    for key in OPENAI_TOOL_KEYS {
+        if let Some(v) = obj.get(key) {
+            if !v.is_null() {
+                extra.insert(key.into(), v.clone());
+            }
+        }
+    }
+    Ok(Some(InvokeMessage {
+        role,
+        content: content_text(content, &format!("input[{index}].content"))?,
+        extra: Value::Object(extra),
+        media: media_from_openai(content),
+    }))
+}
+
+/// `POST /v1/responses` body → unified fields.
+pub fn from_responses(payload: &Value) -> Result<Translated, AppError> {
+    let body = body_of(payload)?;
+    let model = required_str(body, "model")?;
+    let messages = match body.get("input") {
+        Some(Value::String(s)) => vec![InvokeMessage {
+            role: "user".into(),
+            content: s.clone(),
+            extra: empty_obj(),
+            media: vec![],
+        }],
+        Some(Value::Array(items)) if !items.is_empty() => items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| responses_item(item, i))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect(),
+        _ => {
+            return Err(AppError::validation(
+                "input must be a string or a non-empty list of items",
+            ))
+        }
+    };
+    if messages.is_empty() {
+        return Err(AppError::validation(
+            "input must be a string or a non-empty list of items",
+        ));
+    }
+    match body.get("instructions") {
+        None | Some(Value::Null) | Some(Value::String(_)) => {}
+        _ => return Err(AppError::validation("instructions must be a string")),
+    }
+    Ok(Translated {
+        endpoint: "responses".into(),
+        model_identifier: model,
+        messages,
+        stream: body
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        system: body
+            .get("instructions")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        max_tokens: optional_int(body, "max_output_tokens")?,
+        temperature: optional_float(body, "temperature")?,
+        top_p: optional_float(body, "top_p")?,
+        tools: tool_list(body.get("tools"))?,
+        tool_choice: body.get("tool_choice").cloned(),
+        reasoning_level: reasoning_level(body)?,
+        // BUG-5: S2 `media_options: dict` rejects explicit null with 422;
+        // emit {} when the public body carries no media options.
+        media_options: empty_obj(),
+        raw: payload.clone(),
+        response_format: "responses".into(),
+        ..Default::default()
+    })
+}
+
+fn anthropic_system(value: Option<&Value>) -> Result<Option<String>, AppError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(Value::Array(blocks)) => {
+            let text = content_text(Some(&Value::Array(blocks.clone())), "system")?;
+            Ok(if text.is_empty() { None } else { Some(text) })
+        }
+        _ => Err(AppError::validation(
+            "system must be a string or a list of content blocks",
+        )),
+    }
+}
+
+fn anthropic_image(
+    block: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<Option<MediaFingerprint>, AppError> {
+    let source = block.get("source");
+    match source {
+        Some(Value::Object(s)) if s.get("type").and_then(|v| v.as_str()) == Some("base64") => {
+            match s.get("data") {
+                Some(Value::String(d)) if !d.is_empty() => Ok(Some(MediaFingerprint {
+                    kind: "image".into(),
+                    mime: s
+                        .get("media_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("image/png")
+                        .to_string(),
+                    len: d.len() as i64,
+                })),
+                _ => Err(AppError::validation(format!(
+                    "{field}.source.data is required"
+                ))),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn anthropic_message(item: &Value, index: usize) -> Result<InvokeMessage, AppError> {
+    let obj = item
+        .as_object()
+        .ok_or_else(|| AppError::validation(format!("messages[{index}] must be an object")))?;
+    let role = match obj.get("role") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => {
+            return Err(AppError::validation(format!(
+                "messages[{index}].role is required"
+            )))
+        }
+    };
+    match obj.get("content") {
+        None | Some(Value::Null) | Some(Value::String(_)) => Ok(InvokeMessage {
+            role,
+            content: obj
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            extra: empty_obj(),
+            media: vec![],
+        }),
+        Some(Value::Array(blocks)) => {
+            let mut texts = vec![];
+            let mut media = vec![];
+            let mut tool_blocks = vec![];
+            for (block_index, block) in blocks.iter().enumerate() {
+                let field = format!("messages[{index}].content[{block_index}]");
+                match block {
+                    Value::String(s) => texts.push(s.clone()),
+                    Value::Object(b) => match b.get("type").and_then(|v| v.as_str()) {
+                        Some("image") => {
+                            if let Some(m) = anthropic_image(b, &field)? {
+                                media.push(m);
+                            }
+                        }
+                        Some("tool_use") => tool_blocks.push(Value::Object(b.clone())),
+                        Some("tool_result") => {
+                            tool_blocks.push(serde_json::json!({
+                                "type": "tool_result",
+                                "tool_use_id": b.get("tool_use_id"),
+                                "content": b.get("content"),
+                            }));
+                            texts
+                                .push(content_text(b.get("content"), &format!("{field}.content"))?);
+                        }
+                        _ => {
+                            if let Some(Value::String(t)) = b.get("text") {
+                                texts.push(t.clone());
+                            }
+                        }
+                    },
+                    _ => {
+                        return Err(AppError::validation(format!(
+                            "{field} must be a string or an object"
+                        )));
+                    }
+                }
+            }
+            Ok(InvokeMessage {
+                role,
+                content: texts.join("\n"),
+                extra: if tool_blocks.is_empty() {
+                    empty_obj()
+                } else {
+                    serde_json::json!({"blocks": tool_blocks})
+                },
+                media,
+            })
+        }
+        _ => Err(AppError::validation(format!(
+            "messages[{index}].content must be a string or a list of blocks"
+        ))),
+    }
+}
+
+/// `POST /v1/messages` body → unified fields (max_tokens required).
+pub fn from_anthropic_messages(payload: &Value) -> Result<Translated, AppError> {
+    let body = body_of(payload)?;
+    let model = required_str(body, "model")?;
+    let max_tokens = optional_int(body, "max_tokens")?;
+    match max_tokens {
+        Some(n) if n > 0 => {}
+        _ => return Err(AppError::validation("max_tokens is required")),
+    }
+    let messages = match body.get("messages") {
+        Some(Value::Array(items)) if !items.is_empty() => items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| anthropic_message(item, i))
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => return Err(AppError::validation("messages must be a non-empty list")),
+    };
+    Ok(Translated {
+        endpoint: "messages".into(),
+        model_identifier: model,
+        messages,
+        stream: body
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        system: anthropic_system(body.get("system"))?,
+        max_tokens,
+        temperature: optional_float(body, "temperature")?,
+        top_p: optional_float(body, "top_p")?,
+        stop: stop_list(body.get("stop_sequences"), "stop_sequences")?,
+        tools: tool_list(body.get("tools"))?,
+        tool_choice: body.get("tool_choice").cloned(),
+        reasoning_level: reasoning_level(body)?,
+        // BUG-5: S2 `media_options: dict` rejects explicit null with 422;
+        // emit {} when the public body carries no media options.
+        media_options: empty_obj(),
+        raw: payload.clone(),
+        response_format: "anthropic".into(),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn openai_body() -> Value {
+        serde_json::json!({
+            "model": "openai/gpt-4o-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+    }
+
+    fn responses_body() -> Value {
+        serde_json::json!({"model": "openai/gpt-4o-mini", "input": "hi"})
+    }
+
+    fn anthropic_body() -> Value {
+        serde_json::json!({
+            "model": "openai/gpt-4o-mini",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+    }
+
+    #[test]
+    fn translators_emit_dict_media_options_never_null() {
+        // BUG-5: S2 `media_options: dict` 422s on explicit null.
+        for t in [
+            from_openai_chat(&openai_body()).unwrap(),
+            from_responses(&responses_body()).unwrap(),
+            from_anthropic_messages(&anthropic_body()).unwrap(),
+        ] {
+            assert!(
+                t.media_options.is_object(),
+                "media_options must be a dict, got {}",
+                t.media_options
+            );
+            assert!(t.raw.is_object(), "raw must be the full body object");
+            for m in &t.messages {
+                assert!(m.extra.is_object(), "message extra must be a dict");
+            }
+        }
+    }
+
+    #[test]
+    fn translators_reject_bad_shapes_verbatim() {
+        assert!(from_openai_chat(&serde_json::json!({"messages": []})).is_err());
+        assert!(from_anthropic_messages(
+            &serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "x"}]})
+        )
+        .is_err());
+        let e = from_openai_chat(&serde_json::json!({"model": "m", "messages": [{"role": 1}]}))
+            .unwrap_err();
+        assert!(e.message.contains("messages[0].role is required"));
+    }
+}

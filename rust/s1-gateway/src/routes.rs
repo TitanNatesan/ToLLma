@@ -23,9 +23,10 @@ use crate::{
     idempotency,
     limits::{self, LimitsDecision},
     providers::{KeyContext, LedgerSink, ModelCatalog, SpendProvider},
-    s2::{ChatResultData, InvokeMessage, InvokeRequest, StreamUpstream},
-    sse,
+    s2::{normalized_tool_calls, ChatResultData, InvokeRequest, StreamUpstream},
+    sse::{self, format_of, StreamFormat, StreamFormatter},
     store::Cache,
+    translate::{from_anthropic_messages, from_openai_chat, from_responses, Translated},
 };
 use async_trait::async_trait;
 use axum::{
@@ -56,6 +57,7 @@ pub trait Ports:
     + LedgerSink
     + StreamUpstream
     + PolicySource
+    + crate::providers::CredentialBroker
 {
 }
 #[async_trait]
@@ -66,6 +68,7 @@ impl<T> Ports for T where
         + LedgerSink
         + StreamUpstream
         + PolicySource
+        + crate::providers::CredentialBroker
 {
 }
 
@@ -183,47 +186,6 @@ async fn health_ready<C: Cache, D: Ports>(
     }))
 }
 
-// --- request shapes ------------------------------------------------------------
-
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct ChatMessageIn {
-    pub role: String,
-    #[serde(default)]
-    pub content: serde_json::Value,
-}
-
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct ChatCompletionsIn {
-    pub model: String,
-    pub messages: Vec<ChatMessageIn>,
-    #[serde(default)]
-    pub stream: bool,
-    #[serde(default)]
-    pub max_tokens: Option<i64>,
-    #[serde(default)]
-    pub temperature: Option<f64>,
-    #[serde(default)]
-    pub top_p: Option<f64>,
-    #[serde(default)]
-    pub tools: Option<serde_json::Value>,
-}
-
-fn text_of(content: &serde_json::Value) -> String {
-    match content {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Array(parts) => parts
-            .iter()
-            .filter_map(|p| {
-                p.get("text")
-                    .and_then(|t| t.as_str())
-                    .or_else(|| p.get("content").and_then(|t| t.as_str()))
-            })
-            .collect::<Vec<_>>()
-            .join(""),
-        _ => String::new(),
-    }
-}
-
 // --- pipeline ------------------------------------------------------------------
 
 struct Prepared {
@@ -231,12 +193,67 @@ struct Prepared {
     bearer_key_id: String,
     provider_id: String,
     model_id: String,
+    /// Full `provider/model` identifier for frames and ledger rows.
+    model_identifier: String,
     entry_prices: PriceSet,
     pricing_pin: Option<String>,
     priced: bool,
     org_cap: Option<Decimal>,
     invoke: InvokeRequest,
     fingerprint: String,
+    /// System + message text (estimate fallback + guardrail pre corpus).
+    history_text: String,
+}
+
+/// `_estimate_tokens` parity (`public_gateway/service.py:289-290`):
+/// `max(1, len(text) // 4)`. m9: the Rust edge previously added
+/// `max_tokens` to the token estimate and priced the sum at max(input,
+/// output); Python estimates prompt-only tokens and prices via the shared
+/// `calculate` engine. Aligned here.
+pub fn estimate_tokens(text: &str) -> i64 {
+    std::cmp::max(1, text.len() as i64 / 4)
+}
+
+/// `_idem_fingerprint` parity: the exact request shape the idempotency key
+/// maps to (endpoint + model + body). Canonical JSON is byte-identical to
+/// `json.dumps(sort_keys=True)` (see `idempotency::python_canonical`).
+pub fn idem_fingerprint_parts(invoke: &InvokeRequest) -> serde_json::Value {
+    serde_json::json!({
+        "endpoint": invoke.endpoint,
+        "model": invoke.model_identifier,
+        "stream": invoke.stream,
+        "system": invoke.system,
+        "max_tokens": invoke.max_tokens,
+        "temperature": invoke.temperature,
+        "top_p": invoke.top_p,
+        "stop": invoke.stop,
+        "tools": invoke.tools,
+        "tool_choice": invoke.tool_choice,
+        "reasoning_level": invoke.reasoning_level,
+        "prompt": invoke.prompt,
+        "media_options": invoke.media_options,
+        "response_format": invoke.response_format,
+        "messages": invoke.messages.iter().map(|m| serde_json::json!({
+            "role": m.role, "content": m.content,
+            "media": m.media, "extra": m.extra,
+        })).collect::<Vec<_>>(),
+        "raw": invoke.raw,
+    })
+}
+
+/// `_finalize_usage` parity (missing usage ⇒ estimate from text, flagged).
+/// Returns `(usage, estimated)`.
+pub fn finalize_usage(
+    result: &ChatResultData,
+    history_text: &str,
+) -> (crate::costing::UsageTokens, bool) {
+    let mut usage = result.usage();
+    if result.prompt_tokens == 0 && result.completion_tokens == 0 && result.total_tokens == 0 {
+        usage.prompt = estimate_tokens(history_text);
+        usage.completion = estimate_tokens(&result.text);
+        return (usage, true);
+    }
+    (usage, false)
 }
 
 fn denied(decision: &LimitsDecision, message: &str) -> (StatusCode, HeaderMap, serde_json::Value) {
@@ -265,10 +282,12 @@ fn denied(decision: &LimitsDecision, message: &str) -> (StatusCode, HeaderMap, s
 struct Gate<'a> {
     provider_id: &'a str,
     model_id: &'a str,
+    model_identifier: &'a str,
     estimated_tokens: i64,
     estimated_cost: &'a Decimal,
     request_id: &'a str,
     client_ip: Option<&'a str>,
+    invoke: &'a InvokeRequest,
 }
 
 /// Boxed denial triple (clippy::result_large_err): status + headers + payload.
@@ -295,17 +314,29 @@ async fn enforce<C: Cache, D: Ports>(
             e.payload(),
         )));
     }
-    if !key_ctx.enabled || key_ctx.is_expired(None) {
-        // 404-oracle: key existence never leaks.
-        let e = AppError::not_found("api key not found");
+    // B2: the public edge denies disabled/expired keys with 403 and the
+    // exact `api_key_required` messages ("API key is disabled" /
+    // "API key is expired") — never the 404 oracle (existence already leaked
+    // by successful authentication). Unknown keys stay 401 upstream.
+    if !key_ctx.enabled {
+        let e = AppError::forbidden("API key is disabled");
         return Err(Box::new((
-            StatusCode::NOT_FOUND,
+            StatusCode::FORBIDDEN,
+            HeaderMap::new(),
+            e.payload(),
+        )));
+    }
+    if key_ctx.is_expired(None) {
+        let e = AppError::forbidden("API key is expired");
+        return Err(Box::new((
+            StatusCode::FORBIDDEN,
             HeaderMap::new(),
             e.payload(),
         )));
     }
     if !ip_allowed(&key_ctx.allow_rules, &key_ctx.deny_rules, gate.client_ip) {
-        let e = AppError::forbidden("ip_blocked: request blocked by API key IP rules");
+        // Verbatim public-edge message (no `ip_blocked:` prefix on the wire).
+        let e = AppError::forbidden("request blocked by API key IP rules");
         return Err(Box::new((
             StatusCode::FORBIDDEN,
             HeaderMap::new(),
@@ -326,27 +357,38 @@ async fn enforce<C: Cache, D: Ports>(
     // Postgres spend fallback (fail-closed when unreadable).
     let org_cap = state.deps.org_cap_usd(key_ctx).await.unwrap_or(None);
     let since = chrono::Utc::now().to_rfc3339();
-    match state.deps.spend_since(key_ctx, &since).await {
+    match state
+        .deps
+        .spend_since(key_ctx, &since, gate.request_id)
+        .await
+    {
         Ok(spent) => {
-            for (limit, reason) in [
+            // Verbatim `_deny_over_postgres` order + reasons: budget,
+            // daily_spend, monthly_spend. Daily/monthly carry their
+            // day/month-end Retry-After via the shared denied() helper.
+            let now = chrono::Utc::now();
+            for (limit, reason, retry_after) in [
+                (&key_ctx.policy.max_budget_usd, "budget", None),
                 (
                     &key_ctx.policy.daily_spend_limit,
-                    "daily_spend_budget_exceeded",
+                    "daily_spend",
+                    Some(crate::limits::seconds_until_utc_day_end(&now)),
                 ),
                 (
                     &key_ctx.policy.monthly_spend_limit,
-                    "monthly_spend_budget_exceeded",
+                    "monthly_spend",
+                    Some(crate::limits::seconds_until_utc_month_end(&now)),
                 ),
-                (&key_ctx.policy.max_budget_usd, "budget_exceeded"),
             ] {
                 if let Some(lim) = limit {
                     if spent + *gate.estimated_cost > *lim {
-                        let e = AppError::forbidden(reason);
-                        return Err(Box::new((
-                            StatusCode::FORBIDDEN,
-                            HeaderMap::new(),
-                            e.payload(),
-                        )));
+                        let decision = LimitsDecision {
+                            allowed: false,
+                            reason: Some(reason.into()),
+                            retry_after,
+                            status_code: 403,
+                        };
+                        return Err(Box::new(denied(&decision, reason)));
                     }
                 }
             }
@@ -361,13 +403,46 @@ async fn enforce<C: Cache, D: Ports>(
         }
     }
     // Model resolution (S4): miss ⇒ registered-model prices, never blocks.
+    // BUG-4: S4 takes the FULL model identifier (`model: model_label`,
+    // s4.py:42) — never the split tail.
     let entry = state
         .deps
-        .model_entry(gate.model_id)
+        .model_entry(gate.provider_id, gate.model_identifier)
         .await
-        .unwrap_or_default_entry(gate.model_id);
+        .unwrap_or_default_entry(gate.model_identifier);
     let entry_prices = entry.price_set();
     let priced = entry.priced || crate::costing::is_priced(&entry_prices);
+    // BUG-1: mint one single-use credential ref per request (S3 broker,
+    // ADR-11). The S2 contract requires `credential_ref` (422 without it),
+    // so a missing/unresolvable provider or a broker failure fails closed
+    // here with 503 — before any reservation exists to roll back, and S2 is
+    // never sent an unauthenticated request.
+    let provider_uuid = entry.provider_id.clone().unwrap_or_default();
+    if provider_uuid.is_empty() {
+        let e = AppError::new(
+            ErrorCode::DatabaseError,
+            503,
+            "credential broker requires a resolved provider",
+        );
+        return Err(Box::new((
+            StatusCode::SERVICE_UNAVAILABLE,
+            HeaderMap::new(),
+            e.payload(),
+        )));
+    }
+    let credential_ref = match state
+        .deps
+        .mint_credential_ref(&provider_uuid, gate.request_id)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            // Fail closed 503: never send S2 an unbacked request. The broker
+            // stub/HTTP layer already classifies (503 when unreachable).
+            let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+            return Err(Box::new((status, HeaderMap::new(), e.payload())));
+        }
+    };
     let decision = limits::check_request(
         &state.cache,
         key_ctx,
@@ -390,36 +465,24 @@ async fn enforce<C: Cache, D: Ports>(
                 .as_str(),
         )));
     }
-    let fingerprint = idempotency::fingerprint_value(&serde_json::json!({
-        "model": gate.model_id, "provider": gate.provider_id,
-        "tokens": gate.estimated_tokens, "cost": gate.estimated_cost.to_string(),
-    }));
+    let fingerprint = idempotency::fingerprint_value(&idem_fingerprint_parts(gate.invoke));
+    let mut invoke = gate.invoke.clone();
+    invoke.request_id = gate.request_id.into();
+    invoke.deadline_ms = 0; // filled by the caller from the RequestContext
+    invoke.service_identity = state.config.service_identity.clone();
+    invoke.credential_ref = Some(credential_ref);
     Ok(Prepared {
         bearer_key_id: key_ctx.key_id.clone(),
         provider_id: gate.provider_id.into(),
         model_id: gate.model_id.into(),
+        model_identifier: gate.model_identifier.into(),
         entry_prices,
         pricing_pin: entry.pricing_pin.clone(),
         priced,
         org_cap,
-        invoke: InvokeRequest {
-            endpoint: "chat_completions".into(),
-            model_identifier: gate.model_id.into(),
-            messages: vec![],
-            stream: false,
-            system: None,
-            max_tokens: None,
-            temperature: None,
-            top_p: None,
-            tools: None,
-            request_id: gate.request_id.into(),
-            deadline_ms: 0,
-            credential_ref: None,
-            service_identity: state.config.service_identity.clone(),
-            idempotency_key: None,
-            response_format: "openai".into(),
-        },
+        invoke,
         fingerprint,
+        history_text: String::new(), // filled by the caller (system + messages)
         ctx: key_ctx.clone(),
     })
 }
@@ -431,11 +494,12 @@ trait DefaultEntry {
 #[async_trait]
 impl DefaultEntry for Result<crate::providers::ModelEntry, AppError> {
     fn unwrap_or_default_entry(self, model_id: &str) -> crate::providers::ModelEntry {
+        // m11: miss ⇒ pin `registered-model` (contract §9), never blocks.
         self.unwrap_or(crate::providers::ModelEntry {
             model_id: model_id.into(),
             name: model_id.into(),
             priced: false,
-            pricing_pin: None,
+            pricing_pin: Some("registered-model".into()),
             ..Default::default()
         })
     }
@@ -463,7 +527,13 @@ async fn guardrail_pre<C: Cache, D: Ports>(
                 Err(kind) => failure = Some(kind),
             }
         }
-        let result = guardrails::evaluate_deterministic(policy, text, &remote, failure);
+        let result = guardrails::evaluate_deterministic(
+            policy, text, &remote, failure,
+            // M4: no invocation corpus exists at pre-time on the stateless
+            // edge (invocations are model output); None preserves the legacy
+            // full-text path per evaluation.py.
+            None,
+        );
         match guardrails::effective_action(policy, &result) {
             "blocked" => blocked.push((policy, result)),
             "warned" => notices.push(format!(
@@ -531,7 +601,7 @@ pub fn guardrail_post(policies: &[PolicyView], text: &str) -> &'static str {
         .iter()
         .filter(|p| guardrails::policy_allows_post(p))
     {
-        let result = guardrails::evaluate_deterministic(policy, text, &[], None);
+        let result = guardrails::evaluate_deterministic(policy, text, &[], None, None);
         let action = guardrails::effective_action(policy, &result);
         if guardrails::action_rank(action) > guardrails::action_rank(worst) {
             worst = action;
@@ -542,7 +612,8 @@ pub fn guardrail_post(policies: &[PolicyView], text: &str) -> &'static str {
 
 fn money_or_null(priced: bool, amount: Decimal) -> serde_json::Value {
     if priced {
-        serde_json::Value::String(amount.to_string())
+        // Python `str()` wire formatting (recorded delta: exact match).
+        serde_json::Value::String(crate::costing::py_money_str(amount))
     } else {
         serde_json::Value::Null
     }
@@ -560,14 +631,50 @@ async fn ledger_or_fail<C: Cache, D: Ports>(
 
 // --- handlers ------------------------------------------------------------------
 
-async fn chat_completions<C: Cache, D: Ports>(
+type Translator = fn(&serde_json::Value) -> Result<Translated, AppError>;
+
+async fn openai_chat<C: Cache, D: Ports>(
     State(state): State<Arc<AppState<C, D>>>,
     Extension(rctx): Extension<RequestContext>,
     headers: HeaderMap,
-    Json(body): Json<ChatCompletionsIn>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    run_chat(state, rctx, headers, body, from_openai_chat).await
+}
+
+async fn responses_chat<C: Cache, D: Ports>(
+    State(state): State<Arc<AppState<C, D>>>,
+    Extension(rctx): Extension<RequestContext>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    run_chat(state, rctx, headers, body, from_responses).await
+}
+
+async fn anthropic_chat<C: Cache, D: Ports>(
+    State(state): State<Arc<AppState<C, D>>>,
+    Extension(rctx): Extension<RequestContext>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    run_chat(state, rctx, headers, body, from_anthropic_messages).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_chat<C: Cache, D: Ports>(
+    state: Arc<AppState<C, D>>,
+    rctx: RequestContext,
+    headers: HeaderMap,
+    payload: serde_json::Value,
+    translate: Translator,
 ) -> Response {
     let started = Instant::now();
     let request_id = rctx.request_id.clone();
+    // Ingress translation first (422 on shape violations, verbatim messages).
+    let t = match translate(&payload) {
+        Ok(t) => t,
+        Err(e) => return e.into_response(),
+    };
     let bearer = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -577,32 +684,68 @@ async fn chat_completions<C: Cache, D: Ports>(
         .or_else(|| bearer.strip_prefix("bearer "))
         .unwrap_or("")
         .trim();
-    // 1. authenticate
-    let key_ctx = match state.deps.key_context(token).await {
+    // 1. authenticate (unknown stays 401 upstream; verbatim messages).
+    let key_ctx = match state.deps.key_context(token, &request_id).await {
         Ok(k) => k,
-        Err(_) => return AppError::unauthenticated("invalid api key").into_response(),
+        Err(_) => {
+            return AppError::unauthenticated(if token.is_empty() {
+                "missing API key"
+            } else {
+                "invalid API key"
+            })
+            .into_response()
+        }
     };
-    let (provider_id, model_id) = match body.model.split_once('/') {
+    let (provider_id, model_id) = match t.model_identifier.split_once('/') {
         Some((p, m)) => (p.to_string(), m.to_string()),
-        None => ("default".to_string(), body.model.clone()),
+        None => ("default".to_string(), t.model_identifier.clone()),
     };
-    // Rough estimate: 4 chars/token over input; mirrors the estimator role.
-    let input_text: String = body
-        .messages
-        .iter()
-        .map(|m| text_of(&m.content))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let estimated_tokens = ((input_text.len() as i64 + 3) / 4) + body.max_tokens.unwrap_or(256);
+    // history text = system + message contents (`as_chat_messages` parity).
+    let mut history_parts = vec![];
+    if let Some(system) = &t.system {
+        history_parts.push(system.clone());
+    }
+    history_parts.extend(t.messages.iter().map(|m| m.content.clone()));
+    let history_text = history_parts.join("\n");
+    // m9: prompt-only token estimate priced through the shared engine.
+    let estimated_tokens = estimate_tokens(&history_text);
     let entry_hint = state
         .deps
-        .model_entry(&body.model)
+        .model_entry(&provider_id, &t.model_identifier)
         .await
-        .unwrap_or_default_entry(&body.model);
+        .unwrap_or_default_entry(&t.model_identifier);
     let hint_prices = entry_hint.price_set();
-    let estimated_cost = Decimal::from(estimated_tokens)
-        * hint_prices.input.max(hint_prices.output)
-        / Decimal::from(crate::costing::UNIT);
+    let estimated_cost = calculate(
+        &crate::costing::UsageTokens {
+            prompt: estimated_tokens,
+            ..Default::default()
+        },
+        &hint_prices,
+    )
+    .total_cost;
+    let invoke = InvokeRequest {
+        endpoint: t.endpoint.clone(),
+        model_identifier: t.model_identifier.clone(),
+        messages: t.messages.clone(),
+        stream: t.stream,
+        system: t.system.clone(),
+        max_tokens: t.max_tokens,
+        temperature: t.temperature,
+        top_p: t.top_p,
+        stop: t.stop.clone(),
+        tools: t.tools.clone(),
+        tool_choice: t.tool_choice.clone(),
+        reasoning_level: t.reasoning_level.clone(),
+        prompt: t.prompt.clone(),
+        media_options: t.media_options.clone(),
+        raw: t.raw.clone(),
+        request_id: String::new(),
+        deadline_ms: 0,
+        credential_ref: None,
+        service_identity: String::new(),
+        idempotency_key: None,
+        response_format: t.response_format.clone(),
+    };
     // 2-6. ordered gate
     let ip = client_ip(&headers).await;
     let mut prep = match enforce(
@@ -611,10 +754,12 @@ async fn chat_completions<C: Cache, D: Ports>(
         Gate {
             provider_id: &provider_id,
             model_id: &model_id,
+            model_identifier: &t.model_identifier,
             estimated_tokens,
             estimated_cost: &estimated_cost,
             request_id: &request_id,
             client_ip: ip.as_deref(),
+            invoke: &invoke,
         },
     )
     .await
@@ -625,21 +770,9 @@ async fn chat_completions<C: Cache, D: Ports>(
             return (s, h, Json(payload)).into_response();
         }
     };
-    prep.invoke.messages = body
-        .messages
-        .iter()
-        .map(|m| InvokeMessage {
-            role: m.role.clone(),
-            content: text_of(&m.content),
-        })
-        .collect();
-    prep.invoke.max_tokens = body.max_tokens;
-    prep.invoke.temperature = body.temperature;
-    prep.invoke.top_p = body.top_p;
-    prep.invoke.tools = body.tools.clone();
-    prep.invoke.stream = body.stream;
     prep.invoke.deadline_ms = rctx.outgoing_deadline_ms();
-    // 7. idempotency
+    prep.history_text = history_text.clone();
+    // 7. idempotency (B4: shape-exact fingerprint; mismatch under same key → 422)
     let idem_key = match idempotency::normalize_key(rctx.idempotency_key.as_deref()) {
         Ok(k) => k,
         Err(e) => return e.into_response(),
@@ -658,8 +791,22 @@ async fn chat_completions<C: Cache, D: Ports>(
     if let Some(claim) = &claim {
         match claim.status {
             idempotency::ClaimStatus::Replay => {
-                let out = idempotency::replay_response(claim.stored.as_ref().unwrap());
-                return Json(out).into_response(); // zero provider I/O, zero accounting
+                // `stored` is Some by construction for replays; a missing
+                // body degrades to 500 rather than panicking (m6).
+                match claim.stored.as_ref() {
+                    Some(stored) => {
+                        let out = idempotency::replay_response(stored);
+                        return Json(out).into_response(); // zero provider I/O, zero accounting
+                    }
+                    None => {
+                        return AppError::new(
+                            ErrorCode::DatabaseError,
+                            500,
+                            "idempotency replay unavailable",
+                        )
+                        .into_response();
+                    }
+                }
             }
             idempotency::ClaimStatus::Wait => {
                 match idempotency::wait_for_result(
@@ -681,7 +828,7 @@ async fn chat_completions<C: Cache, D: Ports>(
     }
     // 8. guardrail pre
     let policies = state.deps.policies("pre").await;
-    if let Err(e) = guardrail_pre(&state, &policies, &input_text).await {
+    if let Err(e) = guardrail_pre(&state, &policies, &history_text).await {
         if let Some(claim) = &claim {
             idempotency::fail(&state.cache, &claim.redis_key).await;
         }
@@ -705,7 +852,7 @@ async fn chat_completions<C: Cache, D: Ports>(
         crate::breaker::provider_timeout(Some("openai")),
     );
     let provider_key = format!("{}:{}", prep.provider_id, prep.model_id);
-    if body.stream {
+    if t.stream {
         return stream_chat(
             state,
             prep,
@@ -747,8 +894,8 @@ async fn chat_completions<C: Cache, D: Ports>(
             return provider_error_response(e);
         }
     };
-    // 10. finalize costing (terminal usage), NULL-when-unpriced
-    let usage = result.usage();
+    // 10. finalize costing (terminal usage, NULL-when-unpriced, estimate fallback)
+    let (usage, estimated) = finalize_usage(&result, &history_text);
     let breakdown = calculate(&usage, &prep.entry_prices);
     let total = usage.prompt + usage.completion;
     // 10b. post guardrail audit (never raises; recorded, never downgraded).
@@ -757,7 +904,7 @@ async fn chat_completions<C: Cache, D: Ports>(
     let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
     let row = serde_json::json!({
         "request_id": request_id, "key_id": prep.bearer_key_id,
-        "provider": prep.provider_id, "model": prep.model_id,
+        "provider": prep.provider_id, "model": prep.model_identifier,
         "status": "success", "streaming": false,
         "prompt_tokens": usage.prompt, "completion_tokens": usage.completion,
         "total_tokens": total,
@@ -765,13 +912,28 @@ async fn chat_completions<C: Cache, D: Ports>(
         "output_cost": money_or_null(prep.priced, breakdown.output_cost),
         "total_cost": money_or_null(prep.priced, breakdown.total_cost),
         "priced": prep.priced, "pricing_pin": prep.pricing_pin,
-        "usage_estimated": false, "latency_ms": latency_ms,
+        "usage_estimated": estimated, "latency_ms": latency_ms,
         "guardrail_action": post_action,
     });
     if let Err(e) = ledger_or_fail(&state, "api_request_logs", &request_id, &row).await {
         if let Some(claim) = &claim {
             idempotency::fail(&state.cache, &claim.redis_key).await;
         }
+        // BUG-3: fail closed with NO settle — release the reservation
+        // (`_release_reservation` parity: reconcile 0/0 so the estimate is
+        // refunded and nothing billable is recorded).
+        limits::record_usage(
+            &state.cache,
+            &prep.ctx,
+            0,
+            &Decimal::ZERO,
+            &prep.provider_id,
+            &prep.model_id,
+            Some(&request_id),
+            prep.org_cap.as_ref(),
+            &chrono::Utc::now(),
+        )
+        .await;
         return e.into_response();
     }
     limits::record_usage(
@@ -803,18 +965,37 @@ async fn chat_completions<C: Cache, D: Ports>(
     if let Some(claim) = &claim {
         idempotency::complete(&state.cache, &claim.redis_key, &claim.fingerprint, &outcome).await;
     }
-    let payload = sse::chat_completion_payload(
-        &body.model,
-        &result.text,
-        &result.tool_calls,
-        &usage,
-        total,
-        chrono::Utc::now().timestamp(),
-        &format!(
-            "chatcmpl-{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..24]
+    let tool_calls = normalized_tool_calls(&result.tool_calls);
+    let payload = match format_of(&prep.invoke.response_format) {
+        StreamFormat::Openai => sse::chat_completion_payload(
+            &prep.model_identifier,
+            &result.text,
+            &result.tool_calls,
+            &usage,
+            total,
+            chrono::Utc::now().timestamp(),
+            &format!(
+                "chatcmpl-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..24]
+            ),
         ),
-    );
+        StreamFormat::Responses => sse::responses_payload(
+            &prep.model_identifier,
+            &result.text,
+            &tool_calls,
+            &usage,
+            total,
+            chrono::Utc::now().timestamp(),
+            &format!("resp_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]),
+        ),
+        StreamFormat::Anthropic => sse::anthropic_payload(
+            &prep.model_identifier,
+            &result.text,
+            &tool_calls,
+            &usage,
+            &format!("msg_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]),
+        ),
+    };
     Json(payload).into_response()
 }
 
@@ -827,17 +1008,39 @@ async fn stream_chat<C: Cache, D: Ports>(
     rctx: RequestContext,
     started: Instant,
 ) -> Response {
-    let ids = sse::ChatStreamIds::new(&prep.model_id, "chatcmpl-");
+    let fmt = format_of(&prep.invoke.response_format);
+    let mut formatter = StreamFormatter::new(fmt, &prep.model_identifier);
     let request_id = rctx.request_id.clone();
+    let history_text = prep.history_text.clone();
     let provider_key = provider_key.to_string();
     let stream = async_stream::stream! {
         let mut acc = ChatResultData::default();
-        let mut delivered = false;
+        for frame in formatter.open_frames() {
+            yield Ok::<_, AppError>(axum::body::Bytes::from(frame));
+        }
         // Breaker guard for the initial call; no retry after first byte.
+        // BUG-6: pre-bytes exits mirror the non-stream path — release the
+        // reservation (0/0 refund) and fail the idempotency claim so a
+        // same-key retry executes fresh instead of 409ing.
         if !state.breakers.allow(Some(&provider_key)) {
-            for f in sse::openai_error("MODEL_UNAVAILABLE",
+            limits::record_usage(
+                &state.cache,
+                &prep.ctx,
+                0,
+                &Decimal::ZERO,
+                &prep.provider_id,
+                &prep.model_id,
+                Some(&request_id),
+                prep.org_cap.as_ref(),
+                &chrono::Utc::now(),
+            )
+            .await;
+            if let Some((redis_key, _)) = &claim_key {
+                idempotency::fail(&state.cache, redis_key).await;
+            }
+            for f in formatter.error_frames("MODEL_UNAVAILABLE",
                 &format!("provider {provider_key} temporarily unavailable (circuit open)")) {
-                yield Ok::<_, AppError>(axum::body::Bytes::from(f));
+                yield Ok(axum::body::Bytes::from(f));
             }
             return;
         }
@@ -845,7 +1048,22 @@ async fn stream_chat<C: Cache, D: Ports>(
             Ok(s) => s,
             Err(e) => {
                 state.breakers.on_failure(Some(&provider_key), Some(&e));
-                for f in sse::openai_error(&e.code_str(), &e.message) {
+                limits::record_usage(
+                    &state.cache,
+                    &prep.ctx,
+                    0,
+                    &Decimal::ZERO,
+                    &prep.provider_id,
+                    &prep.model_id,
+                    Some(&request_id),
+                    prep.org_cap.as_ref(),
+                    &chrono::Utc::now(),
+                )
+                .await;
+                if let Some((redis_key, _)) = &claim_key {
+                    idempotency::fail(&state.cache, redis_key).await;
+                }
+                for f in formatter.error_frames(&e.code_str(), &e.message) {
                     yield Ok(axum::body::Bytes::from(f));
                 }
                 return;
@@ -856,25 +1074,29 @@ async fn stream_chat<C: Cache, D: Ports>(
             match upstream.next().await {
                 Some(Ok(chunk)) => {
                     stream_started = true;
-                    delivered = true;
                     acc.absorb(&chunk);
-                    if !chunk.delta.is_empty() {
-                        yield Ok(axum::body::Bytes::from(sse::openai_delta(&ids, &chunk.delta)));
+                    if chunk.tool_call_delta.is_some() {
+                        if let Some(delta) = chunk.tool_call_delta.as_ref() {
+                            for frame in formatter.tool_frames(delta) {
+                                yield Ok(axum::body::Bytes::from(frame));
+                            }
+                        }
                     }
-                    if let Some(fr) = &chunk.finish_reason {
-                        if fr == "tool_calls" || fr == "tool_use" {
-                            yield Ok(axum::body::Bytes::from(sse::openai_tool_close(&ids, Some(fr))));
+                    if !chunk.delta.is_empty() {
+                        for frame in formatter.delta_frames(&chunk.delta) {
+                            yield Ok(axum::body::Bytes::from(frame));
                         }
                     }
                     if chunk.finish_reason.is_some() { break; }
                 }
                 Some(Err(e)) => {
-                    // Mid-stream failure after bytes ⇒ interrupt envelope first.
-                    if delivered {
+                    // Bytes already delivered ⇒ interrupt envelope first
+                    // (`result.text` parity); else the per-format error frame.
+                    if !acc.text.is_empty() {
                         yield Ok(axum::body::Bytes::from(sse::interrupted_frame(Some(&request_id))));
                     } else {
                         state.breakers.on_failure(Some(&provider_key), Some(&e));
-                        for f in sse::openai_error(&e.code_str(), &e.message) {
+                        for f in formatter.error_frames(&e.code_str(), &e.message) {
                             yield Ok(axum::body::Bytes::from(f));
                         }
                     }
@@ -884,15 +1106,15 @@ async fn stream_chat<C: Cache, D: Ports>(
             }
         }
         if stream_started { state.breakers.on_success(Some(&provider_key)); }
-        // Finalize: costing → ledger → settle (exactly once, terminal path).
-        let usage = acc.usage();
+        // Finalize: costing (with estimate fallback) → ledger → settle.
+        let (usage, estimated) = finalize_usage(&acc, &history_text);
         let breakdown = calculate(&usage, &prep.entry_prices);
         let total = usage.prompt + usage.completion;
         let post_action = guardrail_post(&state.deps.policies("post").await, &acc.text);
         let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
         let row = serde_json::json!({
             "request_id": request_id, "key_id": prep.bearer_key_id,
-            "provider": prep.provider_id, "model": prep.model_id,
+            "provider": prep.provider_id, "model": prep.model_identifier,
             "status": "success", "streaming": true,
             "prompt_tokens": usage.prompt, "completion_tokens": usage.completion,
             "total_tokens": total,
@@ -900,7 +1122,7 @@ async fn stream_chat<C: Cache, D: Ports>(
             "output_cost": money_or_null(prep.priced, breakdown.output_cost),
             "total_cost": money_or_null(prep.priced, breakdown.total_cost),
             "priced": prep.priced, "pricing_pin": prep.pricing_pin,
-            "usage_estimated": false, "latency_ms": latency_ms,
+            "usage_estimated": estimated, "latency_ms": latency_ms,
             "guardrail_action": post_action,
         });
         if state.deps.ledger_append("api_request_logs", &request_id, &row).await.is_ok() {
@@ -912,19 +1134,27 @@ async fn stream_chat<C: Cache, D: Ports>(
                 let outcome = serde_json::json!({"text": acc.text, "usage": usage});
                 idempotency::complete(&state.cache, &ck, &fp, &outcome).await;
             }
+        } else {
+            // BUG-3: ledger failed ⇒ 503 terminal with NO settle; release
+            // the reservation so the estimate is refunded.
+            limits::record_usage(&state.cache, &prep.ctx, 0, &Decimal::ZERO,
+                &prep.provider_id, &prep.model_id, Some(&request_id), prep.org_cap.as_ref(),
+                &chrono::Utc::now()).await;
         }
-        for f in sse::openai_close(&ids, &usage, total) {
+        let tool_calls = normalized_tool_calls(&acc.tool_calls);
+        for f in formatter.close_frames(&usage, total, &acc.text, &tool_calls, acc.finish_reason.as_deref()) {
             yield Ok(axum::body::Bytes::from(f));
         }
-        let _ = rctx;
     };
+    // Static status/headers are infallible; degrade to 500 if the
+    // builder ever rejects (m6: no unwrap on the request path).
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-cache")
         .header("x-accel-buffering", "no")
         .body(Body::from_stream(stream))
-        .unwrap()
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// Provider errors pass through with the taxonomy code; `Retry-After`
@@ -945,19 +1175,12 @@ async fn internal_chat<C: Cache, D: Ports>(
         .and_then(|v| v.as_str())
         .unwrap_or("default/model");
     let text = body.get("message").and_then(|v| v.as_str()).unwrap_or("");
-    let pseudo = ChatCompletionsIn {
-        model: model.into(),
-        messages: vec![ChatMessageIn {
-            role: "user".into(),
-            content: serde_json::Value::String(text.into()),
-        }],
-        stream: false,
-        max_tokens: None,
-        temperature: None,
-        top_p: None,
-        tools: None,
-    };
-    chat_completions(State(state), Extension(rctx), headers, Json(pseudo)).await
+    let pseudo = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": text}],
+        "stream": false,
+    });
+    run_chat(state, rctx, headers, pseudo, from_openai_chat).await
 }
 
 async fn not_implemented() -> Response {
@@ -974,9 +1197,9 @@ pub fn app<C: Cache, D: Ports>(state: Arc<AppState<C, D>>) -> Router {
     Router::new()
         .route("/health/live", get(health_live::<C, D>))
         .route("/health/ready", get(health_ready::<C, D>))
-        .route("/v1/chat/completions", post(chat_completions::<C, D>))
-        .route("/v1/responses", post(chat_completions::<C, D>))
-        .route("/v1/messages", post(chat_completions::<C, D>))
+        .route("/v1/chat/completions", post(openai_chat::<C, D>))
+        .route("/v1/responses", post(responses_chat::<C, D>))
+        .route("/v1/messages", post(anthropic_chat::<C, D>))
         .route("/api/v1/gateway/chat", post(internal_chat::<C, D>))
         .route("/v1/images/generations", post(not_implemented))
         .route("/v1/images/edits", post(not_implemented))

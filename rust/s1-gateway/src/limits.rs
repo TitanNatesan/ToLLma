@@ -115,13 +115,21 @@ fn retry_after(epoch: i64, window: u64) -> u64 {
     std::cmp::max(1, window as i64 - epoch % window as i64) as u64
 }
 
-fn seconds_until_utc_day_end(now: &DateTime<Utc>) -> u64 {
-    let tomorrow = now.date_naive().succ_opt().unwrap_or(now.date_naive());
-    let midnight = Utc.from_local_datetime(&tomorrow.into()).unwrap();
+pub(crate) fn seconds_until_utc_day_end(now: &DateTime<Utc>) -> u64 {
+    // m6: saturating fallback (86400) instead of unwrap; UTC conversion is
+    // infallible in practice.
+    let tomorrow = now
+        .date_naive()
+        .succ_opt()
+        .unwrap_or_else(|| now.date_naive() + chrono::Days::new(1));
+    let midnight = Utc
+        .from_local_datetime(&tomorrow.into())
+        .single()
+        .unwrap_or_else(|| *now + chrono::Duration::days(1));
     std::cmp::max(1, (midnight - *now).num_seconds()) as u64
 }
 
-fn seconds_until_utc_month_end(now: &DateTime<Utc>) -> u64 {
+pub(crate) fn seconds_until_utc_month_end(now: &DateTime<Utc>) -> u64 {
     let (y, m) = (now.year(), now.month());
     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
     let first = chrono::NaiveDate::from_ymd_opt(ny, nm, 1)
@@ -511,7 +519,9 @@ async fn apply_delta<C: Cache>(cache: &C, key: &str, delta: i64, ttl: Option<u64
     }
     if let Some(v) = cache.incr_by(key, delta, None).await {
         if v < 0 {
-            cache.set(key, "0", None).await; // clamp at zero, keep TTL (keepttl parity)
+            // m2: clamp at zero WITHOUT touching the window TTL
+            // (`_set_counter_zero` keepttl parity).
+            cache.set_keep_ttl(key, "0").await;
         }
     }
 }

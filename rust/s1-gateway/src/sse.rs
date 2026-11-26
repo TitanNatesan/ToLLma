@@ -241,3 +241,632 @@ mod tests {
         assert!(openai_tool_close(&ids, Some("tool_use")).contains("\"tool_calls\""));
     }
 }
+
+// --- multi-format streaming (M1: openai | anthropic | responses) ------------
+
+/// Response shape selector (`response_format`: openai | anthropic | responses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamFormat {
+    Openai,
+    Anthropic,
+    Responses,
+}
+
+pub fn format_of(response_format: &str) -> StreamFormat {
+    match response_format {
+        "anthropic" => StreamFormat::Anthropic,
+        "responses" => StreamFormat::Responses,
+        _ => StreamFormat::Openai,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ToolBlock {
+    id: String,
+    name: String,
+}
+
+/// Stateful per-request stream formatter — exact port of the `_stream_chat`
+/// closures (`_open`, `_delta`, `_tool_frame`, `_close`, `_error`).
+/// All frames preserve Python dict insertion order via `format!`.
+#[derive(Debug, Clone)]
+pub struct StreamFormatter {
+    fmt: StreamFormat,
+    stream_id: String,
+    item_id: String,
+    model: String,
+    created: i64,
+    sequence: u64,
+    text_open: bool,
+    tool_blocks: Vec<ToolBlock>,
+    tool_index: std::collections::HashMap<String, usize>,
+}
+
+impl StreamFormatter {
+    pub fn new(fmt: StreamFormat, model: &str) -> Self {
+        let prefix = match fmt {
+            StreamFormat::Openai => "chatcmpl-",
+            StreamFormat::Anthropic => "msg_",
+            StreamFormat::Responses => "resp_",
+        };
+        let rand24 = || uuid::Uuid::new_v4().simple().to_string()[..24].to_string();
+        Self {
+            fmt,
+            stream_id: format!("{prefix}{}", rand24()),
+            item_id: format!("msg_{}", rand24()),
+            model: model.into(),
+            created: chrono::Utc::now().timestamp(),
+            sequence: 0,
+            text_open: true,
+            tool_blocks: vec![],
+            tool_index: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Deterministic ids/created for byte-compare tests.
+    pub fn with_ids(
+        fmt: StreamFormat,
+        stream_id: &str,
+        item_id: &str,
+        model: &str,
+        created: i64,
+    ) -> Self {
+        Self {
+            fmt,
+            stream_id: stream_id.into(),
+            item_id: item_id.into(),
+            model: model.into(),
+            created,
+            sequence: 0,
+            text_open: true,
+            tool_blocks: vec![],
+            tool_index: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn open_frames(&mut self) -> Vec<String> {
+        match self.fmt {
+            StreamFormat::Openai => vec![],
+            StreamFormat::Anthropic => vec![
+                anthropic_message_start(&self.stream_id, &self.model),
+                sse_frame(
+                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                    Some("content_block_start"),
+                ),
+            ],
+            StreamFormat::Responses => {
+                let payload = format!(
+                    concat!(
+                        r#"{{"type":"response.created","sequence_number":{seq},"response":{{"#,
+                        r#""id":"{id}","object":"response","created_at":{created},"status":"in_progress","model":{model}"#,
+                        r#"}}}}"#
+                    ),
+                    seq = self.sequence,
+                    id = self.stream_id,
+                    created = self.created,
+                    model = esc(&self.model),
+                );
+                self.sequence += 1;
+                vec![sse_frame(&payload, Some("response.created"))]
+            }
+        }
+    }
+
+    pub fn delta_frames(&mut self, text: &str) -> Vec<String> {
+        match self.fmt {
+            StreamFormat::Openai => vec![openai_delta(
+                &ChatStreamIds {
+                    stream_id: self.stream_id.clone(),
+                    model: self.model.clone(),
+                    created: self.created,
+                },
+                text,
+            )],
+            StreamFormat::Anthropic => vec![sse_frame(
+                &format!(
+                    r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":{}}}}}"#,
+                    esc(text),
+                ),
+                Some("content_block_delta"),
+            )],
+            StreamFormat::Responses => {
+                let payload = format!(
+                    concat!(
+                        r#"{{"type":"response.output_text.delta","sequence_number":{seq},"item_id":"{item}","output_index":0,"content_index":0,"delta":{text}}}"#
+                    ),
+                    seq = self.sequence,
+                    item = self.item_id,
+                    text = esc(text),
+                );
+                self.sequence += 1;
+                vec![sse_frame(&payload, Some("response.output_text.delta"))]
+            }
+        }
+    }
+
+    fn tool_key(&self, delta: &serde_json::Value, fallback_pos: usize) -> String {
+        if let Some(id) = delta.get("id").and_then(|v| v.as_str()) {
+            if !id.is_empty() {
+                return format!("id:{id}");
+            }
+        }
+        let index = delta
+            .get("index")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(fallback_pos as i64);
+        format!("index:{index}")
+    }
+
+    /// Port of `_tool_frame`. OpenAI emits per-delta tool_calls chunks;
+    /// Anthropic emits content_block_start/input_json_delta; Responses emits
+    /// output_item.added/arguments.delta with sequence numbers.
+    pub fn tool_frames(&mut self, delta: &serde_json::Value) -> Vec<String> {
+        let key = self.tool_key(delta, self.tool_blocks.len());
+        let is_new = !self.tool_index.contains_key(&key);
+        if is_new {
+            self.tool_index.insert(key.clone(), self.tool_blocks.len());
+            self.tool_blocks.push(ToolBlock {
+                id: delta
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
+                name: delta
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
+            });
+        }
+        let pos = self.tool_index[&key];
+        if let Some(id) = delta.get("id").and_then(|v| v.as_str()) {
+            if !id.is_empty() {
+                self.tool_blocks[pos].id = id.into();
+            }
+        }
+        if let Some(name) = delta.get("name").and_then(|v| v.as_str()) {
+            if !name.is_empty() && self.tool_blocks[pos].name.is_empty() {
+                self.tool_blocks[pos].name = name.into();
+            }
+        }
+        let args = delta
+            .get("arguments_delta")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        match self.fmt {
+            StreamFormat::Openai => {
+                let mut entry = format!(r#"{{"index":{pos}"#);
+                if let Some(id) = delta.get("id").and_then(|v| v.as_str()) {
+                    if !id.is_empty() {
+                        entry.push_str(&format!(r#","id":{id}"#, id = esc(id)));
+                    }
+                }
+                if !args.is_empty() || delta.get("name").and_then(|v| v.as_str()).is_some() {
+                    let mut function = String::from("{");
+                    let mut parts = vec![];
+                    if let Some(name) = delta.get("name").and_then(|v| v.as_str()) {
+                        parts.push(format!(r#""name":{}"#, esc(name)));
+                    }
+                    if !args.is_empty() {
+                        parts.push(format!(r#""arguments":{}"#, esc(args)));
+                    }
+                    function.push_str(&parts.join(","));
+                    function.push('}');
+                    entry.push_str(&format!(r#","function":{function}"#));
+                }
+                entry.push('}');
+                let mut delta_payload = format!(r#"{{"tool_calls":[{entry}]"#);
+                if is_new {
+                    delta_payload.push_str(r#","role":"assistant""#);
+                }
+                delta_payload.push('}');
+                let payload = format!(
+                    concat!(
+                        r#"{{"id":"{id}","object":"chat.completion.chunk","created":{created},"model":{model},"choices":[{{"index":0,"delta":{delta},"finish_reason":null}}]}}"#
+                    ),
+                    id = self.stream_id,
+                    created = self.created,
+                    model = esc(&self.model),
+                    delta = delta_payload,
+                );
+                vec![sse_frame(&payload, None)]
+            }
+            StreamFormat::Anthropic => {
+                let mut frames = vec![];
+                if is_new {
+                    if self.text_open {
+                        frames.push(sse_frame(
+                            r#"{"type":"content_block_stop","index":0}"#,
+                            Some("content_block_stop"),
+                        ));
+                        self.text_open = false;
+                    }
+                    frames.push(sse_frame(
+                        &format!(
+                            concat!(
+                                r#"{{"type":"content_block_start","index":{idx},"content_block":{{"#,
+                                r#""type":"tool_use","id":{id},"name":{name}}}}}"#
+                            ),
+                            idx = 1 + pos,
+                            id = esc(&self.tool_blocks[pos].id),
+                            name = esc(&self.tool_blocks[pos].name),
+                        ),
+                        Some("content_block_start"),
+                    ));
+                }
+                if !args.is_empty() {
+                    frames.push(sse_frame(
+                        &format!(
+                            r#"{{"type":"content_block_delta","index":{idx},"delta":{{"type":"input_json_delta","partial_json":{args}}}}}"#,
+                            idx = 1 + pos,
+                            args = esc(args),
+                        ),
+                        Some("content_block_delta"),
+                    ));
+                }
+                frames
+            }
+            StreamFormat::Responses => {
+                let mut frames = vec![];
+                let call_id = if self.tool_blocks[pos].id.is_empty() {
+                    format!("call_{pos}")
+                } else {
+                    self.tool_blocks[pos].id.clone()
+                };
+                if is_new {
+                    frames.push(sse_frame(
+                        &format!(
+                            concat!(
+                                r#"{{"type":"response.output_item.added","sequence_number":{seq},"output_index":{pos},"item":{{"#,
+                                r#""type":"function_call","id":{id},"call_id":{id},"name":{name}}}}}"#
+                            ),
+                            seq = self.sequence,
+                            pos = pos,
+                            id = esc(&call_id),
+                            name = esc(&self.tool_blocks[pos].name),
+                        ),
+                        Some("response.output_item.added"),
+                    ));
+                    self.sequence += 1;
+                }
+                if !args.is_empty() {
+                    frames.push(sse_frame(
+                        &format!(
+                            r#"{{"type":"response.function_call_arguments.delta","sequence_number":{seq},"item_id":{id},"output_index":{pos},"delta":{args}}}"#,
+                            seq = self.sequence,
+                            id = esc(&call_id),
+                            pos = pos,
+                            args = esc(args),
+                        ),
+                        Some("response.function_call_arguments.delta"),
+                    ));
+                    self.sequence += 1;
+                }
+                frames
+            }
+        }
+    }
+
+    pub fn close_frames(
+        &mut self,
+        tokens: &UsageTokens,
+        total: i64,
+        text: &str,
+        tool_calls: &[serde_json::Value],
+        finish_reason: Option<&str>,
+    ) -> Vec<String> {
+        match self.fmt {
+            StreamFormat::Openai => {
+                let ids = ChatStreamIds {
+                    stream_id: self.stream_id.clone(),
+                    model: self.model.clone(),
+                    created: self.created,
+                };
+                let mut frames = vec![];
+                if !self.tool_blocks.is_empty() {
+                    let mut reason = finish_reason.unwrap_or("tool_calls");
+                    if reason == "tool_use" {
+                        reason = "tool_calls";
+                    }
+                    frames.push(openai_tool_close(&ids, Some(reason)));
+                }
+                frames.extend(openai_close(&ids, tokens, total));
+                frames
+            }
+            StreamFormat::Anthropic => {
+                let mut frames = vec![];
+                if self.text_open {
+                    frames.push(sse_frame(
+                        r#"{"type":"content_block_stop","index":0}"#,
+                        Some("content_block_stop"),
+                    ));
+                }
+                for pos in 0..self.tool_blocks.len() {
+                    frames.push(sse_frame(
+                        &format!(r#"{{"type":"content_block_stop","index":{}}}"#, 1 + pos),
+                        Some("content_block_stop"),
+                    ));
+                }
+                let stop_reason = if self.tool_blocks.is_empty() {
+                    "end_turn"
+                } else {
+                    "tool_use"
+                };
+                let mut usage = format!(
+                    r#""input_tokens":{},"output_tokens":{}"#,
+                    tokens.prompt, tokens.completion,
+                );
+                if tokens.cache_write != 0 {
+                    usage.push_str(&format!(
+                        r#","cache_creation_input_tokens":{}"#,
+                        tokens.cache_write
+                    ));
+                }
+                if tokens.cache_read != 0 {
+                    usage.push_str(&format!(
+                        r#","cache_read_input_tokens":{}"#,
+                        tokens.cache_read
+                    ));
+                }
+                frames.push(sse_frame(
+                    &format!(
+                        concat!(
+                            r#"{{"type":"message_delta","delta":{{"stop_reason":"{stop}","stop_sequence":null}},"usage":{{{usage}}}}}"#
+                        ),
+                        stop = stop_reason,
+                        usage = usage,
+                    ),
+                    Some("message_delta"),
+                ));
+                frames.push(sse_frame(
+                    r#"{"type":"message_stop"}"#,
+                    Some("message_stop"),
+                ));
+                let _ = (text, tool_calls);
+                frames
+            }
+            StreamFormat::Responses => {
+                let mut frames = vec![];
+                for (pos, call) in tool_calls.iter().enumerate() {
+                    let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let id = if id.is_empty() {
+                        format!("call_{pos}")
+                    } else {
+                        id.into()
+                    };
+                    let arguments = call.get("arguments").and_then(|v| v.as_str()).unwrap_or("");
+                    frames.push(sse_frame(
+                        &format!(
+                            concat!(
+                                r#"{{"type":"response.function_call_arguments.done","sequence_number":{seq},"item_id":{id},"output_index":{pos},"arguments":{args}}}"#
+                            ),
+                            seq = self.sequence,
+                            id = esc(&id),
+                            pos = pos,
+                            args = esc(arguments),
+                        ),
+                        Some("response.function_call_arguments.done"),
+                    ));
+                    self.sequence += 1;
+                }
+                // output message + function_call items, in order.
+                let mut output_items = vec![format!(
+                    concat!(
+                        r#"{{"type":"message","id":"{item}","status":"completed","role":"assistant","content":[{{"type":"output_text","text":{text},"annotations":[]}}]}}"#
+                    ),
+                    item = self.item_id,
+                    text = esc(text),
+                )];
+                for (pos, call) in tool_calls.iter().enumerate() {
+                    let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let id = if id.is_empty() {
+                        format!("call_{pos}")
+                    } else {
+                        id.into()
+                    };
+                    let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let arguments = call.get("arguments").and_then(|v| v.as_str()).unwrap_or("");
+                    output_items.push(format!(
+                        concat!(
+                            r#"{{"type":"function_call","id":{id},"call_id":{id},"name":{name},"arguments":{args}}}"#
+                        ),
+                        id = esc(&id),
+                        name = esc(name),
+                        args = esc(arguments),
+                    ));
+                }
+                let mut usage = format!(
+                    r#""input_tokens":{},"output_tokens":{},"total_tokens":{total}"#,
+                    tokens.prompt, tokens.completion,
+                );
+                if tokens.cache_read != 0 {
+                    usage.push_str(&format!(
+                        r#","input_tokens_details":{{"cached_tokens":{}}}"#,
+                        tokens.cache_read
+                    ));
+                }
+                if tokens.reasoning != 0 {
+                    usage.push_str(&format!(
+                        r#","output_tokens_details":{{"reasoning_tokens":{}}}"#,
+                        tokens.reasoning
+                    ));
+                }
+                let mut completed =
+                    String::from("{\"type\":\"response.completed\",\"sequence_number\":");
+                completed.push_str(&self.sequence.to_string());
+                completed.push_str(",\"response\":{\"id\":");
+                completed.push_str(&esc(&self.stream_id));
+                completed.push_str(",\"object\":\"response\",\"created_at\":");
+                completed.push_str(&self.created.to_string());
+                completed.push_str(",\"status\":\"completed\",\"model\":");
+                completed.push_str(&esc(&self.model));
+                completed.push_str(",\"output\":[");
+                completed.push_str(&output_items.join(","));
+                completed.push_str("],\"usage\":{");
+                completed.push_str(&usage);
+                completed.push_str("}}}");
+                frames.push(sse_frame(&completed, Some("response.completed")));
+                self.sequence += 1;
+                frames
+            }
+        }
+    }
+
+    pub fn error_frames(&self, code: &str, message: &str) -> Vec<String> {
+        match self.fmt {
+            StreamFormat::Openai => openai_error(code, message),
+            StreamFormat::Anthropic => vec![sse_frame(
+                &format!(
+                    r#"{{"type":"error","error":{{"type":"api_error","message":{}}}}}"#,
+                    esc(message),
+                ),
+                Some("error"),
+            )],
+            StreamFormat::Responses => vec![sse_frame(
+                &format!(
+                    r#"{{"type":"error","code":{code},"message":{msg}}}"#,
+                    code = esc(code),
+                    msg = esc(message),
+                ),
+                Some("error"),
+            )],
+        }
+    }
+}
+
+/// Anthropic `message_start` frame (insertion order preserved).
+pub fn anthropic_message_start(stream_id: &str, model: &str) -> String {
+    sse_frame(
+        &format!(
+            concat!(
+                r#"{{"type":"message_start","message":{{"id":"{id}","type":"message","role":"assistant","model":{model},"content":[],"stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":0,"output_tokens":0}}}}}}"#
+            ),
+            id = stream_id,
+            model = esc(model),
+        ),
+        Some("message_start"),
+    )
+}
+
+fn esc(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_default()
+}
+
+// --- non-streaming per-format payloads ---------------------------------------
+
+/// `_responses_payload` parity (router.py).
+pub fn responses_payload(
+    model_identifier: &str,
+    text: &str,
+    tool_calls: &[serde_json::Value],
+    tokens: &UsageTokens,
+    total_tokens: i64,
+    created_at: i64,
+    response_id: &str,
+) -> serde_json::Value {
+    let mut output_items = vec![serde_json::json!({
+        "type": "message",
+        "id": format!("msg_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]),
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    })];
+    for (pos, call) in tool_calls.iter().enumerate() {
+        let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let id = if id.is_empty() {
+            format!("call_{pos}")
+        } else {
+            id.to_string()
+        };
+        let name = call
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let arguments = match call.get("arguments") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(v) => serde_json::to_string(v).unwrap_or_default(),
+            None => String::new(),
+        };
+        output_items.push(serde_json::json!({
+            "type": "function_call",
+            "id": id, "call_id": id, "name": name, "arguments": arguments,
+        }));
+    }
+    let mut usage = serde_json::json!({
+        "input_tokens": tokens.prompt,
+        "output_tokens": tokens.completion,
+        "total_tokens": total_tokens,
+    });
+    if tokens.cache_read != 0 {
+        usage["input_tokens_details"] = serde_json::json!({"cached_tokens": tokens.cache_read});
+    }
+    // NOTE: Python dict order is id, object, created_at, status, model,
+    // output, output_text, usage. serde_json::Map sorts keys; consumers
+    // parse JSON so order is not wire-significant for non-streaming bodies.
+    serde_json::json!({
+        "id": response_id,
+        "object": "response",
+        "created_at": created_at,
+        "status": "completed",
+        "model": model_identifier,
+        "output": output_items,
+        "output_text": text,
+        "usage": usage,
+    })
+}
+
+/// `_anthropic_payload` parity (router.py).
+pub fn anthropic_payload(
+    model_identifier: &str,
+    text: &str,
+    tool_calls: &[serde_json::Value],
+    tokens: &UsageTokens,
+    message_id: &str,
+) -> serde_json::Value {
+    let mut content = vec![];
+    if !text.is_empty() {
+        content.push(serde_json::json!({"type": "text", "text": text}));
+    }
+    for (pos, call) in tool_calls.iter().enumerate() {
+        let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let id = if id.is_empty() {
+            format!("call_{pos}")
+        } else {
+            id.to_string()
+        };
+        let name = call
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let input = match call.get("arguments").and_then(|v| v.as_str()) {
+            Some(s) if !s.trim().is_empty() => {
+                serde_json::from_str(s).unwrap_or(serde_json::Value::String(s.to_string()))
+            }
+            _ => serde_json::json!({}),
+        };
+        content
+            .push(serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": input}));
+    }
+    let mut usage = serde_json::json!({
+        "input_tokens": tokens.prompt,
+        "output_tokens": tokens.completion,
+    });
+    if tokens.cache_read != 0 {
+        usage["cache_read_input_tokens"] = serde_json::Value::from(tokens.cache_read);
+    }
+    if tokens.cache_write != 0 {
+        usage["cache_creation_input_tokens"] = serde_json::Value::from(tokens.cache_write);
+    }
+    serde_json::json!({
+        "id": message_id,
+        "type": "message",
+        "role": "assistant",
+        "model": model_identifier,
+        "content": content,
+        "stop_reason": if tool_calls.is_empty() { "end_turn" } else { "tool_use" },
+        "stop_sequence": serde_json::Value::Null,
+        "usage": usage,
+    })
+}

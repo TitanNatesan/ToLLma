@@ -33,3 +33,4 @@ pub mod s2;
 pub mod service_auth;
 pub mod sse;
 pub mod store;
+pub mod translate;

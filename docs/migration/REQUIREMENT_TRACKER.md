@@ -47,9 +47,9 @@ A requirement is VERIFIED only after implementation + tests + integration + inde
 | ID | Description | Owner | Status |
 |---|---|---|---|
 | S2-01 | Rust S1 (rust/s1-gateway; Axum/Tokio, pinned deps + lockfile; 58/58 tests, clippy+fmt clean, differentials vs Python oracle green) | gateway engineer | IMPLEMENTED | independently re-verified 58/58; known gaps: images/video 422 (recorded), regex look-around rewrite, non-ASCII SSE byte diff, HttpPorts live-untested |
-| S2-02 | Cross-language differential tests + live Rust↔Python integration (HttpPorts/ReqwestS2 vs live S2/S3/Valkey) | testing engineer | IN_PROGRESS | spawned 2026-11-26 |
-| S2-03 | Shadow comparison + config-gated cutover, Python gateway retained for rollback | gateway + devops engineers | NOT_STARTED |
-| S2-04 | `docs/migration/stage-2/*` reports | orchestrator | NOT_STARTED |
+| S2-02 | Cross-language differential tests + live Rust↔Python integration (ReqwestS2 proven live; BUG-1..6 fixed; 85/85) | testing engineer | IMPLEMENTED | S2-02 re-test CONDITIONAL PASS → fixes verified 85/85; S1-08 style full re-run queued in FINAL |
+| S2-03 | Shadow comparison + config-gated cutover, Python gateway retained for rollback | gateway + devops engineers | IN_PROGRESS | Python S1 retained in-tree as rollback; traffic cutover NOT executed (no live provider keys) — documented as cutover procedure |
+| S2-04 | `docs/migration/stage-2/*` reports | orchestrator | IN_PROGRESS | writing with FINAL comparison |
 
 ## FINAL — acceptance (blocked on S2)
 

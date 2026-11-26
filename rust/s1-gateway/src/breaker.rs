@@ -118,7 +118,10 @@ impl Breakers {
             .clone()
     }
     fn put(&self, key: &str, e: BreakerEntry) {
-        self.inner.lock().unwrap().insert(key.to_string(), e);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string(), e);
     }
 
     pub fn allow(&self, key: Option<&str>) -> bool {
@@ -179,7 +182,7 @@ impl Breakers {
     }
 
     pub fn reset(&self, key: Option<&str>) {
-        let mut m = self.inner.lock().unwrap();
+        let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match key {
             Some(k) => {
                 m.remove(k);

@@ -29,6 +29,8 @@ pub trait Cache: Clone + Send + Sync + 'static {
     /// SET NX with expiry. `true` = claimed.
     async fn set_nx(&self, key: &str, value: &str, ttl_secs: u64) -> Option<bool>;
     async fn set(&self, key: &str, value: &str, ttl_secs: Option<u64>);
+    /// SET preserving an existing TTL (`keepttl` parity with `_set_counter_zero`).
+    async fn set_keep_ttl(&self, key: &str, value: &str);
     async fn del(&self, key: &str);
     async fn ping(&self) -> bool;
 }
@@ -43,6 +45,23 @@ pub struct MemoryCache {
 impl MemoryCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Entry count (m12: bound the key-context cache).
+    pub async fn len(&self) -> usize {
+        self.inner.lock().await.len()
+    }
+
+    pub async fn is_empty(&self) -> bool {
+        self.inner.lock().await.is_empty()
+    }
+
+    /// Drop one arbitrary entry when over the cap (never raises).
+    pub async fn evict_one(&self) {
+        let mut map = self.inner.lock().await;
+        if let Some(k) = map.keys().next().cloned() {
+            map.remove(&k);
+        }
     }
 
     async fn gc(&self, map: &mut EntryMap) {
@@ -99,6 +118,14 @@ impl Cache for MemoryCache {
     async fn set(&self, key: &str, value: &str, ttl_secs: Option<u64>) {
         let mut map = self.inner.lock().await;
         let exp = ttl_secs.map(|t| Instant::now() + Duration::from_secs(t));
+        map.insert(key.into(), (value.into(), exp));
+    }
+    async fn set_keep_ttl(&self, key: &str, value: &str) {
+        let mut map = self.inner.lock().await;
+        let exp = map
+            .get(key)
+            .and_then(|(_, e)| *e)
+            .filter(|e| *e > Instant::now());
         map.insert(key.into(), (value.into(), exp));
     }
     async fn del(&self, key: &str) {
@@ -200,6 +227,22 @@ impl Cache for ValkeyCache {
                     .unwrap_or(None);
             }
         }
+    }
+    async fn set_keep_ttl(&self, key: &str, value: &str) {
+        if !self.enabled {
+            return;
+        }
+        let Ok(mut conn) = self.client.get_multiplexed_async_connection().await else {
+            return;
+        };
+        // SET ... KEPTTL preserves the window expiry on clamp-to-zero.
+        let _: Option<()> = redis::cmd("SET")
+            .arg(key)
+            .arg(value)
+            .arg("KEEPTTL")
+            .query_async(&mut conn)
+            .await
+            .unwrap_or(None);
     }
     async fn del(&self, key: &str) {
         if !self.enabled {

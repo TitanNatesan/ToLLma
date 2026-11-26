@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 
 /// Subset of `UnifiedProviderRequest` the edge forwards (§4).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InvokeRequest {
     pub endpoint: String,
     pub model_identifier: String,
@@ -31,7 +31,19 @@ pub struct InvokeRequest {
     #[serde(default)]
     pub top_p: Option<f64>,
     #[serde(default)]
+    pub stop: Option<Vec<String>>,
+    #[serde(default)]
     pub tools: Option<serde_json::Value>,
+    #[serde(default)]
+    pub tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    pub reasoning_level: Option<String>,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default = "empty_json_object")]
+    pub media_options: serde_json::Value,
+    #[serde(default = "empty_json_object")]
+    pub raw: serde_json::Value,
     #[serde(default)]
     pub request_id: String,
     #[serde(default)]
@@ -56,10 +68,30 @@ pub struct CredentialRef {
     pub expires_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn empty_json_object() -> serde_json::Value {
+    serde_json::Value::Object(serde_json::Map::new())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InvokeMessage {
     pub role: String,
     pub content: String,
+    /// Wire tool payloads the translators stash here (`base.py:31-36`).
+    #[serde(default = "empty_json_object")]
+    pub extra: serde_json::Value,
+    /// Media parts (fingerprint uses kind/mime/len only, never bytes).
+    #[serde(default)]
+    pub media: Vec<MediaFingerprint>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MediaFingerprint {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    pub len: i64,
 }
 
 /// Verbatim `StreamChunk` (`adapters/base.py:40-53`).
@@ -148,8 +180,21 @@ impl ChatResultData {
     }
 }
 
-/// Tool-call fragments accumulate by id/index (`base.py:248-267`); the
-/// fragment `index` is stripped in the normalized result.
+/// Normalized tool calls with the fragment `index` stripped
+/// (`base.py:242-243`): `[{id, name, arguments}]` (arguments is a JSON string).
+/// Empty ids fall back to `call_{pos}` at the call site (Python parity).
+pub fn normalized_tool_calls(calls: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    calls
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "id": c.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                "name": c.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                "arguments": c.get("arguments").and_then(|v| v.as_str()).unwrap_or(""),
+            })
+        })
+        .collect()
+}
 pub fn accumulate_tool_call(calls: &mut Vec<serde_json::Value>, delta: Option<&serde_json::Value>) {
     let Some(d) = delta else { return };
     let key = d
@@ -258,16 +303,32 @@ impl StreamUpstream for StubS2 {
 }
 
 /// Cutover HTTP client: `POST {s2}/internal/v1/invoke`, SSE `data:` frames.
+///
+/// BUG-1: every request carries `Authorization: Bearer <INTERNAL_SERVICE_TOKEN>`
+/// (S2 `require_internal_auth`: 401 without it, 503 when unset server-side)
+/// plus the split §3 service headers. An empty token fails closed with 503
+/// locally — S2 is never sent an unauthenticated request.
 #[derive(Debug, Clone)]
 pub struct ReqwestS2 {
     pub base_url: String,
+    pub internal_token: String,
     client: reqwest::Client,
 }
 
+/// Split `s1-gateway/0.1.0` into (`s1-gateway`, `0.1.0`) for the separate
+/// `X-Service-Name` / `X-Service-Version` headers (`clients/base.py` parity).
+pub fn split_service_identity(identity: &str) -> (String, String) {
+    match identity.split_once('/') {
+        Some((name, version)) => (name.to_string(), version.to_string()),
+        None => (identity.to_string(), "0.1.0".to_string()),
+    }
+}
+
 impl ReqwestS2 {
-    pub fn new(base_url: &str) -> Self {
+    pub fn new(base_url: &str, internal_token: &str) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').into(),
+            internal_token: internal_token.to_string(),
             client: reqwest::Client::new(),
         }
     }
@@ -277,22 +338,39 @@ impl ReqwestS2 {
         req: &InvokeRequest,
         timeout_secs: f64,
     ) -> Result<reqwest::Response, AppError> {
+        // Fail closed before sending: no token ⇒ 503, never an unauthenticated
+        // request on the wire.
+        if self.internal_token.trim().is_empty() {
+            return Err(AppError::new(
+                crate::error::ErrorCode::DatabaseError,
+                503,
+                "internal service token not configured",
+            ));
+        }
+        let (service_name, service_version) = split_service_identity(&req.service_identity);
         let resp = self
             .client
             .post(format!("{}/internal/v1/invoke", self.base_url))
             .timeout(std::time::Duration::from_secs_f64(timeout_secs.max(0.001)))
             .header("x-request-id", &req.request_id)
             .header("x-deadline-ms", req.deadline_ms.max(1).to_string())
-            .header("x-service-name", &req.service_identity)
+            .header("x-service-name", service_name)
+            .header("x-service-version", service_version)
+            .header(
+                "authorization",
+                format!("Bearer {}", self.internal_token.trim()),
+            )
             .json(req)
             .send()
             .await
             .map_err(|e| {
-                if e.is_timeout() {
-                    AppError::timeout(format!("s2 invoke timed out: {e}"))
-                } else {
-                    classify_provider_failure(&e.to_string(), e.status().map(|s| s.as_u16() as i64))
-                }
+                // M2: the transport timeout flag travels with the error even
+                // when the message carries no timeout wording.
+                crate::error::classify_provider_failure_with_timeout(
+                    &e.to_string(),
+                    e.status().map(|s| s.as_u16() as i64),
+                    e.is_timeout(),
+                )
             })?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16() as i64;
@@ -400,5 +478,122 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["arguments"], "{\"a\":1}");
         assert!(calls[0].get("index").is_none());
+    }
+}
+
+#[cfg(test)]
+mod live_shape_tests {
+    use super::*;
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    type Hit = (HashMap<String, String>, serde_json::Value);
+
+    async fn mock_s2() -> (String, Arc<Mutex<Vec<Hit>>>) {
+        let hits: Arc<Mutex<Vec<Hit>>> = Arc::new(Mutex::new(vec![]));
+        let h = hits.clone();
+        let app = axum::Router::new().route(
+            "/internal/v1/invoke",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, body: axum::Json<serde_json::Value>| async move {
+                    let mut map = HashMap::new();
+                    for (k, v) in &headers {
+                        map.insert(k.to_string(), v.to_str().unwrap_or("").to_string());
+                    }
+                    h.lock().unwrap().push((map, body.0.clone()));
+                    // Minimal §6 body; S2 would stream SSE for stream=true.
+                    axum::Json(serde_json::json!({
+                        "text": "ok", "prompt_tokens": 1, "completion_tokens": 1,
+                        "total_tokens": 2, "finish_reason": "stop",
+                    }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn invoke() -> InvokeRequest {
+        InvokeRequest {
+            endpoint: "chat_completions".into(),
+            model_identifier: "openai/m".into(),
+            messages: vec![InvokeMessage {
+                role: "user".into(),
+                content: "hi".into(),
+                ..Default::default()
+            }],
+            stream: false,
+            request_id: "req-9".into(),
+            deadline_ms: 5000,
+            credential_ref: Some(CredentialRef {
+                reference: "vault:s3-cred:abc".into(),
+                expires_at: Some("2026-11-27T00:05:00+00:00".into()),
+            }),
+            service_identity: "s1-gateway/0.1.0".into(),
+            response_format: "openai".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn invoke_sends_auth_headers_and_credential_ref_dict() {
+        let (base, hits) = mock_s2().await;
+        let s2 = ReqwestS2::new(&base, "internal-test-token");
+        let out = s2.invoke_once(&invoke(), 5.0).await.unwrap();
+        assert_eq!(out.text, "ok");
+        let (headers, body) = &hits.lock().unwrap()[0];
+        // BUG-1: internal bearer present (S2 401s without it).
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer internal-test-token")
+        );
+        // BUG-2: §3 headers present, split service name/version.
+        assert_eq!(
+            headers.get("x-request-id").map(String::as_str),
+            Some("req-9")
+        );
+        assert_eq!(
+            headers.get("x-deadline-ms").map(String::as_str),
+            Some("5000")
+        );
+        assert_eq!(
+            headers.get("x-service-name").map(String::as_str),
+            Some("s1-gateway")
+        );
+        assert_eq!(
+            headers.get("x-service-version").map(String::as_str),
+            Some("0.1.0")
+        );
+        // BUG-1: credential_ref is a dict (S2 422s on None/missing).
+        let cref = body.get("credential_ref").expect("credential_ref attached");
+        assert!(cref.is_object(), "ref must be a dict, never None");
+        assert_eq!(
+            cref.get("ref").and_then(|v| v.as_str()),
+            Some("vault:s3-cred:abc")
+        );
+        assert!(cref.get("expires_at").and_then(|v| v.as_str()).is_some());
+    }
+
+    #[tokio::test]
+    async fn empty_token_fails_closed_without_sending() {
+        let (base, hits) = mock_s2().await;
+        let s2 = ReqwestS2::new(&base, "   ");
+        let err = s2.invoke_once(&invoke(), 5.0).await.unwrap_err();
+        assert_eq!(err.status, 503);
+        assert!(
+            hits.lock().unwrap().is_empty(),
+            "nothing sent unauthenticated"
+        );
+        let err = s2
+            .invoke_stream(&invoke(), 5.0)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert!(hits.lock().unwrap().is_empty());
     }
 }

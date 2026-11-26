@@ -181,6 +181,31 @@ impl IntoResponse for AppError {
 /// Already-classified errors pass through untouched; raw provider signals
 /// survive on `provider_status`/`provider_code`, never in `code`.
 pub fn classify_provider_failure(message: &str, status: Option<i64>) -> AppError {
+    classify_provider_failure_inner(message, status, false)
+}
+
+/// M2: timeout parity when S2 signals timeout without the keyword —
+///
+/// - `timed_out = true`: the transport raised a timeout (plumbed from the
+///   reqwest timeout path in `s2.rs`), regardless of message text;
+/// - status 408/504 (Request Timeout / Gateway Timeout) classifies TIMEOUT
+///   even when the body carries no timeout wording.
+///
+/// Keyword matching is kept as a fallback. `provider_status` always records
+/// the raw signal.
+pub fn classify_provider_failure_with_timeout(
+    message: &str,
+    status: Option<i64>,
+    timed_out: bool,
+) -> AppError {
+    classify_provider_failure_inner(message, status, timed_out)
+}
+
+fn classify_provider_failure_inner(
+    message: &str,
+    status: Option<i64>,
+    timed_out: bool,
+) -> AppError {
     let lower = message.to_lowercase();
     let has = |s: &str| lower.contains(s);
     if status == Some(401)
@@ -197,7 +222,8 @@ pub fn classify_provider_failure(message: &str, status: Option<i64>) -> AppError
     if status == Some(429) || has("rate limit") || has("too many requests") {
         return AppError::rate_limited(message).with_provider(status, None);
     }
-    if has("timeout") || has("timed out") {
+    if has("timeout") || has("timed out") || timed_out || status == Some(408) || status == Some(504)
+    {
         return AppError::timeout(if message.is_empty() {
             "provider timed out".to_string()
         } else {
@@ -237,6 +263,34 @@ mod tests {
         assert!(AppError::timeout("x").retryable);
         assert!(AppError::rate_limited("x").retryable);
         assert!(AppError::provider("x").retryable);
+    }
+    #[test]
+    fn timeout_class_parity_covers_keywordless_signals() {
+        // Keyword path (unchanged).
+        assert_eq!(
+            classify_provider_failure("request timed out", None).code,
+            ErrorCode::Timeout
+        );
+        // M2: S2 timeout without the keyword.
+        let e =
+            classify_provider_failure_with_timeout("upstream closed the connection", None, true);
+        assert_eq!(e.code, ErrorCode::Timeout);
+        assert!(e.retryable);
+        // M2: 408/504 statuses classify TIMEOUT without wording.
+        for status in [Some(408), Some(504)] {
+            let e = classify_provider_failure("upstream error", status);
+            assert_eq!(e.code, ErrorCode::Timeout, "status={status:?}");
+            assert_eq!(e.provider_status, status);
+        }
+        // 500s stay MODEL_UNAVAILABLE; unknown stays PROVIDER_ERROR.
+        assert_eq!(
+            classify_provider_failure("weird failure", Some(500)).code,
+            ErrorCode::ModelUnavailable
+        );
+        assert_eq!(
+            classify_provider_failure("boom", None).code,
+            ErrorCode::ProviderError
+        );
     }
     #[test]
     fn classify_preserves_provider_signal() {

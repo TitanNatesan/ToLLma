@@ -1,0 +1,43 @@
+{
+ "parts": {
+  "endpoint": "chat_completions",
+  "model": "anthropic/claude-sonnet-4",
+  "stream": true,
+  "system": "You are concise — really ✓",
+  "max_tokens": 1024,
+  "temperature": 0.7,
+  "top_p": null,
+  "stop": [
+   "</s>",
+   "END"
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "x": 1.5
+   }
+  ],
+  "tool_choice": "auto",
+  "reasoning_level": "médium",
+  "prompt": "",
+  "media_options": {
+   "n": 1,
+   "size": "1024x1024"
+  },
+  "response_format": "openai",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi ✓ 😀 \"q\"\nnewline",
+    "media": [],
+    "extra": {
+     "a": true,
+     "b": null
+    }
+   }
+  ],
+  "raw": {}
+ },
+ "canonical": "{\"endpoint\": \"chat_completions\", \"max_tokens\": 1024, \"media_options\": {\"n\": 1, \"size\": \"1024x1024\"}, \"messages\": [{\"content\": \"hi \\u2713 \\ud83d\\ude00 \\\"q\\\"\\nnewline\", \"extra\": {\"a\": true, \"b\": null}, \"media\": [], \"role\": \"user\"}], \"model\": \"anthropic/claude-sonnet-4\", \"prompt\": \"\", \"raw\": {}, \"reasoning_level\": \"m\\u00e9dium\", \"response_format\": \"openai\", \"stop\": [\"</s>\", \"END\"], \"stream\": true, \"system\": \"You are concise \\u2014 really \\u2713\", \"temperature\": 0.7, \"tool_choice\": \"auto\", \"tools\": [{\"type\": \"function\", \"x\": 1.5}], \"top_p\": null}",
+ "digest": "4038c54c9f89b35cebf1ed5db4a78dc53e738d7c9604cea358a22a416a4de860"
+}

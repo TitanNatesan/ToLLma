@@ -57,23 +57,115 @@ pub fn calculate(tokens: &UsageTokens, prices: &PriceSet) -> CostBreakdown {
     } else {
         prices.reasoning
     };
+    // Wire-format parity: Python `Decimal(0) * rate` keeps the operand
+    // scale (`0 * 0.25 → "0.00"`) while rust_decimal collapses zero scale
+    // to 0. Rescale zero lines to the price scale (value-exact); nonzero
+    // lines already carry identical scales on both engines.
+    let rescaled = |mut d: Decimal, scale: u32| {
+        if d.is_zero() {
+            d.rescale(scale);
+        }
+        d
+    };
     let out = CostBreakdown {
-        input_cost: Decimal::from(billed_prompt) * prices.input / unit,
-        output_cost: Decimal::from(billed_completion) * prices.output / unit,
-        cache_read_cost: Decimal::from(tokens.cache_read) * prices.cache_read / unit,
-        cache_write_cost: Decimal::from(tokens.cache_write) * prices.cache_write / unit,
-        reasoning_cost: Decimal::from(tokens.reasoning) * reasoning_rate / unit,
+        input_cost: rescaled(
+            Decimal::from(billed_prompt) * prices.input / unit,
+            prices.input.scale(),
+        ),
+        output_cost: rescaled(
+            Decimal::from(billed_completion) * prices.output / unit,
+            prices.output.scale(),
+        ),
+        cache_read_cost: rescaled(
+            Decimal::from(tokens.cache_read) * prices.cache_read / unit,
+            prices.cache_read.scale(),
+        ),
+        cache_write_cost: rescaled(
+            Decimal::from(tokens.cache_write) * prices.cache_write / unit,
+            prices.cache_write.scale(),
+        ),
+        reasoning_cost: rescaled(
+            Decimal::from(tokens.reasoning) * reasoning_rate / unit,
+            reasoning_rate.scale(),
+        ),
         total_cost: Decimal::ZERO,
     };
-    let total = out.input_cost
+    let mut total = out.input_cost
         + out.output_cost
         + out.cache_read_cost
         + out.cache_write_cost
         + out.reasoning_cost;
+    if total.is_zero() {
+        // Python addition aligns to the widest line scale.
+        let widest = out.input_cost.scale().max(out.output_cost.scale()).max(
+            out.cache_read_cost
+                .scale()
+                .max(out.cache_write_cost.scale())
+                .max(out.reasoning_cost.scale()),
+        );
+        total.rescale(widest);
+    }
     CostBreakdown {
         total_cost: total,
         ..out
     }
+}
+
+/// Python `str(Decimal)` for wire money (contract §2, Decimal-as-string).
+/// rust_decimal's `Display` differs in two cases, both covered here:
+/// zero collapses scale (`"0"` vs `"0.00"` — callers rescale zeros first,
+/// see `calculate`), and tiny values never use `E` notation
+/// (`"0.0000003"` vs `"3E-7"`). Rule ported from CPython: with
+/// `adjusted = exponent + digits - 1`, plain notation applies when
+/// `exponent >= 0` or `adjusted >= -6`; otherwise `d[.ddd]E±X`.
+pub fn py_money_str(d: Decimal) -> String {
+    let mut s = d.to_string();
+    let negative = s.starts_with('-');
+    if negative {
+        s.remove(0);
+    }
+    let (int_part, frac_part) = match s.split_once('.') {
+        Some((i, f)) => (i.to_string(), f.to_string()),
+        None => (s.clone(), String::new()),
+    };
+    let digits_uns = format!("{int_part}{frac_part}");
+    let digits = digits_uns.trim_start_matches('0');
+    if digits.is_empty() {
+        // Zero: scale already fixed by the caller (`calculate` rescales).
+        let zeros = if frac_part.is_empty() {
+            String::new()
+        } else {
+            format!(".{}", "0".repeat(frac_part.len()))
+        };
+        return format!("{}0{zeros}", if negative { "-" } else { "" });
+    }
+    let exp10 = -(frac_part.len() as i64);
+    let adjusted = exp10 + digits.len() as i64 - 1;
+    if exp10 >= 0 {
+        return format!(
+            "{}{digits}{}",
+            if negative { "-" } else { "" },
+            "0".repeat(exp10 as usize)
+        );
+    }
+    if adjusted >= -6 {
+        // Plain `0.xxx` / `x.xxx`: pad the integer side with leading zeros.
+        let need = (-exp10) as usize;
+        let padded = format!("{:0>width$}", digits, width = need.max(digits.len()));
+        let split = padded.len() - need;
+        let (head, tail) = padded.split_at(split);
+        let head = if head.is_empty() { "0" } else { head };
+        return format!("{}{}.{}", if negative { "-" } else { "" }, head, tail);
+    }
+    // Scientific: one leading digit, `E±X` (positive `E7`, negative `E-7`).
+    let (lead, rest) = digits.split_at(1);
+    let rest = rest.trim_end_matches('0');
+    let mantissa = if rest.is_empty() {
+        lead.to_string()
+    } else {
+        format!("{lead}.{rest}")
+    };
+    format!("{}{}E{adjusted}", if negative { "-" } else { "" }, mantissa)
 }
 
 /// Merge price sources: repository wins per-field, model fills the gaps.
@@ -176,5 +268,37 @@ mod tests {
         let merged = prices_for_model(&model, Some(&repo));
         assert_eq!(merged.input, d("1")); // 0.000001 * 1M
         assert_eq!(merged.output, d("2")); // model fills the gap
+    }
+}
+
+#[cfg(test)]
+mod wire_format_tests {
+    use super::*;
+
+    #[test]
+    fn py_money_str_matches_cpython() {
+        // Zero keeps operand scale; tiny values use E-notation (probe-verified
+        // against CPython `str(Decimal)`).
+        let cases = [
+            ("0", "0"),
+            ("0.0", "0.0"),
+            ("0.00", "0.00"),
+            ("0.000", "0.000"),
+            ("0.00015", "0.00015"),
+            ("0.000015", "0.000015"),
+            ("0.0000075", "0.0000075"),
+            ("0.0000003", "3E-7"),
+            ("0.00000025", "2.5E-7"),
+            ("0.00000025", "2.5E-7"),
+            ("0.0006625", "0.0006625"),
+            ("10.24998975", "10.24998975"),
+            ("150.0", "150.0"),
+            ("15.00", "15.00"),
+            ("100", "100"),
+        ];
+        for (raw, want) in cases {
+            let d: Decimal = raw.parse().unwrap();
+            assert_eq!(py_money_str(d), want, "raw={raw}");
+        }
     }
 }

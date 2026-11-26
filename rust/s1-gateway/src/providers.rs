@@ -59,7 +59,7 @@ pub struct KeyPolicy {
     pub monthly_spend_limit: Option<Decimal>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KeyContext {
     pub key_id: String,
     pub user_id: String,
@@ -130,6 +130,9 @@ impl KeyContext {
 
 // --- ModelEntry / PricingSnapshot -------------------------------------------
 
+/// m8: per contract §9 the S4 model-entry carries input/output prices only —
+/// there is deliberately NO reasoning rate field. Reasoning tokens price at
+/// the output rate via `costing::calculate` (reasoning-falls-to-output).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelEntry {
     pub model_id: String,
@@ -171,15 +174,21 @@ impl ModelEntry {
 /// fallback is NOT available to Rust — stub in tests, HTTP at cutover.
 #[async_trait]
 pub trait KeyContextProvider: Clone + Send + Sync + 'static {
-    async fn key_context(&self, bearer: &str) -> Result<KeyContext, AppError>;
+    /// BUG-2: `request_id` is threaded for the §3 `X-Request-ID` header —
+    /// S3/S4 reject headerless internal calls with 422.
+    async fn key_context(&self, bearer: &str, request_id: &str) -> Result<KeyContext, AppError>;
 }
 
 /// Postgres spend fallback + pool checks (`key_policy.postgres_deny` parity).
 /// Stubbed: S3 owns the ledger; S1 fails closed when unreadable.
 #[async_trait]
 pub trait SpendProvider: Clone + Send + Sync + 'static {
-    async fn spend_since(&self, ctx: &KeyContext, since_rfc3339: &str)
-        -> Result<Decimal, AppError>;
+    async fn spend_since(
+        &self,
+        ctx: &KeyContext,
+        since_rfc3339: &str,
+        request_id: &str,
+    ) -> Result<Decimal, AppError>;
     async fn org_cap_usd(&self, ctx: &KeyContext) -> Result<Option<Decimal>, AppError>;
 }
 
@@ -187,7 +196,24 @@ pub trait SpendProvider: Clone + Send + Sync + 'static {
 /// prices, never blocks. `priced=false` ⇒ money NULL downstream.
 #[async_trait]
 pub trait ModelCatalog: Clone + Send + Sync + 'static {
-    async fn model_entry(&self, model_identifier: &str) -> Result<ModelEntry, AppError>;
+    async fn model_entry(
+        &self,
+        provider_type: &str,
+        model_identifier: &str,
+    ) -> Result<ModelEntry, AppError>;
+}
+
+/// BUG-1: S3 credential broker (`POST /internal/v1/credential-mint`,
+/// ADR-11 APPROVED). Mints one single-use ref per request; S2 redeems it.
+/// Fail-closed 503 when the broker is unreachable — never send S2 an
+/// unbacked or missing ref.
+#[async_trait]
+pub trait CredentialBroker: Clone + Send + Sync + 'static {
+    async fn mint_credential_ref(
+        &self,
+        provider_id: &str,
+        request_id: &str,
+    ) -> Result<crate::s2::CredentialRef, AppError>;
 }
 
 /// Ledger fan-out: S3 owns `api_request_logs`, S4 owns `request_logs` +
@@ -209,6 +235,8 @@ pub struct StubProviders {
     pub ctx: Option<KeyContext>,
     pub entry: Option<ModelEntry>,
     pub spend: Decimal,
+    pub credential_ref: Option<crate::s2::CredentialRef>,
+    pub fail_ledger: bool,
     pub policies: Vec<crate::guardrails::PolicyView>,
     pub ledger: std::sync::Arc<tokio::sync::Mutex<Vec<(String, String, serde_json::Value)>>>,
 }
@@ -224,7 +252,7 @@ impl StubProviders {
 
 #[async_trait]
 impl KeyContextProvider for StubProviders {
-    async fn key_context(&self, bearer: &str) -> Result<KeyContext, AppError> {
+    async fn key_context(&self, bearer: &str, _request_id: &str) -> Result<KeyContext, AppError> {
         if bearer.is_empty() {
             return Err(AppError::unauthenticated("missing bearer token"));
         }
@@ -235,7 +263,12 @@ impl KeyContextProvider for StubProviders {
 }
 #[async_trait]
 impl SpendProvider for StubProviders {
-    async fn spend_since(&self, _ctx: &KeyContext, _since: &str) -> Result<Decimal, AppError> {
+    async fn spend_since(
+        &self,
+        _ctx: &KeyContext,
+        _since: &str,
+        _request_id: &str,
+    ) -> Result<Decimal, AppError> {
         Ok(self.spend)
     }
     async fn org_cap_usd(&self, _ctx: &KeyContext) -> Result<Option<Decimal>, AppError> {
@@ -244,12 +277,17 @@ impl SpendProvider for StubProviders {
 }
 #[async_trait]
 impl ModelCatalog for StubProviders {
-    async fn model_entry(&self, model_identifier: &str) -> Result<ModelEntry, AppError> {
+    async fn model_entry(
+        &self,
+        _provider_type: &str,
+        model_identifier: &str,
+    ) -> Result<ModelEntry, AppError> {
+        // m11: stub miss pins `registered-model` like every other miss path.
         Ok(self.entry.clone().unwrap_or(ModelEntry {
             model_id: model_identifier.into(),
             name: model_identifier.into(),
             priced: false,
-            pricing_pin: None,
+            pricing_pin: Some("registered-model".into()),
             ..Default::default()
         }))
     }
@@ -262,11 +300,36 @@ impl LedgerSink for StubProviders {
         request_id: &str,
         row: &serde_json::Value,
     ) -> Result<(), AppError> {
+        // BUG-3 test seam: fail the append to prove fail-closed settle.
+        if self.fail_ledger {
+            return Err(AppError::new(
+                crate::error::ErrorCode::DatabaseError,
+                503,
+                "ledger unreachable",
+            ));
+        }
         self.ledger
             .lock()
             .await
             .push((target.into(), request_id.into(), row.clone()));
         Ok(())
+    }
+}
+
+#[async_trait]
+impl CredentialBroker for StubProviders {
+    async fn mint_credential_ref(
+        &self,
+        _provider_id: &str,
+        _request_id: &str,
+    ) -> Result<crate::s2::CredentialRef, AppError> {
+        self.credential_ref.clone().ok_or_else(|| {
+            AppError::new(
+                crate::error::ErrorCode::DatabaseError,
+                503,
+                "credential broker unavailable",
+            )
+        })
     }
 }
 
@@ -286,14 +349,19 @@ pub struct TestPorts {
 
 #[async_trait]
 impl crate::providers::KeyContextProvider for TestPorts {
-    async fn key_context(&self, bearer: &str) -> Result<KeyContext, AppError> {
-        self.base.key_context(bearer).await
+    async fn key_context(&self, bearer: &str, request_id: &str) -> Result<KeyContext, AppError> {
+        self.base.key_context(bearer, request_id).await
     }
 }
 #[async_trait]
 impl SpendProvider for TestPorts {
-    async fn spend_since(&self, ctx: &KeyContext, since: &str) -> Result<Decimal, AppError> {
-        self.base.spend_since(ctx, since).await
+    async fn spend_since(
+        &self,
+        ctx: &KeyContext,
+        since: &str,
+        request_id: &str,
+    ) -> Result<Decimal, AppError> {
+        self.base.spend_since(ctx, since, request_id).await
     }
     async fn org_cap_usd(&self, ctx: &KeyContext) -> Result<Option<Decimal>, AppError> {
         self.base.org_cap_usd(ctx).await
@@ -301,8 +369,18 @@ impl SpendProvider for TestPorts {
 }
 #[async_trait]
 impl ModelCatalog for TestPorts {
-    async fn model_entry(&self, id: &str) -> Result<ModelEntry, AppError> {
-        self.base.model_entry(id).await
+    async fn model_entry(&self, provider_type: &str, id: &str) -> Result<ModelEntry, AppError> {
+        self.base.model_entry(provider_type, id).await
+    }
+}
+#[async_trait]
+impl CredentialBroker for TestPorts {
+    async fn mint_credential_ref(
+        &self,
+        provider_id: &str,
+        request_id: &str,
+    ) -> Result<crate::s2::CredentialRef, AppError> {
+        self.base.mint_credential_ref(provider_id, request_id).await
     }
 }
 #[async_trait]

@@ -18,6 +18,9 @@ pub struct Settings {
     /// Default edge deadline budget (ms) when the client sends none.
     pub default_deadline_ms: u64,
     pub evaluator_timeout_ms: u64,
+    /// Shared internal bearer for S2/S3/S4 (`INTERNAL_SERVICE_TOKEN`).
+    /// BUG-1: empty ⇒ internal calls fail closed 503 (never sent bare).
+    pub internal_service_token: String,
     pub log_level: String,
 }
 
@@ -60,6 +63,7 @@ impl Settings {
             s4_base_url: env_or("S4_BASE_URL", "http://s4:8000"),
             default_deadline_ms: env_u64("DEFAULT_DEADLINE_MS", 120_000),
             evaluator_timeout_ms: env_u64("EVALUATOR_TIMEOUT_MS", 5000),
+            internal_service_token: env_or("INTERNAL_SERVICE_TOKEN", ""),
             log_level: env_or("LOG_LEVEL", "INFO"),
         }
     }
@@ -104,6 +108,7 @@ mod tests {
             s4_base_url: "http://s4".into(),
             default_deadline_ms: 120_000,
             evaluator_timeout_ms: 5000,
+            internal_service_token: "test-internal".into(),
             log_level: "INFO".into(),
         }
     }

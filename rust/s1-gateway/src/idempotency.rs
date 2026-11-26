@@ -20,7 +20,12 @@ pub const MAX_KEY_LENGTH: usize = 128;
 
 fn key_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9:_\-.]{1,128}$").unwrap())
+    // m6: one-time init of a literal pattern; pinned by the
+    // `key_validation_matches_python` unit test (a broken literal fails
+    // `cargo test`, never a request).
+    RE.get_or_init(|| {
+        Regex::new(r"^[A-Za-z0-9:_\-.]{1,128}$").expect("literal idempotency-key regex")
+    })
 }
 
 pub fn valid_key_shape(key: &str) -> bool {
@@ -56,23 +61,74 @@ fn hex_of(bytes: &[u8]) -> String {
 
 /// Recursively sort object keys for canonical JSON (Python `sort_keys=True`).
 pub fn canonical(value: &serde_json::Value) -> String {
-    fn sort(v: &serde_json::Value) -> serde_json::Value {
-        match v {
-            serde_json::Value::Object(m) => {
-                let mut keys: Vec<&String> = m.keys().collect();
-                keys.sort();
-                keys.into_iter().map(|k| (k.clone(), sort(&m[k]))).collect()
-            }
-            serde_json::Value::Array(a) => serde_json::Value::Array(a.iter().map(sort).collect()),
-            _ => v.clone(),
+    python_canonical(value)
+}
+
+/// Byte-identical port of CPython `json.dumps(value, sort_keys=True,
+/// default=str)`: item separator `", "`, key separator `": "`,
+/// `ensure_ascii` escaping, shortest-float repr. The idempotency digest
+/// (`fingerprint`) hashes exactly this string, so any deviation breaks
+/// cross-implementation claim matching.
+pub fn python_canonical(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => "null".into(),
+        serde_json::Value::Bool(b) => (if *b { "true" } else { "false" }).into(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => python_escape(s),
+        serde_json::Value::Array(a) => {
+            let parts: Vec<String> = a.iter().map(python_canonical).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        serde_json::Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}: {}", python_escape(k), python_canonical(&m[k])))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
         }
     }
-    let v = sort(value);
-    serde_json::to_string(&v).unwrap_or_default()
+}
+
+/// CPython `ensure_ascii` string escaping: `"`, `\`, C0 controls
+/// (`\b \f \n \r \t`, else `\u00xx`), and every non-ASCII code point as
+/// `\uXXXX` (surrogate pairs above U+FFFF).
+fn python_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x7F => out.push(c),
+            c => {
+                let n = c as u32;
+                if n > 0xFFFF {
+                    let v = n - 0x10000;
+                    out.push_str(&format!(
+                        "\\u{:04x}\\u{:04x}",
+                        0xD800 + (v >> 10),
+                        0xDC00 + (v & 0x3FF)
+                    ));
+                } else {
+                    out.push_str(&format!("\\u{:04x}", n));
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
 }
 
 pub fn fingerprint_value(parts: &serde_json::Value) -> String {
-    fingerprint_hex(&canonical(parts))
+    fingerprint_hex(&python_canonical(parts))
 }
 
 #[derive(Debug, Clone)]

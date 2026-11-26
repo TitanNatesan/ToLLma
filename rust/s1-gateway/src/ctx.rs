@@ -18,7 +18,6 @@ use uuid::Uuid;
 
 pub const HDR_REQUEST_ID: &str = "x-request-id";
 pub const HDR_DEADLINE_MS: &str = "x-deadline-ms";
-pub const HDR_SERVICE: &str = "x-service-name";
 
 #[derive(Debug, Clone)]
 pub struct RequestContext {
@@ -44,14 +43,18 @@ impl RequestContext {
     }
 
     /// Headers to attach to an internal downstream call.
+    /// BUG-2: split `X-Service-Name` / `X-Service-Version` per
+    /// `clients/base.py::service_headers` (never the combined form).
     pub fn downstream_headers(&self) -> Vec<(String, String)> {
+        let (name, version) = crate::s2::split_service_identity(&self.service_identity);
         vec![
             (HDR_REQUEST_ID.into(), self.request_id.clone()),
             (
                 HDR_DEADLINE_MS.into(),
                 self.outgoing_deadline_ms().to_string(),
             ),
-            (HDR_SERVICE.into(), self.service_identity.clone()),
+            ("x-service-name".into(), name),
+            ("x-service-version".into(), version),
         ]
     }
 }
@@ -137,6 +140,14 @@ mod tests {
         assert!(ctx.outgoing_deadline_ms() <= 5000 && ctx.outgoing_deadline_ms() >= 1);
         let dh = ctx.downstream_headers();
         assert!(dh.iter().any(|(k, v)| k == HDR_REQUEST_ID && v == "abc"));
+        // BUG-2: split service headers, never the combined form.
+        assert!(dh
+            .iter()
+            .any(|(k, v)| k == "x-service-name" && v == "s1-gateway"));
+        assert!(dh
+            .iter()
+            .any(|(k, v)| k == "x-service-version" && v == "0.1.0"));
+        assert!(!dh.iter().any(|(_, v)| v == "s1-gateway/0.1.0"));
     }
     #[test]
     fn bad_deadline_falls_back_to_default() {
