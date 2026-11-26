@@ -1,0 +1,35 @@
+//! S1 Gateway (Rust) — Stage 1 port of the Python S1 edge.
+//!
+//! Module map (Python source in parens):
+//! - [`config`] — env-based settings (`core/config.py` subset)
+//! - [`ctx`] — RequestContext middleware (`X-Request-ID`, `X-Deadline-Ms`)
+//! - [`error`] — ErrorCode taxonomy + ProviderError normalization (`core/exceptions.py`)
+//! - [`breaker`] — circuit breaker + bounded retry (`services/reliability/breaker.py`)
+//! - [`idempotency`] — Valkey idempotency claims (`services/reliability/idempotency.py`)
+//! - [`limits`] — reservation protocol (`services/gateway/limits.py`)
+//! - [`costing`] — pure billing math (`services/gateway/costing.py`)
+//! - [`guardrails`] — deterministic scans + resolution (`services/guardrails/`)
+//! - [`providers`] — KeyContext/spend/model-entry/pricing ports (`KeyContextProvider` trait etc.)
+//! - [`sse`] — SSE framing, byte-compatible with the Python edge
+//! - [`s2`] — S1→S2 invoke client (`POST /internal/v1/invoke`)
+//! - [`routes`] — Axum app: health + unified ingress
+//!
+//! Cutover seam: everything behind `Cache` / provider traits is backed by an
+//! in-memory implementation in tests and by Valkey/HTTP in production. Remote
+//! guardrail evaluators (LLM/Laya/moderation/JEV) stay behind [`guardrails::RemoteEvaluator`]
+//! and are NOT ported — they remain remote calls at cutover.
+
+pub mod breaker;
+pub mod config;
+pub mod costing;
+pub mod ctx;
+pub mod error;
+pub mod guardrails;
+pub mod idempotency;
+pub mod limits;
+pub mod providers;
+pub mod routes;
+pub mod s2;
+pub mod service_auth;
+pub mod sse;
+pub mod store;

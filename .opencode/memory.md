@@ -5388,3 +5388,11 @@ Implemented: 4 parallel read-only subagent audits (API/services, DB/migrations, 
 Files Changed: 8 new files under docs/architecture/audit/ only; git diff on tracked files empty (verified).
 Testing Performed: no code tests run (research task); evidence cross-checked across subagent reports + source greps; git status/diff verified read-only compliance.
 Architecture Notes: two request planes (session /api/v1/gateway + public /v1, no virtual-key fallback implemented); adapters raw-httpx except boto3/google-auth; single-head Alembic 325e07fea96b; LangGraph/ARQ/S3/webhooks NOT FOUND; Valkey reservations + dual ledgers are the money path; agents run sync in-request (durability before language).
+
+## 2026-11-26 - Stage 1 Python decomposition complete, gate PASSED
+
+Requirement: decompose monolith into S1/S2/S3+S4 Python deployables with contracts, outbox, broker, compose; verify before Rust.
+Implemented: apps/gateway_app (19 paths), apps/runtime_app (/invoke /probe), apps/platform_app (347 paths, 11 internal); services/clients lib; PersistPort; ADR-11 credential broker (approved, mint+redeem); outbox + migration 1cc5e1d21232 (single head, check green); compose gateway-py/runtime-py/platform-py + dev doc; 15 schemas + 10 fixtures + 14 ADRs.
+Files Changed: 3 app dirs, 7 internal routers, clients lib, generation/key_policy/pools seams, outbox model+service, 4 test dirs, compose/Dockerfile, migration docs.
+Testing Performed: full regression 2129 passed/5 explained (2 env, 1 pin fixed, 2 midnight flakes)/68 skipped/0 errors; inter-service HTTP green; security 183/183; failure injection green; fixtures 10/10.
+Architecture Notes: S3+S4 one deployable (ADR-02); shared PG schema-per-convention; REST+JSON first; Valkey Streams; deterministic guardrails snapshot to S1 in Stage 2. Open: probe 200/502 polarity, HTTP redeem endpoint, relay deploy, 422-vs-404 ruling.

@@ -1,0 +1,254 @@
+//! Error taxonomy port of `backend/src/tollms/core/exceptions.py`.
+//!
+//! Wire shape is byte-identical:
+//! `{"success": false, "error": {"code, message, retryable, timestamp"}}`.
+//! 429/503 responses carry `Retry-After`. `provider_status` / `provider_code`
+//! are additive (§7) — preserved on the struct, never branched on downstream.
+
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    InvalidCredentials,
+    ModelNotFound,
+    ModelUnavailable,
+    RateLimited,
+    Timeout,
+    ProviderError,
+    StreamInterrupted,
+    GenerationCancelled,
+    InvalidConfiguration,
+    MessageTooLong,
+    FileNotSupported,
+    ModelNotCapable,
+    ValidationError,
+    DatabaseError,
+    CacheError,
+    UnknownError,
+    NotFound,
+    Unauthenticated,
+    Forbidden,
+    EmailVerificationRequired,
+    AccountPendingDeletion,
+    AgeConfirmationRequired,
+    Conflict,
+}
+
+impl ErrorCode {
+    /// `RETRYABLE_CODES` (`exceptions.py:53-61`). Never true for
+    /// auth/not-found/validation/local-deny.
+    pub fn retryable_by_default(self) -> bool {
+        matches!(
+            self,
+            ErrorCode::Timeout
+                | ErrorCode::RateLimited
+                | ErrorCode::ModelUnavailable
+                | ErrorCode::StreamInterrupted
+                | ErrorCode::DatabaseError
+                | ErrorCode::CacheError
+                | ErrorCode::UnknownError
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub status: u16,
+    pub retryable: bool,
+    pub retry_after: Option<u64>,
+    /// Additive §7 signal: raw provider HTTP status. Informational only.
+    pub provider_status: Option<i64>,
+    /// Additive §7 signal: raw provider error code. Informational only.
+    pub provider_code: Option<String>,
+}
+
+impl AppError {
+    pub fn new(code: ErrorCode, status: u16, message: impl Into<String>) -> Self {
+        let retryable = code.retryable_by_default();
+        Self {
+            code,
+            message: message.into(),
+            status,
+            retryable,
+            retry_after: None,
+            provider_status: None,
+            provider_code: None,
+        }
+    }
+    pub fn with_retry_after(mut self, secs: u64) -> Self {
+        self.retry_after = Some(secs);
+        self
+    }
+    pub fn with_provider(mut self, status: Option<i64>, code: Option<String>) -> Self {
+        self.provider_status = status;
+        self.provider_code = code;
+        self
+    }
+
+    pub fn unauthenticated(m: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unauthenticated, 401, m)
+    }
+    pub fn forbidden(m: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Forbidden, 403, m)
+    }
+    pub fn not_found(m: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NotFound, 404, m)
+    }
+    pub fn conflict(m: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Conflict, 409, m)
+    }
+    pub fn validation(m: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ValidationError, 422, m)
+    }
+    pub fn provider(m: impl Into<String>) -> Self {
+        Self {
+            retryable: true,
+            ..Self::new(ErrorCode::ProviderError, 502, m)
+        }
+    }
+    pub fn timeout(m: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Timeout, 502, m)
+    }
+    pub fn unavailable(m: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ModelUnavailable, 502, m)
+    }
+    pub fn rate_limited(m: impl Into<String>) -> Self {
+        Self::new(ErrorCode::RateLimited, 502, m)
+    }
+    pub fn invalid_credentials(m: impl Into<String>) -> Self {
+        let mut e = Self::new(ErrorCode::InvalidCredentials, 502, m);
+        e.retryable = false;
+        e
+    }
+    pub fn model_not_found(m: impl Into<String>) -> Self {
+        let mut e = Self::new(ErrorCode::ModelNotFound, 502, m);
+        e.retryable = false;
+        e
+    }
+
+    pub fn payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "success": false,
+            "error": {
+                "code": self.code_str(),
+                "message": self.message,
+                "retryable": self.retryable,
+                "timestamp": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            }
+        })
+    }
+
+    /// Code string in the SCREAMING taxonomy (matches serde + Python values).
+    pub fn code_str(&self) -> String {
+        serde_json::to_value(self.code)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "UNKNOWN_ERROR".into())
+    }
+}
+
+impl std::fmt::Display for AppError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code_str(), self.message)
+    }
+}
+impl std::error::Error for AppError {}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let mut resp = (status, Json(self.payload())).into_response();
+        if let Some(ra) = self.retry_after {
+            if let Ok(v) = axum::http::HeaderValue::from_str(&ra.to_string()) {
+                resp.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, v);
+            }
+        }
+        resp
+    }
+}
+
+/// Port of `classify_provider_failure` (`exceptions.py:207-233`).
+/// Already-classified errors pass through untouched; raw provider signals
+/// survive on `provider_status`/`provider_code`, never in `code`.
+pub fn classify_provider_failure(message: &str, status: Option<i64>) -> AppError {
+    let lower = message.to_lowercase();
+    let has = |s: &str| lower.contains(s);
+    if status == Some(401)
+        || status == Some(403)
+        || has("invalid api key")
+        || has("unauthorized")
+        || has("authentication")
+    {
+        return AppError::invalid_credentials(message).with_provider(status, None);
+    }
+    if status == Some(404) || has("model not found") || has("does not exist") {
+        return AppError::model_not_found(message).with_provider(status, None);
+    }
+    if status == Some(429) || has("rate limit") || has("too many requests") {
+        return AppError::rate_limited(message).with_provider(status, None);
+    }
+    if has("timeout") || has("timed out") {
+        return AppError::timeout(if message.is_empty() {
+            "provider timed out".to_string()
+        } else {
+            message.to_string()
+        })
+        .with_provider(status, None);
+    }
+    if let Some(s) = status {
+        if (500..600).contains(&s) {
+            return AppError::unavailable(message).with_provider(status, None);
+        }
+    }
+    AppError::provider(message).with_provider(status, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn payload_shape_matches_python() {
+        let e = AppError::validation("bad shape");
+        let p = e.payload();
+        assert_eq!(p["success"], false);
+        assert_eq!(p["error"]["code"], "VALIDATION_ERROR");
+        assert_eq!(p["error"]["retryable"], false);
+        assert!(p["error"]["timestamp"].is_string());
+        assert_eq!(e.status, 422);
+    }
+    #[test]
+    fn retry_never_for_local_denies() {
+        assert!(!AppError::unauthenticated("x").retryable);
+        assert!(!AppError::forbidden("x").retryable);
+        assert!(!AppError::not_found("x").retryable);
+        assert!(!AppError::validation("x").retryable);
+        assert!(!AppError::invalid_credentials("x").retryable);
+        assert!(!AppError::model_not_found("x").retryable);
+        assert!(AppError::timeout("x").retryable);
+        assert!(AppError::rate_limited("x").retryable);
+        assert!(AppError::provider("x").retryable);
+    }
+    #[test]
+    fn classify_preserves_provider_signal() {
+        let e = classify_provider_failure("invalid api key", Some(401));
+        assert_eq!(e.code, ErrorCode::InvalidCredentials);
+        assert_eq!(e.provider_status, Some(401));
+        let e = classify_provider_failure("Rate limit exceeded", None);
+        assert_eq!(e.code, ErrorCode::RateLimited);
+        let e = classify_provider_failure("weird failure", Some(500));
+        assert_eq!(e.code, ErrorCode::ModelUnavailable);
+        assert_eq!(e.provider_status, Some(500));
+        let e = classify_provider_failure("boom", None);
+        assert_eq!(e.code, ErrorCode::ProviderError);
+    }
+}

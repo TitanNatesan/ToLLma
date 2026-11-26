@@ -1,0 +1,554 @@
+[
+ {
+  "tokens": [
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "prices": [
+   2.5,
+   10.0,
+   0.25,
+   0.5,
+   0
+  ],
+  "input_cost": "0.0",
+  "output_cost": "0.0",
+  "cache_read_cost": "0.00",
+  "cache_write_cost": "0.0",
+  "reasoning_cost": "0.0",
+  "total_cost": "0.00",
+  "priced": true
+ },
+ {
+  "tokens": [
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "prices": [
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "input_cost": "0",
+  "output_cost": "0",
+  "cache_read_cost": "0",
+  "cache_write_cost": "0",
+  "reasoning_cost": "0",
+  "total_cost": "0",
+  "priced": false
+ },
+ {
+  "tokens": [
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "prices": [
+   1.0,
+   2.0,
+   0.5,
+   1.0,
+   3.0
+  ],
+  "input_cost": "0.0",
+  "output_cost": "0.0",
+  "cache_read_cost": "0.0",
+  "cache_write_cost": "0.0",
+  "reasoning_cost": "0.0",
+  "total_cost": "0.0",
+  "priced": true
+ },
+ {
+  "tokens": [
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "prices": [
+   0.125,
+   0.375,
+   0.01,
+   0.02,
+   0
+  ],
+  "input_cost": "0.000",
+  "output_cost": "0.000",
+  "cache_read_cost": "0.00",
+  "cache_write_cost": "0.00",
+  "reasoning_cost": "0.000",
+  "total_cost": "0.000",
+  "priced": true
+ },
+ {
+  "tokens": [
+   10,
+   20,
+   0,
+   0,
+   0
+  ],
+  "prices": [
+   2.5,
+   10.0,
+   0.25,
+   0.5,
+   0
+  ],
+  "input_cost": "0.000025",
+  "output_cost": "0.0002",
+  "cache_read_cost": "0.00",
+  "cache_write_cost": "0.0",
+  "reasoning_cost": "0.0",
+  "total_cost": "0.000225",
+  "priced": true
+ },
+ {
+  "tokens": [
+   10,
+   20,
+   0,
+   0,
+   0
+  ],
+  "prices": [
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "input_cost": "0",
+  "output_cost": "0",
+  "cache_read_cost": "0",
+  "cache_write_cost": "0",
+  "reasoning_cost": "0",
+  "total_cost": "0",
+  "priced": false
+ },
+ {
+  "tokens": [
+   10,
+   20,
+   0,
+   0,
+   0
+  ],
+  "prices": [
+   1.0,
+   2.0,
+   0.5,
+   1.0,
+   3.0
+  ],
+  "input_cost": "0.00001",
+  "output_cost": "0.00004",
+  "cache_read_cost": "0.0",
+  "cache_write_cost": "0.0",
+  "reasoning_cost": "0.0",
+  "total_cost": "0.00005",
+  "priced": true
+ },
+ {
+  "tokens": [
+   10,
+   20,
+   0,
+   0,
+   0
+  ],
+  "prices": [
+   0.125,
+   0.375,
+   0.01,
+   0.02,
+   0
+  ],
+  "input_cost": "0.00000125",
+  "output_cost": "0.0000075",
+  "cache_read_cost": "0.00",
+  "cache_write_cost": "0.00",
+  "reasoning_cost": "0.000",
+  "total_cost": "0.00000875",
+  "priced": true
+ },
+ {
+  "tokens": [
+   100,
+   50,
+   30,
+   10,
+   5
+  ],
+  "prices": [
+   2.5,
+   10.0,
+   0.25,
+   0.5,
+   0
+  ],
+  "input_cost": "0.00015",
+  "output_cost": "0.00045",
+  "cache_read_cost": "0.0000075",
+  "cache_write_cost": "0.000005",
+  "reasoning_cost": "0.00005",
+  "total_cost": "0.0006625",
+  "priced": true
+ },
+ {
+  "tokens": [
+   100,
+   50,
+   30,
+   10,
+   5
+  ],
+  "prices": [
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "input_cost": "0",
+  "output_cost": "0",
+  "cache_read_cost": "0",
+  "cache_write_cost": "0",
+  "reasoning_cost": "0",
+  "total_cost": "0",
+  "priced": false
+ },
+ {
+  "tokens": [
+   100,
+   50,
+   30,
+   10,
+   5
+  ],
+  "prices": [
+   1.0,
+   2.0,
+   0.5,
+   1.0,
+   3.0
+  ],
+  "input_cost": "0.00006",
+  "output_cost": "0.00009",
+  "cache_read_cost": "0.000015",
+  "cache_write_cost": "0.00001",
+  "reasoning_cost": "0.000015",
+  "total_cost": "0.000190",
+  "priced": true
+ },
+ {
+  "tokens": [
+   100,
+   50,
+   30,
+   10,
+   5
+  ],
+  "prices": [
+   0.125,
+   0.375,
+   0.01,
+   0.02,
+   0
+  ],
+  "input_cost": "0.0000075",
+  "output_cost": "0.000016875",
+  "cache_read_cost": "3E-7",
+  "cache_write_cost": "2E-7",
+  "reasoning_cost": "0.000001875",
+  "total_cost": "0.000026750",
+  "priced": true
+ },
+ {
+  "tokens": [
+   1000,
+   2000,
+   500,
+   100,
+   200
+  ],
+  "prices": [
+   2.5,
+   10.0,
+   0.25,
+   0.5,
+   0
+  ],
+  "input_cost": "0.001",
+  "output_cost": "0.018",
+  "cache_read_cost": "0.000125",
+  "cache_write_cost": "0.00005",
+  "reasoning_cost": "0.002",
+  "total_cost": "0.021175",
+  "priced": true
+ },
+ {
+  "tokens": [
+   1000,
+   2000,
+   500,
+   100,
+   200
+  ],
+  "prices": [
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "input_cost": "0",
+  "output_cost": "0",
+  "cache_read_cost": "0",
+  "cache_write_cost": "0",
+  "reasoning_cost": "0",
+  "total_cost": "0",
+  "priced": false
+ },
+ {
+  "tokens": [
+   1000,
+   2000,
+   500,
+   100,
+   200
+  ],
+  "prices": [
+   1.0,
+   2.0,
+   0.5,
+   1.0,
+   3.0
+  ],
+  "input_cost": "0.0004",
+  "output_cost": "0.0036",
+  "cache_read_cost": "0.00025",
+  "cache_write_cost": "0.0001",
+  "reasoning_cost": "0.0006",
+  "total_cost": "0.00495",
+  "priced": true
+ },
+ {
+  "tokens": [
+   1000,
+   2000,
+   500,
+   100,
+   200
+  ],
+  "prices": [
+   0.125,
+   0.375,
+   0.01,
+   0.02,
+   0
+  ],
+  "input_cost": "0.00005",
+  "output_cost": "0.000675",
+  "cache_read_cost": "0.000005",
+  "cache_write_cost": "0.000002",
+  "reasoning_cost": "0.000075",
+  "total_cost": "0.000807",
+  "priced": true
+ },
+ {
+  "tokens": [
+   1,
+   1,
+   1,
+   1,
+   1
+  ],
+  "prices": [
+   2.5,
+   10.0,
+   0.25,
+   0.5,
+   0
+  ],
+  "input_cost": "0.0",
+  "output_cost": "0.0",
+  "cache_read_cost": "2.5E-7",
+  "cache_write_cost": "5E-7",
+  "reasoning_cost": "0.00001",
+  "total_cost": "0.00001075",
+  "priced": true
+ },
+ {
+  "tokens": [
+   1,
+   1,
+   1,
+   1,
+   1
+  ],
+  "prices": [
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "input_cost": "0",
+  "output_cost": "0",
+  "cache_read_cost": "0",
+  "cache_write_cost": "0",
+  "reasoning_cost": "0",
+  "total_cost": "0",
+  "priced": false
+ },
+ {
+  "tokens": [
+   1,
+   1,
+   1,
+   1,
+   1
+  ],
+  "prices": [
+   1.0,
+   2.0,
+   0.5,
+   1.0,
+   3.0
+  ],
+  "input_cost": "0.0",
+  "output_cost": "0.0",
+  "cache_read_cost": "5E-7",
+  "cache_write_cost": "0.000001",
+  "reasoning_cost": "0.000003",
+  "total_cost": "0.0000045",
+  "priced": true
+ },
+ {
+  "tokens": [
+   1,
+   1,
+   1,
+   1,
+   1
+  ],
+  "prices": [
+   0.125,
+   0.375,
+   0.01,
+   0.02,
+   0
+  ],
+  "input_cost": "0.000",
+  "output_cost": "0.000",
+  "cache_read_cost": "1E-8",
+  "cache_write_cost": "2E-8",
+  "reasoning_cost": "3.75E-7",
+  "total_cost": "4.05E-7",
+  "priced": true
+ },
+ {
+  "tokens": [
+   999999,
+   999999,
+   999999,
+   0,
+   0
+  ],
+  "prices": [
+   2.5,
+   10.0,
+   0.25,
+   0.5,
+   0
+  ],
+  "input_cost": "0.0",
+  "output_cost": "9.99999",
+  "cache_read_cost": "0.24999975",
+  "cache_write_cost": "0.0",
+  "reasoning_cost": "0.0",
+  "total_cost": "10.24998975",
+  "priced": true
+ },
+ {
+  "tokens": [
+   999999,
+   999999,
+   999999,
+   0,
+   0
+  ],
+  "prices": [
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "input_cost": "0",
+  "output_cost": "0",
+  "cache_read_cost": "0",
+  "cache_write_cost": "0",
+  "reasoning_cost": "0",
+  "total_cost": "0",
+  "priced": false
+ },
+ {
+  "tokens": [
+   999999,
+   999999,
+   999999,
+   0,
+   0
+  ],
+  "prices": [
+   1.0,
+   2.0,
+   0.5,
+   1.0,
+   3.0
+  ],
+  "input_cost": "0.0",
+  "output_cost": "1.999998",
+  "cache_read_cost": "0.4999995",
+  "cache_write_cost": "0.0",
+  "reasoning_cost": "0.0",
+  "total_cost": "2.4999975",
+  "priced": true
+ },
+ {
+  "tokens": [
+   999999,
+   999999,
+   999999,
+   0,
+   0
+  ],
+  "prices": [
+   0.125,
+   0.375,
+   0.01,
+   0.02,
+   0
+  ],
+  "input_cost": "0.000",
+  "output_cost": "0.374999625",
+  "cache_read_cost": "0.00999999",
+  "cache_write_cost": "0.00",
+  "reasoning_cost": "0.000",
+  "total_cost": "0.384999615",
+  "priced": true
+ }
+]

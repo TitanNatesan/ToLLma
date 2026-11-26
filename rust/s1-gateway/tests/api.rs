@@ -1,0 +1,424 @@
+//! End-to-end ingress tests over the Axum app with stubbed ports:
+//! health, auth, policy order, reservation, idempotency, SSE shape,
+//! Retry-After preservation, guardrail blocks.
+
+use axum::{
+    body::Body,
+    http::{header, Request, StatusCode},
+};
+use s1_gateway::{
+    config::Settings,
+    costing::PriceSet,
+    guardrails::PolicyView,
+    providers::{KeyContext, KeyPolicy, TestPorts},
+    routes::{guardrail_post, ip_allowed, AppState},
+    s2::{ProviderStreamChunk, StubS2},
+    store::MemoryCache,
+};
+use std::str::FromStr;
+use tower::ServiceExt;
+
+fn test_settings() -> Settings {
+    Settings {
+        project_name: "t".into(),
+        environment: "test".into(),
+        bind_addr: "127.0.0.1:0".into(),
+        service_identity: "s1-gateway/0.1.0".into(),
+        valkey_url: "redis://localhost:6379/0".into(),
+        cache_enabled: false,
+        s2_base_url: "http://s2".into(),
+        s3_base_url: "http://s3".into(),
+        s4_base_url: "http://s4".into(),
+        default_deadline_ms: 120_000,
+        evaluator_timeout_ms: 5000,
+        log_level: "INFO".into(),
+    }
+}
+
+fn key_ctx() -> KeyContext {
+    KeyContext {
+        key_id: "k1".into(),
+        user_id: "u1".into(),
+        org_id: None,
+        name: "t".into(),
+        key_prefix: "sk-t".into(),
+        enabled: true,
+        expires_at: None,
+        policy: KeyPolicy {
+            rpm: Some(100),
+            max_budget_usd: Some(rust_decimal::Decimal::from_str("100").unwrap()),
+            ..Default::default()
+        },
+        model_permissions: vec![],
+        allow_rules: vec![],
+        deny_rules: vec![],
+        owner_is_active: true,
+        owner_is_deleted: false,
+        owner_pending_deletion: false,
+    }
+}
+
+fn chunks() -> Vec<ProviderStreamChunk> {
+    vec![
+        ProviderStreamChunk {
+            delta: "Hello".into(),
+            ..Default::default()
+        },
+        ProviderStreamChunk {
+            delta: " world".into(),
+            prompt_tokens: Some(10),
+            completion_tokens: Some(5),
+            total_tokens: Some(15),
+            finish_reason: Some("stop".into()),
+            ..Default::default()
+        },
+    ]
+}
+
+fn app_with(s2: StubS2, mutate: impl Fn(&mut TestPorts)) -> axum::Router {
+    let mut ports = TestPorts {
+        s2,
+        ..Default::default()
+    };
+    ports.base.ctx = Some(key_ctx());
+    // Priced so money is non-null in assertions.
+    ports.base.entry = Some(s1_gateway::providers::ModelEntry {
+        model_id: "default/m".into(),
+        name: "m".into(),
+        input_price: Some(rust_decimal::Decimal::from_str("2.5").unwrap()),
+        output_price: Some(rust_decimal::Decimal::from_str("10").unwrap()),
+        priced: true,
+        pricing_pin: Some("registered-model".into()),
+        ..Default::default()
+    });
+    mutate(&mut ports);
+    let state = std::sync::Arc::new(AppState {
+        cache: MemoryCache::new(),
+        deps: ports,
+        breakers: s1_gateway::breaker::Breakers::new(),
+        config: std::sync::Arc::new(test_settings()),
+    });
+    s1_gateway::routes::app(state)
+}
+
+fn chat_body(model: &str, stream: bool) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": stream,
+    })
+}
+
+async fn post_json(
+    app: axum::Router,
+    path: &str,
+    body: serde_json::Value,
+    headers: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let req = req
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let h = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, h, bytes)
+}
+
+#[tokio::test]
+async fn health_endpoints() {
+    let app = app_with(StubS2::default(), |_| {});
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health/live")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/health/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // Ready reports (never gates): always 200 with per-dep statuses.
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(v.get("valkey").is_some() && v.get("s2").is_some());
+}
+
+#[tokio::test]
+async fn chat_non_stream_full_pipeline() {
+    let app = app_with(StubS2::with_chunks(chunks()), |_| {});
+    let (s, h, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(h.get("x-request-id").unwrap().len(), 32); // generated + propagated
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["object"], "chat.completion");
+    assert_eq!(v["choices"][0]["message"]["content"], "Hello world");
+    assert_eq!(v["usage"]["total_tokens"], 15);
+}
+
+#[tokio::test]
+async fn chat_stream_sse_shape() {
+    let app = app_with(StubS2::with_chunks(chunks()), |_| {});
+    let (s, h, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", true),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/event-stream"));
+    let text = String::from_utf8(b).unwrap();
+    assert!(text.contains("\"delta\":{\"content\":\"Hello\"}"));
+    assert!(text.contains("\"total_tokens\":15"));
+    assert!(text.ends_with("data: [DONE]\n\n"));
+}
+
+#[tokio::test]
+async fn auth_and_policy_order() {
+    // No bearer → 401.
+    let app = app_with(StubS2::with_chunks(chunks()), |_| {});
+    let (s, _, _) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[],
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // Disabled key → 404 oracle (never 403).
+    let app = app_with(StubS2::with_chunks(chunks()), |p| {
+        p.base.ctx.as_mut().unwrap().enabled = false;
+    });
+    let (s, _, _) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // Disallowed model → 403.
+    let app = app_with(StubS2::with_chunks(chunks()), |p| {
+        p.base.ctx.as_mut().unwrap().model_permissions =
+            vec![s1_gateway::providers::ModelPermission {
+                provider_id: Some("other".into()),
+                model_id: None,
+                enabled: true,
+                ..Default::default()
+            }];
+    });
+    let (s, _, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(String::from_utf8_lossy(&b).contains("model_not_allowed"));
+    // IP rule blocks → 403.
+    let app = app_with(StubS2::with_chunks(chunks()), |p| {
+        p.base.ctx.as_mut().unwrap().allow_rules = vec!["10.0.0.0/8".into()];
+    });
+    let (s, _, _) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[
+            ("authorization", "Bearer tok"),
+            ("x-forwarded-for", "11.0.0.1"),
+        ],
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn rate_limit_denial_carries_retry_after() {
+    let app = app_with(StubS2::with_chunks(chunks()), |p| {
+        p.base.ctx.as_mut().unwrap().policy.rpm = Some(1);
+    });
+    let (s, _, _) = post_json(
+        app.clone(),
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s2, h2, b2) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(
+        s2,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        String::from_utf8_lossy(&b2)
+    );
+    assert!(h2.contains_key(header::RETRY_AFTER)); // never dropped
+}
+
+#[tokio::test]
+async fn idempotency_replay_is_zero_touch() {
+    let s2 = StubS2::with_chunks(chunks());
+    let calls = s2.calls.clone();
+    let app = app_with(s2, |_| {});
+    let headers = [("authorization", "Bearer tok"), ("idempotency-key", "k-1")];
+    let (s, _, _b1) = post_json(
+        app.clone(),
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &headers,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, b2) = post_json(
+        app.clone(),
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &headers,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    // Replay returns the stored outcome (+replayed), not the live payload —
+    // the invariant is zero provider I/O with identical content.
+    let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+    assert_eq!(v2["replayed"], true);
+    assert_eq!(v2["text"], "Hello world");
+    assert_eq!(calls.lock().await.len(), 1); // zero provider I/O on replay
+                                             // Fingerprint mismatch → 422.
+    let (s, _, _) = post_json(
+        app,
+        "/v1/chat/completions",
+        serde_json::json!({"model": "other/m", "messages": [{"role": "user", "content": "x"}]}),
+        &headers,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn provider_error_passthrough_preserves_signal() {
+    let s2 = StubS2 {
+        error: Some("Rate limit exceeded".into()),
+        ..Default::default()
+    };
+    let app = app_with(s2, |_| {});
+    let (s, h, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY); // edge mapping, provider code inside
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["error"]["code"], "RATE_LIMITED");
+    let _ = h;
+}
+
+#[tokio::test]
+async fn guardrail_block_returns_403_category_only() {
+    let app = app_with(StubS2::with_chunks(chunks()), |p| {
+        p.base.policies = vec![PolicyView {
+            name: "pii-block".into(),
+            enforcement: "block".into(),
+            failure_action: "allow".into(),
+            stage: "pre".into(),
+            severity: "high".into(),
+            delivery_mode: "".into(),
+            categories: Some(vec!["pii".into()]),
+        }];
+    });
+    // Pre-policy only scans configured categories; inject PII via message.
+    let body = serde_json::json!({
+        "model": "default/m",
+        "messages": [{"role": "user", "content": "mail me at a@b.com"}],
+    });
+    let (s, _, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        body,
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&b));
+    assert!(String::from_utf8_lossy(&b).contains("guardrail_blocked: pii-block: pii"));
+}
+
+#[test]
+fn post_guardrail_never_raises_and_records_block() {
+    let policies = vec![PolicyView {
+        name: "sec".into(),
+        enforcement: "block".into(),
+        failure_action: "allow".into(),
+        stage: "post".into(),
+        severity: "high".into(),
+        delivery_mode: "".into(),
+        categories: Some(vec!["secret_leakage".into()]),
+    }];
+    assert_eq!(
+        guardrail_post(&policies, "leak sk-abc123XYZ45678"),
+        "blocked"
+    );
+    assert_eq!(guardrail_post(&policies, "hello world"), "allowed");
+    assert_eq!(guardrail_post(&[], "anything"), "allowed");
+}
+
+#[test]
+fn ip_helper_matches_python_polarity() {
+    assert!(ip_allowed(&[], &[], None));
+    assert!(!ip_allowed(&["10.0.0.0/8".into()], &[], None));
+    assert!(ip_allowed(
+        &["203.0.113.0/24".into()],
+        &[],
+        Some("203.0.113.7")
+    ));
+    assert!(!ip_allowed(
+        &["203.0.113.0/24".into()],
+        &[],
+        Some("198.51.100.1")
+    ));
+}
+
+#[test]
+fn unused_price_set_helper_compiles() {
+    let _ = PriceSet::default();
+}

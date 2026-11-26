@@ -23,3 +23,5 @@ backend/storage
 .playwright-mcp/
 graphify-out/
 test-results/
+# Rust build artifacts
+rust/**/target/

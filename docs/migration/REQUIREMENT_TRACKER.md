@@ -46,8 +46,8 @@ A requirement is VERIFIED only after implementation + tests + integration + inde
 
 | ID | Description | Owner | Status |
 |---|---|---|---|
-| S2-01 | Rust S1: ingress, limits, policy, deterministic guardrails, costing (rust_decimal), orchestration, streaming | gateway engineer | IN_PROGRESS | spawned 2026-11-26, gate passed |
-| S2-02 | Cross-language differential tests (fixtures vs Python behavior) | testing engineer | NOT_STARTED |
+| S2-01 | Rust S1 (rust/s1-gateway; Axum/Tokio, pinned deps + lockfile; 58/58 tests, clippy+fmt clean, differentials vs Python oracle green) | gateway engineer | IMPLEMENTED | independently re-verified 58/58; known gaps: images/video 422 (recorded), regex look-around rewrite, non-ASCII SSE byte diff, HttpPorts live-untested |
+| S2-02 | Cross-language differential tests + live Rust↔Python integration (HttpPorts/ReqwestS2 vs live S2/S3/Valkey) | testing engineer | IN_PROGRESS | spawned 2026-11-26 |
 | S2-03 | Shadow comparison + config-gated cutover, Python gateway retained for rollback | gateway + devops engineers | NOT_STARTED |
 | S2-04 | `docs/migration/stage-2/*` reports | orchestrator | NOT_STARTED |
 
