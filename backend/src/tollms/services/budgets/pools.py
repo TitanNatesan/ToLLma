@@ -257,3 +257,24 @@ def purge_old_events(db: Session, *, older_than_days: int = EVENT_RETENTION_DAYS
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def spend_snapshot_micros(
+    db: Session, *, scope_type: str, scope_id: uuid.UUID,
+    since: datetime | None = None,
+) -> tuple[int, int]:
+    """(ledger_micros, open_holds_micros) for one scope. S3 spend seam.
+
+    Same dual-ledger SUM + OPEN-holds math as pool_spent_micros, exposed for
+    the internal spend-snapshot endpoint. Fail-open (0, 0): a snapshot read
+    never breaks the spend gate (fail polarity lives in the caller).
+    """
+    try:
+        return (
+            _ledger_spent_micros(db, scope_type, scope_id, since=since),
+            holds_spent_micros(db, scope_type, scope_id, since=since),
+        )
+    except Exception:
+        db.rollback()
+        logger.warning("budgets: spend snapshot failed", exc_info=True)
+        return 0, 0

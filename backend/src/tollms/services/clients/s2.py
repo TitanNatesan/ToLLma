@@ -1,0 +1,247 @@
+"""S1 -> S2 provider-execution client (INTER_SERVICE_CONTRACTS §4-§7).
+
+Stage 1: S2 does not exist yet, so every call takes the same-process fallback
+— the exact in-process adapter path used today (breaker-guarded non-streaming
+calls, direct streaming iteration, dispatch for media endpoints). Call sites in
+``api/public_gateway/service.py`` and ``api/gateway/service.py`` invoke the
+provider ONLY through this module; adapter *construction* (credentials +
+``build_adapter``) stays in the api layer until the S3 credential broker mints
+``credential_ref`` (ADR-11, CUTOVER).
+
+Stage 2: set ``S2_BASE_URL`` and pass a ``credential_ref`` — execution moves to
+``POST /internal/v1/invoke`` with the §3 headers, and responses parse back
+into ``ChatResult`` / ``StreamChunk`` per §5-§6 (provider signal preserved in
+``provider_status``/``provider_code``, never branched on).
+"""
+
+import logging
+from collections.abc import AsyncIterator
+from typing import Any
+
+from tollms.services.clients.base import base_url, internal_post
+
+logger = logging.getLogger(__name__)
+
+INVOKE_PATH = "/internal/v1/invoke"
+
+# Money is Decimal-as-string per-1M on the wire (§2); micro-USD stays Valkey-internal.
+
+
+def invoke_envelope(
+    unified: Any,
+    *,
+    request_id: str,
+    deadline_ms: int | None = None,
+    credential_ref: dict[str, Any] | None = None,
+    idempotency_key: str | None = None,
+    service_identity: str = "s1-gateway",
+) -> dict[str, Any]:
+    """Contract-shaped ``UnifiedProviderRequest`` body (§4).
+
+    Pure: field-for-field from ``UnifiedRequest`` plus the NEW envelope keys
+    (``request_id``, ``deadline_ms``, ``credential_ref``, ``service_identity``,
+    ``idempotency_key``). ``credential_ref`` is None in Stage 1 (no S3 broker
+    yet — the HTTP path requires it, see ``_http_ready``).
+    """
+    return {
+        "endpoint": unified.endpoint,
+        "model_identifier": unified.model_identifier,
+        "messages": [
+            {
+                "role": message.role,
+                "content": message.content,
+                "media": [
+                    {
+                        "kind": part.kind,
+                        "mime_type": part.mime_type,
+                        "data_b64": part.data_b64,
+                    }
+                    for part in (message.media or [])
+                ],
+                "extra": dict(message.extra or {}),
+            }
+            for message in (unified.messages or [])
+        ],
+        "stream": bool(unified.stream),
+        "system": unified.system,
+        "max_tokens": unified.max_tokens,
+        "temperature": unified.temperature,
+        "top_p": unified.top_p,
+        "stop": unified.stop,
+        "tools": unified.tools,
+        "tool_choice": unified.tool_choice,
+        "reasoning_level": unified.reasoning_level,
+        "prompt": unified.prompt,
+        "media_options": dict(unified.media_options or {}),
+        "raw": dict(unified.raw or {}),
+        "response_format": unified.response_format,
+        "request_id": request_id,
+        "deadline_ms": deadline_ms,
+        "credential_ref": credential_ref,
+        "service_identity": service_identity,
+        "idempotency_key": idempotency_key,
+    }
+
+
+def _http_ready(envelope: dict[str, Any]) -> bool:
+    """True only when S2 is deployed AND the S3 broker minted a ref (Stage 2)."""
+    return base_url("s2") is not None and envelope.get("credential_ref") is not None
+
+
+def _result_from_wire(body: dict[str, Any]) -> Any:
+    """§6 ProviderResponse -> ``ChatResult``. Unknown fields ignored (§2)."""
+    from tollms.services.gateway.adapters.base import ChatResult
+
+    usage = body.get("usage") or {}
+    calls = body.get("tool_calls") or []
+    return ChatResult(
+        text=body.get("text") or "",
+        prompt_tokens=int(usage.get("prompt") or body.get("prompt_tokens") or 0),
+        completion_tokens=int(usage.get("completion") or body.get("completion_tokens") or 0),
+        total_tokens=int(usage.get("total") or body.get("total_tokens") or 0),
+        cache_read_tokens=int(usage.get("cache_read") or 0),
+        cache_write_tokens=int(usage.get("cache_write") or 0),
+        reasoning_tokens=int(usage.get("reasoning") or 0),
+        images=list(body.get("images") or []),
+        tool_calls=[dict(call) for call in calls],
+        finish_reason=body.get("finish_reason"),
+    )
+
+
+async def chat(
+    adapter: Any,
+    messages: Any,
+    *,
+    provider_key: str | None,
+    request_id: str | None = None,
+    unified: Any = None,
+    deadline_ms: int | None = None,
+    credential_ref: dict[str, Any] | None = None,
+    idempotency_key: str | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Non-streaming provider call (§6). Bounded retries, safe codes only.
+
+    STAGE1-SEAM: ``POST /internal/v1/invoke`` (Stage 2, needs S2 app +
+    credential_ref). Same-process fallback below is today's path verbatim.
+    """
+    from tollms.services.reliability import breaker as reliability
+
+    envelope = (
+        invoke_envelope(
+            unified, request_id=request_id or "", deadline_ms=deadline_ms,
+            credential_ref=credential_ref, idempotency_key=idempotency_key,
+        )
+        if unified is not None else None
+    )
+    if envelope is not None and _http_ready(envelope):
+        body = await internal_post(
+            "s2", INVOKE_PATH, request_id=envelope["request_id"],
+            payload=envelope, deadline_ms=deadline_ms,
+            idempotency_key=idempotency_key,
+        )
+        return _result_from_wire(body)
+    return await reliability.guarded_call(
+        lambda: adapter.chat(messages, **kwargs),
+        provider_key=provider_key,
+    )
+
+
+async def chat_stream(
+    adapter: Any,
+    messages: Any,
+    *,
+    request_id: str | None = None,
+    unified: Any = None,
+    deadline_ms: int | None = None,
+    credential_ref: dict[str, Any] | None = None,
+    idempotency_key: str | None = None,
+    **kwargs: Any,
+) -> AsyncIterator[Any]:
+    """Streaming provider call (§5 ``ProviderStreamChunk`` SSE events).
+
+    STAGE1-SEAM: ``POST /internal/v1/invoke`` with SSE response (Stage 2).
+    Same-process fallback below is today's direct iteration verbatim — no
+    retry after first byte, cancel propagates as close + Valkey flag (driver).
+    """
+    envelope = (
+        invoke_envelope(
+            unified, request_id=request_id or "", deadline_ms=deadline_ms,
+            credential_ref=credential_ref, idempotency_key=idempotency_key,
+        )
+        if unified is not None else None
+    )
+    if envelope is not None and _http_ready(envelope):
+        async for chunk in _http_chat_stream(envelope, deadline_ms, idempotency_key):
+            yield chunk
+        return
+    async for chunk in adapter.chat_stream(messages, **kwargs):
+        yield chunk
+
+
+async def _http_chat_stream(
+    envelope: dict[str, Any], deadline_ms: int | None, idempotency_key: str | None
+) -> AsyncIterator[Any]:
+    """Stage-2 SSE transport. Unreached until S2 deploys (see ``_http_ready``)."""
+    import json
+
+    import httpx
+
+    from tollms.services.clients.base import service_headers
+    from tollms.services.gateway.adapters.base import StreamChunk
+
+    base = base_url("s2")
+    assert base is not None
+    async with httpx.AsyncClient(timeout=None) as client:
+        async with client.stream(
+            "POST", base.rstrip("/") + INVOKE_PATH, json=envelope,
+            headers=service_headers(
+                request_id=envelope["request_id"], deadline_ms=deadline_ms,
+                idempotency_key=idempotency_key,
+            ),
+        ) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    return
+                try:
+                    body = json.loads(data)
+                except ValueError:
+                    continue
+                yield StreamChunk(
+                    delta=body.get("delta") or "",
+                    prompt_tokens=body.get("prompt_tokens"),
+                    completion_tokens=body.get("completion_tokens"),
+                    total_tokens=body.get("total_tokens"),
+                    cache_read_tokens=body.get("cache_read_tokens"),
+                    cache_write_tokens=body.get("cache_write_tokens"),
+                    reasoning_tokens=body.get("reasoning_tokens"),
+                    images=body.get("images") or [],
+                    tool_call_delta=body.get("tool_call_delta"),
+                    finish_reason=body.get("finish_reason"),
+                )
+
+
+async def call_endpoint(
+    adapter: Any,
+    endpoint: str,
+    *,
+    provider_key: str | None,
+    request_id: str | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Media/utility endpoint dispatch (images, video, audio, embeddings).
+
+    STAGE1-SEAM: ``POST /internal/v1/invoke`` with the media ``endpoint`` +
+    ``prompt``/``media_options`` (Stage 2). Same-process fallback below is
+    today's ``dispatch.call_endpoint`` verbatim (breaker-guarded per call).
+    """
+    from tollms.services.gateway import dispatch as gateway_dispatch
+
+    _ = request_id  # envelope correlation rides the HTTP path in Stage 2.
+    return await gateway_dispatch.call_endpoint(
+        adapter, endpoint, provider_key=provider_key, **kwargs
+    )

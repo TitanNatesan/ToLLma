@@ -12,6 +12,31 @@ error.
 
 Single-process assumption: the task registry lives in memory. Horizontal
 scale-out would need a worker handoff (documented, not implemented).
+
+S1-05 generation lifecycle (inter-service split, Stage 1: same process):
+
+* Who creates IDs: S1 creates the assistant message row first (QUEUED) and the
+  row id IS the generation id (``generation_id == message.id``) — unchanged.
+  Stage 2 hands row creation to S4 (workspace owner of ``messages``); the
+  equality invariant stays.
+* State ownership: S1 owns the in-memory registry (``GenerationManager``) plus
+  the Valkey session pointers (``generation:*``, ``GENERATION_TTL``); S4 will
+  own the row status. The durable ``cancel_requested`` Valkey flag stays
+  readable by whoever drives the stream.
+* Cancel propagation: in-process ``cancel_event`` + durable Valkey
+  ``cancel_requested`` flag (polled every ``CANCEL_POLL_EVERY_CHUNKS``);
+  in-flight chunks may persist (documented). Client disconnect sets the flag
+  and closes the S2 stream; the driver finalizes via the ledger seam.
+* Reattach: ``current_buffer`` + subscriber queues serve live deltas by
+  ``generation_id``; refresh-after-terminal backfills from the S4 row.
+* Restart: startup/shutdown sweep ``QUEUED/RUNNING -> FAILED``
+  (``sweep_stale_running``); the S1 gateway lifespan runs it, same as the
+  monolith.
+* Exactly-once finalize: one terminal path per outcome (completed/cancelled/
+  failed); replays adopt via the ``client_key`` unique index, never a second
+  row; idempotent streams replay with zero accounting touch. Message-row
+  writes go through ``PersistPort`` (same-process ``DbPersistPort`` now,
+  ``POST /internal/v1/ledger-append`` with ``target=messages`` later).
 """
 
 import asyncio
@@ -22,6 +47,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
+from typing import Protocol
 
 from sqlalchemy import select
 
@@ -31,6 +57,8 @@ from tollms.models.message import TERMINAL_STATUSES, Message, MessageStatus
 from tollms.services.api_keys.keys import KeyContext
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.manager import get_manager
+from tollms.services.clients import s2 as s2_client
+from tollms.services.clients import s4 as s4_client
 from tollms.services.gateway import key_policy
 from tollms.services.gateway.adapters.base import (
     THINK_CLOSE,
@@ -45,7 +73,6 @@ from tollms.models.request_log import RequestStatus
 from tollms.services import request_logs as request_log_engine
 from tollms.services import attachments as attachment_store
 from tollms.services.gateway.costing import CostBreakdown, UsageTokens, calculate, is_priced, prices_for_model, pricing_pin
-from tollms.services.model_repository.lookup import find_for_model
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +154,109 @@ class ActiveGeneration:
 SubscriberEvent = tuple[str, object]  # ("delta", str) | ("terminal", dict)
 
 
+@dataclass
+class TerminalWrite:
+    """Plain-data terminal payload for the message row (S4 ``messages`` row).
+
+    Everything ``PersistPort.save_terminal`` needs; the ORM row id comes from
+    ``spec.generation_id`` (generation id == message id, unchanged).
+    """
+
+    text: str
+    tokens: UsageTokens
+    breakdown: CostBreakdown
+    latency_ms: float
+    status: MessageStatus
+    error: str | None = None
+    estimated: bool = False
+    finish_reason: str | None = None
+    pricing_version: str | None = None
+    priced: bool = True
+
+
+class PersistPort(Protocol):
+    """Message-row persistence seam (S1-05 cut point).
+
+    S1 owns the SSE session, buffers, and cancel signalling; the durable
+    ``messages`` row belongs to S4. Stage 1 runs ``DbPersistPort`` in-process
+    (same session, same commit boundaries as today). Stage 2 replaces it with
+    an HTTP port: ``POST /internal/v1/ledger-append`` with
+    ``target=messages`` — ``save_progress`` becomes upsert-by-generation-id,
+    ``save_terminal`` the exactly-once finalize guarded by
+    ``(request_id, idempotency_key)``. The manager (ordering, cache writes,
+    breaker feeds, ledger fan-out) never changes across the cutover.
+    """
+
+    def save_progress(
+        self, db, spec: GenerationSpec, content: str,
+        terminal_status: MessageStatus | None,
+    ) -> bool:
+        """Progressive content flush. Commits (same boundary as today).
+
+        Returns False when the row is gone (caller skips cache/ledger fan-out,
+        exactly like today's early return).
+        """
+        ...  # noqa: E704
+
+    def save_terminal(self, db, spec: GenerationSpec, terminal: TerminalWrite) -> bool:
+        """Terminal message-row write. Joins the caller's commit (no commit).
+
+        Returns False when the row is gone (caller skips run/log/commit,
+        exactly like today's early return).
+        """
+        ...  # noqa: E704
+
+
+class DbPersistPort(PersistPort):
+    """Same-process port: today's ORM writes, verbatim (Stage 1 live path)."""
+
+    def save_progress(self, db, spec, content, terminal_status) -> bool:
+        row = db.get(Message, spec.generation_id)
+        if row is None:
+            return False
+        row.content = content
+        if terminal_status is not None:
+            row.status = terminal_status
+            row.completed_at = _utcnow()
+        db.commit()
+        return True
+
+    def save_terminal(self, db, spec, terminal: TerminalWrite) -> bool:
+        row = db.get(Message, spec.generation_id)
+        if row is None:
+            return False
+        row.content = terminal.text
+        row.status = terminal.status
+        row.completed_at = _utcnow()
+        row.error = terminal.error
+        row.error_code = spec.error_code
+        if spec.api_key_id is not None:
+            # Re-attribute to the key that authorized this run (regeneration
+            # passes a freshly validated key; initial runs stamp once).
+            row.api_key_id = spec.api_key_id
+        row.usage_estimated = terminal.estimated
+        row.session_id = spec.session_id
+        if spec.ttfb_ms is not None:
+            row.ttfb_ms = spec.ttfb_ms
+        thinking_ms = _thinking_duration_ms(spec)
+        if thinking_ms is not None:
+            row.thinking_ms = thinking_ms
+        row.prompt_tokens, row.completion_tokens, row.total_tokens = (
+            terminal.tokens.prompt, terminal.tokens.completion,
+            terminal.tokens.prompt + terminal.tokens.completion,
+        )
+        row.cache_read_tokens, row.cache_write_tokens, row.reasoning_tokens = (
+            terminal.tokens.cache_read, terminal.tokens.cache_write, terminal.tokens.reasoning,
+        )
+        row.input_cost, row.output_cost, row.total_cost = terminal.breakdown.legacy_triplet()
+        row.cache_read_cost, row.cache_write_cost, row.reasoning_cost = (
+            terminal.breakdown.cache_read_cost, terminal.breakdown.cache_write_cost,
+            terminal.breakdown.reasoning_cost,
+        )
+        row.latency_ms = terminal.latency_ms
+        return True
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -180,8 +310,9 @@ def _media_breakdown(spec: GenerationSpec, *, partial: bool = False):
 class GenerationManager:
     """In-process registry + background driver. One module-level instance."""
 
-    def __init__(self, session_factory: Callable = SessionLocal) -> None:
+    def __init__(self, session_factory: Callable = SessionLocal, persist: PersistPort | None = None) -> None:
         self._sessions = session_factory
+        self._persist = persist or DbPersistPort()
         self._active: dict[uuid.UUID, ActiveGeneration] = {}
         self._conv_locks: dict[uuid.UUID, asyncio.Lock] = {}
 
@@ -335,7 +466,12 @@ class GenerationManager:
         last_flush = time.monotonic()
         terminal: dict | None = None
         ttfb_ms: float | None = None
-        provider_iter = spec.adapter.chat_stream(spec.history)
+        # STAGE1-SEAM: S2 invoke (SSE) via the client; same-process fallback
+        # is today's direct adapter iteration verbatim (cancel propagates as
+        # close + Valkey flag in _cancellable_stream, unchanged).
+        provider_iter = s2_client.chat_stream(
+            spec.adapter, spec.history, request_id=spec.key_request_id
+        )
         run_wall = time.monotonic()
         try:
             try:
@@ -394,16 +530,14 @@ class GenerationManager:
         active: ActiveGeneration,
         terminal_status: MessageStatus | None,
     ) -> None:
-        """Persist progressive content. Never raises (stream must survive)."""
+        """Persist progressive content via the port, then S1 cache state.
+
+        Never raises (stream must survive). Port owns the row + commit;
+        the manager owns the S1 active-state cache write.
+        """
         try:
-            row = db.get(Message, spec.generation_id)
-            if row is None:
+            if not self._persist.save_progress(db, spec, content, terminal_status):
                 return
-            row.content = content
-            if terminal_status is not None:
-                row.status = terminal_status
-                row.completed_at = _utcnow()
-            db.commit()
             await self._cache_write_state(
                 spec, terminal_status.value if terminal_status else MessageStatus.RUNNING.value, content
             )
@@ -502,7 +636,9 @@ class GenerationManager:
             reasoning=result.reasoning_tokens or 0,
         )
         try:
-            repo = find_for_model(db, spec.provider_type, spec.model_label)
+            # STAGE1-SEAM: S4 model-entry (GET /internal/v1/model-entry) via
+            # the client; same-process fallback keeps pricing byte-identical.
+            repo = s4_client.find_model_entry(db, spec.provider_type, spec.model_label)
         except Exception:
             logger.warning("generation %s: repository pricing lookup failed", spec.generation_id, exc_info=True)
             repo = None
@@ -516,36 +652,17 @@ class GenerationManager:
         priced: bool = True,
     ) -> None:
         try:
-            row = db.get(Message, spec.generation_id)
-            if row is None:
+            wrote = self._persist.save_terminal(
+                db, spec,
+                TerminalWrite(
+                    text=text, tokens=tokens, breakdown=breakdown,
+                    latency_ms=latency_ms, status=status, error=error,
+                    estimated=estimated, finish_reason=finish_reason,
+                    pricing_version=pricing_version, priced=priced,
+                ),
+            )
+            if not wrote:
                 return
-            row.content = text
-            row.status = status
-            row.completed_at = _utcnow()
-            row.error = error
-            row.error_code = spec.error_code
-            if spec.api_key_id is not None:
-                # Re-attribute to the key that authorized this run (regeneration
-                # passes a freshly validated key; initial runs stamp once).
-                row.api_key_id = spec.api_key_id
-            row.usage_estimated = estimated
-            row.session_id = spec.session_id
-            if spec.ttfb_ms is not None:
-                row.ttfb_ms = spec.ttfb_ms
-            thinking_ms = _thinking_duration_ms(spec)
-            if thinking_ms is not None:
-                row.thinking_ms = thinking_ms
-            row.prompt_tokens, row.completion_tokens, row.total_tokens = (
-                tokens.prompt, tokens.completion, tokens.prompt + tokens.completion,
-            )
-            row.cache_read_tokens, row.cache_write_tokens, row.reasoning_tokens = (
-                tokens.cache_read, tokens.cache_write, tokens.reasoning,
-            )
-            row.input_cost, row.output_cost, row.total_cost = breakdown.legacy_triplet()
-            row.cache_read_cost, row.cache_write_cost, row.reasoning_cost = (
-                breakdown.cache_read_cost, breakdown.cache_write_cost, breakdown.reasoning_cost,
-            )
-            row.latency_ms = latency_ms
             self._store_run(db, spec, text, tokens, breakdown, latency_ms, status, error)
             self._log_request(db, spec, tokens, breakdown, latency_ms, status, estimated)
             # Streaming delivery already happened, so the ledger captures the
@@ -583,10 +700,12 @@ class GenerationManager:
         Valkey usage counters, never logs content."""
         try:
             from tollms.services.observability.spans import new_span, resolve_trace_id
-            from tollms.services.prompt_logging import queue as promptlog_queue
 
             span = new_span(resolve_trace_id(spec.conversation_id, spec.generation_id))
-            promptlog_queue.enqueue_post(
+            # STAGE1-SEAM: prompt-log ledger write moves behind ledger-append
+            # when S4 defines its target (no contract yet); same-process
+            # fallback below is today's enqueue_post verbatim.
+            s4_client.enqueue_promptlog(
                 db, input_text=spec.history_text, output_text=text,
                 user_id=spec.user_id, org_id=spec.org_id,
                 api_key_id=spec.api_key_id, key_provenance=None,
@@ -616,9 +735,9 @@ class GenerationManager:
     def _guardrail_post(self, db, spec: GenerationSpec, text: str) -> None:
         """Audit-only post hook. Never raises, never touches usage counters."""
         try:
-            from tollms.services.guardrails import enforcement as guardrail_enforcement
-
-            guardrail_enforcement.record_post_sync(
+            # STAGE1-SEAM: S4 guardrail-eval (POST /internal/v1/guardrail-eval,
+            # stage=post) via the client; same-process fallback is verbatim.
+            s4_client.guardrail_post(
                 db, text=text or "", user_id=spec.user_id, org_id=spec.org_id,
                 provider_id=spec.provider_id, model_id=spec.model_id,
                 api_key_id=spec.api_key_id, source="internal", endpoint="chat",
@@ -679,7 +798,9 @@ class GenerationManager:
             MessageStatus.FAILED: RequestStatus.FAILED,
         }
         cost = breakdown.legacy_triplet()
-        request_log_engine.record(
+        # STAGE1-SEAM: S4 request_logs (POST /internal/v1/ledger-append,
+        # target=request_logs) via the client; same-process fallback below.
+        s4_client.append_request_log(
             db,
             request_log_engine.RequestLogEntry(
                 user_id=spec.user_id,

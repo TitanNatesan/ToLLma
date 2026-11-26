@@ -1,0 +1,99 @@
+"""S2 /probe contract tests: validate/discover via the canonical draft path."""
+
+import pytest
+from fastapi.testclient import TestClient
+
+from apps.runtime_app.main import create_app
+
+from .conftest import (  # noqa: F401
+    PROVIDER_ID,
+    FakeAdapter,
+    FakeCredentialProvider,
+    fake_probe_ok,
+    future_ref,
+    make_adapter_factory,
+)
+
+
+def _probe_body(**overrides):
+    body = {"provider_type": "OPENAI", "credentials": {"api_key": "fake"}}
+    body.update(overrides)
+    return body
+
+
+def test_probe_valid_returns_models_and_caches(s2_client, auth_headers):
+    resp = s2_client.post("/internal/v1/probe", json=_probe_body(), headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["valid"] is True and payload["message"] == "credentials valid"
+    assert payload["latency_ms"] == pytest.approx(1.5)
+    assert payload["models"][0]["model_id"] == "mock-model"
+
+    calls = {"n": 0}
+
+    async def counting_probe(provider_type, credentials):
+        calls["n"] += 1
+        return await fake_probe_ok(provider_type, credentials)
+
+    seen: list = []
+    app = create_app(credential_provider=FakeCredentialProvider(),
+                     adapter_factory=make_adapter_factory(seen), probe_fn=counting_probe)
+    with TestClient(app) as client:
+        # fresh fingerprints (the fixture app already cached {"api_key": "fake"})
+        first = client.post("/internal/v1/probe",
+                            json=_probe_body(credentials={"api_key": "count-1"}),
+                            headers=auth_headers)
+        # different fingerprint => fresh probe, then cached on repeat
+        other = {"provider_type": "OPENAI", "credentials": {"api_key": "other"}}
+        second = client.post("/internal/v1/probe", json=other, headers=auth_headers)
+        third = client.post("/internal/v1/probe", json=other, headers=auth_headers)
+    assert first.status_code == 200 and second.status_code == 200 and third.status_code == 200
+    assert calls["n"] == 2  # third call served from Valkey
+
+
+def test_probe_invalid_is_502_with_envelope(s2_client, auth_headers):
+    async def failing_probe(provider_type, credentials):
+        return False, "provider rejected credentials (401)", 12.0, []
+
+    seen: list = []
+    app = create_app(credential_provider=FakeCredentialProvider(),
+                     adapter_factory=make_adapter_factory(seen), probe_fn=failing_probe)
+    with TestClient(app) as client:
+        resp = client.post("/internal/v1/probe",
+                           json=_probe_body(credentials={"api_key": "bad"}),
+                           headers=auth_headers)
+    assert resp.status_code == 502, resp.text
+    assert resp.json()["valid"] is False
+
+
+def test_probe_requires_exactly_one_carrier(s2_client, auth_headers):
+    neither = {"provider_type": "OPENAI"}
+    assert s2_client.post("/internal/v1/probe", json=neither,
+                           headers=auth_headers).status_code == 422
+    both = _probe_body(credential_ref=future_ref())
+    assert s2_client.post("/internal/v1/probe", json=both,
+                           headers=auth_headers).status_code == 422
+
+
+def test_probe_credential_ref_resolves_through_seam(s2_client, auth_headers):
+    body = {"provider_type": "OPENAI", "credential_ref": future_ref()}
+    resp = s2_client.post("/internal/v1/probe", json=body, headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["valid"] is True
+
+
+def test_probe_credential_ref_family_mismatch_is_422(s2_client, auth_headers):
+    body = {"provider_type": "ANTHROPIC_MESSAGES", "credential_ref": future_ref()}
+    resp = s2_client.post("/internal/v1/probe", json=body, headers=auth_headers)
+    assert resp.status_code == 422, resp.text
+
+
+def test_probe_rejects_unknown_provider_type(s2_client, auth_headers):
+    resp = s2_client.post("/internal/v1/probe",
+                           json=_probe_body(provider_type="NOPE"),
+                           headers=auth_headers)
+    assert resp.status_code == 422, resp.text
+
+
+def test_probe_needs_auth(s2_client):
+    assert s2_client.post("/internal/v1/probe", json=_probe_body()).status_code == 401

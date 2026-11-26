@@ -33,12 +33,12 @@ A requirement is VERIFIED only after implementation + tests + integration + inde
 | ID | Description | Owner | Status |
 |---|---|---|---|
 | S1-01 | Contracts + JSON Schemas + fixtures + ADR-01..14 | contract engineer | VERIFIED | 15 schemas, 10 fixtures (8/8 independent re-validation pass; stream fixtures use provider_stream_chunk naming), 14 ADRs; PricingSnapshot composite confirmed |
-| S1-02 | S1-Python extraction (apps/gateway_app; owns api/public_gateway, api/gateway, gateway engines, reliability, clients lib, generation driver) + S1-05 lifecycle seam | gateway engineer | IN_PROGRESS | spawned 2026-11-25 |
+| S1-02 | S1-Python extraction (apps/gateway_app 19 paths; clients lib; PersistPort) + S1-05 lifecycle seam | gateway engineer | IMPLEMENTED | 258+29 suites green (independently re-verified 41/41 + 38/38); CUTOVER list C-01..C-11 recorded |
 | S1-03 | S2 extraction (apps/runtime_app; adapters/factory/dispatch/translators/provider_health verbatim, /internal/v1/*) — credential_ref BLOCKED on ADR-11 human approval, local-decrypt seam only | provider runtime engineer | IN_PROGRESS | spawned 2026-11-25 |
-| S1-04 | S3+S4 logical split, one Python deployable (apps/platform_app; platform pkgs + workspace pkgs; internal key-context/spend/budget APIs) | platform + workspace engineers | IN_PROGRESS | spawned 2026-11-25, disjoint file sets |
-| S1-05 | Generation lifecycle design (ADR-12 proposal as basis; seam interfaces, same-process Stage 1, HTTP cut points documented) | gateway engineer (with S1-02) | IN_PROGRESS | spawned 2026-11-25 |
-| S1-06 | Ledger/outbox: typed append per owner, idempotent settle/refund, transactional outbox + Valkey Streams | database engineer | NOT_STARTED |
-| S1-07 | Compose: gateway-py + runtime-py + platform-workspace-py + postgres + valkey + qdrant + embd + ocr + laya, health/ready each | devops engineer | NOT_STARTED |
+| S1-04 | S3+S4 logical split, one Python deployable (apps/platform_app 347 paths incl 11 internal; S1-05 seam; ownership ratchet) | platform + workspace engineers | IMPLEMENTED | 750/751 platform + workspace suites green (1 env red); orchestrator mounted 3 remaining S4 internal routers |
+| S1-05 | Generation lifecycle (S4 creates IDs/owns rows, S1 owns SSE session/buffers; finalize via (request_id, idempotency_key)) | gateway engineer | IMPLEMENTED | PersistPort + lifecycle doc; suites green |
+| S1-06 | Ledger/outbox: typed append per owner, idempotent settle/refund, transactional outbox + Valkey Streams | database engineer | IN_PROGRESS | spawned 2026-11-26 |
+| S1-07 | Compose: gateway-py + runtime-py + platform-workspace-py + deps, health/ready each, local dev doc | devops engineer | IN_PROGRESS | spawned 2026-11-26 |
 | S1-08 | Stage 1 tests: unit + service integration + contracts + E2E flows A–I + security + failure injection | testing engineer | NOT_STARTED |
 | S1-09 | `docs/migration/stage-1/PYTHON_MICROSERVICE_COMPLETION_REPORT.md` + gate checklist | orchestrator | NOT_STARTED |
 
@@ -65,4 +65,6 @@ A requirement is VERIFIED only after implementation + tests + integration + inde
 2. AUD-01 drift: audit docs cite `org`-era line numbers/counts; treat as approximate.
 3. AUD-02 assumptions RATIFIED 2026-11-25: model_repository*→S4 (sync scheduler + lookup callers are intelligence), guardrail tables→S4 (S1 holds compiled deterministic snapshot only, ADR-08). Binding on S1-04.
 4. `docker-compose.safe.yml` referenced in prior session notes does not exist; stock `docker-compose.yml` + `-p tollms` is the isolation mechanism.
+6. ADR-11 APPROVED by human 2026-11-26 (60s single-use credential_ref S3→S1→S2); broker implementation queued post-extraction.
+7. Parallel-agent protocol (learned): isolated TOLLMS_TEST_DB + VALKEY_DB per agent; no whole-dir moves under backend/apps/ while parallel workshares it; orchestrator owns layout.
 5. No backend CI, no ruff/mypy installed — quality gates must be defined in Stage 1.

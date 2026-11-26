@@ -1,0 +1,154 @@
+"""S3 internal seam: spend snapshot + budget holds for S1 (Stage 1, same-process).
+
+Contracts: INTER_SERVICE_CONTRACTS §11 (BudgetReservation / Settlement /
+Refund via `services.budgets.holds`; spend = ledger actuals in-window + OPEN
+holds only; settled rows audit-only). No new logic: every endpoint delegates
+to the existing holds/pools functions with `ctx=None` (Valkey untouched,
+TTL-heal), which is the documented seam for context-free callers.
+
+# STAGE1-SEAM: same-process callers only. Policy gating (`enforce_chat_policy`
+ordering owner->enabled/expired->IP->allow-list->spend->pools->Valkey) stays
+S1-side before POSTing reserve; the HTTP cut (S1-06+) adds
+X-Service-Name/Version caller checks per §3.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from decimal import Decimal
+
+from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from tollms.core.deps import get_db
+from tollms.core.exceptions import NotFoundError, ValidationError
+from tollms.models.budgets import SCOPES, BudgetHold
+from tollms.services.budgets import holds as hold_service
+from tollms.services.budgets import pools as pool_service
+
+internal_router = APIRouter(prefix="/internal/v1", tags=["internal"])
+
+_MICROS_PER_USD = Decimal(1_000_000)
+
+
+class SpendSnapshotOut(BaseModel):
+    scope_type: str
+    scope_id: uuid.UUID
+    spent_micros: int
+    spent_usd: str
+    ledger_micros: int
+    open_holds_micros: int
+
+
+class BudgetReservationIn(BaseModel):
+    scope_type: str
+    scope_id: uuid.UUID
+    amount_micros: int = Field(gt=0)
+    request_id: str
+    api_key_id: uuid.UUID | None = None
+    run_id: uuid.UUID | None = None
+    ttl_seconds: int = Field(default=300, ge=1)
+
+
+class BudgetSettlementIn(BaseModel):
+    hold_id: uuid.UUID
+    tokens: int = Field(ge=0)
+    actual_cost_usd: str
+    request_id: str
+
+
+class BudgetRefundIn(BaseModel):
+    hold_id: uuid.UUID
+    request_id: str
+    reason: str = Field(pattern="^(cancel|fail|timeout|duplicate)$")
+
+
+class BudgetHoldOut(BaseModel):
+    hold_id: uuid.UUID
+    scope_type: str | None = None
+    scope_id: uuid.UUID | None = None
+    amount_micros: int | None = None
+    status: str
+    expires_at: datetime | None = None
+
+
+def _hold_out(hold: BudgetHold) -> BudgetHoldOut:
+    return BudgetHoldOut(
+        hold_id=hold.id,
+        scope_type=hold.scope_type,
+        scope_id=hold.scope_id,
+        amount_micros=hold.amount_micros,
+        status=hold.status,
+        expires_at=hold.expires_at,
+    )
+
+
+@internal_router.get("/spend-snapshot", response_model=SpendSnapshotOut)
+def read_spend_snapshot(
+    scope_type: str = Query(),
+    scope_id: uuid.UUID = Query(),
+    db: Session = Depends(get_db),
+) -> SpendSnapshotOut:
+    """Dual-ledger SUM + OPEN holds for one scope, fail-open 0 (§11)."""
+    if scope_type not in SCOPES:
+        raise ValidationError(f"unknown scope_type: {scope_type!r}")
+    ledger_micros, holds_micros = pool_service.spend_snapshot_micros(
+        db, scope_type=scope_type, scope_id=scope_id
+    )
+    total = ledger_micros + holds_micros
+    return SpendSnapshotOut(
+        scope_type=scope_type,
+        scope_id=scope_id,
+        spent_micros=total,
+        spent_usd=str(Decimal(total) / _MICROS_PER_USD),
+        ledger_micros=ledger_micros,
+        open_holds_micros=holds_micros,
+    )
+
+
+@internal_router.post("/budget-reserve", response_model=BudgetHoldOut, status_code=201)
+def reserve_budget(body: BudgetReservationIn, db: Session = Depends(get_db)) -> BudgetHoldOut:
+    """Insert a `held` reservation mirror (`create_hold`: 422 on bad scope/amount)."""
+    hold = hold_service.create_hold(
+        db,
+        scope_type=body.scope_type,
+        scope_id=body.scope_id,
+        amount_usd=Decimal(body.amount_micros) / _MICROS_PER_USD,
+        api_key_id=body.api_key_id,
+        run_id=body.run_id,
+        ttl_seconds=body.ttl_seconds,
+    )
+    return _hold_out(hold)
+
+
+@internal_router.post("/budget-settle", response_model=BudgetHoldOut)
+def settle_budget(body: BudgetSettlementIn, db: Session = Depends(get_db)) -> BudgetHoldOut:
+    """held -> settled (row guard `status == 'held'`; replay returns current row)."""
+    try:
+        actual_cost = Decimal(body.actual_cost_usd)
+    except Exception:
+        raise ValidationError("actual_cost_usd must be a decimal string") from None
+    if actual_cost < 0:
+        raise ValidationError("actual_cost_usd must be >= 0")
+    hold = hold_service.settle_hold(
+        db, body.hold_id, tokens=body.tokens,
+        actual_cost=actual_cost, request_id=body.request_id,
+    )
+    if hold is None:
+        raise NotFoundError(f"hold {body.hold_id} not found")
+    return _hold_out(hold)
+
+
+@internal_router.post("/budget-refund", response_model=BudgetHoldOut)
+def refund_budget(body: BudgetRefundIn, db: Session = Depends(get_db)) -> BudgetHoldOut:
+    """held -> refunded, 0/0 reservation release (row guard; replay is idempotent).
+
+    `reason` is carried for S1-side audit; the hold row has no reason column
+    (no migration in Stage 1), so it is accepted and not stored.
+    """
+    hold = hold_service.refund_hold(db, body.hold_id, request_id=body.request_id)
+    if hold is None:
+        raise NotFoundError(f"hold {body.hold_id} not found")
+    return _hold_out(hold)

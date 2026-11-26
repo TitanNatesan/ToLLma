@@ -79,13 +79,21 @@ from tollms.api.gateway.schemas import (
 from tollms.api.models.schemas import ModelRead, read_model
 from tollms.services import generation as generation_engine
 from tollms.services.api_keys import keys as key_engine
+from tollms.services.clients import s2 as s2_client
+from tollms.services.clients import s4 as s4_client
 from tollms.services.gateway import key_policy
 from tollms.services.generation import GenerationSpec
 from tollms.services.gateway.adapters.base import ChatMessage, StreamChunk
-from tollms.services.model_repository.lookup import find_for_model
 from tollms.services.observability.events import emit, incr_counter
 from tollms.api.models.service import get_model
 from tollms.api.providers.service import decrypted_credentials, get_provider, request_revalidation
+
+
+# S1 -> S4 seam binding (Stage 1: same-process client fallback from
+# services/clients; Stage 2: HTTP). This module-global name is the
+# long-standing patch surface for tests — keep it stable and call it
+# (never the engine directly).
+find_for_model = s4_client.find_model_entry
 
 logger = logging.getLogger(__name__)
 
@@ -209,6 +217,7 @@ def media_options(endpoint: str) -> dict:
 
 def media_cost_estimate(db: Session, provider, model, endpoint: str, options: dict) -> CostEstimate:
     """Estimated cost for one media generation, honouring the media rate card."""
+    # STAGE1-SEAM: S4 model-entry (GET /internal/v1/model-entry).
     repo = find_for_model(db, provider.provider_type.value, model.model_id)
     card = media_rate_card(model, repo)
     if endpoint == "images/generations":
@@ -238,6 +247,7 @@ def caching_for_model(db: Session, provider, model, conversation_id=None) -> cac
     """
     if _is_media_model(model):
         return caching_engine.plan(provider.provider_type.value, supported=False)
+    # STAGE1-SEAM: S4 model-entry (GET /internal/v1/model-entry).
     repo = find_for_model(db, provider.provider_type.value, model.model_id)
     return caching_engine.plan(
         provider.provider_type.value,
@@ -328,8 +338,6 @@ class _MediaGenerationAdapter(BaseProviderAdapter):
         return cost
 
     async def chat_stream(self, messages) -> AsyncIterator[StreamChunk]:
-        from tollms.services.gateway.dispatch import call_endpoint
-
         kind = "image" if self.media_endpoint == "images/generations" else "video"
         options = dict(self.options)
         endpoint = self.media_endpoint
@@ -367,7 +375,11 @@ class _MediaGenerationAdapter(BaseProviderAdapter):
                 if kind == "image" and self.count > 1:
                     yield StreamChunk(delta=f"Generating image ({index + 1} of {self.count})…\n")
                 payloads.append(
-                    await call_endpoint(self.adapter, endpoint, prompt=self.prompt, options=options)
+                    # STAGE1-SEAM: S2 invoke (media endpoint) via the client.
+                    await s2_client.call_endpoint(
+                        self.adapter, endpoint, provider_key=None,
+                        prompt=self.prompt, options=options,
+                    )
                 )
         except Exception as exc:
             yield StreamChunk(delta=f"\nGeneration failed: {exc}")
@@ -607,6 +619,7 @@ def _chat_estimate(
     available at this layer, so this is a floor, not the bytes-aware figure.
     """
     tokens = max(1, len(text or "") // 4) + max(0, media_tokens)
+    # STAGE1-SEAM: S4 model-entry (GET /internal/v1/model-entry).
     repo = find_for_model(db, provider.provider_type.value, model.model_id)
     cost = calculate(UsageTokens(prompt=tokens), prices_for_model(model, repo)).total_cost
     return tokens, cost
@@ -648,10 +661,10 @@ def _enforce_chat_key(
     # api_key_id=None): unpriced traffic is still inspected, and blocks raise
     # before any row creation or provider I/O by the caller.
     if pre_text is not None:
-        from tollms.services.guardrails import enforcement as guardrail_enforcement
-
         try:
-            guardrail_enforcement.check_pre_sync(
+            # STAGE1-SEAM: S4 guardrail-eval (POST /internal/v1/guardrail-eval,
+            # stage=pre); same-process fallback is check_pre_sync verbatim.
+            s4_client.guardrail_pre(
                 db, text=pre_text, user_id=pre_user_id,
                 provider_id=provider.id, model_id=model.id,
                 api_key_id=api_key.id if api_key is not None else None,
@@ -691,9 +704,9 @@ def _guardrail_post(
     usage counters. Returns the worst action; non-streaming callers withhold
     delivery when it is blocked (buffer_then_inspect only)."""
     try:
-        from tollms.services.guardrails import enforcement as guardrail_enforcement
-
-        return guardrail_enforcement.record_post_sync(
+        # STAGE1-SEAM: S4 guardrail-eval (POST /internal/v1/guardrail-eval,
+        # stage=post); same-process fallback is record_post_sync verbatim.
+        return s4_client.guardrail_post(
             db, text=text or "", user_id=user_id,
             org_id=org_attribution(db, provider, user_id),
             provider_id=provider.id, model_id=model.id, api_key_id=api_key_id,
@@ -740,10 +753,12 @@ async def _promptlog_capture(
     """
     try:
         from tollms.services.observability.spans import new_span, resolve_trace_id
-        from tollms.services.prompt_logging import queue as promptlog_queue
 
         span = new_span(resolve_trace_id(conversation_id, generation_id, request_id))
-        promptlog_queue.enqueue_post(
+        # STAGE1-SEAM: prompt-log ledger write moves behind ledger-append
+        # when S4 defines its target (no contract yet); same-process
+        # fallback below is today's enqueue_post verbatim.
+        s4_client.enqueue_promptlog(
             db, input_text=input_text, output_text=output_text, user_id=user_id,
             org_id=org_id, api_key_id=getattr(api_key, "id", None),
             key_provenance=None,
@@ -1077,6 +1092,7 @@ def _finalize_usage(
         cache_write=result.cache_write_tokens or 0,
         reasoning=result.reasoning_tokens or 0,
     )
+    # STAGE1-SEAM: S4 model-entry (GET /internal/v1/model-entry).
     repo = find_for_model(db, provider.provider_type.value, model.model_id)
     prices = prices_for_model(model, repo)
     breakdown = calculate(tokens, prices)
@@ -1212,6 +1228,9 @@ async def run_chat(
     ctx: key_engine.KeyContext | None = None
     org_cap: Decimal | None = None
     try:
+        # STAGE1-SEAM: S3 mints the credential and S2 builds the adapter
+        # (POST /internal/v1/invoke with credential_ref); until the broker
+        # exists, decrypt + build in-process — unchanged semantics.
         credentials = decrypted_credentials(provider)
         adapter = build_adapter(provider, model, credentials, transport)
         adapter.reasoning_level = _adapter_reasoning_level(provider, model, data.reasoning_level)
@@ -1274,8 +1293,13 @@ async def run_chat(
             "gateway chat: provider=%s model=%s conv=%s attachments=%d media=%d",
             provider.provider_type, model.model_id, conv_id, len(rows), len(media),
         )
-        result = await reliability.guarded_call(
-            lambda: adapter.chat(history), provider_key=str(provider.id),
+        # STAGE1-SEAM: provider execution runs through the S2 client (POST
+        # /internal/v1/invoke in Stage 2); same-process fallback below is
+        # today's breaker-guarded adapter call verbatim.
+        result = await s2_client.chat(
+            adapter, history,
+            provider_key=str(provider.id),
+            request_id=request_id,
         )
         latency_ms = (time.monotonic() - start) * 1000
         tokens, total, breakdown, estimated, price_pin, priced = _finalize_usage(
@@ -1344,7 +1368,10 @@ async def run_chat(
             )
         )
         touch(db, conv)
-        request_log_engine.record(
+        # STAGE1-SEAM: S4 request_logs (POST /internal/v1/ledger-append,
+        # target=request_logs); same-process fallback keeps the caller-owned
+        # commit semantics verbatim.
+        s4_client.append_request_log(
             db,
             request_log_engine.RequestLogEntry(
                 user_id=user_id,
@@ -1437,7 +1464,9 @@ async def run_chat(
                 failed_org_id = org_attribution(db, provider, user_id)
             except Exception:
                 failed_org_id = None
-            request_log_engine.record(
+            # STAGE1-SEAM: S4 request_logs (POST /internal/v1/ledger-append,
+            # target=request_logs); same-process fallback is verbatim.
+            s4_client.append_request_log(
                 db,
                 request_log_engine.RequestLogEntry(
                     user_id=user_id,
@@ -1525,6 +1554,9 @@ async def _setup_generation(
     # Ownership check for a pre-existing conversation (no rows touched).
     if data.conversation_id is not None:
         get_conversation(db, data.conversation_id, user_id)
+    # STAGE1-SEAM: S3 mints the credential and S2 builds the adapter
+    # (POST /internal/v1/invoke with credential_ref); until the broker
+    # exists, decrypt + build in-process — unchanged semantics.
     credentials = decrypted_credentials(provider)
     adapter = build_adapter(provider, model, credentials, transport)
     adapter.reasoning_level = _adapter_reasoning_level(provider, model, data.reasoning_level)
@@ -2185,7 +2217,11 @@ def _build_chat_adapter(
     transport: httpx.AsyncBaseTransport | None,
     reasoning_level: str | None,
 ) -> BaseProviderAdapter:
-    """Provider adapter for a chat turn; media generations wrap it later."""
+    """Provider adapter for a chat turn; media generations wrap it later.
+
+    STAGE1-SEAM: S3 mints the credential and S2 builds the adapter (POST
+    /internal/v1/invoke with credential_ref); in-process until the broker exists.
+    """
     credentials = decrypted_credentials(provider)
     adapter = build_adapter(provider, model, credentials, transport)
     adapter.reasoning_level = _adapter_reasoning_level(provider, model, reasoning_level)

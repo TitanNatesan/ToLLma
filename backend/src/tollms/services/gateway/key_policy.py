@@ -326,9 +326,12 @@ def _deny_over_pools(
     event to the pool ledger. Lazy import: budgets engines must stay
     importable without the gateway layer (no top-level cycle).
     """
-    from tollms.services.budgets import pools as budget_pools
+    # STAGE1-SEAM: S3 budget-pool check (no contract path yet; holds API in
+    # §11 covers reserve/settle/refund) via the client; same-process
+    # fallback is today's check_pools verbatim, including fail-open polarity.
+    from tollms.services.clients import s3 as s3_client
 
-    hit = budget_pools.check_pools(db, ctx, Decimal(str(estimated_cost or 0)))
+    hit = s3_client.check_pools(db, ctx, Decimal(str(estimated_cost or 0)))
     if hit is None:
         return None
     return hit

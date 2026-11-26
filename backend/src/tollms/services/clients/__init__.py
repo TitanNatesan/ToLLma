@@ -1,0 +1,24 @@
+"""S1 internal HTTP clients: S1 -> S2/S3/S4 seams (Stage 1 of the split).
+
+Every function here is contract-shaped (``docs/migration/contracts/*.schema.json``,
+``docs/migration/architecture/INTER_SERVICE_CONTRACTS.md``) with a same-process
+fallback that runs today's code path byte-identically. The fallback is the live
+path until the owning service deploys its ``/internal/v1/*`` endpoint — each
+fallback is marked ``# STAGE1-SEAM`` with its target endpoint, and every one is
+a CUTOVER item in the S1-02 report.
+
+Rules for this package (it is shared read-only by sibling engineers):
+
+* services-only imports (``tollms.services.*``); never ``tollms.api`` —
+  enforced by ``tests/test_services_boundary.py``.
+* Fallbacks lazy-import the engine inside the function body (no import cycles,
+  no startup cost) and never change semantics: same args in, same value out.
+* No behavior change: HTTP branches only run when the matching ``*_BASE_URL``
+  env var is set (unset in Stage 1), and only for endpoints the contract
+  already defines. Where the contract defines no path yet, there is no HTTP
+  branch — just the fallback plus a CUTOVER pointer.
+"""
+
+from tollms.services.clients import base, s2, s3, s4
+
+__all__ = ["base", "s2", "s3", "s4"]

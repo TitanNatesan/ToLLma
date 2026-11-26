@@ -1,0 +1,79 @@
+"""S2 Provider Runtime app factory. Standalone deployable::
+
+    cd backend && ../.venv/bin/uvicorn apps.runtime_app.main:app --port 8002
+
+Lifespan is Valkey-only (probe-result caching): no schedulers, no DB engine,
+no generation state. S2 owns no tables — the only DB touch in Stage 1 is the
+``LocalCredentialProvider`` read-only provider-row lookup, which moves behind
+the broker redeem on CUTOVER (then S2 opens no DB connections at all).
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from tollms.core.exceptions import register_handlers
+from tollms.services import cache as cache_service
+
+from apps.runtime_app.credentials import LocalCredentialProvider
+from apps.runtime_app.routers.invoke import router as invoke_router
+from apps.runtime_app.routers.probe import router as probe_router
+from apps.runtime_app.wiring import default_adapter_factory, default_probe_fn
+
+logger = logging.getLogger(__name__)
+
+SERVICE_NAME = "s2-provider-runtime"
+SERVICE_VERSION = "0.1.0"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    await cache_service.connect()  # probe caching only; tolerant when down
+    yield
+    await cache_service.disconnect()
+
+
+def create_app(
+    *,
+    credential_provider=None,
+    adapter_factory=None,
+    probe_fn=None,
+) -> FastAPI:
+    """Seams are injectable for contract tests; production uses the defaults."""
+    app = FastAPI(
+        title="ToLLma Provider Runtime (S2)",
+        description="Versioned internal provider execution: invoke + probe.",
+        version=SERVICE_VERSION,
+        lifespan=lifespan,
+    )
+    register_handlers(app)  # canonical envelopes (422/401/403/502/...)
+    app.state.credential_provider = credential_provider or LocalCredentialProvider()
+    app.state.adapter_factory = adapter_factory or default_adapter_factory
+    app.state.probe_fn = probe_fn or default_probe_fn
+
+    @app.get("/health/live")
+    def live() -> dict:
+        return {"status": "ok", "service": SERVICE_NAME, "version": SERVICE_VERSION}
+
+    @app.get("/health/ready")
+    async def ready() -> dict:
+        # S2 serves from code+adapters; Valkey is best-effort (bypass on
+        # outage), so readiness reports its state instead of 503ing on it.
+        reachable = await cache_service.ping()
+        return {
+            "status": "ok",
+            "service": SERVICE_NAME,
+            "valkey": "reachable" if reachable else "bypass",
+        }
+
+    app.include_router(invoke_router)
+    app.include_router(probe_router)
+    logger.info("%s %s ready", SERVICE_NAME, SERVICE_VERSION)
+    return app
+
+
+app = create_app()

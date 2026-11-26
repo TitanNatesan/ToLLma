@@ -48,7 +48,9 @@ from tollms.services.cost_estimator import (
     estimate_video_cost,
     media_rate_card,
 )
-from tollms.services.gateway import dispatch
+from tollms.services.clients import s2 as s2_client
+from tollms.services.clients import s3 as s3_client
+from tollms.services.clients import s4 as s4_client
 from tollms.services.reliability import breaker as reliability
 from tollms.services.reliability import idempotency as idem_store
 from tollms.services.reliability import reconcile as accounting
@@ -58,7 +60,7 @@ from tollms.services.gateway.adapters.base import (
     StreamChunk,
     _accumulate_tool_call,
 )
-from tollms.services.gateway.api_logs import ApiLogEntry, log_request
+from tollms.services.gateway.api_logs import ApiLogEntry
 from tollms.services.gateway.costing import (
     CostBreakdown,
     UsageTokens,
@@ -72,8 +74,15 @@ from tollms.services.gateway.limits import LimitsDecision, check_request, record
 from tollms.services.gateway import key_policy as key_policy_engine
 from tollms.services.gateway.model_resolution import ResolvedModel, resolve_model
 from tollms.services.gateway.unified import UnifiedRequest
-from tollms.services.model_repository.lookup import find_for_model
 from tollms.services.observability.events import emit, incr_counter
+
+
+# S1 -> S3/S4 seam bindings (Stage 1: same-process client fallbacks from
+# services/clients; Stage 2: HTTP). These module-global names are the
+# long-standing patch surface for tests — keep them stable and call them
+# (never the engines directly).
+find_for_model = s4_client.find_model_entry
+log_request = s3_client.append_api_log
 
 logger = logging.getLogger(__name__)
 
@@ -287,6 +296,7 @@ def _prompt_tokens(unified: UnifiedRequest) -> int:
 
 
 def _media_rate_card_for(db: Session, provider: Provider, model: AIModel):
+    # STAGE1-SEAM: S4 model-entry (GET /internal/v1/model-entry).
     return media_rate_card(model, find_for_model(db, provider.provider_type.value, model.model_id))
 
 
@@ -312,6 +322,7 @@ def _estimated_cost(db: Session, provider: Provider, model: AIModel, unified: Un
             high=card.image_high,
         ).estimated_cost
     tokens = UsageTokens(prompt=_prompt_tokens(unified))
+    # STAGE1-SEAM: S4 model-entry (GET /internal/v1/model-entry).
     repo = find_for_model(db, provider.provider_type.value, model.model_id)
     return calculate(tokens, prices_for_model(model, repo)).total_cost
 
@@ -338,6 +349,7 @@ def _finalize_usage(
         cache_write=usage.cache_write_tokens or 0,
         reasoning=usage.reasoning_tokens or 0,
     )
+    # STAGE1-SEAM: S4 model-entry (GET /internal/v1/model-entry).
     repo = find_for_model(db, provider.provider_type.value, model.model_id)
     prices = prices_for_model(model, repo)
     breakdown = calculate(tokens, prices)
@@ -397,6 +409,9 @@ def _log_request(
         usage_estimated=usage_estimated,
     )
     try:
+        # STAGE1-SEAM: S3 api_request_logs (POST /internal/v1/ledger-append,
+        # target=api_request_logs); same-process fallback keeps the
+        # savepoint-isolated, caller-owned-commit semantics verbatim.
         log_request(db, entry)
     except Exception:
         logger.warning("public gateway: log_request failed", exc_info=True)
@@ -621,6 +636,9 @@ def _prepare(
     if not decision.allowed:
         raise _LimitsDenied(_denied_result(decision))
     try:
+        # STAGE1-SEAM: S3 mints the credential and S2 builds the adapter
+        # (POST /internal/v1/invoke with credential_ref); until the broker
+        # exists, decrypt + build in-process — unchanged semantics.
         credentials = decrypted_credentials(provider)
         adapter = build_adapter(provider, model, credentials)
     except Exception:
@@ -761,11 +779,11 @@ def _guardrail_text(unified: UnifiedRequest) -> str:
 
 def _guardrail_pre(db: Session, ctx: KeyContext, unified: UnifiedRequest,
                    provider: Provider, model: AIModel, meta: ClientMeta) -> None:
-    """Public-plane pre hook. Lazy import: guardrail engines never import api."""
+    """Public-plane pre hook. Routes through the S4 client (services never import api)."""
     try:
-        from tollms.services.guardrails import enforcement as guardrail_enforcement
-
-        guardrail_enforcement.check_pre_sync(
+        # STAGE1-SEAM: S4 guardrail-eval (POST /internal/v1/guardrail-eval,
+        # stage=pre); same-process fallback is check_pre_sync verbatim.
+        s4_client.guardrail_pre(
             db, text=_guardrail_text(unified),
             action_text=_guardrail_action_text(unified),
             user_id=ctx.user_id, org_id=getattr(ctx, "org_id", None),
@@ -786,9 +804,9 @@ def _guardrail_post(db: Session, prepared: "_Prepared", text: str, *,
     happened — a blocked verdict is still recorded as blocked, never
     downgraded)."""
     try:
-        from tollms.services.guardrails import enforcement as guardrail_enforcement
-
-        return guardrail_enforcement.record_post_sync(
+        # STAGE1-SEAM: S4 guardrail-eval (POST /internal/v1/guardrail-eval,
+        # stage=post); same-process fallback is record_post_sync verbatim.
+        return s4_client.guardrail_post(
             db, text=text or "",
             action_text=_guardrail_post_action_text(text or "", tool_calls),
             user_id=prepared.ctx.user_id,
@@ -824,7 +842,9 @@ async def _promptlog_capture(db: Session, prepared: _Prepared, *,
     never touches Valkey usage counters, never logs content or raw keys."""
     try:
         from tollms.services.observability.spans import new_span
-        from tollms.services.prompt_logging import queue as promptlog_queue
+        # STAGE1-SEAM: prompt-log ledger write moves behind ledger-append
+        # when S4 defines its target (no contract yet); same-process
+        # fallback below is today's enqueue_post verbatim.
 
         ctx = prepared.ctx
         unified = prepared.unified
@@ -836,7 +856,7 @@ async def _promptlog_capture(db: Session, prepared: _Prepared, *,
                 "stop": unified.stop,
             }.items() if v is not None
         }
-        promptlog_queue.enqueue_post(
+        s4_client.enqueue_promptlog(
             db, input_text=input_text, output_text=output_text,
             user_id=ctx.user_id, org_id=getattr(ctx, "org_id", None),
             api_key_id=ctx.key_id,
@@ -1242,9 +1262,15 @@ async def _execute_chat(db: Session, prepared: _Prepared) -> ChatOutcome:
         # checking chat would let tool-less adapters (Gemini/Vertex) slip
         # through to a silent text-only success.
         tool_kwargs = _tool_kwargs(prepared.adapter.chat_stream, prepared.unified)
-        result = await reliability.guarded_call(
-            lambda: prepared.adapter.chat(prepared.messages, **tool_kwargs),
+        # STAGE1-SEAM: provider execution runs through the S2 client (POST
+        # /internal/v1/invoke in Stage 2); same-process fallback below is
+        # today's breaker-guarded adapter call verbatim.
+        result = await s2_client.chat(
+            prepared.adapter, prepared.messages,
             provider_key=str(prepared.provider.id),
+            request_id=prepared.meta.request_id,
+            unified=prepared.unified,
+            **tool_kwargs,
         )
         latency_ms = (time.monotonic() - started) * 1000
         tokens, total, breakdown, estimated, price_pin, priced = _finalize_usage(
@@ -1353,10 +1379,12 @@ async def _execute_media(db: Session, prepared: _Prepared) -> MediaOutcome:
     adapter = prepared.adapter
     try:
         if unified.endpoint == "videos":
-            payload = await dispatch.call_endpoint(
+            # STAGE1-SEAM: S2 invoke (media endpoint) via the client.
+            payload = await s2_client.call_endpoint(
                 adapter,
                 "video/generations",
                 provider_key=str(prepared.provider.id),
+                request_id=prepared.meta.request_id,
                 prompt=unified.prompt,
                 options=_pick_options(adapter.generate_video, options, ("size", "seconds")),
             )
@@ -1379,8 +1407,10 @@ async def _execute_media(db: Session, prepared: _Prepared) -> MediaOutcome:
                 kwargs["image_bytes"] = edit_image
             count = max(1, int(options.get("n") or 1))
             payloads = [
-                await dispatch.call_endpoint(
+                # STAGE1-SEAM: S2 invoke (media endpoint) via the client.
+                await s2_client.call_endpoint(
                     adapter, "images/generations", provider_key=str(prepared.provider.id),
+                    request_id=prepared.meta.request_id,
                     prompt=unified.prompt, options=kwargs,
                 )
                 for _ in range(count)
@@ -1917,7 +1947,13 @@ async def _stream_chat(
     for frame in _open():
         yield frame
     try:
-        async for chunk in prepared.adapter.chat_stream(prepared.messages, **tool_kwargs):
+        # STAGE1-SEAM: S2 invoke (SSE) via the client; same-process fallback
+        # is today's direct adapter iteration verbatim (no retry after bytes).
+        async for chunk in s2_client.chat_stream(
+            prepared.adapter, prepared.messages,
+            request_id=prepared.meta.request_id,
+            unified=prepared.unified, **tool_kwargs,
+        ):
             _absorb(result, chunk)
             if chunk.tool_call_delta:
                 for frame in _tool_frame(chunk.tool_call_delta):
