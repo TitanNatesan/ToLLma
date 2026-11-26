@@ -5404,3 +5404,11 @@ Implemented: rust/s1-gateway (Axum/Tokio, 85/85 tests, clippy/fmt clean); review
 Files Changed: rust/s1-gateway (16 modules + 8 test targets), docs/migration/{stage-2,final,FINAL_MIGRATION_REPORT,REQUIREMENT_TRACKER}.
 Testing Performed: backend 2132/2/68/0; rust 85/85; security 183/183; fixtures 10/10; failure injection green; parity differentials green.
 Architecture Notes: Python S1 retained as rollback; outbox relay + redeem HTTP + traffic cutover staged; tollms infra moved to host 5433/6380 after external container removal (volumes intact, OneOps untouched).
+
+## 2026-11-26 - Quality mission: Part 3 ruled, Part 4 Wave 0 done
+
+Requirement: AIDLC orchestration config audit + canonical service naming decision.
+Implemented: approved P1-P6 clarifications, P7A rust agent+rules, P9 sweep commands; deferred P8 (CI), rejected P10 (reviewer hermetic). Amended ADR-14 with canonical set (gateway / gateway-python-legacy / provider-runtime / platform-workspace) + env-var + module-dir policy. Physical rename waves deferred until after module test loop; Wave 4 SKIP default; Wave 5 rides cutover.
+Files Changed: AGENTS.md, rules/{backend,rust}.md, agents/{tester,rust}.md, commands/{module-sweep,failure-loop}.md, ADR-14, docs/quality/{baseline,orchestration,architecture}.
+Testing Performed: frontmatter validation; baseline re-confirmed (backend 2132/2-env/68/0, rust 85/85, fe 528).
+Architecture Notes: identity renames must never touch module paths, DB, routes, secrets, history.
