@@ -199,7 +199,7 @@ def test_migration_head_is_guardrails() -> None:
 
     cfg = Config("alembic.ini")
     heads = ScriptDirectory.from_config(cfg).get_heads()
-    assert list(heads) == ["325e07fea96b"], heads  # single head: P1 scoped idempotency
+    assert list(heads) == ["1cc5e1d21232"], heads  # single head: S1-06 outbox (parent 325e07fea96b)
 
 
 def test_monitor_failure_is_fallback_continued(db: Session, user_factory) -> None:

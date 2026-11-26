@@ -39,14 +39,14 @@ A requirement is VERIFIED only after implementation + tests + integration + inde
 | S1-05 | Generation lifecycle (S4 creates IDs/owns rows, S1 owns SSE session/buffers; finalize via (request_id, idempotency_key)) | gateway engineer | IMPLEMENTED | PersistPort + lifecycle doc; suites green |
 | S1-06 | Ledger/outbox (outbox_events + relay + settle/refund once-semantics; single head 1cc5e1d21232) | database engineer | IMPLEMENTED | 8/8 new + 63/63 ledger suites green (independently re-verified 58/58); relay deployment = cutover item |
 | S1-07 | Compose (gateway-py 8101, runtime-py 8102, platform-py 8000; config parses; image builds) + MICROSERVICE_DEVELOPMENT.md | devops engineer | IMPLEMENTED | independently verified config + OpenAPI parity; services not started (cutover at S1-08) |
-| S1-08 | Stage 1 tests: unit + service integration + contracts + E2E flows A–I + security + failure injection | testing engineer | NOT_STARTED |
-| S1-09 | `docs/migration/stage-1/PYTHON_MICROSERVICE_COMPLETION_REPORT.md` + gate checklist | orchestrator | NOT_STARTED |
+| S1-08 | Stage 1 tests (regression 2129/5-explained, inter-service HTTP, E2E, security 183/183, failure injection) | testing engineer | IMPLEMENTED | S1-08a + S1-08b reports; STAGE 1 GATE PASSED 2026-11-26 |
+| S1-09 | `docs/migration/stage-1/PYTHON_MICROSERVICE_COMPLETION_REPORT.md` + gate checklist | orchestrator | VERIFIED | gate PASS written 2026-11-26 |
 
 ## S2 — Stage 2 Rust migration (blocked on S1 gate)
 
 | ID | Description | Owner | Status |
 |---|---|---|---|
-| S2-01 | Rust S1: ingress, limits, policy, deterministic guardrails, costing (rust_decimal), orchestration, streaming | gateway engineer | NOT_STARTED (blocked: S1 gate) |
+| S2-01 | Rust S1: ingress, limits, policy, deterministic guardrails, costing (rust_decimal), orchestration, streaming | gateway engineer | IN_PROGRESS | spawned 2026-11-26, gate passed |
 | S2-02 | Cross-language differential tests (fixtures vs Python behavior) | testing engineer | NOT_STARTED |
 | S2-03 | Shadow comparison + config-gated cutover, Python gateway retained for rollback | gateway + devops engineers | NOT_STARTED |
 | S2-04 | `docs/migration/stage-2/*` reports | orchestrator | NOT_STARTED |
