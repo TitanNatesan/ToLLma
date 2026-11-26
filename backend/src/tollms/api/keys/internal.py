@@ -15,19 +15,27 @@ X-Service-Name/Version caller checks per §3 and must NOT accept raw secrets
 
 from __future__ import annotations
 
+import hmac
 import logging
+import os
 import re
+import secrets
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Header
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from tollms.core.deps import get_db
-from tollms.core.exceptions import NotFoundError, ValidationError
+from tollms.core.exceptions import (
+    AuthenticationError,
+    NotFoundError,
+    ServiceUnavailableError,
+    ValidationError,
+)
 from tollms.models.api_key import ApiKey
 from tollms.models.user import User
 from tollms.services.api_keys import keys as key_engine
@@ -195,3 +203,103 @@ def read_key_context_by_hash(body: KeyHashIn, db: Session = Depends(get_db)) -> 
     except Exception:
         logger.warning("internal key-context cache write failed", exc_info=True)
     return _serialize(ctx)
+
+
+# --- Credential broker mint (ADR-11, APPROVED 2026-11-26) -------------------
+# S3 mints short-lived single-use per-request credential refs. Additive only:
+# nothing above is touched. Auth is a shared service token (same shape as the
+# S2 `require_internal_auth` stub); CUTOVER: mTLS + X-Service-Name/Version
+# caller checks per §3. S1 pass-through wiring is CUTOVER C-02 (not here).
+
+CREDENTIAL_REF_PREFIX = "vault:s3-cred:"
+CREDENTIAL_REF_TTL_SECONDS = 60
+CREDREF_CACHE_PREFIX = "tollma:credref:"
+
+
+def credref_cache_key(ref: str) -> str:
+    """Valkey key for one minted ref."""
+    return f"{CREDREF_CACHE_PREFIX}{ref}"
+
+
+async def mint_credential_ref(
+    provider_id: uuid.UUID | str, *, request_id: str, manager=None,
+) -> tuple[str, datetime]:
+    """Generate a single-use ref and store ref->provider_id with 60s TTL.
+
+    Fail-closed: a store write failure raises instead of handing out an
+    unbacked ref. The single-use consume side lives in
+    `apps.runtime_app.credentials.BrokerCredentialProvider` (Stage 1 reads
+    this same store same-process; CUTOVER is the S3 redeem endpoint with an
+    atomic GETDEL).
+    """
+    from tollms.services.cache.manager import get_manager
+
+    ref = f"{CREDENTIAL_REF_PREFIX}{secrets.token_hex(16)}"
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=CREDENTIAL_REF_TTL_SECONDS)
+    ok = await (manager or get_manager()).set(
+        credref_cache_key(ref),
+        {"provider_id": str(provider_id), "request_id": request_id},
+        ttl=CREDENTIAL_REF_TTL_SECONDS,
+    )
+    if not ok:
+        raise ServiceUnavailableError("credential store unavailable")
+    return ref, expires_at
+
+
+async def consume_credential_ref(ref: str, *, manager=None) -> dict | None:
+    """Single-use consume: fetch ref binding and delete it. None when unknown,
+    expired (TTL lapsed), or already redeemed — the caller maps that to
+    404/410 and never returns material twice."""
+    from tollms.services.cache.manager import get_manager
+
+    store = manager or get_manager()
+    entry = await store.get(credref_cache_key(ref))
+    if entry is None:
+        return None
+    await store.delete(credref_cache_key(ref))
+    return entry if isinstance(entry, dict) else None
+
+
+def _require_mint_token(
+    authorization: str | None, x_internal_token: str | None,
+) -> None:
+    """Shared service token via `Authorization: Bearer` or `X-Internal-Token`
+    (constant-time compare). Unset token => fail CLOSED (503, never open).
+    CUTOVER: mTLS."""
+    expected = os.environ.get("INTERNAL_SERVICE_TOKEN", "")
+    if not expected:
+        raise ServiceUnavailableError("credential mint not configured")
+    auth = authorization or ""
+    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    candidate = token or (x_internal_token or "").strip()
+    if not candidate or not hmac.compare_digest(candidate, expected):
+        raise AuthenticationError("invalid internal service token")
+
+
+class CredentialMintIn(BaseModel):
+    provider_id: uuid.UUID
+    request_id: str = Field(min_length=1)
+    purpose: str = Field(min_length=1)
+
+
+class CredentialMintOut(BaseModel):
+    credential_ref: str
+    expires_at: datetime
+
+
+@internal_router.post("/credential-mint", response_model=CredentialMintOut)
+async def mint_credential(
+    body: CredentialMintIn,
+    authorization: str | None = Header(default=None),
+    x_internal_token: str | None = Header(default=None),
+) -> CredentialMintOut:
+    """Mint one single-use credential ref (60s TTL). Purpose-only audit log:
+    never secret material, never the ref value."""
+    _require_mint_token(authorization, x_internal_token)
+    ref, expires_at = await mint_credential_ref(
+        body.provider_id, request_id=body.request_id,
+    )
+    logger.info(
+        "credential.mint request_id=%s purpose=%s", body.request_id, body.purpose,
+    )
+    return CredentialMintOut(credential_ref=ref, expires_at=expires_at)
