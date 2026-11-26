@@ -241,22 +241,67 @@ def settle_run_holds(db: Session, run: dict, ctx: Any = None,
 
     Per-step ``$0.01`` holds are enforcement reservations only: they all flip
     to refunded (durable audit; Valkey heals by TTL — same rule as the
-    cancel/reconciler paths). A succeeded run then reconciles its real totals
-    through ONE ``reconcile_chat_usage`` call, so N steps total exactly 1x
-    actuals instead of settling every hold with the full run totals (Nx).
+    cancel/reconciler paths). Each refunded hold emits a ``hold.refunded``
+    outbox event (MONEY-004), consistent with the internal-seam refunds. A
+    succeeded run then reconciles its real totals through ONE
+    ``reconcile_chat_usage`` call, so N steps total exactly 1x actuals
+    instead of settling every hold with the full run totals (Nx).
+
+    Tx ownership: ``holds.refund_hold`` owns its commit boundary (budget cell
+    owns ``holds.py`` — not restructured here), so each outbox event follows
+    in its own commit via ``append_best_effort`` (same two-commit window as
+    the internal seam; crash between commits = terminal hold, lost event —
+    the MONEY-002 accepted limitation). Same-tx join is forbidden without
+    restructuring the holds engine.
     """
     if not table_exists(db, "budget_holds"):
         return
     try:
         from tollms.services.budgets import holds as holds_engine
         from tollms.services.gateway import key_policy as key_policy_engine
+        from tollms.services.outbox import append as _outbox
 
+        trace_id = run.get("trace_id")
+        status = run.get("status")
+        # Internal-seam refund reasons are cancel|fail|timeout|duplicate: map
+        # the run outcome onto that enum (succeeded/parked holds are
+        # superseded by the single actuals reconcile -> duplicate).
+        if status == "cancelled":
+            reason = "cancel"
+        elif status == "failed":
+            reason = "fail"
+        else:
+            reason = "duplicate"
         hold_ids = [row[0] for row in db.execute(text(
             "SELECT id FROM budget_holds WHERE run_id = :run AND status = 'held'"),
             {"run": run["id"]},
         ).all()]
         for hold_id in hold_ids:
-            holds_engine.refund_hold(db, hold_id, ctx=None)
+            refunded = holds_engine.refund_hold(db, hold_id, ctx=None)
+            if refunded is None or getattr(refunded, "status", None) != "refunded":
+                continue
+            # Deterministic per-hold request_id: distinct across the run's N
+            # holds (the money-event partial UQ is on (request_id, type), so
+            # a shared trace_id would collapse N refunds into one row), and
+            # replay-safe (a re-refund adopts the existing row, never dupes).
+            request_id = f"{trace_id}:hold:{refunded.id}"
+            _outbox.append_best_effort(db, [{
+                "aggregate": "hold",
+                "aggregate_id": str(refunded.id),
+                "type": "hold.refunded",
+                "payload": {
+                    "hold_id": str(refunded.id),
+                    "scope_type": refunded.scope_type,
+                    "scope_id": str(refunded.scope_id),
+                    "amount_micros": refunded.amount_micros,
+                    "status": refunded.status,
+                    "request_id": request_id,
+                    "reason": reason,
+                    "run_id": str(run["id"]),
+                    "trace_id": trace_id,
+                },
+                "request_id": request_id,
+            }])
         if (run.get("status") == "succeeded" and ctx is not None
                 and provider is not None and model is not None):
             key_policy_engine.reconcile_chat_usage(

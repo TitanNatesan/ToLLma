@@ -384,11 +384,21 @@ def cancel_run(
     """Cooperative cancel: terminal rows stay; live rows flip to cancelled.
 
     Open holds refund through the existing path (ctx=None: durable row flips,
-    Valkey heals by TTL — same rule as the reconciler sweep).
+    Valkey heals by TTL — same rule as the reconciler sweep). Each refunded
+    hold emits a ``hold.refunded`` outbox event (MONEY-004), consistent with
+    the internal-seam refunds.
+
+    Tx ownership: ``holds.refund_hold`` owns its commit boundary (budget cell
+    owns ``holds.py`` — not restructured here), so the outbox follows in its
+    own commit via ``append_best_effort`` (same two-commit window as the
+    internal seam; crash between commits = terminal hold, lost event — the
+    MONEY-002 accepted limitation). Same-tx join is forbidden without
+    restructuring the holds engine.
     """
     run = get_run(db, run_id)
     if run is None or run["status"] in TERMINAL_STATUSES:
         return run
+    trace_id = run.get("trace_id")
     db.execute(text(
         "UPDATE agent_runs SET status = 'cancelled', cancelled_by = :by, "
         "finished_at = :now, updated_at = :now WHERE id = :id"),
@@ -397,13 +407,38 @@ def cancel_run(
     db.commit()
     try:
         from tollms.services.budgets import holds as holds_engine
+        from tollms.services.outbox import append as _outbox
 
         hold_ids = db.execute(text(
             "SELECT id FROM budget_holds WHERE run_id = :run AND status = 'held'"),
             {"run": run_id},
         ).all() if table_exists(db, "budget_holds") else []
         for (hold_id,) in hold_ids:
-            holds_engine.refund_hold(db, hold_id, ctx=None)
+            refunded = holds_engine.refund_hold(db, hold_id, ctx=None)
+            if refunded is None or getattr(refunded, "status", None) != "refunded":
+                continue
+            # Deterministic per-hold request_id: distinct across the run's N
+            # holds (the money-event partial UQ is on (request_id, type), so
+            # a shared trace_id would collapse N refunds into one row), and
+            # replay-safe (a re-refund adopts the existing row, never dupes).
+            request_id = f"{trace_id}:hold:{refunded.id}"
+            _outbox.append_best_effort(db, [{
+                "aggregate": "hold",
+                "aggregate_id": str(refunded.id),
+                "type": "hold.refunded",
+                "payload": {
+                    "hold_id": str(refunded.id),
+                    "scope_type": refunded.scope_type,
+                    "scope_id": str(refunded.scope_id),
+                    "amount_micros": refunded.amount_micros,
+                    "status": refunded.status,
+                    "request_id": request_id,
+                    "reason": "cancel",
+                    "run_id": str(run_id),
+                    "trace_id": trace_id,
+                },
+                "request_id": request_id,
+            }])
     except Exception:
         logger.warning("executor: cancel hold refund failed", exc_info=True)
     try:
