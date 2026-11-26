@@ -229,8 +229,8 @@ async def mint_credential_ref(
     Fail-closed: a store write failure raises instead of handing out an
     unbacked ref. The single-use consume side lives in
     `apps.runtime_app.credentials.BrokerCredentialProvider` (Stage 1 reads
-    this same store same-process; CUTOVER is the S3 redeem endpoint with an
-    atomic GETDEL).
+    this same store same-process via atomic `consume_credential_ref`;
+    CUTOVER is the S3 redeem endpoint, same atomic semantics server-side).
     """
     from tollms.services.cache.manager import get_manager
 
@@ -247,16 +247,16 @@ async def mint_credential_ref(
 
 
 async def consume_credential_ref(ref: str, *, manager=None) -> dict | None:
-    """Single-use consume: fetch ref binding and delete it. None when unknown,
-    expired (TTL lapsed), or already redeemed — the caller maps that to
-    404/410 and never returns material twice."""
+    """Single-use atomic consume: server-side GETDEL fetches the ref binding
+    and deletes it in one atomic step, so concurrent redeemers cannot both
+    win (closes the get-then-delete TOCTOU). None when unknown, expired (TTL
+    lapsed), already redeemed, or when the store is unreachable (fail-closed).
+    Non-dict bindings are burned (deleted by GETDEL) and map to None, exactly
+    as the old get-then-delete did — the caller never sees material twice."""
     from tollms.services.cache.manager import get_manager
 
     store = manager or get_manager()
-    entry = await store.get(credref_cache_key(ref))
-    if entry is None:
-        return None
-    await store.delete(credref_cache_key(ref))
+    entry = await store.getdel(credref_cache_key(ref))
     return entry if isinstance(entry, dict) else None
 
 

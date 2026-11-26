@@ -20,6 +20,15 @@ from tollms.services.cache.serializers import decode, encode
 logger = logging.getLogger(__name__)
 
 
+_GETDEL_LUA = """
+local v = redis.call("GET", KEYS[1])
+if v then
+  redis.call("DEL", KEYS[1])
+end
+return v
+"""
+
+
 class CacheManager:
     def __init__(self, redis_client: Redis | None = None) -> None:
         # Explicit client (tests inject fakeredis); otherwise the shared
@@ -91,6 +100,33 @@ class CacheManager:
             return 0
         metrics.record_invalidation(removed)
         return int(removed)
+
+    async def getdel(self, key: str) -> Any:
+        """Atomic fetch-and-delete (single-use consume). Native GETDEL when
+        the client offers it, else a Lua GET+DEL (atomic server-side, same
+        pattern as `locks.release`). Transport failure degrades to None —
+        fail-closed for consume paths. Never raises."""
+        client = await self.resolved_client()
+        if client is None:
+            return None
+        try:
+            getdel = getattr(client, "getdel", None)
+            if callable(getdel):
+                raw = await self._timed("getdel", lambda: getdel(key))
+            else:
+                raw = await self._timed(
+                    "getdel", lambda: client.eval(_GETDEL_LUA, 1, key)
+                )
+            value = decode(raw)
+        except Exception:
+            logger.warning("cache GETDEL failed: %s", key, exc_info=True)
+            metrics.record_error()
+            return None
+        if value is None:
+            metrics.record_miss()
+        else:
+            metrics.record_hit()
+        return value
 
     async def exists(self, key: str) -> bool:
         client = await self.resolved_client()
