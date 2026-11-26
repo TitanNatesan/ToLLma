@@ -24,13 +24,16 @@ logger = logging.getLogger(__name__)
 
 
 def client_ip(request: Request) -> str:
-    """Best-effort client IP for keying. Never trusted for auth decisions."""
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()[:64] or "unknown"
-    if request.client is not None:
-        return request.client.host[:64]
-    return "unknown"
+    """Best-effort client IP for rate-limit keying. Never trusted for auth decisions.
+
+    X-Forwarded-For is honored only behind a trusted direct peer (same rule
+    as `sessions.gateway_client_ip`): an untrusted peer must not rotate the
+    flood-guard/lockout bucket by forging XFF. Falls back to "unknown" when
+    no peer identity exists.
+    """
+    from tollms.core.sessions import gateway_client_ip
+
+    return gateway_client_ip(request) or "unknown"
 
 
 async def _client_or_raise() -> Redis:
