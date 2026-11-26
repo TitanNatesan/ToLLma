@@ -5412,3 +5412,19 @@ Implemented: approved P1-P6 clarifications, P7A rust agent+rules, P9 sweep comma
 Files Changed: AGENTS.md, rules/{backend,rust}.md, agents/{tester,rust}.md, commands/{module-sweep,failure-loop}.md, ADR-14, docs/quality/{baseline,orchestration,architecture}.
 Testing Performed: frontmatter validation; baseline re-confirmed (backend 2132/2-env/68/0, rust 85/85, fe 528).
 Architecture Notes: identity renames must never touch module paths, DB, routes, secrets, history.
+
+## 2026-11-26 - Quality mission: MONEY module VERIFIED
+
+Requirement: Part 8 money-path loop with org comparison.
+Implemented: 27 new tests (s1_verify_money), MONEY-001 ceiling fix (mutation-proven), race/outbox/relay properties green; 346 total green, org-parity confirmed on math. MONEY-002 accepted-limitation, MONEY-003/004 open P3 (register). Stale src/tollms/apps dup identified for wave-1 closeout; foreign stash intact; VALKEY_DB=14 accepted.
+Files Changed: services/budgets/pools.py, tests/s1_verify_money/*, docs/quality/{defects,REQUIREMENT_TRACKER}.
+Testing Performed: 119 money + 227 dependent suites green; mutation run pre/post.
+Architecture Notes: settle→event two-commit window is accepted design (money safe, views lag); agent refunds need events (workspace cell).
+
+## 2026-11-26 - Quality mission: GUARDRAIL module VERIFIED
+
+Requirement: Part 8 guardrail loop with org comparison (9 files zero-diff vs org except new S4 seam).
+Implemented: D-1 KeyError hardening (.get both loops) + 20 seam/polarity/transport tests; 243 pass/4 skip/1 env (laya DNS host-only). Mount observation stale — guardrail-eval IS mounted in platform_app.
+Files Changed: services/guardrails/evaluation.py, tests/s1_verify_guard/*.
+Testing Performed: 243 pass + bridge/laya polarity suites; Rust parity noted (Python now matches Rust coerce-to-allow).
+Architecture Notes: Valkey DB collisions observed (cells must use coordinated isolated DBs, no shared flush); instructed DBs 21-23 invalid (server max 16).

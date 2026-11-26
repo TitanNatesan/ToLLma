@@ -81,7 +81,10 @@ async def evaluate_policy(
             in_scope = selected is None or bool(matched)
             if result["verdict"] in ("warn", "block") and in_scope:
                 positive = True
-            if in_scope and _LEVEL_RANK[result["verdict"]] > _LEVEL_RANK[worst]:
+            # Defense in depth (mirrors _run_evaluator coercion): an
+            # unrecognized verdict ranks as allow, never KeyErrors into a
+            # failure_action=block fail-closed on garbage.
+            if in_scope and _LEVEL_RANK.get(result.get("verdict"), 0) > _LEVEL_RANK[worst]:
                 worst = result["verdict"]
                 evaluator_type = etype
             confidence = min(confidence, float(result.get("confidence", 0.5)))
@@ -114,7 +117,9 @@ async def evaluate_policy(
             in_scope = selected is None or bool(matched)
             if result["verdict"] in ("warn", "block") and in_scope:
                 positive = True
-            if in_scope and _LEVEL_RANK[result["verdict"]] > _LEVEL_RANK[worst]:
+            # Same defense in depth as the evaluator loop above: an
+            # unrecognized verdict ranks as allow, never KeyErrors.
+            if in_scope and _LEVEL_RANK.get(result.get("verdict"), 0) > _LEVEL_RANK[worst]:
                 worst = result["verdict"]
                 evaluator_type = "llm"
             confidence = min(confidence, float(result.get("confidence", 0.5)))

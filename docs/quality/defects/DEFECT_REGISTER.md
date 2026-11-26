@@ -13,3 +13,4 @@ Source: module-cell 14-item reports. Only the orchestrator adds rows and disposi
 - 2026-11-26: `VALKEY_DB=14` accepted (server max 16 DBs; mission text `21` was unachievable). Isolated-DB protocol otherwise held.
 - 2026-11-26: foreign `stash@{0}` (S1-01 era) left intact; `generation.py` verified byte-identical to HEAD after accidental pop/restore by cell-money. No action.
 - 2026-11-26: `backend/src/tollms/apps/` + `api/models/internal.py` identified as self-contained stale duplicates (referenced only by each other, mounted nowhere) — scheduled for removal at wave-1 closeout.
+| GUARD-001 | guardrails | low (P4) | FIXED/VERIFIED 2026-11-26 | Shared-path KeyError on unrecognized verdict (coercion below ranking); garbage → block under failure_action=block | `_LEVEL_RANK.get(verdict,0)` both loops | `test_pure_eval_unknown_verdict_never_crashes_rank` | cell-guard §9 |
