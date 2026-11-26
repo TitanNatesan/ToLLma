@@ -633,7 +633,7 @@ async def draft_validate(
         valid, message, latency = await adapter.validate_credentials()
     except Exception as e:
         logger.exception("draft validation crashed")
-        return False, f"validation failed: {e}", 0, []
+        return False, sanitize_validation_message(f"validation failed: {e}") or "", 0, []
     discovered: list[DiscoveredModel] = []
     if valid:
         try:
@@ -660,7 +660,7 @@ async def draft_validate(
                 _apply_discovered_endpoint(item, match)
         except Exception:
             logger.exception("draft repository mapping failed")
-    return valid, message, latency, discovered
+    return valid, sanitize_validation_message(message) or "", latency, discovered
 
 
 def register_provider(
@@ -677,7 +677,7 @@ def register_provider(
         credentials_encrypted=encrypt(json.dumps(_guard_base_url(dict(data.credentials)))),
         metadata_={**(data.metadata or {}), **({"description": data.description} if data.description else {})},
         validation_status=data.validation_status or "unknown",
-        validation_message=data.validation_message,
+        validation_message=sanitize_validation_message(data.validation_message) if data.validation_message else None,
         last_validated_at=datetime.now(timezone.utc) if data.validation_status else None,
     )
     db.add(provider)
