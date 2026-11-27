@@ -1,4 +1,4 @@
-# Rust Gateway Rules (`rust/s1-gateway`)
+# Rust Gateway Rules (`rust/gateway`)
 
 Ports, not clients: the Rust gateway re-implements infrastructure behavior
 (ingress, rate limiting, costing, deterministic guardrails, streaming,
@@ -25,7 +25,7 @@ adapters, AI evaluators, or workspace logic.
 - No `unwrap`/`expect` on request paths.
 - `rust_decimal` (never `f64`) for money math.
 - Python behavioral parity is proven by differential vectors in
-  `rust/s1-gateway/tests/vectors/`, not by assertion.
+  `rust/gateway/tests/vectors/`, not by assertion.
 
 ## Contracts
 

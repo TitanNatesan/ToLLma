@@ -2,8 +2,8 @@
 //! (`tests/vectors/sse_formats.json`, built with the live `_sse`).
 //! Replays the exact `_stream_chat` frame order per format.
 
-use s1_gateway::costing::UsageTokens;
-use s1_gateway::sse::*;
+use gateway::costing::UsageTokens;
+use gateway::sse::*;
 
 fn frames() -> serde_json::Value {
     serde_json::from_str(include_str!("vectors/sse_formats.json")).unwrap()

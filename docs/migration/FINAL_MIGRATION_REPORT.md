@@ -37,7 +37,7 @@ Feature 37/37 (5 staged deltas recorded); tests: 181→181+59+85, zero weakened 
 `rust-dev` from `org` baseline; `org` untouched (verified `git log -1 org` = 54956e3); all work on `rust-dev`, unpushed; logical-unit commits (audit → baseline → contracts → decomposition → outbox/compose → broker → gate → comparison → rust).
 
 ## 13. Run the final application
-Standard monolith (unchanged): `docker compose -p tollms -f docker-compose.yml up -d` (app at :3100/:8100 per deployment env). Decomposed (cutover, requires INTERNAL_SERVICE_TOKEN + SERVICE_JWT_SECRET + SPEND_SNAPSHOT_URL): `up -d gateway-py runtime-py platform-py postgres valkey`; Rust: `cargo run --locked -p s1-gateway` (traffic cutover NOT executed — shadow first per stage-2 report).
+Standard monolith (unchanged): `docker compose -p tollms -f docker-compose.yml up -d` (app at :3100/:8100 per deployment env). Decomposed (cutover, requires INTERNAL_SERVICE_TOKEN + SERVICE_JWT_SECRET + SPEND_SNAPSHOT_URL): `up -d gateway-py runtime-py platform-py postgres valkey`; Rust: `cargo run --locked -p gateway` (traffic cutover NOT executed — shadow first per stage-2 report).
 
 ## 14. Rollback
 Every phase: Python S1 edge serves traffic (flag/compose), S2 same-process fallbacks (`STAGE1-SEAM`), direct-SQL ledger flag, single image recombine; no data migration in any phase (schemas additive). Rust rollback = route traffic back; no ledger divergence (fail-closed + idempotent appends).

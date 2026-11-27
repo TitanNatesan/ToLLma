@@ -1,12 +1,12 @@
 //! Binary: binds the Axum app with live (HTTP + Valkey) ports.
 //!
-//! Cutover wiring (see `live::HttpPorts`) — inert until platform-py + S2 live.
+//! Cutover wiring (see `live::HttpPorts`) — inert until platform-workspace + provider-runtime live.
 //! Refuses to start without `SERVICE_JWT_SECRET` (fail-closed at startup;
 //! empty/missing ⇒ bail before binding). `INTERNAL_SERVICE_TOKEN` is NOT a
 //! startup gate: an empty token fails each internal call closed with 503
 //! (BUG-1 — never sent unauthenticated).
 
-use s1_gateway::{
+use gateway::{
     breaker::Breakers,
     config::{init_tracing, Settings},
     routes::AppState,
@@ -29,16 +29,16 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     let cache = ValkeyCache::new(&settings.valkey_url, settings.cache_enabled)?;
-    // m7: guardrail resolution stays staged (vec![]) until S4 guardrail-eval
+    // m7: guardrail resolution stays staged (vec![]) until the catalog guardrail-eval
     // wiring lands; remote failures degrade per failure_action meanwhile.
     tracing::warn!(
-        "guardrail resolution staged: policies() returns vec![] until S4 guardrail-eval wiring lands"
+        "guardrail resolution staged: policies() returns vec![] until catalog guardrail-eval wiring lands"
     );
     let spend_snapshot_url = std::env::var("SPEND_SNAPSHOT_URL").ok();
     let deps = live::HttpPorts::new(live::HttpPortsConfig {
-        s2: settings.s2_base_url.clone(),
-        s3: settings.s3_base_url.clone(),
-        s4: settings.s4_base_url.clone(),
+        invoke: settings.s2_base_url.clone(),
+        broker: settings.s3_base_url.clone(),
+        catalog: settings.s4_base_url.clone(),
         valkey: cache.clone(),
         spend_snapshot_url,
         service_identity: settings.service_identity.clone(),
@@ -51,9 +51,12 @@ async fn main() -> anyhow::Result<()> {
         breakers: Breakers::new(),
         config: Arc::new(settings.clone()),
     });
-    let app = s1_gateway::routes::app(state);
+    let app = gateway::routes::app(state);
     let listener = tokio::net::TcpListener::bind(&settings.bind_addr).await?;
-    tracing::info!(bind = %settings.bind_addr, service = %settings.service_identity, "s1-gateway listening");
+    tracing::info!(bind = %settings.bind_addr, service = %settings.service_identity, "gateway listening");
+    // One-release compat: keep the old stage name greppable in startup logs
+    // for existing `s1-gateway listening` alerts/dashboards. Remove next release.
+    tracing::info!("s1-gateway listening (legacy service name; now gateway)");
     axum::serve(listener, app).await?;
     Ok(())
 }

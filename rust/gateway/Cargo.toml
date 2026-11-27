@@ -3,7 +3,7 @@ members = ["."]
 resolver = "2"
 
 [package]
-name = "s1-gateway"
+name = "gateway"
 version = "0.1.0"
 edition = "2021"
 

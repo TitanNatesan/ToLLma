@@ -308,7 +308,7 @@ pub struct PolicyView {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct EvalResult {
+pub struct GuardrailEval {
     pub verdict: String, // allow | warn | block (coerced at the source)
     pub confidence: f64,
     pub categories: Vec<String>,
@@ -335,7 +335,7 @@ pub fn policy_allows_post(p: &PolicyView) -> bool {
 }
 
 /// Port of `effective_action` (`evaluation.py:272-295`).
-pub fn effective_action(policy: &PolicyView, result: &EvalResult) -> &'static str {
+pub fn effective_action(policy: &PolicyView, result: &GuardrailEval) -> &'static str {
     // M3: match `evaluation.py:281-295` exactly — lowercased enforcement,
     // unknown values fall back to the "warn" floor (never "allow").
     let enforcement = policy.enforcement.to_lowercase();
@@ -412,10 +412,10 @@ pub fn severity_rank(sev: &str) -> u8 {
 pub fn evaluate_deterministic(
     policy: &PolicyView,
     text: &str,
-    remote: &[EvalResult],
+    remote: &[GuardrailEval],
     failure: Option<String>,
     action_text: Option<&str>,
-) -> EvalResult {
+) -> GuardrailEval {
     let blob: String = text.chars().take(32 * 1024).collect();
     let action_blob: Option<String> = action_text.map(|a| a.chars().take(32 * 1024).collect());
     let findings: Vec<Finding> = scan_text(&blob)
@@ -477,7 +477,7 @@ pub fn evaluate_deterministic(
     reasons.retain(|r| seen_reasons.insert(r.clone()));
     let mut reason = reasons.join("; ");
     reason.truncate(500);
-    EvalResult {
+    GuardrailEval {
         verdict: worst.into(),
         confidence,
         categories,
@@ -489,7 +489,7 @@ pub fn evaluate_deterministic(
 }
 
 /// Remote evaluator seam — NOT ported (Laya/moderation/JEV/LLM stay remote).
-/// Implementations call S4 `POST /internal/v1/guardrail-eval`.
+/// Implementations call the catalog `POST /internal/v1/guardrail-eval`.
 #[async_trait]
 pub trait RemoteEvaluator: Clone + Send + Sync + 'static {
     async fn evaluate(
@@ -497,14 +497,14 @@ pub trait RemoteEvaluator: Clone + Send + Sync + 'static {
         text: &str,
         categories: &[String],
         timeout_ms: u64,
-    ) -> Result<EvalResult, String>;
+    ) -> Result<GuardrailEval, String>;
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct NoRemote;
+pub struct NoRemoteEvaluator;
 #[async_trait]
-impl RemoteEvaluator for NoRemote {
-    async fn evaluate(&self, _t: &str, _c: &[String], _tmo: u64) -> Result<EvalResult, String> {
+impl RemoteEvaluator for NoRemoteEvaluator {
+    async fn evaluate(&self, _t: &str, _c: &[String], _tmo: u64) -> Result<GuardrailEval, String> {
         Err("no remote evaluators configured (stub)".into())
     }
 }
@@ -549,18 +549,18 @@ mod tests {
             enforcement: "monitor".into(),
             ..Default::default()
         };
-        let clean = EvalResult {
+        let clean = GuardrailEval {
             verdict: "allow".into(),
             confidence: 1.0,
             positive: false,
             ..Default::default()
         };
-        let hit_warn = EvalResult {
+        let hit_warn = GuardrailEval {
             verdict: "warn".into(),
             positive: true,
             ..Default::default()
         };
-        let hit_block = EvalResult {
+        let hit_block = GuardrailEval {
             verdict: "block".into(),
             positive: true,
             ..Default::default()
@@ -570,7 +570,7 @@ mod tests {
         assert_eq!(effective_action(&warn, &hit_block), "blocked"); // evaluator block wins
         assert_eq!(effective_action(&warn, &hit_warn), "warned");
         assert_eq!(effective_action(&monitor, &hit_block), "allowed"); // log-only
-        let failed = EvalResult {
+        let failed = GuardrailEval {
             verdict: "allow".into(),
             failure_kind: Some("Timeout".into()),
             ..Default::default()
@@ -630,17 +630,17 @@ mod review_tests {
     #[test]
     fn m3_enforcement_case_insensitive_unknown_warns() {
         // M3: lowercased before matching; unknown → "warn" floor.
-        let clean = EvalResult {
+        let clean = GuardrailEval {
             verdict: "allow".into(),
             positive: false,
             ..Default::default()
         };
-        let hit = EvalResult {
+        let hit = GuardrailEval {
             verdict: "warn".into(),
             positive: true,
             ..Default::default()
         };
-        let block_hit = EvalResult {
+        let block_hit = GuardrailEval {
             verdict: "block".into(),
             positive: true,
             ..Default::default()

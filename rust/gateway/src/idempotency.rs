@@ -132,7 +132,7 @@ pub fn fingerprint_value(parts: &serde_json::Value) -> String {
 }
 
 #[derive(Debug, Clone)]
-pub struct Claim {
+pub struct IdempotencyClaim {
     pub status: ClaimStatus,
     pub redis_key: String,
     pub stored: Option<serde_json::Value>,
@@ -146,17 +146,17 @@ pub enum ClaimStatus {
     Wait,
 }
 
-fn record_key(key_id: &str, idem_key: &str) -> String {
-    format!("tollma:idem:{key_id}:{idem_key}")
+fn record_key(key_id: &str, idempotency_key: &str) -> String {
+    format!("tollma:idem:{key_id}:{idempotency_key}")
 }
 
 pub async fn begin<C: Cache>(
     cache: &C,
     key_id: &str,
-    idem_key: Option<&str>,
+    idempotency_key: Option<&str>,
     fingerprint: &str,
-) -> Result<Option<Claim>, AppError> {
-    let normalized = normalize_key(idem_key)?;
+) -> Result<Option<IdempotencyClaim>, AppError> {
+    let normalized = normalize_key(idempotency_key)?;
     let Some(norm) = normalized else {
         return Ok(None);
     };
@@ -167,7 +167,7 @@ pub async fn begin<C: Cache>(
     let payload =
         serde_json::json!({"status": "in-progress", "fingerprint": fingerprint}).to_string();
     match cache.set_nx(&redis_key, &payload, IN_PROGRESS_TTL).await {
-        Some(true) => Ok(Some(Claim {
+        Some(true) => Ok(Some(IdempotencyClaim {
             status: ClaimStatus::Execute,
             redis_key,
             stored: None,
@@ -179,7 +179,7 @@ pub async fn begin<C: Cache>(
                 .await
                 .and_then(|s| serde_json::from_str(&s).ok());
             match stored {
-                None => Ok(Some(Claim {
+                None => Ok(Some(IdempotencyClaim {
                     status: ClaimStatus::Wait,
                     redis_key,
                     stored: None,
@@ -192,7 +192,7 @@ pub async fn begin<C: Cache>(
                         ));
                     }
                     match doc.get("status").and_then(|v| v.as_str()) {
-                        Some("completed") => Ok(Some(Claim {
+                        Some("completed") => Ok(Some(IdempotencyClaim {
                             status: ClaimStatus::Replay,
                             redis_key,
                             stored: Some(doc),
@@ -203,13 +203,13 @@ pub async fn begin<C: Cache>(
                             let payload = serde_json::json!({"status": "in-progress", "fingerprint": fingerprint}).to_string();
                             cache.del(&redis_key).await;
                             match cache.set_nx(&redis_key, &payload, IN_PROGRESS_TTL).await {
-                                Some(true) => Ok(Some(Claim {
+                                Some(true) => Ok(Some(IdempotencyClaim {
                                     status: ClaimStatus::Execute,
                                     redis_key,
                                     stored: None,
                                     fingerprint: fingerprint.into(),
                                 })),
-                                _ => Ok(Some(Claim {
+                                _ => Ok(Some(IdempotencyClaim {
                                     status: ClaimStatus::Wait,
                                     redis_key,
                                     stored: None,
@@ -217,7 +217,7 @@ pub async fn begin<C: Cache>(
                                 })),
                             }
                         }
-                        _ => Ok(Some(Claim {
+                        _ => Ok(Some(IdempotencyClaim {
                             status: ClaimStatus::Wait,
                             redis_key,
                             stored: None,

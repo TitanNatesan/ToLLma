@@ -18,7 +18,7 @@ pub struct Settings {
     /// Default edge deadline budget (ms) when the client sends none.
     pub default_deadline_ms: u64,
     pub evaluator_timeout_ms: u64,
-    /// Shared internal bearer for S2/S3/S4 (`INTERNAL_SERVICE_TOKEN`).
+    /// Shared internal bearer for provider-runtime/platform-workspace (`INTERNAL_SERVICE_TOKEN`).
     /// BUG-1: empty ⇒ internal calls fail closed 503 (never sent bare).
     pub internal_service_token: String,
     pub log_level: String,
@@ -53,14 +53,14 @@ impl Settings {
             project_name: env_or("PROJECT_NAME", "ToLLma"),
             environment: env_or("ENVIRONMENT", "local"),
             bind_addr: env_or("BIND_ADDR", "0.0.0.0:8000"),
-            service_identity: env_or("SERVICE_IDENTITY", &format!("s1-gateway/{version}")),
+            service_identity: env_or("SERVICE_IDENTITY", &format!("gateway/{version}")),
             valkey_url,
             cache_enabled: env::var("CACHE_ENABLED")
                 .map(|v| v != "0" && v.to_lowercase() != "false")
                 .unwrap_or(true),
-            s2_base_url: env_or("S2_BASE_URL", "http://s2:8000"),
-            s3_base_url: env_or("S3_BASE_URL", "http://s3:8000"),
-            s4_base_url: env_or("S4_BASE_URL", "http://s4:8000"),
+            s2_base_url: env_or("S2_BASE_URL", "http://provider-runtime:8000"),
+            s3_base_url: env_or("S3_BASE_URL", "http://platform-workspace:8000"),
+            s4_base_url: env_or("S4_BASE_URL", "http://platform-workspace:8000"),
             default_deadline_ms: env_u64("DEFAULT_DEADLINE_MS", 120_000),
             evaluator_timeout_ms: env_u64("EVALUATOR_TIMEOUT_MS", 5000),
             internal_service_token: env_or("INTERNAL_SERVICE_TOKEN", ""),
@@ -100,7 +100,7 @@ mod tests {
             project_name: "t".into(),
             environment: "test".into(),
             bind_addr: "127.0.0.1:0".into(),
-            service_identity: "s1-gateway/0.1.0".into(),
+            service_identity: "gateway/0.1.0".into(),
             valkey_url: "redis://localhost:6379/0".into(),
             cache_enabled: false,
             s2_base_url: "http://s2".into(),

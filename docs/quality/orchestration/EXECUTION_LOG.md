@@ -111,3 +111,11 @@
 ## 2026-11-27 — Naming Wave 2 VERIFIED + committed
 - Joint run: 68 passed + 5 env-docs fails (pre-existing container-missing-docs, green on host); identity tests green, dual-accept proven both prefixes, evil rejected; no schema-pattern hit in tests.
 - Schema pattern widened to dual-accept (behavior-verified: gateway/legacy match, evil/versionless reject).
+
+## 2026-11-27 — Naming Wave 3 dispatched (rust ses_de1f4d45effe1VTNEgqdUVqkBE + general ses_de1f4d453ffeHD1e43aR5NGzE0)
+- rust: dir+crate rename, identity flip, health dual-publish, upstream/type renames, 2 unwrap hardenings, vectors if identity-bound; gates cargo test/clippy/fmt.
+- general: rules path + runnable cargo commands in runbook/final report only (prose history untouched).
+
+## 2026-11-27 — Naming Wave 3 VERIFIED + committed
+- Rust: dir+crate → gateway (git-mv, all R), identity flip, health dual-publish, upstream/type renames, 2 unwrap hardenings; 87/87, clippy 0, fmt clean; 1 pre-existing Wave-2-induced failure fixed in-wave; 1 intentional residual (log alias, one release).
+- General: rules path + runnable cargo command; prose history untouched.

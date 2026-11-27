@@ -1,8 +1,8 @@
-//! S1 Gateway (Rust) — Stage 1 port of the Python S1 edge.
+//! Gateway (Rust) — port of the Python gateway edge.
 //!
 //! Module map (Python source in parens):
 //! - [`config`] — env-based settings (`core/config.py` subset)
-//! - [`ctx`] — RequestContext middleware (`X-Request-ID`, `X-Deadline-Ms`)
+//! - [`request_context`] — RequestContext middleware (`X-Request-ID`, `X-Deadline-Ms`)
 //! - [`error`] — ErrorCode taxonomy + ProviderError normalization (`core/exceptions.py`)
 //! - [`breaker`] — circuit breaker + bounded retry (`services/reliability/breaker.py`)
 //! - [`idempotency`] — Valkey idempotency claims (`services/reliability/idempotency.py`)
@@ -11,7 +11,7 @@
 //! - [`guardrails`] — deterministic scans + resolution (`services/guardrails/`)
 //! - [`providers`] — KeyContext/spend/model-entry/pricing ports (`KeyContextProvider` trait etc.)
 //! - [`sse`] — SSE framing, byte-compatible with the Python edge
-//! - [`s2`] — S1→S2 invoke client (`POST /internal/v1/invoke`)
+//! - [`upstream`] — provider-runtime invoke client (`POST /internal/v1/invoke`)
 //! - [`routes`] — Axum app: health + unified ingress
 //!
 //! Cutover seam: everything behind `Cache` / provider traits is backed by an
@@ -22,15 +22,15 @@
 pub mod breaker;
 pub mod config;
 pub mod costing;
-pub mod ctx;
 pub mod error;
 pub mod guardrails;
 pub mod idempotency;
 pub mod limits;
 pub mod providers;
+pub mod request_context;
 pub mod routes;
-pub mod s2;
 pub mod service_auth;
 pub mod sse;
 pub mod store;
 pub mod translate;
+pub mod upstream;

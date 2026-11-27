@@ -4,7 +4,7 @@
 //!   every hop, echoed on the response.
 //! - `X-Deadline-Ms`: REMAINING budget ms; each hop decrements by elapsed time
 //!   and takes `min(remaining, local timeout)`.
-//! - `X-Service-Name/Version`: our identity (`s1-gateway/<version>`).
+//! - `X-Service-Name/Version`: our identity (`gateway/<version>`).
 
 use axum::{
     body::Body,
@@ -46,7 +46,7 @@ impl RequestContext {
     /// BUG-2: split `X-Service-Name` / `X-Service-Version` per
     /// `clients/base.py::service_headers` (never the combined form).
     pub fn downstream_headers(&self) -> Vec<(String, String)> {
-        let (name, version) = crate::s2::split_service_identity(&self.service_identity);
+        let (name, version) = crate::upstream::split_service_identity(&self.service_identity);
         vec![
             (HDR_REQUEST_ID.into(), self.request_id.clone()),
             (
@@ -95,14 +95,14 @@ pub fn from_headers(
 }
 
 #[derive(Debug, Clone)]
-pub struct CtxConfig {
+pub struct ContextConfig {
     pub service_identity: String,
     pub default_deadline_ms: u64,
 }
 
 /// Axum middleware: build the context, stash it in extensions, echo the id.
 pub async fn request_context_middleware(
-    axum::extract::State(cfg): axum::extract::State<CtxConfig>,
+    axum::extract::State(cfg): axum::extract::State<ContextConfig>,
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
@@ -126,7 +126,7 @@ mod tests {
     use axum::http::HeaderMap;
     #[test]
     fn generates_id_when_absent() {
-        let ctx = from_headers(&HeaderMap::new(), "s1-gateway/0.1.0", 120_000);
+        let ctx = from_headers(&HeaderMap::new(), "gateway/0.1.0", 120_000);
         assert_eq!(ctx.request_id.len(), 32);
         assert_eq!(ctx.deadline_ms, 120_000);
     }
@@ -135,7 +135,7 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(HDR_REQUEST_ID, HeaderValue::from_static("abc"));
         h.insert(HDR_DEADLINE_MS, HeaderValue::from_static("5000"));
-        let ctx = from_headers(&h, "s1-gateway/0.1.0", 120_000);
+        let ctx = from_headers(&h, "gateway/0.1.0", 120_000);
         assert_eq!(ctx.request_id, "abc");
         assert!(ctx.outgoing_deadline_ms() <= 5000 && ctx.outgoing_deadline_ms() >= 1);
         let dh = ctx.downstream_headers();
@@ -143,17 +143,17 @@ mod tests {
         // BUG-2: split service headers, never the combined form.
         assert!(dh
             .iter()
-            .any(|(k, v)| k == "x-service-name" && v == "s1-gateway"));
+            .any(|(k, v)| k == "x-service-name" && v == "gateway"));
         assert!(dh
             .iter()
             .any(|(k, v)| k == "x-service-version" && v == "0.1.0"));
-        assert!(!dh.iter().any(|(_, v)| v == "s1-gateway/0.1.0"));
+        assert!(!dh.iter().any(|(_, v)| v == "gateway/0.1.0"));
     }
     #[test]
     fn bad_deadline_falls_back_to_default() {
         let mut h = HeaderMap::new();
         h.insert(HDR_DEADLINE_MS, HeaderValue::from_static("0"));
-        let ctx = from_headers(&h, "s1-gateway/0.1.0", 120_000);
+        let ctx = from_headers(&h, "gateway/0.1.0", 120_000);
         assert_eq!(ctx.deadline_ms, 120_000);
     }
 }

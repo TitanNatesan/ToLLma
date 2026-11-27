@@ -6,7 +6,7 @@
 //!
 //! Same-process Python fallback is NOT available to Rust — these are traits.
 //! Tests use [`StubProviders`]; cutover wires HTTP implementations against
-//! S3/S4 (`GET /internal/v1/key-context`, `GET /internal/v1/model-entry`,
+//! platform-workspace (`GET /internal/v1/key-context`, `GET /internal/v1/model-entry`,
 //! `POST /internal/v1/ledger-append`).
 
 use crate::{costing::PriceSet, error::AppError};
@@ -130,7 +130,7 @@ impl KeyContext {
 
 // --- ModelEntry / PricingSnapshot -------------------------------------------
 
-/// m8: per contract §9 the S4 model-entry carries input/output prices only —
+/// m8: per contract §9 the catalog model-entry carries input/output prices only —
 /// there is deliberately NO reasoning rate field. Reasoning tokens price at
 /// the output rate via `costing::calculate` (reasoning-falls-to-output).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -170,17 +170,17 @@ impl ModelEntry {
 
 // --- traits ------------------------------------------------------------------
 
-/// S3 `GET /internal/v1/key-context` (bulk, cached 30s). Same-process Python
+/// platform-workspace `GET /internal/v1/key-context` (bulk, cached 30s). Same-process Python
 /// fallback is NOT available to Rust — stub in tests, HTTP at cutover.
 #[async_trait]
 pub trait KeyContextProvider: Clone + Send + Sync + 'static {
     /// BUG-2: `request_id` is threaded for the §3 `X-Request-ID` header —
-    /// S3/S4 reject headerless internal calls with 422.
+    /// platform-workspace rejects headerless internal calls with 422.
     async fn key_context(&self, bearer: &str, request_id: &str) -> Result<KeyContext, AppError>;
 }
 
 /// Postgres spend fallback + pool checks (`key_policy.postgres_deny` parity).
-/// Stubbed: S3 owns the ledger; S1 fails closed when unreadable.
+/// Stubbed: platform-workspace owns the ledger; the gateway fails closed when unreadable.
 #[async_trait]
 pub trait SpendProvider: Clone + Send + Sync + 'static {
     async fn spend_since(
@@ -192,7 +192,7 @@ pub trait SpendProvider: Clone + Send + Sync + 'static {
     async fn org_cap_usd(&self, ctx: &KeyContext) -> Result<Option<Decimal>, AppError>;
 }
 
-/// S4 `GET /internal/v1/model-entry`: best-effort; miss ⇒ registered-model
+/// Catalog `GET /internal/v1/model-entry`: best-effort; miss ⇒ registered-model
 /// prices, never blocks. `priced=false` ⇒ money NULL downstream.
 #[async_trait]
 pub trait ModelCatalog: Clone + Send + Sync + 'static {
@@ -203,9 +203,9 @@ pub trait ModelCatalog: Clone + Send + Sync + 'static {
     ) -> Result<ModelEntry, AppError>;
 }
 
-/// BUG-1: S3 credential broker (`POST /internal/v1/credential-mint`,
-/// ADR-11 APPROVED). Mints one single-use ref per request; S2 redeems it.
-/// Fail-closed 503 when the broker is unreachable — never send S2 an
+/// BUG-1: platform-workspace credential broker (`POST /internal/v1/credential-mint`,
+/// ADR-11 APPROVED). Mints one single-use ref per request; provider-runtime redeems it.
+/// Fail-closed 503 when the broker is unreachable — never send provider-runtime an
 /// unbacked or missing ref.
 #[async_trait]
 pub trait CredentialBroker: Clone + Send + Sync + 'static {
@@ -213,11 +213,11 @@ pub trait CredentialBroker: Clone + Send + Sync + 'static {
         &self,
         provider_id: &str,
         request_id: &str,
-    ) -> Result<crate::s2::CredentialRef, AppError>;
+    ) -> Result<crate::upstream::CredentialRef, AppError>;
 }
 
-/// Ledger fan-out: S3 owns `api_request_logs`, S4 owns `request_logs` +
-/// `messages`. S1 never opens PG to owner tables.
+/// Ledger fan-out: the broker owns `api_request_logs`, the catalog owns `request_logs` +
+/// `messages`. The gateway never opens PG to owner tables.
 #[async_trait]
 pub trait LedgerSink: Clone + Send + Sync + 'static {
     async fn ledger_append(
@@ -235,7 +235,7 @@ pub struct StubProviders {
     pub ctx: Option<KeyContext>,
     pub entry: Option<ModelEntry>,
     pub spend: Decimal,
-    pub credential_ref: Option<crate::s2::CredentialRef>,
+    pub credential_ref: Option<crate::upstream::CredentialRef>,
     pub fail_ledger: bool,
     pub policies: Vec<crate::guardrails::PolicyView>,
     pub ledger: std::sync::Arc<tokio::sync::Mutex<Vec<(String, String, serde_json::Value)>>>,
@@ -322,7 +322,7 @@ impl CredentialBroker for StubProviders {
         &self,
         _provider_id: &str,
         _request_id: &str,
-    ) -> Result<crate::s2::CredentialRef, AppError> {
+    ) -> Result<crate::upstream::CredentialRef, AppError> {
         self.credential_ref.clone().ok_or_else(|| {
             AppError::new(
                 crate::error::ErrorCode::DatabaseError,
@@ -340,11 +340,11 @@ impl crate::routes::PolicySource for StubProviders {
     }
 }
 
-// StubS2 lives in s2; TestPorts composes base + s2 for the app layer.
+// StubUpstream lives in upstream; TestPorts composes base + upstream stub for the app layer.
 #[derive(Debug, Clone, Default)]
 pub struct TestPorts {
     pub base: StubProviders,
-    pub s2: crate::s2::StubS2,
+    pub s2: crate::upstream::StubUpstream,
 }
 
 #[async_trait]
@@ -379,7 +379,7 @@ impl CredentialBroker for TestPorts {
         &self,
         provider_id: &str,
         request_id: &str,
-    ) -> Result<crate::s2::CredentialRef, AppError> {
+    ) -> Result<crate::upstream::CredentialRef, AppError> {
         self.base.mint_credential_ref(provider_id, request_id).await
     }
 }
@@ -401,19 +401,19 @@ impl crate::routes::PolicySource for TestPorts {
     }
 }
 #[async_trait]
-impl crate::s2::StreamUpstream for TestPorts {
+impl crate::upstream::StreamUpstream for TestPorts {
     async fn invoke_stream(
         &self,
-        req: &crate::s2::InvokeRequest,
+        req: &crate::upstream::InvokeRequest,
         t: f64,
-    ) -> Result<crate::s2::ChunkStream, AppError> {
+    ) -> Result<crate::upstream::ChunkStream, AppError> {
         self.s2.invoke_stream(req, t).await
     }
     async fn invoke_once(
         &self,
-        req: &crate::s2::InvokeRequest,
+        req: &crate::upstream::InvokeRequest,
         t: f64,
-    ) -> Result<crate::s2::ChatResultData, AppError> {
+    ) -> Result<crate::upstream::ChatResultData, AppError> {
         self.s2.invoke_once(req, t).await
     }
 }

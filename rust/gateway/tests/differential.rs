@@ -2,11 +2,11 @@
 //! Same inputs → same verdicts/costs/decisions. Any intentional delta is
 //! asserted explicitly and recorded in the task report.
 
-use s1_gateway::{
+use gateway::{
     costing::{calculate, is_priced, PriceSet, UsageTokens},
     guardrails,
     providers::KeyContext,
-    s2::{ChatResultData, InvokeRequest, ProviderStreamChunk},
+    upstream::{ChatResultData, InvokeRequest, ProviderStreamChunk},
 };
 use std::str::FromStr;
 
@@ -35,7 +35,7 @@ fn unified_request_fixture_parses_with_contract_fields() {
         assert_eq!(!req.messages.is_empty(), expect_messages);
         assert!(!req.request_id.is_empty());
         assert!(req.deadline_ms >= 1);
-        assert!(req.service_identity.starts_with("s1-"));
+        assert!(req.service_identity.starts_with("gateway"));
         // credential_ref is an opaque object, never raw secrets.
         let cref = req.credential_ref.expect("credential_ref");
         assert!(cref.reference.starts_with("vault:"));
@@ -210,20 +210,20 @@ fn fingerprint_canonical_is_byte_identical_to_python() {
     // separators, ensure_ascii). Same bytes in → same sha256 out.
     let raw = include_str!("vectors/fingerprint.json");
     let v: serde_json::Value = serde_json::from_str(raw).unwrap();
-    let got_canonical = s1_gateway::idempotency::python_canonical(&v["parts"]);
+    let got_canonical = gateway::idempotency::python_canonical(&v["parts"]);
     assert_eq!(got_canonical, v["canonical"].as_str().unwrap());
-    let got_digest = s1_gateway::idempotency::fingerprint_value(&v["parts"]);
+    let got_digest = gateway::idempotency::fingerprint_value(&v["parts"]);
     assert_eq!(got_digest, v["digest"].as_str().unwrap());
 }
 
 #[test]
-fn idem_fingerprint_parts_match_python_field_set() {
+fn idempotency_fingerprint_parts_match_python_field_set() {
     // _idem_fingerprint parity: endpoint/model/stream/system/max_tokens/
     // temperature/top_p/stop/tools/tool_choice/reasoning_level/prompt/
     // media_options/response_format/messages[]/raw — and a mismatch under
     // the same key must 422 like Python.
-    use s1_gateway::routes::idem_fingerprint_parts;
-    use s1_gateway::s2::{InvokeMessage, InvokeRequest, MediaFingerprint};
+    use gateway::routes::idempotency_fingerprint_parts;
+    use gateway::upstream::{InvokeMessage, InvokeRequest, MediaFingerprint};
     let invoke = InvokeRequest {
         endpoint: "chat_completions".into(),
         model_identifier: "openai/gpt-4o-mini".into(),
@@ -252,14 +252,14 @@ fn idem_fingerprint_parts_match_python_field_set() {
         request_id: "r".into(),
         deadline_ms: 1,
         credential_ref: None,
-        service_identity: "s1-gateway/0.1.0".into(),
+        service_identity: "gateway/0.1.0".into(),
         idempotency_key: None,
         response_format: "openai".into(),
     };
-    let parts = idem_fingerprint_parts(&invoke);
-    let digest = s1_gateway::idempotency::fingerprint_value(&parts);
+    let parts = idempotency_fingerprint_parts(&invoke);
+    let digest = gateway::idempotency::fingerprint_value(&parts);
     // Reference computed with backend/.venv/bin/python json.dumps(sort_keys=True):
-    let py = s1_gateway::idempotency::python_canonical(&parts);
+    let py = gateway::idempotency::python_canonical(&parts);
     assert!(py.contains("\"endpoint\": \"chat_completions\""));
     assert!(py.contains("\"len\": 12"));
     assert!(py.contains("\"system\": \"sys\""));
@@ -268,7 +268,7 @@ fn idem_fingerprint_parts_match_python_field_set() {
 }
 
 #[test]
-fn idem_raw_matches_pydantic_dump_live_python() {
+fn idempotency_raw_matches_pydantic_dump_live_python() {
     // Cross-edge replay parity: Python fingerprints `data.model_dump()`
     // (every schema field present, absent optionals as explicit nulls), not
     // the verbatim body. `dump_raw` in translate.rs reproduces the dump
@@ -276,14 +276,14 @@ fn idem_raw_matches_pydantic_dump_live_python() {
     // Parts + digest below were computed LIVE with backend/.venv/bin/python
     // (translators.from_openai_chat(ChatCompletionRequest(**body).model_dump())
     // → service._idem_fingerprint) and are pinned byte-for-byte here.
-    use s1_gateway::routes::idem_fingerprint_parts;
-    use s1_gateway::s2::InvokeRequest;
+    use gateway::routes::idempotency_fingerprint_parts;
+    use gateway::upstream::InvokeRequest;
     let body = serde_json::json!({
         "model": "custom/stub-mini",
         "messages": [{"role": "user", "content": "idem first"}],
         "stream": false,
     });
-    let t = s1_gateway::translate::from_openai_chat(&body).unwrap();
+    let t = gateway::translate::from_openai_chat(&body).unwrap();
     let invoke = InvokeRequest {
         endpoint: t.endpoint.clone(),
         model_identifier: t.model_identifier.clone(),
@@ -307,18 +307,18 @@ fn idem_raw_matches_pydantic_dump_live_python() {
         idempotency_key: None,
         response_format: t.response_format.clone(),
     };
-    let parts = idem_fingerprint_parts(&invoke);
+    let parts = idempotency_fingerprint_parts(&invoke);
     let want: serde_json::Value = serde_json::from_str(
         r#"{"endpoint": "chat_completions", "max_tokens": null, "media_options": {}, "messages": [{"content": "idem first", "extra": {}, "media": [], "role": "user"}], "model": "custom/stub-mini", "prompt": "", "raw": {"max_completion_tokens": null, "max_tokens": null, "messages": [{"content": "idem first", "role": "user"}], "model": "custom/stub-mini", "stop": null, "stream": false, "temperature": null, "tool_choice": null, "tools": null, "top_p": null}, "reasoning_level": null, "response_format": "openai", "stop": null, "stream": false, "system": null, "temperature": null, "tool_choice": null, "tools": null, "top_p": null}"#,
     )
     .unwrap();
     // Canonical-form equality: same Value, same bytes, same digest.
     assert_eq!(
-        s1_gateway::idempotency::python_canonical(&parts),
-        s1_gateway::idempotency::python_canonical(&want)
+        gateway::idempotency::python_canonical(&parts),
+        gateway::idempotency::python_canonical(&want)
     );
     assert_eq!(
-        s1_gateway::idempotency::fingerprint_value(&parts),
+        gateway::idempotency::fingerprint_value(&parts),
         "3e54b542179e08dbd8ddafc20778ce12d441779708c25f0c00fd0b5630864f99"
     );
 }

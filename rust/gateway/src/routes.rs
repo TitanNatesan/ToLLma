@@ -1,32 +1,32 @@
-//! Unified ingress: authenticate → resolve → policy → reserve → S2 invoke
+//! Unified ingress: authenticate → resolve → policy → reserve → provider-runtime invoke
 //! → finalize costing → ledger-append → settle/refund.
 //!
 //! Routes:
-//! - `GET /health/live`, `GET /health/ready` (Valkey ping + S2/S3/S4
+//! - `GET /health/live`, `GET /health/ready` (Valkey ping + invoke/broker/catalog
 //!   reachability reported, never gating)
 //! - `POST /v1/chat/completions` (+ `stream:true` SSE, OpenAI shape)
 //! - `POST /v1/responses`, `POST /v1/messages` (same flow, other shapes)
 //! - `POST /api/v1/gateway/chat` (internal non-stream JSON)
 //! - images/video endpoints → 422 (Rust cutover scope: chat first)
 //!
-//! Status-code ruling: internal S2/S3/S4 calls surface provider signals via
+//! Status-code ruling: internal invoke/broker/catalog calls surface provider signals via
 //! `provider_status`/`provider_code`; the edge keeps today's public mappings
-//! byte-identical (incl. S4 422s where the Python edge surfaces them).
+//! byte-identical (incl. catalog 422s where the Python edge surfaces them).
 
 use crate::{
     breaker::Breakers,
     config::Settings,
     costing::{calculate, PriceSet},
-    ctx::{request_context_middleware, CtxConfig, RequestContext},
     error::{AppError, ErrorCode, WireError},
-    guardrails::{self, EvalResult, PolicyView},
+    guardrails::{self, GuardrailEval, PolicyView},
     idempotency,
     limits::{self, LimitsDecision},
     providers::{KeyContext, LedgerSink, ModelCatalog, SpendProvider},
-    s2::{normalized_tool_calls, ChatResultData, InvokeRequest, StreamUpstream},
+    request_context::{request_context_middleware, ContextConfig, RequestContext},
     sse::{self, format_of, StreamFormat, StreamFormatter},
     store::Cache,
-    translate::{from_anthropic_messages, from_openai_chat, from_responses, Translated},
+    translate::{from_anthropic_messages, from_openai_chat, from_responses, TranslatedRequest},
+    upstream::{normalized_tool_calls, ChatResultData, InvokeRequest, StreamUpstream},
 };
 use async_trait::async_trait;
 use axum::{
@@ -50,7 +50,7 @@ pub trait PolicySource: Clone + Send + Sync + 'static {
 }
 
 #[async_trait]
-pub trait Ports:
+pub trait ProviderPorts:
     crate::providers::KeyContextProvider
     + SpendProvider
     + ModelCatalog
@@ -61,7 +61,7 @@ pub trait Ports:
 {
 }
 #[async_trait]
-impl<T> Ports for T where
+impl<T> ProviderPorts for T where
     T: crate::providers::KeyContextProvider
         + SpendProvider
         + ModelCatalog
@@ -73,7 +73,7 @@ impl<T> Ports for T where
 }
 
 #[derive(Debug, Clone)]
-pub struct AppState<C: Cache, D: Ports> {
+pub struct AppState<C: Cache, D: ProviderPorts> {
     pub cache: C,
     pub deps: D,
     pub breakers: Breakers,
@@ -145,7 +145,7 @@ fn match_network(addr: &IpAddr, rule: &str) -> bool {
 
 // --- health -------------------------------------------------------------------
 
-async fn health_live<C: Cache, D: Ports>(
+async fn health_live<C: Cache, D: ProviderPorts>(
     State(state): State<Arc<AppState<C, D>>>,
 ) -> Json<serde_json::Value> {
     Json(serde_json::json!({"status": "ok", "service": state.config.service_identity}))
@@ -167,22 +167,28 @@ async fn reachability(url: &str) -> (&'static str, Option<String>) {
     }
 }
 
-async fn health_ready<C: Cache, D: Ports>(
+async fn health_ready<C: Cache, D: ProviderPorts>(
     State(state): State<Arc<AppState<C, D>>>,
 ) -> Json<serde_json::Value> {
     let valkey = state.cache.ping().await;
-    let (s2s, s2d) = reachability(&state.config.s2_base_url).await;
-    let (s3s, s3d) = reachability(&state.config.s3_base_url).await;
-    let (s4s, s4d) = reachability(&state.config.s4_base_url).await;
+    let (invoke_status, invoke_detail) = reachability(&state.config.s2_base_url).await;
+    let (broker_status, broker_detail) = reachability(&state.config.s3_base_url).await;
+    let (catalog_status, catalog_detail) = reachability(&state.config.s4_base_url).await;
     // Reported, never gating: always 200 (Python /health/ready gates on PG,
-    // which S1 does not own — S1 has no database).
+    // which the gateway does not own — the gateway has no database).
     Json(serde_json::json!({
         "status": "ok",
         "service": state.config.service_identity,
         "valkey": {"status": if valkey { "reachable" } else { "unreachable" }},
-        "s2": {"status": s2s, "detail": s2d},
-        "s3": {"status": s3s, "detail": s3d},
-        "s4": {"status": s4s, "detail": s4d},
+        // Canonical role-noun keys; the `s2`/`s3`/`s4` stage keys are
+        // one-release legacy (same payloads) for existing dashboards.
+        // Remove the legacy keys next release.
+        "invoke": {"status": invoke_status, "detail": invoke_detail},
+        "broker": {"status": broker_status, "detail": broker_detail},
+        "catalog": {"status": catalog_status, "detail": catalog_detail},
+        "s2": {"status": invoke_status, "detail": invoke_detail},
+        "s3": {"status": broker_status, "detail": broker_detail},
+        "s4": {"status": catalog_status, "detail": catalog_detail},
     }))
 }
 
@@ -195,7 +201,7 @@ struct Prepared {
     model_id: String,
     /// Full `provider/model` identifier for frames and ledger rows.
     model_identifier: String,
-    /// Resolved provider UUID (S4 model-entry): mint input for the single-use
+    /// Resolved provider UUID (catalog model-entry): mint input for the single-use
     /// credential ref. Retained so retries can mint a FRESH ref per attempt —
     /// a redeemed ref can never be reused (ADR-11 single-use).
     provider_uuid: String,
@@ -205,7 +211,7 @@ struct Prepared {
     entry_model_id: String,
     entry_provider_label: String,
     entry_prices: PriceSet,
-    /// Cost-version pin (`models.dev:<ts>` / `registered-model`). No S4
+    /// Cost-version pin (`models.dev:<ts>` / `registered-model`). No catalog
     /// ledger sink consumes it yet (relay staged) — retained so the settle
     /// path can attach it without re-resolving the entry.
     #[allow(dead_code)]
@@ -230,7 +236,7 @@ pub fn estimate_tokens(text: &str) -> i64 {
 /// `_idem_fingerprint` parity: the exact request shape the idempotency key
 /// maps to (endpoint + model + body). Canonical JSON is byte-identical to
 /// `json.dumps(sort_keys=True)` (see `idempotency::python_canonical`).
-pub fn idem_fingerprint_parts(invoke: &InvokeRequest) -> serde_json::Value {
+pub fn idempotency_fingerprint_parts(invoke: &InvokeRequest) -> serde_json::Value {
     serde_json::json!({
         "endpoint": invoke.endpoint,
         "model": invoke.model_identifier,
@@ -290,7 +296,7 @@ fn denied(decision: &LimitsDecision, message: &str) -> (StatusCode, HeaderMap, J
 }
 
 /// Ordered key-policy gate (owner → enabled/expired 404-oracle → IP →
-/// allow-list → PG-spend → pools → Valkey). Pools stay behind S3 (stubbed
+/// allow-list → PG-spend → pools → Valkey). Pools stay behind platform-workspace (stubbed
 /// allow); spend fallback is fail-closed when unreadable.
 struct Gate<'a> {
     provider_id: &'a str,
@@ -306,7 +312,7 @@ struct Gate<'a> {
 /// Boxed denial triple (clippy::result_large_err): status + headers + payload.
 type Denied = Box<(StatusCode, HeaderMap, Json<WireError>)>;
 
-async fn enforce<C: Cache, D: Ports>(
+async fn enforce<C: Cache, D: ProviderPorts>(
     state: &AppState<C, D>,
     key_ctx: &KeyContext,
     gate: Gate<'_>,
@@ -415,8 +421,8 @@ async fn enforce<C: Cache, D: Ports>(
             )));
         }
     }
-    // Model resolution (S4): miss ⇒ registered-model prices, never blocks.
-    // BUG-4: S4 takes the FULL model identifier (`model: model_label`,
+    // Model resolution (catalog): miss ⇒ registered-model prices, never blocks.
+    // BUG-4: the catalog takes the FULL model identifier (`model: model_label`,
     // s4.py:42) — never the split tail.
     let entry = state
         .deps
@@ -425,10 +431,10 @@ async fn enforce<C: Cache, D: Ports>(
         .unwrap_or_default_entry(gate.model_identifier);
     let entry_prices = entry.price_set();
     let priced = entry.priced || crate::costing::is_priced(&entry_prices);
-    // BUG-1: mint one single-use credential ref per request (S3 broker,
-    // ADR-11). The S2 contract requires `credential_ref` (422 without it),
+    // BUG-1: mint one single-use credential ref per request (platform-workspace broker,
+    // ADR-11). The invoke contract requires `credential_ref` (422 without it),
     // so a missing/unresolvable provider or a broker failure fails closed
-    // here with 503 — before any reservation exists to roll back, and S2 is
+    // here with 503 — before any reservation exists to roll back, and provider-runtime is
     // never sent an unauthenticated request.
     let provider_uuid = entry.provider_id.clone().unwrap_or_default();
     if provider_uuid.is_empty() {
@@ -450,7 +456,7 @@ async fn enforce<C: Cache, D: Ports>(
     {
         Ok(r) => r,
         Err(e) => {
-            // Fail closed 503: never send S2 an unbacked request. The broker
+            // Fail closed 503: never send provider-runtime an unbacked request. The broker
             // stub/HTTP layer already classifies (503 when unreachable).
             let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
             return Err(Box::new((status, HeaderMap::new(), Json(e.wire()))));
@@ -478,7 +484,7 @@ async fn enforce<C: Cache, D: Ports>(
                 .as_str(),
         )));
     }
-    let fingerprint = idempotency::fingerprint_value(&idem_fingerprint_parts(gate.invoke));
+    let fingerprint = idempotency::fingerprint_value(&idempotency_fingerprint_parts(gate.invoke));
     let mut invoke = gate.invoke.clone();
     invoke.request_id = gate.request_id.into();
     invoke.deadline_ms = 0; // filled by the caller from the RequestContext
@@ -530,13 +536,13 @@ impl DefaultEntry for Result<crate::providers::ModelEntry, AppError> {
 /// text never reaches the message). Remote evaluators run only when the
 /// policy configures them; their failure degrades per `failure_action`.
 /// Bridge death fail-closes only when a blocking pre policy demands it.
-async fn guardrail_pre<C: Cache, D: Ports>(
+async fn guardrail_pre<C: Cache, D: ProviderPorts>(
     state: &AppState<C, D>,
     policies: &[PolicyView],
     text: &str,
 ) -> Result<Option<String>, AppError> {
     let mut notices = vec![];
-    let mut blocked: Vec<(&PolicyView, EvalResult)> = vec![];
+    let mut blocked: Vec<(&PolicyView, GuardrailEval)> = vec![];
     for policy in policies.iter().filter(|p| guardrails::policy_allows_pre(p)) {
         let mut remote = vec![];
         let mut failure = None;
@@ -602,11 +608,15 @@ fn policy_remote_kinds(policy: &PolicyView) -> Vec<String> {
 
 #[async_trait]
 trait RemoteEval {
-    async fn remote_eval(&self, text: &str, policy: &PolicyView) -> Result<EvalResult, String>;
+    async fn remote_eval(&self, text: &str, policy: &PolicyView) -> Result<GuardrailEval, String>;
 }
 #[async_trait]
-impl<C: Cache, D: Ports> RemoteEval for AppState<C, D> {
-    async fn remote_eval(&self, _text: &str, _policy: &PolicyView) -> Result<EvalResult, String> {
+impl<C: Cache, D: ProviderPorts> RemoteEval for AppState<C, D> {
+    async fn remote_eval(
+        &self,
+        _text: &str,
+        _policy: &PolicyView,
+    ) -> Result<GuardrailEval, String> {
         // No remote evaluators wired in-process: degrade per failure_action.
         Err("remote evaluator unavailable".into())
     }
@@ -630,21 +640,21 @@ pub fn guardrail_post(policies: &[PolicyView], text: &str) -> &'static str {
     worst
 }
 
-async fn ledger_or_fail<C: Cache, D: Ports>(
+async fn ledger_or_fail<C: Cache, D: ProviderPorts>(
     state: &AppState<C, D>,
     target: &str,
     request_id: &str,
     row: &serde_json::Value,
 ) -> Result<(), AppError> {
-    // S3/S4 down ⇒ fail closed (no unlogged success). Never raises otherwise.
+    // platform-workspace down ⇒ fail closed (no unlogged success). Never raises otherwise.
     state.deps.ledger_append(target, request_id, row).await
 }
 
 // --- handlers ------------------------------------------------------------------
 
-type Translator = fn(&serde_json::Value) -> Result<Translated, AppError>;
+type Translator = fn(&serde_json::Value) -> Result<TranslatedRequest, AppError>;
 
-async fn openai_chat<C: Cache, D: Ports>(
+async fn openai_chat<C: Cache, D: ProviderPorts>(
     State(state): State<Arc<AppState<C, D>>>,
     Extension(rctx): Extension<RequestContext>,
     headers: HeaderMap,
@@ -653,7 +663,7 @@ async fn openai_chat<C: Cache, D: Ports>(
     run_chat(state, rctx, headers, body, from_openai_chat).await
 }
 
-async fn responses_chat<C: Cache, D: Ports>(
+async fn responses_chat<C: Cache, D: ProviderPorts>(
     State(state): State<Arc<AppState<C, D>>>,
     Extension(rctx): Extension<RequestContext>,
     headers: HeaderMap,
@@ -662,7 +672,7 @@ async fn responses_chat<C: Cache, D: Ports>(
     run_chat(state, rctx, headers, body, from_responses).await
 }
 
-async fn anthropic_chat<C: Cache, D: Ports>(
+async fn anthropic_chat<C: Cache, D: ProviderPorts>(
     State(state): State<Arc<AppState<C, D>>>,
     Extension(rctx): Extension<RequestContext>,
     headers: HeaderMap,
@@ -672,7 +682,7 @@ async fn anthropic_chat<C: Cache, D: Ports>(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn run_chat<C: Cache, D: Ports>(
+async fn run_chat<C: Cache, D: ProviderPorts>(
     state: Arc<AppState<C, D>>,
     rctx: RequestContext,
     headers: HeaderMap,
@@ -784,14 +794,14 @@ async fn run_chat<C: Cache, D: Ports>(
     prep.invoke.deadline_ms = rctx.outgoing_deadline_ms();
     prep.history_text = history_text.clone();
     // 7. idempotency (B4: shape-exact fingerprint; mismatch under same key → 422)
-    let idem_key = match idempotency::normalize_key(rctx.idempotency_key.as_deref()) {
+    let idempotency_key = match idempotency::normalize_key(rctx.idempotency_key.as_deref()) {
         Ok(k) => k,
         Err(e) => return e.into_response(),
     };
     let claim = match idempotency::begin(
         &state.cache,
         &prep.bearer_key_id,
-        idem_key.as_deref(),
+        idempotency_key.as_deref(),
         &prep.fingerprint,
     )
     .await
@@ -868,7 +878,7 @@ async fn run_chat<C: Cache, D: Ports>(
         .await;
         return e.into_response();
     }
-    // 9. S2 invoke (breaker-guarded; family timeout vs remaining deadline)
+    // 9. provider-runtime invoke (breaker-guarded; family timeout vs remaining deadline)
     let timeout = state.config.call_timeout_secs(
         rctx.remaining_ms(),
         crate::breaker::provider_timeout(Some("openai")),
@@ -958,7 +968,7 @@ async fn run_chat<C: Cache, D: Ports>(
     let breakdown = calculate(&usage, &prep.entry_prices);
     let total = usage.prompt + usage.completion;
     // Post-guardrail audit stays staged with `policies()` (m7): evaluation
-    // has no S4 record sink yet, so nothing is computed here.
+    // has no catalog record sink yet, so nothing is computed here.
     // 11. ledger-append (fail-closed), 12. settle/refund
     let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
     let priced_total = if prep.priced {
@@ -1072,7 +1082,7 @@ async fn run_chat<C: Cache, D: Ports>(
     Json(payload).into_response()
 }
 
-async fn stream_chat<C: Cache, D: Ports>(
+async fn stream_chat<C: Cache, D: ProviderPorts>(
     state: Arc<AppState<C, D>>,
     prep: Prepared,
     claim_key: Option<(String, String)>, // (redis_key, fingerprint)
@@ -1192,7 +1202,7 @@ async fn stream_chat<C: Cache, D: Ports>(
                             yield Ok(axum::body::Bytes::from(frame));
                         }
                     }
-                    // No break on finish: S2 emits usage AFTER the finish
+                    // No break on finish: provider-runtime emits usage AFTER the finish
                     // chunk (adapter yields finish then usage as separate
                     // chunks). Draining to stream end matches Python, which
                     // never breaks on finish_reason (`_stream_chat`).
@@ -1315,7 +1325,7 @@ async fn stream_chat<C: Cache, D: Ports>(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// `api_request_logs` ledger row in the exact S4 contract shape
+/// `api_request_logs` ledger row in the exact catalog contract shape
 /// (`ledger_append.schema.json` + `_append_api_log` readers): attribution
 /// (`api_key_id`, `user_id`), money (`cost`), and token breakdown. Python
 /// writes the same keys from `_log_request`; any renamed key lands as NULL
@@ -1498,7 +1508,7 @@ fn replay_stored(
     Json(payload).into_response()
 }
 
-async fn internal_chat<C: Cache, D: Ports>(
+async fn internal_chat<C: Cache, D: ProviderPorts>(
     State(state): State<Arc<AppState<C, D>>>,
     Extension(rctx): Extension<RequestContext>,
     headers: HeaderMap,
@@ -1519,13 +1529,13 @@ async fn internal_chat<C: Cache, D: Ports>(
 }
 
 async fn not_implemented() -> Response {
-    // INTENDED DELTA: images/video stay on the Python edge until S1-Rust
+    // INTENDED DELTA: images/video stay on the Python edge until gateway-Rust
     // covers media endpoints (chat first per S2-01 scope).
     AppError::validation("endpoint not yet implemented in the Rust gateway").into_response()
 }
 
-pub fn app<C: Cache, D: Ports>(state: Arc<AppState<C, D>>) -> Router {
-    let cfg = CtxConfig {
+pub fn app<C: Cache, D: ProviderPorts>(state: Arc<AppState<C, D>>) -> Router {
+    let cfg = ContextConfig {
         service_identity: state.config.service_identity.clone(),
         default_deadline_ms: state.config.default_deadline_ms,
     };
@@ -1539,7 +1549,7 @@ pub fn app<C: Cache, D: Ports>(state: Arc<AppState<C, D>>) -> Router {
         .route("/v1/images/generations", post(not_implemented))
         .route("/v1/images/edits", post(not_implemented))
         .route("/v1/videos", post(not_implemented))
-        .layer(middleware::from_fn_with_state(cfg.clone(), move |s: axum::extract::State<CtxConfig>, req: Request<Body>, next: middleware::Next| {
+        .layer(middleware::from_fn_with_state(cfg.clone(), move |s: axum::extract::State<ContextConfig>, req: Request<Body>, next: middleware::Next| {
             let cfg = s.0.clone();
             async move { request_context_middleware(axum::extract::State(cfg), req, next).await }
         }))

@@ -1,4 +1,4 @@
-//! Service-identity tokens (cutover): S1 presents a short-lived HS256 JWT
+//! Service-identity tokens (cutover): the gateway presents a short-lived HS256 JWT
 //! as `service_identity` on internal calls; callees reject unknown callers
 //! (§3). Uses the pinned `jsonwebtoken` dep; no new crypto.
 
@@ -41,9 +41,9 @@ mod tests {
     use super::*;
     #[test]
     fn roundtrip_and_reject_unknown() {
-        let t = mint_service_token("s1-gateway/0.1.0", "secret").unwrap();
+        let t = mint_service_token("gateway/0.1.0", "secret").unwrap();
         let c = verify_service_token(&t, "secret").unwrap();
-        assert_eq!(c.sub, "s1-gateway/0.1.0");
+        assert_eq!(c.sub, "gateway/0.1.0");
         assert!(verify_service_token(&t, "wrong").is_err());
         assert!(verify_service_token("garbage", "secret").is_err());
     }

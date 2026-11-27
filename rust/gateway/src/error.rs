@@ -217,10 +217,10 @@ pub fn classify_provider_failure(message: &str, status: Option<i64>) -> AppError
     classify_provider_failure_inner(message, status, false)
 }
 
-/// M2: timeout parity when S2 signals timeout without the keyword —
+/// M2: timeout parity when provider-runtime signals timeout without the keyword —
 ///
 /// - `timed_out = true`: the transport raised a timeout (plumbed from the
-///   reqwest timeout path in `s2.rs`), regardless of message text;
+///   reqwest timeout path in `upstream.rs`), regardless of message text;
 /// - status 408/504 (Request Timeout / Gateway Timeout) classifies TIMEOUT
 ///   even when the body carries no timeout wording.
 ///
@@ -304,7 +304,7 @@ mod tests {
             classify_provider_failure("request timed out", None).code,
             ErrorCode::Timeout
         );
-        // M2: S2 timeout without the keyword.
+        // M2: provider-runtime timeout without the keyword.
         let e =
             classify_provider_failure_with_timeout("upstream closed the connection", None, true);
         assert_eq!(e.code, ErrorCode::Timeout);

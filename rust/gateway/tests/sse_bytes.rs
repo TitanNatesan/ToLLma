@@ -4,7 +4,7 @@
 //! Recorded delta: non-ASCII delta text (Python escapes `\uXXXX`, serde emits
 //! UTF-8). Vectors are ASCII; the semantic contract is identical.
 
-use s1_gateway::sse::*;
+use gateway::sse::*;
 
 #[test]
 fn rust_frames_are_byte_identical_to_python() {
@@ -21,7 +21,7 @@ fn rust_frames_are_byte_identical_to_python() {
     assert_eq!(openai_delta(&ids, "Hello"), frames[0]);
 
     // 2. Terminal usage chunk (choices: [], usage, no trailing event).
-    let tokens = s1_gateway::costing::UsageTokens {
+    let tokens = gateway::costing::UsageTokens {
         prompt: 18,
         completion: 24,
         ..Default::default()

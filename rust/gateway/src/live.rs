@@ -1,42 +1,42 @@
-//! Cutover wiring — inert until platform-py + S2 are live:
-//! - auth/resolve/spend/model-entry/ledger → S3/S4 HTTP (`HttpPorts`)
-//! - provider bytes → S2 `POST /internal/v1/invoke` (`ReqwestS2`)
+//! Cutover wiring — inert until platform-workspace + provider-runtime are live:
+//! - auth/resolve/spend/model-entry/ledger → platform-workspace HTTP (`HttpPorts`)
+//! - provider bytes → provider-runtime `POST /internal/v1/invoke` (`ReqwestUpstream`)
 //! - counters/claims → Valkey (`ValkeyCache`, fail-open on outage)
 //!
-//! STAGED (m7): guardrail resolution is S4-owned at cutover; `policies()`
-//! returns `vec![]` until the S4 `POST /internal/v1/guardrail-eval` wiring
+//! STAGED (m7): guardrail resolution is catalog-owned at cutover; `policies()`
+//! returns `vec![]` until the catalog `POST /internal/v1/guardrail-eval` wiring
 //! lands. Remote evaluator failures therefore degrade per `failure_action`
 //! (fail-open unless a blocking policy demands `block`).
 //!
 //! S1-08b probe parity note: invalid/unknown credentials yield 401
-//! UNAUTHENTICATED on every path — fresh-miss (S3 404/5xx/unreachable) and
+//! UNAUTHENTICATED on every path — fresh-miss (platform-workspace 404/5xx/unreachable) and
 //! cached-hit alike. Cached entries are ≤30s-old *valid* contexts (§8), so a
 //! "cache-hit 200" means the key was valid ≤30s ago; it is not a bypass.
 //! There is no 502-on-invalid-creds path by construction.
 //!
-//! BUG-2 audit: EVERY internal call below sends `X-Request-ID` (S4 422s
+//! BUG-2 audit: EVERY internal call below sends `X-Request-ID` (platform-workspace 422s
 //! without it), split `X-Service-Name` / `X-Service-Version`
 //! (`clients/base.py::service_headers` parity), and `Authorization: Bearer
-//! <INTERNAL_SERVICE_TOKEN>` (S2/S3 401/503 without it). There are no
+//! <INTERNAL_SERVICE_TOKEN>` (provider-runtime/platform-workspace 401/503 without it). There are no
 //! headerless internal calls left; the per-path tests assert this.
 
 use async_trait::async_trait;
-use rust_decimal::Decimal;
-use s1_gateway::{
+use gateway::{
     error::{AppError, ErrorCode},
     guardrails::PolicyView,
     providers::{KeyContext, LedgerSink, ModelCatalog, ModelEntry, SpendProvider},
     routes::PolicySource,
-    s2::{split_service_identity, CredentialRef, ReqwestS2},
     store::{Cache, MemoryCache},
+    upstream::{split_service_identity, CredentialRef, ReqwestUpstream},
 };
+use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 
 /// Bound for the in-process key-context cache (m12: anti-DoS on distinct
 /// bearer hashes; MemoryCache has no TTL-gated eviction by size).
 pub const KEY_CACHE_CAP: usize = 10_000;
 
-/// Unary internal-call SLO in milliseconds (contract §3: 50ms for S1→S3/S4
+/// Unary internal-call SLO in milliseconds (contract §3: 50ms for gateway→platform-workspace
 /// reads/appends). Cold-start note: the first call after deploy pays
 /// TCP/TLS setup and may exceed this budget — that failure is fail-closed
 /// by design (auth/spend/ledger deny or degrade per polarity), never a
@@ -53,20 +53,16 @@ pub const INTERNAL_SLO_MS: u64 = 50;
 /// silently 503 at cutover.
 #[derive(Debug, Clone)]
 pub enum SpendSource {
-    S3Snapshot {
-        url: String,
-    },
-    ValkeyFallback {
-        cache: s1_gateway::store::ValkeyCache,
-    },
+    S3Snapshot { url: String },
+    ValkeyFallback { cache: gateway::store::ValkeyCache },
 }
 
 #[derive(Debug, Clone)]
 pub struct HttpPorts {
     pub client: reqwest::Client,
-    pub s3: String,
-    pub s4: String,
-    pub s2: ReqwestS2,
+    pub broker: String,
+    pub catalog: String,
+    pub invoke: ReqwestUpstream,
     pub key_cache: MemoryCache,
     pub spend_source: SpendSource,
     pub service_identity: String,
@@ -80,10 +76,10 @@ pub struct HttpPorts {
 /// Constructor bundle (clippy::too_many_arguments: 8 params do not fit).
 #[derive(Debug, Clone)]
 pub struct HttpPortsConfig {
-    pub s2: String,
-    pub s3: String,
-    pub s4: String,
-    pub valkey: s1_gateway::store::ValkeyCache,
+    pub invoke: String,
+    pub broker: String,
+    pub catalog: String,
+    pub valkey: gateway::store::ValkeyCache,
     pub spend_snapshot_url: Option<String>,
     pub service_identity: String,
     pub service_secret: String,
@@ -93,9 +89,9 @@ pub struct HttpPortsConfig {
 impl HttpPorts {
     pub fn new(cfg: HttpPortsConfig) -> Self {
         let HttpPortsConfig {
-            s2,
-            s3,
-            s4,
+            invoke,
+            broker,
+            catalog,
             valkey,
             spend_snapshot_url,
             service_identity,
@@ -104,12 +100,12 @@ impl HttpPorts {
         } = cfg;
         let spend_source = match spend_snapshot_url {
             Some(url) if !url.is_empty() => {
-                tracing::info!(url = %url, "spend source: S3 snapshot endpoint");
+                tracing::info!(url = %url, "spend source: platform-workspace snapshot endpoint");
                 SpendSource::S3Snapshot { url }
             }
             _ => {
                 tracing::warn!(
-                    "SPEND_SOURCE fallback active: S3 spend endpoint not configured; \
+                    "SPEND_SOURCE fallback active: platform-workspace spend endpoint not configured; \
                      spend gate reads the Valkey lifetime counter (fail-closed). \
                      Set SPEND_SNAPSHOT_URL at cutover."
                 );
@@ -118,9 +114,9 @@ impl HttpPorts {
         };
         Self {
             client: reqwest::Client::new(),
-            s3: s3.trim_end_matches('/').into(),
-            s4: s4.trim_end_matches('/').into(),
-            s2: ReqwestS2::new(&s2, &internal_token),
+            broker: broker.trim_end_matches('/').into(),
+            catalog: catalog.trim_end_matches('/').into(),
+            invoke: ReqwestUpstream::new(&invoke, &internal_token),
             key_cache: MemoryCache::new(),
             spend_source,
             service_identity,
@@ -198,24 +194,24 @@ fn key_hash(bearer: &str) -> String {
 }
 
 #[async_trait]
-impl s1_gateway::providers::KeyContextProvider for HttpPorts {
+impl gateway::providers::KeyContextProvider for HttpPorts {
     async fn key_context(&self, bearer: &str, request_id: &str) -> Result<KeyContext, AppError> {
         if bearer.is_empty() {
             return Err(AppError::unauthenticated("missing bearer token"));
         }
         let cache_key = Self::cache_key(bearer);
-        // Serve cached ≤30s on S3 outage; unknown ⇒ 401 upstream.
+        // Serve cached ≤30s on platform-workspace outage; unknown ⇒ 401 upstream.
         if let Some(hit) = self.key_cache.get(&cache_key).await {
             if let Ok(ctx) = serde_json::from_str::<KeyContext>(&hit) {
                 return Ok(ctx);
             }
         }
         // Stage-2 form: POST {"key_hash"} (never the raw bearer on the wire).
-        // BUG-2: §3 headers required — S4/S3 422 headerless calls.
+        // BUG-2: §3 headers required — platform-workspace 422s headerless calls.
         let resp = self
             .apply_headers(
                 self.client
-                    .post(format!("{}/internal/v1/key-context", self.s3))
+                    .post(format!("{}/internal/v1/key-context", self.broker))
                     .timeout(std::time::Duration::from_millis(INTERNAL_SLO_MS)),
                 request_id,
                 Some(50),
@@ -225,7 +221,7 @@ impl s1_gateway::providers::KeyContextProvider for HttpPorts {
             .await
             .map_err(|_| AppError::unauthenticated("key resolution unavailable"))?;
         if !resp.status().is_success() {
-            // Miss ⇒ 200 null → 401 upstream; S3 4xx/5xx ⇒ 401 (never 404:
+            // Miss ⇒ 200 null → 401 upstream; platform-workspace 4xx/5xx ⇒ 401 (never 404:
             // key existence must not leak past authentication).
             return Err(AppError::unauthenticated("api key not found"));
         }
@@ -249,7 +245,7 @@ impl SpendProvider for HttpPorts {
     ) -> Result<Decimal, AppError> {
         match &self.spend_source {
             SpendSource::S3Snapshot { url } => {
-                // S3 `GET /internal/v1/spend-snapshot?scope_type=key&scope_id=…`
+                // platform-workspace `GET /internal/v1/spend-snapshot?scope_type=key&scope_id=…`
                 // → `{spent_usd}` Decimal-as-string. Any failure ⇒ 503.
                 let resp = self
                     .apply_headers(
@@ -288,7 +284,7 @@ impl SpendProvider for HttpPorts {
                 // Conservative fallback: lifetime period counter (m5). It can
                 // only over-estimate windowed spend ⇒ fail-closed-safe.
                 tracing::warn!("spend fallback active: Valkey lifetime counter read");
-                let key = s1_gateway::limits::spend_key(
+                let key = gateway::limits::spend_key(
                     &ctx.key_id,
                     ctx.policy.budget_reset_days,
                     &chrono::Utc::now(),
@@ -329,7 +325,7 @@ impl ModelCatalog for HttpPorts {
         let resp = self
             .apply_headers(
                 self.client
-                    .post(format!("{}/internal/v1/model-entry", self.s4))
+                    .post(format!("{}/internal/v1/model-entry", self.catalog))
                     .timeout(std::time::Duration::from_millis(INTERNAL_SLO_MS)),
                 &format!("model-entry:{model_identifier}"),
                 Some(50),
@@ -347,13 +343,13 @@ impl ModelCatalog for HttpPorts {
 }
 
 #[async_trait]
-impl s1_gateway::providers::CredentialBroker for HttpPorts {
+impl gateway::providers::CredentialBroker for HttpPorts {
     async fn mint_credential_ref(
         &self,
         provider_id: &str,
         request_id: &str,
     ) -> Result<CredentialRef, AppError> {
-        // BUG-1: S3 `POST /internal/v1/credential-mint`
+        // BUG-1: broker `POST /internal/v1/credential-mint`
         // {provider_id, request_id, purpose} with §3 headers + internal
         // token. Non-2xx/transport ⇒ 503 (fail closed, never unbacked).
         let fail = || {
@@ -366,7 +362,7 @@ impl s1_gateway::providers::CredentialBroker for HttpPorts {
         let resp = self
             .apply_headers(
                 self.client
-                    .post(format!("{}/internal/v1/credential-mint", self.s3))
+                    .post(format!("{}/internal/v1/credential-mint", self.broker))
                     .timeout(std::time::Duration::from_millis(INTERNAL_SLO_MS)),
                 request_id,
                 Some(50),
@@ -408,13 +404,13 @@ impl LedgerSink for HttpPorts {
         row: &serde_json::Value,
     ) -> Result<(), AppError> {
         let owner = if target == "api_request_logs" {
-            &self.s3
+            &self.broker
         } else {
-            &self.s4
+            &self.catalog
         };
         // BUG-2/BUG-3: X-Request-ID is REQUIRED and the envelope request_id
         // must match it (`request_logs/internal.py:367-369`); without the
-        // header S4 422s. Non-2xx ⇒ 503 before settle/record (B3).
+        // header platform-workspace 422s. Non-2xx ⇒ 503 before settle/record (B3).
         let resp = self
             .apply_headers(
                 self.client
@@ -441,44 +437,44 @@ impl LedgerSink for HttpPorts {
 #[async_trait]
 impl PolicySource for HttpPorts {
     async fn policies(&self, _stage: &str) -> Vec<PolicyView> {
-        // STAGED (m7): S4-owned resolution; empty until `guardrail-eval` wiring.
+        // STAGED (m7): catalog-owned resolution; empty until `guardrail-eval` wiring.
         vec![]
     }
 }
 
 #[async_trait]
-impl s1_gateway::s2::StreamUpstream for HttpPorts {
+impl gateway::upstream::StreamUpstream for HttpPorts {
     async fn invoke_stream(
         &self,
-        req: &s1_gateway::s2::InvokeRequest,
+        req: &gateway::upstream::InvokeRequest,
         t: f64,
-    ) -> Result<s1_gateway::s2::ChunkStream, AppError> {
-        self.s2.invoke_stream(req, t).await
+    ) -> Result<gateway::upstream::ChunkStream, AppError> {
+        self.invoke.invoke_stream(req, t).await
     }
     async fn invoke_once(
         &self,
-        req: &s1_gateway::s2::InvokeRequest,
+        req: &gateway::upstream::InvokeRequest,
         t: f64,
-    ) -> Result<s1_gateway::s2::ChatResultData, AppError> {
-        self.s2.invoke_once(req, t).await
+    ) -> Result<gateway::upstream::ChatResultData, AppError> {
+        self.invoke.invoke_once(req, t).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use s1_gateway::providers::{CredentialBroker, KeyContextProvider, ModelCatalog};
+    use gateway::providers::{CredentialBroker, KeyContextProvider, ModelCatalog};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     fn ports() -> HttpPorts {
         HttpPorts::new(HttpPortsConfig {
-            s2: "http://s2".into(),
-            s3: "http://s3".into(),
-            s4: "http://s4".into(),
-            valkey: s1_gateway::store::ValkeyCache::new("redis://localhost:6379/0", false).unwrap(),
+            invoke: "http://invoke".into(),
+            broker: "http://broker".into(),
+            catalog: "http://catalog".into(),
+            valkey: gateway::store::ValkeyCache::new("redis://localhost:6379/0", false).unwrap(),
             spend_snapshot_url: None,
-            service_identity: "s1-gateway/0.1.0".into(),
+            service_identity: "gateway/0.1.0".into(),
             service_secret: "test-secret".into(),
             internal_token: "internal-test-token".into(),
         })
@@ -633,8 +629,8 @@ mod tests {
     async fn every_internal_path_carries_section3_headers() {
         let (base, cap) = mock_internal().await;
         let mut p = ports();
-        p.s3 = base.clone();
-        p.s4 = base.clone();
+        p.broker = base.clone();
+        p.catalog = base.clone();
         p.spend_source = SpendSource::S3Snapshot {
             url: format!("{base}/internal/v1/spend-snapshot"),
         };
@@ -689,7 +685,7 @@ mod tests {
             }
             assert_eq!(
                 h.get("x-service-name").map(String::as_str),
-                Some("s1-gateway"),
+                Some("gateway"),
                 "BUG-2: {path}"
             );
             assert_eq!(
@@ -735,7 +731,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
         let mut p = ports();
-        p.s3 = format!("http://{addr}");
+        p.broker = format!("http://{addr}");
         let err = p
             .ledger_append("api_request_logs", "r1", &serde_json::json!({}))
             .await
@@ -743,8 +739,8 @@ mod tests {
         assert_eq!(err.status, 503);
         assert_eq!(err.code, ErrorCode::DatabaseError);
 
-        // Mint against unreachable S3 → 503 (fail closed, never unbacked).
-        p.s3 = "http://127.0.0.1:1".into();
+        // Mint against unreachable broker → 503 (fail closed, never unbacked).
+        p.broker = "http://127.0.0.1:1".into();
         let err = p
             .mint_credential_ref("11111111-1111-4111-8111-111111111111", "r1")
             .await

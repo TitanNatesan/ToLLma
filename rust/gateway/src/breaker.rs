@@ -108,7 +108,7 @@ impl Breakers {
     fn entry(&self, key: &str) -> BreakerEntry {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .entry(key.to_string())
             .or_insert(BreakerEntry {
                 failures: 0,

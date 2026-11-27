@@ -1,9 +1,9 @@
-//! S1→S2 invoke client (`POST /internal/v1/invoke`, §4).
+//! Provider-runtime invoke client (`POST /internal/v1/invoke`, §4).
 //!
 //! Contract: `UnifiedProviderRequest` (+ `credential_ref`, never raw secrets),
 //! streaming relay of `ProviderStreamChunk` frames with backpressure, cancel =
 //! connection drop, provider timeout family table, no retry after the first
-//! streamed byte. Stubbed for tests; `ReqwestS2` is the cutover path.
+//! streamed byte. Stubbed for tests; `ReqwestUpstream` is the cutover path.
 
 use crate::{
     costing::UsageTokens,
@@ -260,13 +260,13 @@ pub trait StreamUpstream: Clone + Send + Sync + 'static {
 
 /// Canned upstream for tests: replays a fixed chunk sequence.
 #[derive(Debug, Clone, Default)]
-pub struct StubS2 {
+pub struct StubUpstream {
     pub chunks: Vec<ProviderStreamChunk>,
     pub error: Option<String>,
     pub calls: std::sync::Arc<tokio::sync::Mutex<Vec<InvokeRequest>>>,
 }
 
-impl StubS2 {
+impl StubUpstream {
     pub fn with_chunks(chunks: Vec<ProviderStreamChunk>) -> Self {
         Self {
             chunks,
@@ -276,7 +276,7 @@ impl StubS2 {
 }
 
 #[async_trait]
-impl StreamUpstream for StubS2 {
+impl StreamUpstream for StubUpstream {
     async fn invoke_stream(&self, req: &InvokeRequest, _t: f64) -> Result<ChunkStream, AppError> {
         self.calls.lock().await.push(req.clone());
         match &self.error {
@@ -302,20 +302,20 @@ impl StreamUpstream for StubS2 {
     }
 }
 
-/// Cutover HTTP client: `POST {s2}/internal/v1/invoke`, SSE `data:` frames.
+/// Cutover HTTP client: `POST {invoke}/internal/v1/invoke`, SSE `data:` frames.
 ///
 /// BUG-1: every request carries `Authorization: Bearer <INTERNAL_SERVICE_TOKEN>`
-/// (S2 `require_internal_auth`: 401 without it, 503 when unset server-side)
+/// (provider-runtime `require_internal_auth`: 401 without it, 503 when unset server-side)
 /// plus the split §3 service headers. An empty token fails closed with 503
-/// locally — S2 is never sent an unauthenticated request.
+/// locally — provider-runtime is never sent an unauthenticated request.
 #[derive(Debug, Clone)]
-pub struct ReqwestS2 {
+pub struct ReqwestUpstream {
     pub base_url: String,
     pub internal_token: String,
     client: reqwest::Client,
 }
 
-/// Split `s1-gateway/0.1.0` into (`s1-gateway`, `0.1.0`) for the separate
+/// Split `gateway/0.1.0` into (`gateway`, `0.1.0`) for the separate
 /// `X-Service-Name` / `X-Service-Version` headers (`clients/base.py` parity).
 pub fn split_service_identity(identity: &str) -> (String, String) {
     match identity.split_once('/') {
@@ -324,7 +324,7 @@ pub fn split_service_identity(identity: &str) -> (String, String) {
     }
 }
 
-impl ReqwestS2 {
+impl ReqwestUpstream {
     pub fn new(base_url: &str, internal_token: &str) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').into(),
@@ -375,19 +375,19 @@ impl ReqwestS2 {
         if !resp.status().is_success() {
             let status = resp.status().as_u16() as i64;
             let text = resp.text().await.unwrap_or_default();
-            return Err(classify_s2_error(status, &text));
+            return Err(classify_upstream_error(status, &text));
         }
         Ok(resp)
     }
 }
 
-/// S1→S2 contract §7 error mapping (pure, unit-tested): a 502 carrying the
-/// classified internal envelope propagates S2's code/message/retryable
+/// Gateway→provider-runtime contract §7 error mapping (pure, unit-tested): a 502 carrying the
+/// classified internal envelope propagates provider-runtime's code/message/retryable
 /// (provider taxonomy), never re-derived from the transport status — the
 /// same classification the same-process Python edge surfaces.
 /// Infra statuses (401/404/503) keep transport classification (fail-closed;
 /// internal auth/topology never leaks to edge clients).
-pub fn classify_s2_error(status: i64, text: &str) -> AppError {
+pub fn classify_upstream_error(status: i64, text: &str) -> AppError {
     if status == 502 {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
             let code = v
@@ -435,7 +435,7 @@ pub fn classify_s2_error(status: i64, text: &str) -> AppError {
 }
 
 #[async_trait]
-impl StreamUpstream for ReqwestS2 {
+impl StreamUpstream for ReqwestUpstream {
     async fn invoke_stream(
         &self,
         req: &InvokeRequest,
@@ -493,28 +493,28 @@ mod tests {
     use super::*;
     #[test]
     fn s2_envelope_propagates_provider_taxonomy() {
-        // Live S2 502 envelope (stub 500 through runtime_app): the edge
-        // surfaces S2's code/message, not a transport re-classification.
+        // Live provider-runtime 502 envelope (stub 500 through runtime_app): the edge
+        // surfaces provider-runtime's code/message, not a transport re-classification.
         let body = r#"{"success":false,"error":{"code":"PROVIDER_ERROR","message":"provider error 500: boom","retryable":true,"timestamp":"2026-11-27T00:00:00Z"},"provider_status":500,"provider_code":null,"request_id":"r"}"#;
-        let e = classify_s2_error(502, body);
+        let e = classify_upstream_error(502, body);
         assert_eq!(e.code, crate::error::ErrorCode::ProviderError);
         assert_eq!(e.status, 502);
         assert_eq!(e.message, "provider error 500: boom");
         assert!(e.retryable);
         assert_eq!(e.provider_status, Some(500));
         // Non-envelope 502 still maps transport-side (MODEL_UNAVAILABLE).
-        let e2 = classify_s2_error(502, "upstream exploded");
+        let e2 = classify_upstream_error(502, "upstream exploded");
         assert_eq!(e2.code, crate::error::ErrorCode::ModelUnavailable);
-        // S2 infra 404 (redeem) never becomes an edge 404: transport
+        // provider-runtime infra 404 (redeem) never becomes an edge 404: transport
         // classification keeps it a 502 MODEL_NOT_FOUND (fail-closed).
-        let e3 = classify_s2_error(
+        let e3 = classify_upstream_error(
             404,
             r#"{"success":false,"error":{"code":"NOT_FOUND","message":"credential ref unknown","retryable":false}}"#,
         );
         assert_eq!(e3.status, 502);
         assert_eq!(e3.code, crate::error::ErrorCode::ModelNotFound);
-        // S2 infra 401 (bad internal token) never becomes an edge 401.
-        let e4 = classify_s2_error(
+        // provider-runtime infra 401 (bad internal token) never becomes an edge 401.
+        let e4 = classify_upstream_error(
             401,
             r#"{"success":false,"error":{"code":"UNAUTHENTICATED","message":"invalid internal service token"}}"#,
         );
@@ -569,7 +569,7 @@ mod live_shape_tests {
 
     type Hit = (HashMap<String, String>, serde_json::Value);
 
-    async fn mock_s2() -> (String, Arc<Mutex<Vec<Hit>>>) {
+    async fn mock_upstream() -> (String, Arc<Mutex<Vec<Hit>>>) {
         let hits: Arc<Mutex<Vec<Hit>>> = Arc::new(Mutex::new(vec![]));
         let h = hits.clone();
         let app = axum::Router::new().route(
@@ -581,7 +581,7 @@ mod live_shape_tests {
                         map.insert(k.to_string(), v.to_str().unwrap_or("").to_string());
                     }
                     h.lock().unwrap().push((map, body.0.clone()));
-                    // Minimal §6 body; S2 would stream SSE for stream=true.
+                    // Minimal §6 body; provider-runtime would stream SSE for stream=true.
                     axum::Json(serde_json::json!({
                         "text": "ok", "prompt_tokens": 1, "completion_tokens": 1,
                         "total_tokens": 2, "finish_reason": "stop",
@@ -611,7 +611,7 @@ mod live_shape_tests {
                 reference: "vault:s3-cred:abc".into(),
                 expires_at: Some("2026-11-27T00:05:00+00:00".into()),
             }),
-            service_identity: "s1-gateway/0.1.0".into(),
+            service_identity: "gateway/0.1.0".into(),
             response_format: "openai".into(),
             ..Default::default()
         }
@@ -619,12 +619,12 @@ mod live_shape_tests {
 
     #[tokio::test]
     async fn invoke_sends_auth_headers_and_credential_ref_dict() {
-        let (base, hits) = mock_s2().await;
-        let s2 = ReqwestS2::new(&base, "internal-test-token");
+        let (base, hits) = mock_upstream().await;
+        let s2 = ReqwestUpstream::new(&base, "internal-test-token");
         let out = s2.invoke_once(&invoke(), 5.0).await.unwrap();
         assert_eq!(out.text, "ok");
         let (headers, body) = &hits.lock().unwrap()[0];
-        // BUG-1: internal bearer present (S2 401s without it).
+        // BUG-1: internal bearer present (provider-runtime 401s without it).
         assert_eq!(
             headers.get("authorization").map(String::as_str),
             Some("Bearer internal-test-token")
@@ -640,13 +640,13 @@ mod live_shape_tests {
         );
         assert_eq!(
             headers.get("x-service-name").map(String::as_str),
-            Some("s1-gateway")
+            Some("gateway")
         );
         assert_eq!(
             headers.get("x-service-version").map(String::as_str),
             Some("0.1.0")
         );
-        // BUG-1: credential_ref is a dict (S2 422s on None/missing).
+        // BUG-1: credential_ref is a dict (provider-runtime 422s on None/missing).
         let cref = body.get("credential_ref").expect("credential_ref attached");
         assert!(cref.is_object(), "ref must be a dict, never None");
         assert_eq!(
@@ -658,8 +658,8 @@ mod live_shape_tests {
 
     #[tokio::test]
     async fn empty_token_fails_closed_without_sending() {
-        let (base, hits) = mock_s2().await;
-        let s2 = ReqwestS2::new(&base, "   ");
+        let (base, hits) = mock_upstream().await;
+        let s2 = ReqwestUpstream::new(&base, "   ");
         let err = s2.invoke_once(&invoke(), 5.0).await.unwrap_err();
         assert_eq!(err.status, 503);
         assert!(

@@ -130,13 +130,14 @@ pub(crate) fn seconds_until_utc_day_end(now: &DateTime<Utc>) -> u64 {
 }
 
 pub(crate) fn seconds_until_utc_month_end(now: &DateTime<Utc>) -> u64 {
+    // m6-style fallback (mirrors the day-end `unwrap_or_else` above): ~31d
+    // when the calendar math is unreachable in practice — never panics.
     let (y, m) = (now.year(), now.month());
     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
     let first = chrono::NaiveDate::from_ymd_opt(ny, nm, 1)
-        .unwrap()
-        .and_hms_opt(0, 0, 0)
-        .unwrap();
-    let first = Utc.from_local_datetime(&first).unwrap();
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .and_then(|dt| Utc.from_local_datetime(&dt).single())
+        .unwrap_or_else(|| *now + chrono::Duration::days(31));
     std::cmp::max(1, (first - *now).num_seconds()) as u64
 }
 

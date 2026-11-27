@@ -3,8 +3,8 @@
 //! sets). Numeric AND wire-string equality — Rust `to_string` must match
 //! Python `str()` exactly (verified 0 diffs across all vectors/fields).
 
+use gateway::costing::{calculate, is_priced, PriceSet, UsageTokens};
 use rust_decimal::Decimal;
-use s1_gateway::costing::{calculate, is_priced, PriceSet, UsageTokens};
 use std::str::FromStr;
 
 fn dec(s: &str) -> Decimal {
@@ -49,7 +49,7 @@ fn costing_matches_python_oracle_on_all_vectors() {
             assert_eq!(got, want, "tokens={t:?} prices={p:?} field={field}");
             // Wire-format parity: exact string match with Python str().
             assert_eq!(
-                s1_gateway::costing::py_money_str(got),
+                gateway::costing::py_money_str(got),
                 v[field].as_str().unwrap_or(&v[field].to_string()),
                 "wire str tokens={t:?} prices={p:?} field={field}"
             );
@@ -64,9 +64,9 @@ fn micros_matches_python_to_micros() {
     let vecs: Vec<serde_json::Value> = serde_json::from_str(raw).unwrap();
     for v in &vecs {
         let got = match &v["in"] {
-            serde_json::Value::Null => s1_gateway::limits::to_micros_str(None),
-            serde_json::Value::Number(n) => s1_gateway::limits::to_micros_str(Some(&n.to_string())),
-            serde_json::Value::String(s) => s1_gateway::limits::to_micros_str(Some(s)),
+            serde_json::Value::Null => gateway::limits::to_micros_str(None),
+            serde_json::Value::Number(n) => gateway::limits::to_micros_str(Some(&n.to_string())),
+            serde_json::Value::String(s) => gateway::limits::to_micros_str(Some(s)),
             _ => 0,
         };
         assert_eq!(got, v["out"].as_i64().unwrap(), "input={:?}", v["in"]);

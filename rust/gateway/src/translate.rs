@@ -7,7 +7,7 @@
 
 use crate::{
     error::AppError,
-    s2::{InvokeMessage, MediaFingerprint},
+    upstream::{InvokeMessage, MediaFingerprint},
 };
 use serde_json::Value;
 
@@ -28,7 +28,7 @@ const TEXT_BLOCK_TYPES: [&str; 6] = [
 ];
 
 #[derive(Debug, Clone, Default)]
-pub struct Translated {
+pub struct TranslatedRequest {
     pub endpoint: String,
     pub model_identifier: String,
     pub messages: Vec<InvokeMessage>,
@@ -293,7 +293,7 @@ fn empty_obj() -> Value {
 }
 
 /// `POST /v1/chat/completions` body → unified fields (verbatim messages).
-pub fn from_openai_chat(payload: &Value) -> Result<Translated, AppError> {
+pub fn from_openai_chat(payload: &Value) -> Result<TranslatedRequest, AppError> {
     let body = body_of(payload)?;
     let model = required_str(body, "model")?;
     let messages = body.get("messages");
@@ -309,7 +309,7 @@ pub fn from_openai_chat(payload: &Value) -> Result<Translated, AppError> {
         Some(n) => Some(n),
         None => optional_int(body, "max_completion_tokens")?,
     };
-    Ok(Translated {
+    Ok(TranslatedRequest {
         endpoint: "chat_completions".into(),
         model_identifier: model,
         messages,
@@ -324,7 +324,7 @@ pub fn from_openai_chat(payload: &Value) -> Result<Translated, AppError> {
         tools: tool_list(body.get("tools"))?,
         tool_choice: body.get("tool_choice").cloned(),
         reasoning_level: reasoning_level(body)?,
-        // BUG-5: S2 `media_options: dict` rejects explicit null with 422;
+        // BUG-5: provider-runtime `media_options: dict` rejects explicit null with 422;
         // emit {} when the public body carries no media options.
         media_options: empty_obj(),
         raw: dump_raw(
@@ -400,7 +400,7 @@ fn responses_item(item: &Value, index: usize) -> Result<Option<InvokeMessage>, A
 }
 
 /// `POST /v1/responses` body → unified fields.
-pub fn from_responses(payload: &Value) -> Result<Translated, AppError> {
+pub fn from_responses(payload: &Value) -> Result<TranslatedRequest, AppError> {
     let body = body_of(payload)?;
     let model = required_str(body, "model")?;
     let messages = match body.get("input") {
@@ -433,7 +433,7 @@ pub fn from_responses(payload: &Value) -> Result<Translated, AppError> {
         None | Some(Value::Null) | Some(Value::String(_)) => {}
         _ => return Err(AppError::validation("instructions must be a string")),
     }
-    Ok(Translated {
+    Ok(TranslatedRequest {
         endpoint: "responses".into(),
         model_identifier: model,
         messages,
@@ -451,7 +451,7 @@ pub fn from_responses(payload: &Value) -> Result<Translated, AppError> {
         tools: tool_list(body.get("tools"))?,
         tool_choice: body.get("tool_choice").cloned(),
         reasoning_level: reasoning_level(body)?,
-        // BUG-5: S2 `media_options: dict` rejects explicit null with 422;
+        // BUG-5: provider-runtime `media_options: dict` rejects explicit null with 422;
         // emit {} when the public body carries no media options.
         media_options: empty_obj(),
         raw: dump_raw(
@@ -589,7 +589,7 @@ fn anthropic_message(item: &Value, index: usize) -> Result<InvokeMessage, AppErr
 }
 
 /// `POST /v1/messages` body → unified fields (max_tokens required).
-pub fn from_anthropic_messages(payload: &Value) -> Result<Translated, AppError> {
+pub fn from_anthropic_messages(payload: &Value) -> Result<TranslatedRequest, AppError> {
     let body = body_of(payload)?;
     let model = required_str(body, "model")?;
     let max_tokens = optional_int(body, "max_tokens")?;
@@ -605,7 +605,7 @@ pub fn from_anthropic_messages(payload: &Value) -> Result<Translated, AppError> 
             .collect::<Result<Vec<_>, _>>()?,
         _ => return Err(AppError::validation("messages must be a non-empty list")),
     };
-    Ok(Translated {
+    Ok(TranslatedRequest {
         endpoint: "messages".into(),
         model_identifier: model,
         messages,
@@ -621,7 +621,7 @@ pub fn from_anthropic_messages(payload: &Value) -> Result<Translated, AppError> 
         tools: tool_list(body.get("tools"))?,
         tool_choice: body.get("tool_choice").cloned(),
         reasoning_level: reasoning_level(body)?,
-        // BUG-5: S2 `media_options: dict` rejects explicit null with 422;
+        // BUG-5: provider-runtime `media_options: dict` rejects explicit null with 422;
         // emit {} when the public body carries no media options.
         media_options: empty_obj(),
         raw: dump_raw(
@@ -666,7 +666,7 @@ mod tests {
 
     #[test]
     fn translators_emit_dict_media_options_never_null() {
-        // BUG-5: S2 `media_options: dict` 422s on explicit null.
+        // BUG-5: provider-runtime `media_options: dict` 422s on explicit null.
         for t in [
             from_openai_chat(&openai_body()).unwrap(),
             from_responses(&responses_body()).unwrap(),
