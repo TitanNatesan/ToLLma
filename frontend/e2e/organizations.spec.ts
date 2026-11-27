@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext } from "@playwright/test";
-import { API } from "./helpers";
+import { MOCK_URL, API } from "./helpers";
 
 /** Sign up + verify (org routes require a verified account). */
 async function signupVerified(request: APIRequestContext, tag: string): Promise<{ email: string }> {
@@ -303,7 +303,7 @@ test.describe("organizations phase A", () => {
   test("scenario 12: unified org scope pages render org data (UI)", async ({ page }) => {
     const org = await orgAs(page.request, `Scope Org ${Date.now()}`);
     const prov = await page.request.post(`${API}/api/v1/orgs/${org.id}/providers`, {
-      data: { name: `ScopeProv ${Date.now()}`, provider_type: "CUSTOM", credentials: { base_url: "http://mock" } },
+      data: { name: `ScopeProv ${Date.now()}`, provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },
     });
     expect(prov.ok(), await prov.text()).toBeTruthy();
     const provName = (await prov.json()).name as string;

@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { API, apiLoginAs } from "./helpers";
+import { MOCK_URL, API, apiLoginAs } from "./helpers";
 
 /** Org section pages have an empty sidebar body + org key details with analytics. */
 test.describe("org nav (no subnav) + key details", () => {
@@ -52,7 +52,7 @@ test.describe("org nav (no subnav) + key details", () => {
     // Seed one org provider + model so the allowlist chip has live names.
     const provName = `KeyDetProv ${Date.now()}`;
     const provRes = await page.request.post(`${API}/api/v1/orgs/${org.id}/providers`, {
-      data: { name: provName, provider_type: "CUSTOM", credentials: { base_url: "http://mock" } },
+      data: { name: provName, provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },
     });
     expect(provRes.ok(), await provRes.text()).toBeTruthy();
     const provider = (await provRes.json()) as { id: string };

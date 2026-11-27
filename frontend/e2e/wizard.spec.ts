@@ -75,7 +75,7 @@ test("org scope unified pages and legacy redirects", async ({ page }) => {
   expect(orgRes.ok(), await orgRes.text()).toBeTruthy();
   const org = await orgRes.json();
   const provRes = await page.request.post(`${API}/api/v1/orgs/${org.id}/providers`, {
-    data: { name: `WizOrgProv ${Date.now()}`, provider_type: "CUSTOM", credentials: { base_url: "http://mock" } },
+    data: { name: `WizOrgProv ${Date.now()}`, provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },
   });
   expect(provRes.ok(), await provRes.text()).toBeTruthy();
   await page.goto(`/organizations/${org.id}`);

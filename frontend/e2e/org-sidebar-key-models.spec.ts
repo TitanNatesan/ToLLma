@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { API, apiLoginAs } from "./helpers";
+import { MOCK_URL, API, apiLoginAs } from "./helpers";
 
 /** Organization sidebar mode + API-key model selector lifecycle. */
 
@@ -126,7 +126,7 @@ test.describe("org sidebar + key model lifecycle", () => {
     const orgId = (await orgRes.json()).id as string;
     const orgName = (await orgRes.json()).name as string;
     const provRes = await page.request.post(`${API}/api/v1/orgs/${orgId}/providers`, {
-      data: { name: `UnifiedProv ${Date.now()}`, provider_type: "CUSTOM", credentials: { base_url: "http://mock" } },
+      data: { name: `UnifiedProv ${Date.now()}`, provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },
     });
     expect(provRes.ok(), await provRes.text()).toBeTruthy();
     const provName = (await provRes.json()).name as string;
@@ -185,7 +185,7 @@ test.describe("org sidebar + key model lifecycle", () => {
     await apiLoginAs(page, "side-key");
     async function addProviderWithModel(pname: string, mid: string, mname: string) {
       const prov = await page.request.post(`${API}/api/v1/providers`, {
-        data: { name: pname, provider_type: "CUSTOM", credentials: { base_url: "http://mock" } },
+        data: { name: pname, provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },
       });
       expect(prov.ok(), await prov.text()).toBeTruthy();
       const providerId = (await prov.json()).id as string;
@@ -225,7 +225,7 @@ test.describe("org sidebar + key model lifecycle", () => {
   test("canonical family grouping with logos (UI)", async ({ page, request }) => {
     await apiLoginAs(page, "side-group");
     const prov = await page.request.post(`${API}/api/v1/providers`, {
-      data: { name: "GroupMe", provider_type: "CUSTOM", credentials: { base_url: "http://mock" } },
+      data: { name: "GroupMe", provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },
     });
     const providerId = (await prov.json()).id as string;
     await page.request.post(`${API}/api/v1/models`, {
@@ -302,7 +302,7 @@ test.describe("org sidebar + key model lifecycle", () => {
     await apiLoginAs(page, "chipdet");
     const provName = `ChipProv ${Date.now()}`;
     const prov = await page.request.post(`${API}/api/v1/providers`, {
-      data: { name: provName, provider_type: "CUSTOM", credentials: { base_url: "http://mock" } },
+      data: { name: provName, provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },
     });
     expect(prov.ok(), await prov.text()).toBeTruthy();
     const providerId = (await prov.json()).id as string;

@@ -4,7 +4,7 @@
 // against the current ModelSelectorMenu plain-button listbox
 // (trigger `model-selector`, options `model-option-{id}`).
 import { expect, test } from "@playwright/test";
-import { API, apiLoginAs } from "./helpers";
+import { MOCK_URL, API, apiLoginAs } from "./helpers";
 
 test("org-key model resolves in Model Intelligence panel", async ({ page }) => {
   test.setTimeout(120000);
@@ -20,7 +20,7 @@ test("org-key model resolves in Model Intelligence panel", async ({ page }) => {
   const org = (await orgRes.json()) as { id: string };
 
   const provRes = await page.request.post(`${API}/api/v1/orgs/${org.id}/providers`, {
-    data: { name: provName, provider_type: "CUSTOM", credentials: { base_url: "http://mock" } },
+    data: { name: provName, provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },
   });
   expect(provRes.ok(), await provRes.text()).toBeTruthy();
   const provider = (await provRes.json()) as { id: string };

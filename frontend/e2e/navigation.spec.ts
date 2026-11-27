@@ -1,6 +1,6 @@
 // Sidebar-first navigation: personal nav renders directly (no gear toggle).
 import { expect, test } from "@playwright/test";
-import { API, apiLoginAs } from "./helpers";
+import { MOCK_URL, API, apiLoginAs } from "./helpers";
 
 test("personal nav renders directly without the gear toggle", async ({ page }) => {
   await apiLoginAs(page, "nav");
@@ -191,7 +191,7 @@ test("personal nav renders directly without the gear toggle", async ({ page }) =
 
   // Seed one org provider so the unified providers page has org data to render.
   const provRes = await page.request.post(`${API}/api/v1/orgs/${orgId}/providers`, {
-    data: { name: `NavOrgProv ${Date.now()}`, provider_type: "CUSTOM", credentials: { base_url: "http://mock" } },
+    data: { name: `NavOrgProv ${Date.now()}`, provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },
   });
   expect(provRes.ok(), await provRes.text()).toBeTruthy();
   const provName = (await provRes.json()).name as string;
@@ -371,7 +371,7 @@ test("command palette Go-to navigates, org entries gated, providers scoped", asy
   const personalProvName = `NavPalettePersonal ${stamp}`;
   const orgProvName = `NavPaletteOrg ${stamp}`;
   const personalRes = await page.request.post(`${API}/api/v1/providers`, {
-    data: { name: personalProvName, provider_type: "CUSTOM", credentials: { base_url: "http://mock" } },
+    data: { name: personalProvName, provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },
   });
   expect(personalRes.ok(), await personalRes.text()).toBeTruthy();
   const orgRes = await page.request.post(`${API}/api/v1/orgs`, {
@@ -380,7 +380,7 @@ test("command palette Go-to navigates, org entries gated, providers scoped", asy
   expect(orgRes.ok(), await orgRes.text()).toBeTruthy();
   const orgId = ((await orgRes.json()) as { id: string }).id;
   const orgProvRes = await page.request.post(`${API}/api/v1/orgs/${orgId}/providers`, {
-    data: { name: orgProvName, provider_type: "CUSTOM", credentials: { base_url: "http://mock" } },
+    data: { name: orgProvName, provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },
   });
   expect(orgProvRes.ok(), await orgProvRes.text()).toBeTruthy();
 

@@ -50,7 +50,7 @@ test("org scope renders org providers with scope chip and remounts per org", asy
   const orgB = await orgBRes.json();
   for (const [org, pname] of [[orgA, `ScopeAProv ${Date.now()}`], [orgB, `ScopeBProv ${Date.now()}`]] as const) {
     const r = await page.request.post(`${API}/api/v1/orgs/${(org as { id: string }).id}/providers`, {
-      data: { name: pname, provider_type: "CUSTOM", credentials: { base_url: "http://mock" } },
+      data: { name: pname, provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },
     });
     expect(r.ok(), await r.text()).toBeTruthy();
   }
@@ -129,7 +129,7 @@ test("org scope exposes register and view-details actions on available models", 
   expect(orgRes.ok(), await orgRes.text()).toBeTruthy();
   const org = await orgRes.json();
   const provRes = await page.request.post(`${API}/api/v1/orgs/${org.id}/providers`, {
-    data: { name: `RegScopeProv ${Date.now()}`, provider_type: "CUSTOM", credentials: { base_url: "http://mock" } },
+    data: { name: `RegScopeProv ${Date.now()}`, provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },
   });
   expect(provRes.ok(), await provRes.text()).toBeTruthy();
   const prov = await provRes.json();
