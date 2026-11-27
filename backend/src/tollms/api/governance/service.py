@@ -109,7 +109,11 @@ def _read_report(row: AbuseReport) -> dict[str, Any]:
 
 
 def ensure_seed_policies(db: Session) -> list[ProviderPolicy]:
-    """Idempotent global seed: one row per ProviderType family. Never rewrites."""
+    """Idempotent global seed: one row per ProviderType family. Never rewrites.
+
+    A soft-deleted seed row is an explicit curation decision: the tombstone
+    wins and the key is NOT resurrected on the next read (otherwise an admin
+    delete would be silently undone by every subsequent list call)."""
     rows: list[ProviderPolicy] = []
     for seed in SEED_POLICIES:
         row = db.scalars(
@@ -120,6 +124,15 @@ def ensure_seed_policies(db: Session) -> list[ProviderPolicy]:
             )
         ).first()
         if row is None:
+            tombstoned = db.scalars(
+                select(ProviderPolicy).where(
+                    ProviderPolicy.provider_key == seed["provider_key"],
+                    ProviderPolicy.scope == "global",
+                    ProviderPolicy.is_deleted.is_(True),
+                )
+            ).first()
+            if tombstoned is not None:
+                continue  # curated delete wins over the seed
             row = ProviderPolicy(
                 provider_key=seed["provider_key"], scope="global", org_id=None,
                 display_name=seed["display_name"], training_on_inputs="unknown",
