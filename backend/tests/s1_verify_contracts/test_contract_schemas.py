@@ -7,6 +7,7 @@ and every fixture parses through the live model that owns the wire shape.
 """
 import dataclasses
 import json
+import os
 from pathlib import Path
 
 from tollms.api.budgets.internal import (
@@ -28,7 +29,24 @@ from apps.runtime_app.schemas import (
 )
 from apps.runtime_app.wiring import provider_error_payload
 
-CONTRACTS = Path(__file__).resolve().parents[3] / "docs" / "migration" / "contracts"
+def _contracts_dir() -> Path:
+    """Repo docs root, mount-agnostic.
+
+    Honors TOLLMS_REPO_ROOT when set; otherwise ascends from this file
+    until docs/migration/contracts exists (host checkout and /app-style
+    container mounts alike); falls back to the legacy parents[3] layout.
+    """
+    override = os.environ.get("TOLLMS_REPO_ROOT")
+    if override:
+        return Path(override) / "docs" / "migration" / "contracts"
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / "docs" / "migration" / "contracts"
+        if candidate.is_dir():
+            return candidate
+    return Path(__file__).resolve().parents[3] / "docs" / "migration" / "contracts"
+
+
+CONTRACTS = _contracts_dir()
 FIXTURES = CONTRACTS / "fixtures"
 
 SCHEMAS = sorted(p.name for p in CONTRACTS.glob("*.schema.json"))

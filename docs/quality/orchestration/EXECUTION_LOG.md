@@ -1,0 +1,84 @@
+# EXECUTION_LOG.md — append-only
+
+## 2026-11-27 — Mission resume (continuity + test-fix-retest + acceptance)
+- Recovered state: branch `rust-dev` @ `d554d53`; `org` @ `54956e3` untouched (read-only).
+- Stack verified Up: postgres, valkey, platform-py (:8000), gateway-py (:8101), runtime-py (:8102), embd/ocr/laya, qdrant; frontend `next dev` running (pid 1149880).
+- Alembic: head `1cc5e1d21232`, `alembic check` green (no new ops).
+- Prior evidence indexed: /tmp/pw-finalcheck.log (EXIT:0, 4 passed), /tmp/pw-114 (.last-run.json passed — predates apiBase cleanup), /tmp/pw-manage1 (manage:38 FAIL — 30s apiRequestContext.get timeout, shell Loading…), /tmp/pw-final2.log, /tmp/pw-history*.log.
+- Untracked preserved: backend apps/internal duplicates + docs/quality discovery/specifications/test-catalog (NOT deleted).
+- Checkpoints created: CONTINUATION_STATE.md, EXECUTION_LOG.md (this file), TEST_EVIDENCE_INDEX.md; FINAL_ACCEPTANCE_REPORT.md placeholder.
+- Cells dispatched: cell-fe-e2e (trio + intelligence), cell-backend-sweep, cell-rust-sweep, cell-contracts-db-sidecars. Serial e2e enforced; isolated TEST DB/Valkey for backend sweep.
+
+## 2026-11-27 — Cells dispatched (resume)
+- cell-fe-e2e (tester, ses_de24b925cffe5t5Lburk7256fQ): trio serial + intelligence full, /tmp/pw-fe-verify-*.
+- cell-backend-sweep (tester, ses_de24b9255ffe0LG9lOsXEJPUt3): inventory + alembic + full pytest, /tmp/be-sweep-*.
+- cell-rust-sweep (rust, ses_de24b924dffe4gfNqYjK04uygX): cargo test/clippy/fmt + RUST-001..007 vector coverage, /tmp/rust-sweep-*.
+- cell-contracts-db-sidecars (db, ses_de24b9245ffe7V27JhNgZx1IFM): contracts inventory+run, single-head/check, outbox chain, sidecar smoke, /tmp/contracts-db-*.
+- Ownership enforced: tester e2e owns frontend/e2e only; sweeps read-only; no commits/pushes/container ops; serial e2e; isolated TEST DB/Valkey.
+
+## 2026-11-27 — cell-rust-sweep COMPLETE (ses_de24b924dffe4gfNqYjK04uygX, all green, read-only)
+- SHA `d554d53`; toolchain cargo/rustc 1.100.0 via ~/.cargo/bin.
+- `cargo test --locked --offline` EXIT 0: 87 passed (lib 47 + bin 4 + api 21 + costing_oracle 2 + differential 9 + sse_bytes 1 + sse_formats 3), 0 failed → /tmp/rust-sweep-test.log.
+- `cargo clippy --all-targets --locked --offline` EXIT 0, 0 warnings → /tmp/rust-sweep-clippy.log.
+- `cargo fmt --check` EXIT 0, clean → /tmp/rust-sweep-fmt.log.
+- Vector coverage RUST-001..007: 001 full, 004 full (contract fixture), 003 partial, 007 shape-only; 002/005/006 inline-assert covered, no standalone vectors. No REQUEST needed.
+- Still pending: cell-fe-e2e, cell-backend-sweep, cell-contracts-db-sidecars.
+
+## 2026-11-27 — cell-fe-e2e COMPLETE (ses_de24b925cffe5t5Lburk7256fQ, 4/4 green, read-only, no diffs)
+- Gate: platform-py Up 4h healthy; next dev pid 1149880, :3000 307 in 0.19s.
+- conv-intel:37 PASS 36.2s → /tmp/pw-fe-verify-37.log (user edit + regen assistant + v1/v2 dialog).
+- manage:38 PASS 32.8s → /tmp/pw-fe-verify-38.log (pre-forensics: :3000 55ms, /health 3ms, no competing npx; prior 30s GET timeout NOT reproduced → transient infra, not app defect).
+- generation:114 PASS 38.2s → /tmp/pw-fe-verify-114.log (same-tick [200,200], UI 1+1, DB exactly 2 rows, winner completed + slow-word-20 + 1 generation).
+- intelligence full PASS 1.7m (5 passed) → /tmp/pw-fe-verify-intel.log.
+- Still pending: cell-backend-sweep, cell-contracts-db-sidecars. Next: independent review of E2E-APP-002/003/005 fixes, then acceptance.
+
+## 2026-11-27 — DEFECT_REGISTER updated + reviewer dispatched
+- E2E-APP-002/003/005 → VERIFIED 2026-11-27 e2e (evidence /tmp/pw-fe-verify-37/38.log).
+- Reviewer cell (ses_de2467fe2ffeXEw0FJ4rhgTrdv): independent review of 22449c4 + de49a1d + f59ad56 + 566236d. Awaiting verdict before final VERIFIED stamp.
+- Still running: cell-backend-sweep, cell-contracts-db-sidecars.
+
+## 2026-11-27 — Independent review COMPLETE (ses_de2467fe2ffeXEw0FJ4rhgTrdv, 3/3 APPROVED, read-only)
+- E2E-APP-005 backend (22449c4): APPROVED. Notes (non-blocking): (a) post-sibling policy gate can orphan sibling on 403/429 spend denials — frontend "no rows" comment false for that path (pre-existing window widened by one commit); follow-up move _estimate_and_gate before sibling creation or document orphan + cleanup. (b) two-commit sibling+versions, no compensation on versions-commit IntegrityError (~nil probability). (c) edits lack client_key dedup (double-click Save can mint duplicates; pre-existing). Info: lineage lives on sibling, original history empty by design.
+- E2E-APP-002/003 frontend (de49a1d + f59ad56): APPROVED. Notes: regenerate/activate attach path lacks post-settle message-history refresh that edit gained (pre-existing; e2e green); delete eviction subset (tree/path/branches/logs/shares not evicted — benign, router.replace + 404-nulling covers; residual cache only).
+- E2E-APP-001 test (566236d + apiBase): APPROVED. Same-tick Promise.all genuine overlap; bounded expect.poll; assertions intact; statuses [200,200] pins adopt-instead-of-409.
+- Orchestrator decision: E2E-APP-002/003/005 hold VERIFIED (regression e2e + independent approval). Follow-ups logged as non-blocking future improvements, NOT new fix cycles.
+- Still pending: cell-backend-sweep, cell-contracts-db-sidecars.
+
+## 2026-11-27 — cell-contracts-db-sidecars COMPLETE (ses_de24b9245ffe7V27JhNgZx1IFM, read-only)
+- CONTRACTS: actual inventory 19 files / 183 tests (15 schemas + 10 fixtures verified). Authoritative run (host venv, POSTGRES_HOST/VALKEY_HOST=localhost, TOLLMS_TEST_DB=tollms_test_contracts_host, VALKEY_DB=15): 180 passed, 3 skipped, EXIT 0 → /tmp/contracts-db-2026-11-27.log (attempt4). Container run: 12 path-FAILs (FileNotFoundError /docs/migration/... — Path.parents[3] resolves to / under /app mount; env portability, NOT contract logic). No contract-logic failure. Cleanup dropped only own DBs.
+- DB: single head 1cc5e1d21232, `alembic check` green, live version matches head. S1-06 outbox verified (table + 3 indexes exact match; downgrade order correct; no destructive DDL). Metadata 100 tables vs live 101 (diff = alembic_version only) — zero drift. FKs/indexes verified, 0 uncovered.
+- SIDECARS: embd/ocr/laya all Up+healthy, smokes PASS (embd 384-dim embeddings, ocr pp-ocrv5-mobile verified, laya laya-td-1.0.0 loaded). Live probes skip-with-evidence on host DNS, PASS in compose net.
+- DEVOPS spot: all tollms services healthy, no port remaps, no second tollms stack (nexus-* on separate ports/nets). backend/frontend containers not running by design (cutover pending).
+- Decision: 12 container-path FAILs documented as test-env portability note (future: make schema-path resolution mount-agnostic); NOT a new fix cycle — authoritative run green.
+- Still pending: cell-backend-sweep.
+
+## 2026-11-27 — cell-backend-sweep IN PROGRESS (ses_de24b9255ffe0LG9lOsXEJPUt3)
+- Full suite collected 2720 tests (actual inventory, not historical 2200+ assumption).
+- Running via platform-py, TOLLMS_TEST_DB=tollms_test_sweep_20261127, VALKEY_DB=11, log /tmp/be-sweep-<date>.log.
+- Alembic already verified by cell: single head 1cc5e1d21232, check green.
+- Exceeded 30-min foreground bound → background completion pending; cleanup scoped to own TEST DB + VALKEY_DB 11 only.
+- All other cells COMPLETE: rust (87 green), fe-e2e (4/4 green + review 3/3 approved), contracts/db/sidecars (180+3 green).
+
+## 2026-11-27 — cell-backend-sweep COMPLETE (ses_de24b9255ffe0LG9lOsXEJPUt3, EXIT 1)
+- SHA d554d53; platform-py; TOLLMS_TEST_DB=tollms_test_sweep_20261127 (dropped, verified 0); VALKEY_DB=11 (flushed, verified 0); shared DB0/DB15 untouched.
+- Inventory: 167 top-level + 245 total test files; --collect-only 2720.
+- Command: `docker compose -p tollms exec -T -e TOLLMS_TEST_DB=... -e VALKEY_DB=11 platform-py python -m pytest -q -rf` → /tmp/be-sweep-20261127-2123.log, 1979s (0:32:59).
+- Counts: 2610 passed, 14 failed, 98 skipped, 0 errors (2722 executed vs 2720 collected — delta 2 unexplained, noted).
+- Alembic: single head 1cc5e1d21232, check green (cell-verified).
+- Failures: #1–7 + #9–13 = 12× FileNotFoundError /docs/migration/... (container /app mount; same portability note as contracts cell); #8 gateway lifespan asserts /backend/apps/... (container is /app); #14 test_infra_e2e.py:725 expects 502, got 503 EmbeddingModelUnavailableError on timeout path.
+- Next: debugger triages #14 (503-vs-502, org compare vs EMBD-TAX-001 taxonomy); tester fixes mount-agnostic path resolution (#1–13 incl. gateway path).
+
+## 2026-11-27 — Fix-loop dispatched (2 cells, parallel, non-overlapping files)
+- debugger cell (ses_de228d74dffeXkLtlaoqFi4SpP): triage #14 502-vs-503 (test_infra_e2e.py:725 vs EMBD-TAX-001 taxonomy, org compare) — read-only, proposal only.
+- tester cell (ses_de228d697ffeWze2z5sWXGywzc): mount-agnostic path resolution for contract loaders + gateway lifespan path (backend/tests only) — container + host verification, own DBs + VALKEY_DB 12 only.
+
+## 2026-11-27 — Debugger triage COMPLETE for #14 (ses_de228d74dffeXkLtlaoqFi4SpP, read-only)
+- test_infra_e2e.py:725 expects 502; app returns 503 EmbeddingModelUnavailableError via errors.py:91-94 connect branch — BY DESIGN per EMBD-TAX-001 (failover-matrix pins :101-110, :131-143 green).
+- org compare: org normalizer lacks the branch (org 502 = buggy pre-fix); org test byte-identical (stale, incl. contradictory "dead-port 503" print :735); taxonomy commit 8132c85 never updated this assertion.
+- Classification: STALE TEST EXPECTATION (not app defect / regression / env). Minimal fix: test-side one-liner 502→503 at :725; app code must NOT change. Routed to tester cell (ses_de228d697...) as sequenced follow-up.
+
+## 2026-11-27 — Tester path-fix COMPLETE (ses_de228d697..., 4 files, no commits)
+- Changed: schemas + invoke loaders gain mount-agnostic _contracts_dir() (env → ascend → legacy fallback); gateway lifespan via find_spec; C5 :725 502→503 (app untouched).
+- Evidence: host 3-file 32 passed (/tmp/be-paths-host-20261127-2201.log); container 3-file 20 passed + 12 FileNotFoundError /docs (docs/ absent in platform-py: compose mounts ./backend:/app only, image never COPYs docs — INFRA, not test-fixable); container C5 + failover matrix 33 passed (/tmp/be-c5-20261127_2203.log). No assertion weakened.
+- Decision: NO compose/image change now (keep running stack stable through acceptance); 12 container docs-fails documented as staged test-env improvement (mount ./docs:/docs:ro into py services or COPY docs/ into image; tests go green unmodified). Authoritative for docs-dependent suites = host run (green).
+- Reviewer dispatched (ses_de22376ddffeccFPC5bj5zzpha) on the 4 test files.

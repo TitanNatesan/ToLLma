@@ -722,7 +722,7 @@ def test_c5_backend_timeout_shape() -> None:
         asyncio.run(EmbdClient(base_url="http://127.0.0.1:9",
                               timeout=3.0).embed(
             BGE_DEPLOY, ["timeout probe"], kind="query"))
-    assert ei.value.status_code == 502  # dead upstream: 502, retryable
+    assert ei.value.status_code == 503  # dead upstream: connect-refused → UnavailableError (503), fail-closed
     dead_ms = (_t.monotonic() - start) * 1000
     assert dead_ms < 10000, dead_ms  # fail fast, never hang the worker
 

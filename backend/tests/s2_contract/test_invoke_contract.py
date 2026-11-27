@@ -6,6 +6,7 @@ fails loudly) plus the checked-in fixtures.
 """
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -19,7 +20,24 @@ from apps.runtime_app.wiring import provider_error_payload
 
 from .conftest import CANNED_CHUNKS, canned_result, invoke_body, sse_events  # noqa: F401
 
-CONTRACTS = Path(__file__).resolve().parents[3] / "docs" / "migration" / "contracts"
+def _contracts_dir() -> Path:
+    """Repo docs root, mount-agnostic.
+
+    Honors TOLLMS_REPO_ROOT when set; otherwise ascends from this file
+    until docs/migration/contracts exists (host checkout and /app-style
+    container mounts alike); falls back to the legacy parents[3] layout.
+    """
+    override = os.environ.get("TOLLMS_REPO_ROOT")
+    if override:
+        return Path(override) / "docs" / "migration" / "contracts"
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / "docs" / "migration" / "contracts"
+        if candidate.is_dir():
+            return candidate
+    return Path(__file__).resolve().parents[3] / "docs" / "migration" / "contracts"
+
+
+CONTRACTS = _contracts_dir()
 
 
 def _schema(name: str) -> dict:

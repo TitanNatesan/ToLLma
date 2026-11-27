@@ -63,10 +63,11 @@ def test_gateway_lifespan_helpers_exist() -> None:
     import inspect
     from pathlib import Path
 
-    path = (
-        Path(__file__).resolve().parents[3]
-        / "backend" / "apps" / "gateway_app" / "main.py"
-    )
+    # Resolve via the installed package (PYTHONPATH /app in containers,
+    # backend/ on host) instead of a hardcoded checkout-absolute path.
+    spec = importlib.util.find_spec("apps.gateway_app.main")
+    assert spec is not None and spec.origin, "gateway app missing: apps.gateway_app.main"
+    path = Path(spec.origin)
     assert path.exists(), f"gateway app missing: {path}"
     spec = importlib.util.spec_from_file_location("gateway_app_main", path)
     assert spec is not None and spec.loader is not None
