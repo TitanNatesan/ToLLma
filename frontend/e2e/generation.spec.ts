@@ -117,21 +117,50 @@ test("double-clicked regenerate adopts instead of duplicating", async ({ page })
   await expect(page.getByTestId("message-assistant").last()).toContainText("slow-word-20", {
     timeout: 25000,
   });
-  // Two rapid regenerates: single-flight adoption (Rule A). The backend driver
-  // finalizes a NEW sibling row and adopts the single winner — never in place —
-  // so the UI still shows exactly one user + one assistant bubble (no wedge,
-  // no duplicate bubbles), while the DB holds the original plus the winner.
-  const regen = page.locator("[data-testid^='regenerate-button-']").last();
-  await regen.click({ timeout: 10000 });
-  await regen.click({ timeout: 10000 }).catch(() => {});
+  // Single-flight adoption (Rule A) needs ACTUALLY overlapping regenerations.
+  // Sequential UI clicks can never overlap: the UI hides regenerate while
+  // streaming, and Playwright's re-locate + actionability gap stretches the
+  // pair past the generation window (deterministically producing sequential
+  // siblings instead of exercising adoption). Dispatch both POSTs in one tick.
+  const convId0 = await activeConversationId(page);
+  const before = await (await page.request.get(`${API}/api/v1/conversations/${convId0}`)).json();
+  const target = before.messages.find((m: { role: string }) => m.role === "assistant").id as string;
+  const keys = (await (await page.request.get(`${API}/api/v1/chat/keys`)).json()) as { id: string }[];
+  expect(keys.length).toBeGreaterThan(0);
+  const fired = await page.evaluate(
+    async ({ messageId, keyId, apiBase }: { messageId: string; keyId: string; apiBase: string }) => {
+      const url = `${apiBase}/api/v1/messages/${messageId}/regenerate`;
+      const init = {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include" as const,
+        body: JSON.stringify({ key_id: keyId }),
+      };
+      const [r1, r2] = await Promise.all([fetch(url, init), fetch(url, init)]);
+      return { statuses: [r1.status, r2.status] };
+    },
+    { messageId: target, keyId: keys[0].id, apiBase: API },
+  );
+  expect(fired.statuses).toEqual([200, 200]);
   await expect(page.getByTestId("message-assistant").last()).toContainText("slow-word-20", {
     timeout: 30000,
   });
-  await page.waitForTimeout(1000);
   await expect(page.getByTestId("message-user")).toHaveCount(1);
   await expect(page.getByTestId("message-assistant")).toHaveCount(1);
   await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Chat failed" })).toHaveCount(0);
   const convId = await activeConversationId(page);
+  // The final token arrives over SSE before the backend flips the winner row
+  // to completed — poll for the settled DB shape (same assertions, waited-for).
+  await expect
+    .poll(
+      async () => {
+        const c = await (await page.request.get(`${API}/api/v1/conversations/${convId}`)).json();
+        const a = c.messages.filter((m: { role: string }) => m.role === "assistant");
+        return a.length === 2 && a[a.length - 1].status === "completed";
+      },
+      { timeout: 30000 },
+    )
+    .toBe(true);
   const conv = await (await page.request.get(`${API}/api/v1/conversations/${convId}`)).json();
   const assistants = conv.messages.filter((m: { role: string }) => m.role === "assistant");
   // Original + adopted winner: exactly two assistant rows (a 3-row duplicate
