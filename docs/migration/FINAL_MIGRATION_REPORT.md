@@ -4,7 +4,7 @@
 Single Python 3.12 FastAPI monolith (~330 files, 45 routers, ~40 model files, 14-migration chain): session gateway + public `/v1` planes converging on one `UnifiedRequest` pipeline (translators → resolution → key-policy/limits → adapters → costing → dual ledgers), 5 hand-rolled `httpx` adapter families, Models.dev-only sync, Valkey reservations, Qdrant-only vectors, APScheduler jobs, custom bounded agent loop (no LangGraph).
 
 ## 2. Final architecture
-Three Python deployables + one Rust gateway + three unchanged sidecars: `gateway-py` (19 paths), `runtime-py` (`/internal/v1/invoke`, `/probe`), `platform-py` (347 paths incl. 11 internal; hosts logical S3+S4), Rust `s1-gateway` (ports, not clients) shadowing Python S1, sidecars `embd`/`ocr`/`laya` untouched. Compose: `gateway-py` 8101, `runtime-py` 8102, `platform-py` 8000; edge/S2/S3/S4/SSE contracts versioned.
+Three Python deployables + one Rust gateway + three unchanged sidecars: `gateway-py` (19 paths), `runtime-py` (`/internal/v1/invoke`, `/probe`), `platform-py` (348 paths incl. 12 internal routes; hosts logical S3+S4), Rust `s1-gateway` (ports, not clients) shadowing Python S1, sidecars `embd`/`ocr`/`laya` untouched. Compose: `gateway-py` 8101, `runtime-py` 8102, `platform-py` 8000; edge/S2/S3/S4/SSE contracts versioned.
 
 ## 3. Service responsibilities
 S1 edge+metering (Rust port; Python retained): ingress, auth/key gates, reservation protocol, costing, deterministic guardrails, SSE, idempotency/breaker. S2 provider execution (Python, verbatim adapters + credential broker). S3 identity/control (auth, orgs/RBAC, keys, providers mgmt, budgets, compliance). S4 content/intelligence (conversations, KB/RAG, agents/tools, memory, prompts/traces/evals, model repo, ledger writes, outbox).

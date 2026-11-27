@@ -65,7 +65,7 @@ Error: 422 unknown endpoint/model (`dispatch.py:50`, `factory` resolve); downstr
 
 Verbatim `StreamChunk` (`services/gateway/adapters/base.py:40-53`): `delta` (default `""`); `prompt_tokens`, `completion_tokens`, `total_tokens`, `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens` (int\|null); `images` array; `tool_call_delta` (`{index,id,name,arguments_delta}`); `finish_reason` (provider-native string\|null).
 
-- Validation: usage fields null until known; terminal chunk = `finish_reason` non-null AND usage set. S1 treats the first terminal chunk as end-of-stream and runs finalize exactly once.
+- Validation: usage fields null until known; terminal condition = `finish_reason` non-null (providers MAY split finish and usage across two consecutive chunks — e.g. OpenAI adapter yields finish-chunk then usage-chunk; consumers must drain to end-of-stream, not stop at the first terminal chunk). S1 runs finalize exactly once at end-of-stream.
 - Terminal usage extraction precedent: `BaseProviderAdapter.chat` accumulates last-seen usage (`base.py:218-245`); cache/reasoning shapes normalized by `usage_extras` (`base.py:328-352`, never raises).
 - Error: mid-stream failure ⇒ S1 emits `interrupted` envelope `{event, code: STREAM_INTERRUPTED, retryable: true, trace_id}` (`breaker.py:307-313`); no retry after bytes delivered.
 - Timeout: provider family timeout; cancel = close + Valkey flag.
@@ -143,7 +143,7 @@ Verdict keys from `_verdict` (`services/guardrails/evaluation.py:249-261`): `ver
 
 ## 14. GenerationCreated / Completed / Cancelled — S1↔S4 lifecycle events
 
-Created fields from `GenerationSpec` scalars (`services/generation.py:59-110`): `generation_id` (= message id), `conversation_id`, `request_id`, `user_id?`, `provider_type`, `model_label`, `provider_id?`, `model_id?`, `org_id?`, `api_key_id?`, `run_id?`, `is_regeneration`, `session_id?`, per-1M price strings ×4. Terminal payload keys from `_terminal_payload` (`generation.py:857-886`): `status COMPLETED|CANCELLED|FAILED`, `usage{prompt,completion,total,cache_read,cache_write,reasoning}`, `cost{input,output,total,cache_read,write,reasoning}` Decimal-as-string, `usage_estimated`, `latency_ms`, `attachments[]`, `error?`, `error_code?`, `finish_reason?`, `pricing_version?`, `priced`.
+Created fields from `GenerationSpec` scalars (`services/generation.py:59-110`): `generation_id` (= message id), `conversation_id`, `key_request_id` (the idempotency/client key carried on the spec, surfaced as `request_id` on the wire), `user_id?`, `provider_type`, `model_label`, `provider_id?`, `model_id?`, `org_id?`, `api_key_id?`, `run_id?`, `is_regeneration`, `session_id?`, per-1M price strings ×4. Terminal payload keys from `_terminal_payload` (`generation.py:857-886`): `status COMPLETED|CANCELLED|FAILED`, `usage{prompt,completion,total,cache_read,cache_write,reasoning}`, `cost{input,output,total,cache_read,write,reasoning}` Decimal-as-string, `usage_estimated`, `latency_ms`, `attachments[]`, `error?`, `error_code?`, `finish_reason?`, `pricing_version?`, `priced`.
 
 - Exactly-once finalize: one terminal path per outcome (`_finish_completed/cancelled/failed`); partial content bills estimated actuals; shutdown/interrupt persists FAILED with reason (`generation.py:329-387`).
 - Cancel: `cancel_event` + durable Valkey `cancel_requested` flag (`generation.py:253-264`), polled every 25 chunks (`generation.py:55,843-845`); in-flight chunks may persist (documented, `generation.py:796-807`).

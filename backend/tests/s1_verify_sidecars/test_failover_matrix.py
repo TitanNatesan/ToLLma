@@ -99,21 +99,15 @@ def test_embd_transport_failure_raises_never_returns(handler) -> None:
 
 
 def test_embd_down_is_unavailable_not_notfound() -> None:
-    """embd down: raise (fail-closed), never NotFound/fallback.
-
-    NOTE pinned actual: a bare ConnectError normalizes to generic
-    EmbeddingError (502), not EmbeddingModelUnavailableError (503) — see
-    defects list (errors.py normalize misses status-less transport errors).
-    The fail-closed property (raise, never a value) is what matters here.
-    """
-    with pytest.raises(EmbeddingError):
+    """embd down: 503 Unavailable (fail-closed), never NotFound/fallback."""
+    with pytest.raises(EmbeddingModelUnavailableError):
         asyncio.run(_embd_client(_boom_down).embed_texts("m", ["hi"]))
     try:
         asyncio.run(_embd_client(_boom_down).embed_texts("m", ["hi"]))
     except EmbeddingModelNotFoundError:
         pytest.fail("down must never map to NotFound (would risk fallback)")
-    except EmbeddingError:
-        pass  # expected: fail-closed raise
+    except EmbeddingModelUnavailableError:
+        pass  # expected: fail-closed 503
 
 
 def test_embd_timeout_maps_timeout_code() -> None:
@@ -126,17 +120,27 @@ def test_embd_timeout_maps_timeout_code() -> None:
 
 @pytest.mark.parametrize("status", [500, 502, 503], ids=["500", "502", "503"])
 def test_embd_5xx_fail_closed_unavailable(status: int) -> None:
-    """embd 5xx: raise (fail-closed).
-
-    NOTE pinned actual: the client raises RuntimeError("embd error 5xx"),
-    which normalize_embedding_error maps to generic EmbeddingError (502),
-    not EmbeddingModelUnavailableError (503) — see defects list. Fail-closed
-    (raise, never vectors) holds either way.
-    """
-    with pytest.raises(EmbeddingError):
+    """embd 5xx: 503 Unavailable (fail-closed, never vectors)."""
+    with pytest.raises(EmbeddingModelUnavailableError) as ei:
         asyncio.run(_embd_client(
             lambda req: httpx.Response(status, text="bad")
         ).embed_texts("m", ["hi"]))
+    assert ei.value.status_code == 503
+
+
+def test_embd_normalizer_regression() -> None:
+    """Normalizer precision: transport/embd-format map to 503; other 4xx
+    keep the generic provider-error path (502)."""
+    from tollms.services.embeddings.errors import normalize_embedding_error
+    err = normalize_embedding_error(httpx.ConnectError("sidecar down"))
+    assert isinstance(err, EmbeddingModelUnavailableError)
+    assert err.status_code == 503
+    err = normalize_embedding_error(RuntimeError("embd error 503"))
+    assert isinstance(err, EmbeddingModelUnavailableError)
+    assert err.status_code == 503
+    err = normalize_embedding_error(RuntimeError("embd error 400"))
+    assert type(err) is EmbeddingError
+    assert err.status_code == 502
 
 
 def test_embd_404_never_falls_back() -> None:

@@ -72,6 +72,8 @@ def normalize_embedding_error(exc: BaseException) -> EmbeddingError:
     if status is None:
         import re as _re  # local: module has no other regex need
         m = _re.search(r"provider error (\d{3})", text)
+        if m is None:
+            m = _re.search(r"embd error (\d{3})", text)
         status = int(m.group(1)) if m else None
     if status in (401, 403) or "unauthorized" in text or "invalid api key" in text:
         return EmbeddingAuthError(str(exc))
@@ -86,6 +88,10 @@ def normalize_embedding_error(exc: BaseException) -> EmbeddingError:
         err = EmbeddingError(str(exc) or "embedding timeout")
         err.code = ErrorCode.TIMEOUT
         return err
+    if status is None and getattr(exc, "response", None) is None:
+        name = type(exc).__name__.lower()
+        if isinstance(exc, ConnectionError) or "connect" in name or "connect" in text:
+            return EmbeddingModelUnavailableError(str(exc) or "embedding service unavailable")
     if status is not None and 500 <= int(status) < 600:
         return EmbeddingModelUnavailableError(str(exc))
     return EmbeddingError(str(exc))
