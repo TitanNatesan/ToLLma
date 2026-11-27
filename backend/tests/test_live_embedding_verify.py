@@ -130,6 +130,7 @@ def test_a3_dims_consistent_across_requests() -> None:
 
 
 @needs_ow
+@pytest.mark.skip(reason="obsolete: remote embd adapters removed in 498de83 (local-only embd); backend OpenAI-embeddings live coverage is test_b1_openai_1536")
 def test_a4_batch_input_returns_one_vector_adapter_fails_closed() -> None:
     """Provider limitation: N>1 inputs -> exactly 1 vector back.
 
@@ -151,6 +152,7 @@ def test_a4_batch_input_returns_one_vector_adapter_fails_closed() -> None:
 
 
 @needs_ow
+@pytest.mark.skip(reason="obsolete: remote embd adapters removed in 498de83 (local-only embd); backend OpenAI-embeddings live coverage is test_b1_openai_1536")
 def test_a5_empty_inputs_fail_closed() -> None:
     from embd.engine.adapters import OpenAICompatibleEmbeddingAdapter
     adapter = OpenAICompatibleEmbeddingAdapter(
@@ -447,6 +449,7 @@ def _embd_app():
 
 
 @needs_ow
+@pytest.mark.skip(reason="obsolete: _embd_app factory injection removed in 498de83 (local-only embd)")
 def test_d1_embd_models_health_ready() -> None:
     from fastapi.testclient import TestClient
 
@@ -464,6 +467,7 @@ def test_d1_embd_models_health_ready() -> None:
 
 
 @needs_ow
+@pytest.mark.skip(reason="obsolete: _embd_app factory injection removed in 498de83 (local-only embd)")
 def test_d2_embd_embed_roundtrip_and_batch_fail_closed() -> None:
     from fastapi.testclient import TestClient
 
@@ -487,6 +491,7 @@ def test_d2_embd_embed_roundtrip_and_batch_fail_closed() -> None:
 
 
 @needs_ow
+@pytest.mark.skip(reason="obsolete: remote embd adapter removed in 498de83 (local-only embd)")
 def test_d3_internal_vs_external_same_dataset() -> None:
     """Same 5 texts: local fastembed-384 vs OpenWebUI nomic-768.
 

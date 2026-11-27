@@ -82,6 +82,14 @@ def _text_body(paras: int = 60) -> bytes:
         .encode() * 1 + (TEXT_PARA * paras).encode()
 
 
+# Host-run override (repo convention: OCR_LIVE_URL in test_ocr_p05_live.py):
+# compose-DNS default (http://ocr:8003) unchanged when unset; explicit
+# OCR_BASE_URL/OCR_URL always win.
+if (os.environ.get("OCR_LIVE_URL") and not os.environ.get("OCR_BASE_URL")
+        and not os.environ.get("OCR_URL")):
+    os.environ["OCR_BASE_URL"] = os.environ["OCR_LIVE_URL"]
+
+
 # ------------------------------------------------------------------ probes
 
 def _embd_ready() -> tuple[bool, str]:
