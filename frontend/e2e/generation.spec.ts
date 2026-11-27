@@ -117,9 +117,10 @@ test("double-clicked regenerate adopts instead of duplicating", async ({ page })
   await expect(page.getByTestId("message-assistant").last()).toContainText("slow-word-20", {
     timeout: 25000,
   });
-  // Two rapid regenerates: the second is rejected while the first runs.
-  // Regeneration happens in place, so the conversation must still hold
-  // exactly one user + one assistant row (no wedge, no duplicate bubbles).
+  // Two rapid regenerates: single-flight adoption (Rule A). The backend driver
+  // finalizes a NEW sibling row and adopts the single winner — never in place —
+  // so the UI still shows exactly one user + one assistant bubble (no wedge,
+  // no duplicate bubbles), while the DB holds the original plus the winner.
   const regen = page.locator("[data-testid^='regenerate-button-']").last();
   await regen.click({ timeout: 10000 });
   await regen.click({ timeout: 10000 }).catch(() => {});
@@ -132,11 +133,18 @@ test("double-clicked regenerate adopts instead of duplicating", async ({ page })
   await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Chat failed" })).toHaveCount(0);
   const convId = await activeConversationId(page);
   const conv = await (await page.request.get(`${API}/api/v1/conversations/${convId}`)).json();
-  expect(conv.messages.filter((m: { role: string }) => m.role === "assistant")).toHaveLength(1);
+  const assistants = conv.messages.filter((m: { role: string }) => m.role === "assistant");
+  // Original + adopted winner: exactly two assistant rows (a 3-row duplicate
+  // regression fails here, as does the old in-place single-row shape).
+  expect(assistants).toHaveLength(2);
   expect(conv.messages.filter((m: { role: string }) => m.role === "user")).toHaveLength(1);
-  // Every regeneration is kept as a generation of that same message.
-  const assistantRow = conv.messages.find((m: { role: string }) => m.role === "assistant");
-  expect(assistantRow.generations.length).toBeGreaterThanOrEqual(2);
+  // Winner: the adopted sibling completed with full content and exactly one run.
+  const winner = assistants[assistants.length - 1];
+  expect(winner.status).toBe("completed");
+  expect(winner.content).toContain("slow-word-20");
+  expect(winner.generations).toHaveLength(1);
+  // Original: untouched and completed.
+  expect(assistants[0].status).toBe("completed");
 });
 
 test("first-token timing with instant provider", async ({ page }) => {

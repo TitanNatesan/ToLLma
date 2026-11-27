@@ -23,7 +23,9 @@ test("register drawer auto-populates from the repository", async ({ page, reques
   // swaps in canonical pricing/limits for a different model id.
   await section.getByTestId("register-mock-disc-a").click();
   await expect(page.getByTestId("register-drawer")).toBeVisible();
-  await page.getByTestId("madd-repo-search").fill("gpt-4o");
+  // Qualified key: the backend lookup tie-breaks same-named entries by
+  // shortest key (azure wins bare "gpt-4o"), so pin the canonical key.
+  await page.getByTestId("madd-repo-search").fill("openai/gpt-4o");
   await page.getByTestId("madd-repo-import").click();
   // Auto-populated from the repository (prices converted to per-1M, limits filled).
   await expect(page.getByTestId("madd-repo-key")).toContainText("openai/gpt-4o");
