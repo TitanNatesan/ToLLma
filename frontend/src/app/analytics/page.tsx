@@ -53,7 +53,7 @@ import {
   browserTimezone,
 } from "@/hooks/useAnalytics";
 import { downloadAnalyticsExport, formatExportTruncationNotice } from "@/services/api";
-import { useAnalyticsWidgets } from "@/hooks/useIntelligence";
+import { useAnalyticsWidgets } from "@/hooks/useConversationSearch";
 import { useOrg } from "@/hooks/useOrgs";
 import { OrgAnalyticsDashboard } from "@/app/organizations/components/OrgAnalyticsDashboard";
 import { useOrgStore } from "@/store/org";

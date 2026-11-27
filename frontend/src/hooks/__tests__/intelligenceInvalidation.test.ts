@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
-import { invalidateIntelligence } from "../useIntelligence";
+import { invalidateIntelligence } from "../useConversationSearch";
 
 // E2E-APP-002: editing a message creates server-side version 2, but the UI
 // never surfaced history affordances — the message-history cache backing the
@@ -69,7 +69,7 @@ describe("invalidateIntelligence", () => {
   });
 });
 
-const source = readFileSync(join(__dirname, "..", "useIntelligence.ts"), "utf8");
+const source = readFileSync(join(__dirname, "..", "useConversationSearch.ts"), "utf8");
 
 describe("intelligence mutation wiring contract", () => {
   it("edit/regenerate/activate pass the message id so its history refreshes post-edit", () => {

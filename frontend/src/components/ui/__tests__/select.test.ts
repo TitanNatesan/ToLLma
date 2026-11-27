@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createElement, Fragment } from "react";
 
-import { filterSelectOptions, parseSelectOptions, type ParsedSelectOption } from "../select";
+import { filterSelectOptions, parseSelectOptions, type ParsedSelectOption } from "../Select";
 
 const OPTIONS: ParsedSelectOption[] = [
   { value: "deterministic", label: "deterministic" },

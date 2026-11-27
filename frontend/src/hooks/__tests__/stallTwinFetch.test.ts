@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { shouldStallTwinFetch } from "../useIntelligence";
+import { shouldStallTwinFetch } from "../useConversationSearch";
 
 describe("shouldStallTwinFetch", () => {
   it("stalls only while streaming with a live user echo", () => {

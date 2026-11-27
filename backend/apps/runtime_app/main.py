@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from tollms import __version__ as SERVICE_VERSION
 from tollms.core.exceptions import register_handlers
 from tollms.services import cache as cache_service
 
@@ -27,7 +28,6 @@ from apps.runtime_app.wiring import default_adapter_factory, default_probe_fn
 logger = logging.getLogger(__name__)
 
 SERVICE_NAME = "provider-runtime"
-SERVICE_VERSION = "0.1.0"
 
 
 @asynccontextmanager

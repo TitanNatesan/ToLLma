@@ -10,7 +10,7 @@ import { Dialog, DialogContent } from "./primitives";
 import { ThemeStudio } from "../theme/ThemeStudio";
 import { useChatStore } from "@/store/chat";
 import { useConversations } from "@/hooks/useChat";
-import { useProviders } from "@/hooks/useRegistry";
+import { useProviders } from "@/hooks/useProviders";
 import { providerTypeLabel } from "@/app/providers/fields";
 import {
   Command as CommandIcon,

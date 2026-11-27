@@ -24,7 +24,7 @@ import {
 } from "./format";
 import { KpiCard } from "./KpiCard";
 import { SectionCard } from "./SectionCard";
-import { StatGrid } from "@/components/ui/Grids";
+import { StatGrid } from "@/components/ui/StatGrid";
 import { TrendChart } from "./TrendChart";
 import type {
   AdminApiKeyCacheRow,

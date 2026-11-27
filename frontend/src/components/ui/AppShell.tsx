@@ -1,5 +1,8 @@
 "use client";
 
+// AppShell = sidebar layout + palettes (command palette, shortcuts overlay,
+// verification/offline banners). Auth gating + providers live in components/Shell.
+
 import React, { Suspense, useCallback, useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Sidebar } from "@/components/Sidebar/Sidebar";

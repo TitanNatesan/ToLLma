@@ -325,7 +325,7 @@ def model_permission_reads(
 # --- mutations ---------------------------------------------------------------
 
 # Validated primitives for one key row. Shared by personal creation below and
-# org-key issuance (`api/orgs/service.py`) so raw-key handling, hashing and
+# org-key issuance (`api/keys/organization_service.py`) so raw-key handling, hashing and
 # persistence exist exactly once.
 class _KeyParts:
     def __init__(self, *, name: str, description: str | None, expires_at,

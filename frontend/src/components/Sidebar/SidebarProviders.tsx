@@ -5,7 +5,7 @@ import { Badge, Button, Select } from "@/components/ui/primitives";
 import { ProviderLogo } from "@/components/ui/ProviderLogo";
 import { SearchInput } from "@/components/ui/SearchInput";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { useModels, useProviders } from "@/hooks/useRegistry";
+import { useModels, useProviders } from "@/hooks/useProviders";
 import { useOrgProviders, useOrgs } from "@/hooks/useOrgs";
 import { logoForProviderType } from "@/services/catalog";
 import { useChatStore } from "@/store/chat";

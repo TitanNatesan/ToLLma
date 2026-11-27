@@ -12,7 +12,7 @@
  * permissions) return the updated `KeyRead`.
  */
 
-import { ApiError } from "@/services/api";
+import { ApiError, apiUrl } from "@/services/api";
 import { getAccessToken, setStoredAccessToken, useAuthStore } from "@/store/auth";
 import type {
   AnalyticsGroupBy,
@@ -39,14 +39,6 @@ const BASE = "/api/v1/keys";
 /** Rich observability API (`/api/analytics/api-keys/*`), same session auth. */
 const ANALYTICS_BASE = "/api/analytics/api-keys";
 
-// Server components resolve BACKEND_URL (service name); client components
-// fall back to NEXT_PUBLIC_API_URL (host-mapped port for the browser).
-function apiBase(): string {
-  if (typeof window !== "undefined") {
-  }
-  return process.env.BACKEND_URL ?? process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-}
-
 async function request<T>(path: string, init?: RequestInit, retry = true): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("Content-Type")) {
@@ -55,7 +47,7 @@ async function request<T>(path: string, init?: RequestInit, retry = true): Promi
   const token = getAccessToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
 
-  const res = await fetch(`${apiBase()}${path}`, {
+  const res = await fetch(apiUrl(path), {
     cache: "no-store",
     credentials: "include", // httpOnly session cookies
     ...init,
@@ -64,7 +56,7 @@ async function request<T>(path: string, init?: RequestInit, retry = true): Promi
 
   if (res.status === 401 && retry) {
     // Access token may have expired mid-session: one silent refresh, then retry.
-    const refreshed = await fetch(`${apiBase()}/auth/refresh`, {
+    const refreshed = await fetch(apiUrl("/auth/refresh"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),

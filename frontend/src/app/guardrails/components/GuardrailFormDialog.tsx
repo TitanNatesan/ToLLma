@@ -18,7 +18,7 @@ import { toast } from "@/lib/notify";
 import { parseApiError, toastApiError } from "@/lib/errors";
 import type { GuardrailPolicy } from "@/services/guardrails";
 import { useGuardrailMutations, useLayaHealth } from "@/hooks/useGuardrails";
-import { useModels, useProviders } from "@/hooks/useRegistry";
+import { useModels, useProviders } from "@/hooks/useProviders";
 import { useChatKeys } from "@/hooks/useChatKeys";
 import { useOrgKeys } from "@/hooks/useOrgs";
 import { cn } from "@/lib/utils";

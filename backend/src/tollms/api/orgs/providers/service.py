@@ -2,8 +2,8 @@
 
 Canonical implementation lives in
 ``tollms.api.providers.organization_service``; this module only re-exports
-every public name so existing importers (org routers, ``api/orgs/service.py``
-facade) keep working unchanged. New code must import from the canonical
+every public name so existing importers (org routers) keep working
+unchanged. New code must import from the canonical
 module directly.
 """
 

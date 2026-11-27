@@ -190,7 +190,7 @@ async function acceptInviteUI(page: Page, slug: string) {
 }
 
 test.describe("platform QA: orgs, users, permissions, admin", () => {
-  test("accounts + orgs + switcher", async ({ browser, request }) => {
+  test("creates orgs and shows them in the workspace switcher", async ({ browser, request }) => {
     // Fresh orgs every run (fixed display names, unique slugs): no reuse
     // ambiguity across runs; slug-scoped filters keep same-named rows apart.
     const root = await mkPersona(browser, request, U("root"));
@@ -217,6 +217,10 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     await expect(root.page.getByTestId("workspace-menu").locator('a[href="/settings#organizations"]')).toHaveCount(1);
     await root.page.keyboard.press("Escape");
     await shot(root.page, "qa-orgs");
+    await root.ctx.close();
+  });
+
+  test("second root sees only their own org", async ({ browser, request }) => {
     // Second root sees only their own org.
     const r2 = await mkPersona(browser, request, U("second-root"));
     const mine = (await (await r2.page.request.get(`${API}/api/v1/orgs`)).json()) as { name: string }[];
@@ -228,11 +232,10 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     await expect(r2.page.getByTestId("org-create-dialog")).toBeHidden({ timeout: 30000 });
     await r2.page.waitForTimeout(1000);
     S.org2 = await myOrgId(r2.page, "ToLLma Isolation Organization");
-    await root.ctx.close();
     await r2.ctx.close();
   });
 
-  test("permission sets A-E via UI builder", async ({ browser, request }) => {
+  test("creates permission sets A-E via UI builder", async ({ browser, request }) => {
     const root = await mkPersona(browser, request, U("root"));
     const defs: [string, string[]][] = [
       ["Member Manager", ["Invite members", "Approve requests", "View members"]],
@@ -254,6 +257,11 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
       await expect(root.page.getByTestId("org-sets")).toContainText(name, { timeout: 30000 });
     }
     await shot(root.page, "qa-sets");
+    await root.ctx.close();
+  });
+
+  test("permission set contents are verified via API", async ({ browser, request }) => {
+    const root = await mkPersona(browser, request, U("root"));
     const sets = (await (await root.page.request.get(`${API}/api/v1/orgs/${S.org1}/sets`)).json()) as { id: string; name: string; permissions: string[] }[];
     const byName = Object.fromEntries(sets.map((s) => [s.name, s]));
     expect(byName["Member Manager"].permissions).toEqual(expect.arrayContaining(["Members.Invite", "Members.Approve", "Members.Read"]));
@@ -554,29 +562,37 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     await multi.ctx.close();
   });
 
-  test("audit, notifications, email-outbox, no-native-dialogs", async ({ browser, request }) => {
+  test("audit log records org lifecycle actions", async ({ browser, request }) => {
     const root = await mkPersona(browser, request, U("root"));
     const audit = (await (await root.page.request.get(`${API}/api/v1/orgs/${S.org1}/audit?limit=200`)).json()) as { action: string }[];
     const actions = new Set(audit.map((a) => a.action));
     for (const need of ["org.created", "member.invited", "member.accepted", "member.rejected_invite", "member.removed", "member.suspended", "member.resumed", "invite.resent", "set.created"]) {
       expect(actions, need).toContain(need);
     }
+    await dash(root.page, S.org1!, "audit");
+    await shot(root.page, "qa-audit");
+    await root.ctx.close();
+  });
+
+  test("notifications are scoped to their owner", async ({ browser, request }) => {
+    const root = await mkPersona(browser, request, U("root"));
     // Notifications belong to their user only.
     const notifs = await root.page.request.get(`${API}/api/v1/notifications?limit=50`);
     expect(notifs.status()).toBe(200);
     const limited = await mkPersona(browser, request, U("limited-member"));
     const other = (await (await limited.page.request.get(`${API}/api/v1/notifications?limit=50`)).json()) as { id: string }[];
     void other;
+    await root.ctx.close();
+    await limited.ctx.close();
+  });
+
+  test("shipped source contains no native dialogs", async () => {
     // No native dialogs anywhere in shipped source (comment lines excluded).
     const { execSync } = await import("node:child_process");
     const hits = execSync(`grep -rn "window\\.\\(alert\\|confirm\\|prompt\\)(" frontend/src --include='*.tsx' --include='*.ts' | grep -v __tests__ | grep -v "^[^:]*:[0-9]*:\\s*\\*[ /]" || true`, {
       cwd: "/home/ond/Projects/ToLLms", shell: "/bin/bash",
     }).toString().trim();
     expect(hits, "no native dialogs").toBe("");
-    await dash(root.page, S.org1!, "audit");
-    await shot(root.page, "qa-audit");
-    await root.ctx.close();
-    await limited.ctx.close();
   });
 
   test("platform admin views + boundary", async ({ browser, request }) => {

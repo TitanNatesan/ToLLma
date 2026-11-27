@@ -12,6 +12,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from tollms.api.orgs.common.guards import _member_org, _require_perm
 from tollms.core.crypto import decrypt, encrypt, mask
 from tollms.core.egress import UnsafeEgressError, assert_safe_url
 from tollms.core.exceptions import ApplicationException, ErrorCode, NotFoundError, ValidationError
@@ -214,13 +215,11 @@ def create_provider(
 def _require_org_provider_perm(db: Session, provider: Provider, user_id: uuid.UUID, code: str) -> None:
     """Org providers mutate only with the org permission in the same org.
 
-    Lazy `api.orgs` import: orgs/service.py composes this module for org
-    provider creation, so a top-level import would cycle.
+    Direct leaf-module import: common.guards never imports services,
+    so no cycle (the old orgs/service.py facade composed this module).
     """
-    from tollms.api.orgs import service as org_service
-
-    org, mem = org_service._member_org(db, provider.org_id, user_id)
-    org_service._require_perm(db, org, mem, user_id, code)
+    org, mem = _member_org(db, provider.org_id, user_id)
+    _require_perm(db, org, mem, user_id, code)
 
 
 def update_provider(

@@ -1,15 +1,7 @@
-"""Shared FastAPI dependencies."""
+"""Shared FastAPI dependencies (deprecated).
 
-from collections.abc import Iterator
+Import from `tollms.core.dependencies` instead; this module only
+re-exports `get_db` for backwards compatibility.
+"""
 
-from sqlalchemy.orm import Session
-
-from tollms.db.session import SessionLocal
-
-
-def get_db() -> Iterator[Session]:
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+from tollms.core.dependencies import get_db  # noqa: F401

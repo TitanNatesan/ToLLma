@@ -7,7 +7,7 @@
  * rides in the POST body per `PolicyCreate`); personal scope omits it.
  */
 
-import { ApiError } from "@/services/api";
+import { ApiError, apiUrl } from "@/services/api";
 import { getAccessToken, setStoredAccessToken, useAuthStore } from "@/store/auth";
 
 export const GUARDRAILS_BASE = "/api/v1/guardrails";
@@ -223,20 +223,14 @@ export interface CredentialsValidateResult {
   latency_ms: number;
 }
 
-function apiBase(): string {
-  if (typeof window !== "undefined") {
-  }
-  return process.env.BACKEND_URL ?? process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-}
-
 async function request<T>(path: string, init?: RequestInit, retry = true): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
   const token = getAccessToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(`${apiBase()}${path}`, { cache: "no-store", credentials: "include", ...init, headers });
+  const res = await fetch(apiUrl(path), { cache: "no-store", credentials: "include", ...init, headers });
   if (res.status === 401 && retry) {
-    const refreshed = await fetch(`${apiBase()}/auth/refresh`, {
+    const refreshed = await fetch(apiUrl("/auth/refresh"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
@@ -415,7 +409,7 @@ export async function listTriggers(filters: TriggerFilters = {}): Promise<Trigge
   const headers = new Headers();
   const token = getAccessToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(`${apiBase()}${GUARDRAILS_BASE}/triggers${qs(filters as Record<string, string | undefined>)}`, {
+  const res = await fetch(apiUrl(`${GUARDRAILS_BASE}/triggers${qs(filters as Record<string, string | undefined>)}`), {
     cache: "no-store",
     credentials: "include",
     headers,

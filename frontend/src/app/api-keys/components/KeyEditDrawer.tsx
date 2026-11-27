@@ -23,7 +23,7 @@ import {
   useEscapeClose,
 } from "@/components/ui";
 import { cn } from "@/lib/utils";
-import { useModels } from "@/hooks/useRegistry";
+import { useModels } from "@/hooks/useProviders";
 import {
   apiKeyErrorMessage,
   updateApiKey,

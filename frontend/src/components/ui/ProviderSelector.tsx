@@ -1,6 +1,6 @@
 "use client";
 
-import { useProviders } from "@/hooks/useRegistry";
+import { useProviders } from "@/hooks/useProviders";
 import { useChatStore } from "@/store/chat";
 import {
   DropdownMenu,

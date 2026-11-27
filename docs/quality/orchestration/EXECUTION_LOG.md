@@ -119,3 +119,13 @@
 ## 2026-11-27 — Naming Wave 3 VERIFIED + committed
 - Rust: dir+crate → gateway (git-mv, all R), identity flip, health dual-publish, upstream/type renames, 2 unwrap hardenings; 87/87, clippy 0, fmt clean; 1 pre-existing Wave-2-induced failure fixed in-wave; 1 intentional residual (log alias, one release).
 - General: rules path + runnable cargo command; prose history untouched.
+
+## 2026-11-27 — Naming L-series dispatched (backend + frontend + tester, parallel ownership)
+- backend L1–L5 (init files, duplicate delete w/ import-gate, orgs shim, deps merge, version centralize).
+- frontend L6–L11, L15–L16 + Shell/AppShell comment (no renames of Shell itself).
+- tester L12–L14, L17 (spec renames/moves/titles only, no suite runs).
+
+## 2026-11-27 — Naming L-series VERIFIED (pre-commit) + committed
+- backend L1–L5 all DONE (incl. L3 repoint-to-two-targets + facade delete; zero dangling refs; container import checks ok).
+- frontend L6–L11, L15–L16 all DONE (542 vitest, tsc + lint clean); Shell/AppShell split documented.
+- tester L12–L14, L17 DONE (renames as R, discovery intact, titles split bodies-verbatim); L8/L10 unblocked via test updates, landed + fully green; useIntelligenceMutations export name KEPT.

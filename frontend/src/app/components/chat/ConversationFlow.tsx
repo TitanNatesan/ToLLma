@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Bot, Crosshair, Minus, Plus, RotateCcw, User } from "lucide-react";
 import { Button, Tooltip } from "@/components/ui/primitives";
 import { useConversation } from "@/hooks/useChat";
-import { shouldStallTwinFetch, useConversationPath, useConversationTree, useIntelligenceMutations } from "@/hooks/useIntelligence";
+import { shouldStallTwinFetch, useConversationPath, useConversationTree, useIntelligenceMutations } from "@/hooks/useConversationSearch";
 import { useChatStore } from "@/store/chat";
 import { toastApiError } from "@/lib/errors";
 import { cn } from "@/lib/utils";

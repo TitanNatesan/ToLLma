@@ -6,7 +6,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import { Button, EmptyState, ErrorState, LoadingState, PageContainer, PageHeader } from "@/components/ui";
 import { LegalDocViewer } from "@/components/trust/LegalDocViewer";
-import { decorateLegalDocument, findSeedDocument, seedBodyNotice } from "@/components/trust/legalSeed";
+import { decorateLegalDocument, findSeedDocument, seedBodyNotice } from "@/components/trust/LegalSeed";
 import { getLegalDocument, isNotBuiltError } from "@/services/trust";
 import { useAuthStore } from "@/store/auth";
 

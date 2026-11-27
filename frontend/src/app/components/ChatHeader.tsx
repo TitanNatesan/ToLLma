@@ -32,12 +32,12 @@ import {
 } from "@/components/ui";
 import { BenchmarksDrawer } from "./chat/BenchmarksDrawer";
 import { useConversation, useConversationMutations, useUsage } from "@/hooks/useChat";
-import { useBranchTree } from "@/hooks/useIntelligence";
+import { useBranchTree } from "@/hooks/useConversationSearch";
 import { ShareDialog } from "@/components/ui/ShareDialog";
 import { ConfirmDialog } from "@/app/api-keys/components/ConfirmDialog";
 import { exportConversation, formatExportTruncationNotice } from "@/services/api";
 import { toastApiError } from "@/lib/errors";
-import { useModels, useProviders } from "@/hooks/useRegistry";
+import { useModels, useProviders } from "@/hooks/useProviders";
 import { useChatStore } from "@/store/chat";
 import { cn } from "@/lib/utils";
 import { fmtCost, fmtTokens } from "@/lib/utils";

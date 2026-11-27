@@ -8,7 +8,7 @@ import { useChatStore } from "@/store/chat";
 import { useChatKeyStore } from "./chatKeyStore";
 import { useOrgStore } from "@/store/org";
 import { useSettingsStore } from "@/store/settings";
-import { useModels, useProviders } from "@/hooks/useRegistry";
+import { useModels, useProviders } from "@/hooks/useProviders";
 import { useAllChatKeyModels, useChatKeys, type KeyModelsEntry } from "@/hooks/useChatKeys";
 import { Button } from "@/components/ui";
 import { isCompactCommand } from "./compact";

@@ -6,7 +6,7 @@ import { toast } from "@/lib/notify";
 import { ORG_KEYS } from "@/hooks/useOrgs";
 import { createOrgModel } from "@/services/orgs";
 import { Badge, Button, CapabilityBadge, DetailPanel } from "@/components/ui";
-import { useModelMutations } from "@/hooks/useRegistry";
+import { useModelMutations } from "@/hooks/useProviders";
 import { endpointLabel, resolveWireEndpoint } from "@/app/providers/fields";
 import type { AIModel, DiscoveredModelInfo, MatchType } from "@/types";
 import { ArrowLeft, ArrowRight, Check } from "lucide-react";

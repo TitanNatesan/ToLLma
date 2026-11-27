@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Scale } from "lucide-react";
 import { Button, Card, CardContent, EmptyState, LoadingState, PageContainer, PageHeader } from "@/components/ui";
 import { LegalDocList } from "@/components/trust/LegalDocList";
-import { LEGAL_DOCUMENT_SEED, decorateLegalDocument } from "@/components/trust/legalSeed";
+import { LEGAL_DOCUMENT_SEED, decorateLegalDocument } from "@/components/trust/LegalSeed";
 import { listLegalDocuments, listReacceptRequired } from "@/services/trust";
 import { useAuthStore } from "@/store/auth";
 

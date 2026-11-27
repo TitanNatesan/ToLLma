@@ -48,7 +48,7 @@ import type { ReasoningStatus } from "./reasoning";
 import type { ChatMessage } from "@/types";
 import type { OptimisticMessage } from "@/store/chat";
 import { copyTextToClipboard } from "@/lib/clipboard";
-import { useModels, useProviders } from "@/hooks/useRegistry";
+import { useModels, useProviders } from "@/hooks/useProviders";
 import { useAllChatKeyModels, useChatKeys } from "@/hooks/useChatKeys";
 import { Badge, Button, Textarea } from "@/components/ui/primitives";
 import { getSummaryTrigger } from "./chat/compact";

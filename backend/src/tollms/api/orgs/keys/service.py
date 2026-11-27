@@ -3,7 +3,7 @@
 Canonical implementation lives in
 ``tollms.api.keys.organization_service``; this module only re-exports every
 public name so existing importers (org routers, ``members``/``budgets``
-services, ``api/orgs/service.py`` facade) keep working unchanged. New code
+services) keep working unchanged. New code
 must import from the canonical module directly.
 """
 

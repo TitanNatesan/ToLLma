@@ -25,7 +25,7 @@ import {
   useModels,
   useProviderMutations,
   useProviders,
-} from "@/hooks/useRegistry";
+} from "@/hooks/useProviders";
 import { useProviderHealthActions } from "@/hooks/useProviderHealth";
 import {
   isNotFoundError,

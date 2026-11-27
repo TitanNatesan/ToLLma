@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useMemo, useRef, useState, type ComponentType } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { useModels, useProviders } from "@/hooks/useRegistry";
+import { useModels, useProviders } from "@/hooks/useProviders";
 import { useAllChatKeyModels, useChatKeys } from "@/hooks/useChatKeys";
 import { useOrgProviders } from "@/hooks/useOrgs";
 import { useConversation, useUsage } from "@/hooks/useChat";

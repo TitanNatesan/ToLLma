@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Check, Copy, Link2, RefreshCw, ShieldOff } from "lucide-react";
 import { toast } from "@/lib/notify";
 import { Button, Dialog, DialogContent, DialogTitle } from "@/components/ui/primitives";
-import { useIntelligenceMutations, useShares } from "@/hooks/useIntelligence";
+import { useIntelligenceMutations, useShares } from "@/hooks/useConversationSearch";
 import { toastApiError } from "@/lib/errors";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";

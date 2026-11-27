@@ -1,5 +1,8 @@
 "use client";
 
+// Shell = auth gate + providers: session check, QueryProvider, and top-level
+// overlays. Sidebar layout + palettes live in ui/AppShell (rendered by Shell).
+
 import { useEffect } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { QueryProvider } from "@/lib/query";

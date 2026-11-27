@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from tollms.api.orgs.common.guards import _escape_like
+from tollms.api.orgs.common.audit import _audit
+from tollms.api.orgs.common.guards import _escape_like, _member_org, _require_perm
 from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.models.registered_model import AIModel, normalize_endpoints
 from tollms.models.provider import Provider
@@ -21,17 +22,15 @@ logger = logging.getLogger(__name__)
 def _require_org_perm(db: Session, provider: Provider, user_id: uuid.UUID | None, code: str) -> None:
     """Org-provider write gate for the generic model endpoints (404 oracle).
 
-    Same gate as providers.service._require_org_provider_perm (lazy import:
-    orgs/service.py composes providers/service.py, so a top-level import
-    would cycle). Personal providers (org_id NULL) and unscoped internal
+    Same gate as providers.service._require_org_provider_perm (direct
+    leaf-module import: common.guards never imports services, so no cycle).
+    Personal providers (org_id NULL) and unscoped internal
     calls (user_id None) pass through unchanged.
     """
     if provider is None or provider.org_id is None or user_id is None:
         return
-    from tollms.api.orgs import service as org_service
-
-    org, mem = org_service._member_org(db, provider.org_id, user_id)
-    org_service._require_perm(db, org, mem, user_id, code)
+    org, mem = _member_org(db, provider.org_id, user_id)
+    _require_perm(db, org, mem, user_id, code)
 
 
 def _audit_org_model(db: Session, provider: Provider, user_id: uuid.UUID | None,
@@ -41,10 +40,8 @@ def _audit_org_model(db: Session, provider: Provider, user_id: uuid.UUID | None,
     for commit=False register loops)."""
     if provider.org_id is None or user_id is None:
         return False
-    from tollms.api.orgs import service as org_service
-
-    org_service._audit(db, provider.org_id, user_id, "model.created",
-                       provider_id=str(provider.id), model_id=str(model_id))
+    _audit(db, provider.org_id, user_id, "model.created",
+           provider_id=str(provider.id), model_id=str(model_id))
     return True
 
 

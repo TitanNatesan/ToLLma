@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { toast } from "@/lib/notify";
 import { parseApiError } from "@/lib/errors";
-import { useProviderMutations } from "@/hooks/useRegistry";
+import { useProviderMutations } from "@/hooks/useProviders";
 
 /**
  * Shared provider health actions (validate credentials + refresh discovered

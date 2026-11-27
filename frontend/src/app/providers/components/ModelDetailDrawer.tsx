@@ -9,7 +9,7 @@ import {
   DetailPanel,
   Switch,
 } from "@/components/ui";
-import { useModelMutations } from "@/hooks/useRegistry";
+import { useModelMutations } from "@/hooks/useProviders";
 import { ORG_KEYS } from "@/hooks/useOrgs";
 import { deleteOrgModel, updateOrgModel } from "@/services/orgs";
 import { endpointLabel, providerTypeLabel } from "@/app/providers/fields";

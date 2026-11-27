@@ -10,7 +10,7 @@
  * one silent refresh-and-retry on 401, and `ApiError` wrapping.
  */
 
-import { ApiError } from "@/services/api";
+import { ApiError, apiUrl } from "@/services/api";
 import { getAccessToken, useAuthStore } from "@/store/auth";
 import type {
   AdminApiKeys,
@@ -28,20 +28,12 @@ import type {
   AdminUsers,
 } from "@/types/admin";
 
-// Server components resolve BACKEND_URL (service name); client components
-// fall back to NEXT_PUBLIC_API_URL (host-mapped port for the browser).
-function apiBase(): string {
-  if (typeof window !== "undefined") {
-  }
-  return process.env.BACKEND_URL ?? process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-}
-
 async function adminGet<T>(path: string, retry = true): Promise<T> {
   const headers = new Headers();
   const token = getAccessToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
 
-  const res = await fetch(`${apiBase()}${path}`, {
+  const res = await fetch(apiUrl(path), {
     cache: "no-store",
     credentials: "include", // httpOnly session cookies
     headers,
@@ -49,7 +41,7 @@ async function adminGet<T>(path: string, retry = true): Promise<T> {
 
   if (res.status === 401 && retry) {
     // Access token may have expired mid-session: one silent refresh, then retry.
-    const refreshed = await fetch(`${apiBase()}/auth/refresh`, {
+    const refreshed = await fetch(apiUrl("/auth/refresh"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),

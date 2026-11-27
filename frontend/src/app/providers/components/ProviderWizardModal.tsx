@@ -29,7 +29,7 @@ import {
   providerTypeLabel,
   type EndpointCategory,
 } from "@/app/providers/fields";
-import { useProviders, useProviderMutations } from "@/hooks/useRegistry";
+import { useProviders, useProviderMutations } from "@/hooks/useProviders";
 import { useOrgMutations } from "@/hooks/useOrgs";
 import { useConnectionTemplate } from "@/hooks/useCatalog";
 import { useEffectiveGuardrails } from "@/hooks/useGuardrails";

@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import { Boxes, Search, Trash2 } from "lucide-react";
 import { Button, Checkbox, EmptyState, Input, LoadingState, ProviderLogo, Switch } from "@/components/ui";
 import { cn } from "@/lib/utils";
-import { useModels, useProviders } from "@/hooks/useRegistry";
+import { useModels, useProviders } from "@/hooks/useProviders";
 import { logoForProviderType } from "@/services/catalog";
 import { NumberField } from "./NumberField";
 import { asNumber } from "./StatusPill";

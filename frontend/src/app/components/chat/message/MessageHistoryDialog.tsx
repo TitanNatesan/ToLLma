@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { GitCompare, History } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/primitives";
-import { useMessageHistory } from "@/hooks/useIntelligence";
+import { useMessageHistory } from "@/hooks/useConversationSearch";
 import { diffLines } from "@/lib/diff";
 import { cn } from "@/lib/utils";
 

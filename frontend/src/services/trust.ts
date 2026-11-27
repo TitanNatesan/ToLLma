@@ -11,7 +11,7 @@
  * 401) because the shared `get` helper in `services/api.ts` is module-private.
  */
 
-import { ApiError } from "@/services/api";
+import { ApiError, apiUrl } from "@/services/api";
 import { getAccessToken, useAuthStore } from "@/store/auth";
 import type { AuthResponse } from "@/types";
 import type {
@@ -34,18 +34,12 @@ import type {
   VulnIntake,
 } from "@/types/trust";
 
-function apiBase(): string {
-  if (typeof window !== "undefined") {
-  }
-  return process.env.BACKEND_URL ?? process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-}
-
 async function trustReq<T>(method: string, path: string, body?: unknown, retry = true): Promise<T> {
   const headers = new Headers();
   if (body !== undefined) headers.set("Content-Type", "application/json");
   const token = getAccessToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(`${apiBase()}${path}`, {
+  const res = await fetch(apiUrl(path), {
     method,
     cache: "no-store",
     credentials: "include",
@@ -53,7 +47,7 @@ async function trustReq<T>(method: string, path: string, body?: unknown, retry =
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (res.status === 401 && retry) {
-    const refreshed = await fetch(`${apiBase()}/auth/refresh`, {
+    const refreshed = await fetch(apiUrl("/auth/refresh"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
@@ -239,7 +233,7 @@ export async function adminComplianceFetch<T>(path: string, signal?: AbortSignal
   const headers = new Headers();
   const token = getAccessToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(`${apiBase()}${path}`, { cache: "no-store", credentials: "include", headers, signal });
+  const res = await fetch(apiUrl(path), { cache: "no-store", credentials: "include", headers, signal });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
     let data: unknown = text;

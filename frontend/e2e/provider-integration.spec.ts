@@ -1,3 +1,4 @@
+// Provider-integration spec (custom/BYOP providers) — NOT the S1 gateway; "§1" below = plan section 1.
 // §1 integration from the UI side — live + stubbed fallbacks.
 //
 // LIVE BLOCKED (sanitized evidence, no secrets logged/persisted):

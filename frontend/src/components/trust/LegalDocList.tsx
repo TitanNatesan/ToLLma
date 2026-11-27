@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { FileText } from "lucide-react";
 import { Badge } from "@/components/ui";
-import { LEGAL_CATEGORY_LABELS } from "./legalSeed";
+import { LEGAL_CATEGORY_LABELS } from "./LegalSeed";
 import type { LegalDocument } from "@/types/trust";
 
 export function lifecycleBadge(doc: LegalDocument) {

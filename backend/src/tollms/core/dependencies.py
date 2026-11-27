@@ -5,13 +5,13 @@ May import sessions + passwords; those modules must never import this one.
 """
 
 import uuid
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from fastapi import Depends, Request
 from sqlalchemy.orm import Session
 
-from tollms.core.deps import get_db
 from tollms.core.passwords import ACCESS_COOKIE, decode_token, verify_password
 from tollms.core.sessions import (
     _parse_session_time,
@@ -20,9 +20,19 @@ from tollms.core.sessions import (
     session_bounds_error,
     touch_session_throttled,
 )
+from tollms.db.session import SessionLocal
 
 if TYPE_CHECKING:
     from tollms.models.user import User
+
+
+def get_db() -> Iterator[Session]:
+    """Yield a request-scoped DB session (FastAPI dependency)."""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
 
 
 def _token_from_request(request: Request) -> str | None:

@@ -13,7 +13,7 @@ import { MessageView } from "@/app/components/MessageView";
 import { ChatHeader } from "@/app/components/ChatHeader";
 import { deriveSources } from "@/app/components/chat/sources/Sources";
 import { useConversation } from "@/hooks/useChat";
-import { useModels, useProviders } from "@/hooks/useRegistry";
+import { useModels, useProviders } from "@/hooks/useProviders";
 import { useAllChatKeyModels, useChatKeys } from "@/hooks/useChatKeys";
 import {
   ApiError,
@@ -39,7 +39,7 @@ import {
   useConversationPath,
   useConversationTree,
   useIntelligenceMutations,
-} from "@/hooks/useIntelligence";
+} from "@/hooks/useConversationSearch";
 import {
   activateGeneration,
   compactConversation,

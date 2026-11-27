@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { apiLoginAs, selectDropdown } from "../e2e/helpers";
+import { apiLoginAs, selectDropdown } from "./helpers";
 
 const BASE = "http://localhost:3000";
 

@@ -10,7 +10,7 @@ import type { ButtonHTMLAttributes, InputHTMLAttributes, TextareaHTMLAttributes 
 import { Check } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-export { Toaster } from "./SileoToaster";
+export { Toaster } from "./GlassToaster";
 
 // --- shadcn/ui button (cva variants + Radix Slot for asChild) ---
 const buttonVariants = cva(
@@ -137,10 +137,10 @@ export function Textarea({ className, ...props }: TextareaHTMLAttributes<HTMLTex
 }
 
 // --- custom dropdown select (button trigger + listbox, no native <select>) ---
-// Lives in ./select.tsx so the interactive control keeps its own "use client"
+// Lives in ./Select.tsx so the interactive control keeps its own "use client"
 // boundary; server components importing the rest of this file stay server-side.
-export { Select, parseSelectOptions } from "./select";
-export type { ParsedSelectOption, SelectProps } from "./select";
+export { Select, parseSelectOptions } from "./Select";
+export type { ParsedSelectOption, SelectProps } from "./Select";
 
 export interface CheckboxProps
   extends Omit<React.InputHTMLAttributes<HTMLInputElement>, "type"> {

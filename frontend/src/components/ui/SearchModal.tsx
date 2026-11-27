@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { CornerDownLeft, FileText, MessageSquare, Search } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/primitives";
-import { useConversationSearch } from "@/hooks/useIntelligence";
+import { useConversationSearch } from "@/hooks/useConversationSearch";
 import { splitHighlight } from "@/lib/diff";
 import { cn } from "@/lib/utils";
 import type { SearchResult } from "@/types";
