@@ -41,6 +41,11 @@ cd backend
 .venv/bin/uvicorn apps.platform_app.main:app --port 8100 --reload
 ```
 
+(`8100` locally so the monolith can keep `8000` while you exercise the
+platform app; under compose `platform-py` takes `BACKEND_PORT` 8000, so
+never run local-8100 and compose-`platform-py` against the same DB
+without thinking about which one owns the port.)
+
 From the repo root instead:
 
 ```bash
