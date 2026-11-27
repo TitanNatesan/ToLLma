@@ -1,6 +1,7 @@
 "use client";
 
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
 import {
   createConversation,
   deleteConversation,
@@ -59,6 +60,19 @@ export function useUsage(id: string | null) {
   });
 }
 
+/**
+ * Post-delete cache settlement (E2E-APP-003). The deleted conversation's own
+ * detail/usage rows are evicted outright (refetching them could only 404),
+ * and the list invalidation is AWAITED so callers that already
+ * `await mutateAsync` report success only after the list re-fetched without
+ * the row — invalidate/refetch, no optimistic lie, no reload resurrection.
+ */
+export async function refreshAfterConversationDelete(qc: QueryClient, id: string): Promise<void> {
+  qc.removeQueries({ queryKey: ["conversation", id] });
+  qc.removeQueries({ queryKey: ["usage", id] });
+  await qc.invalidateQueries({ queryKey: ["conversations"] });
+}
+
 export function useConversationMutations() {
   const qc = useQueryClient();
   const invalidateLists = () => void qc.invalidateQueries({ queryKey: ["conversations"] });
@@ -78,7 +92,7 @@ export function useConversationMutations() {
         void qc.invalidateQueries({ queryKey: ["conversation", v.id] });
       },
     }),
-    remove: useMutation({ mutationFn: deleteConversation, onSuccess: invalidateLists }),
+    remove: useMutation({ mutationFn: deleteConversation, onSuccess: (_d, id) => refreshAfterConversationDelete(qc, id) }),
     refresh: (id: string | null) => {
       if (!id) return;
       void qc.invalidateQueries({ queryKey: ["conversation", id] });

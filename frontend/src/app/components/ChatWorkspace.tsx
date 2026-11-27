@@ -980,7 +980,7 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
   );
 
   const attachRegeneration = useCallback(
-    (convId: string, messageId: string, generationId: string) => {
+    (convId: string, messageId: string, generationId: string, onSettled?: () => void) => {
       const ctrl = new AbortController();
       abortRef.current = ctrl;
       attachToGeneration(
@@ -994,6 +994,7 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
           started_at: null,
         },
         ctrl,
+        onSettled,
       );
     },
     [attachToGeneration],
@@ -1007,7 +1008,13 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
       const onSuccess = (result: Awaited<ReturnType<typeof editMessage>>) => {
         const convId = result.message.conversation_id ?? activeId;
         if (result.regeneration_started && result.regenerating_message_id && convId) {
-          attachRegeneration(convId, result.regenerating_message_id, result.regenerating_message_id);
+          // The version snapshot already exists server-side at PATCH time, but
+          // a history dialog opened mid-stream would pin the mid-stream fetch:
+          // refresh the edited message's history once the regeneration settles
+          // so the version list is post-stream truth (E2E-APP-002).
+          attachRegeneration(convId, result.regenerating_message_id, result.regenerating_message_id, () => {
+            void qc.invalidateQueries({ queryKey: ["message-history", messageId] });
+          });
         } else {
           refreshAll(convId);
         }

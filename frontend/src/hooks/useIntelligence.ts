@@ -1,6 +1,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
 import {
   activateGeneration,
   createBranch,
@@ -106,37 +107,57 @@ export function useAnalyticsWidgets(params: AnalyticsRangeParams) {
   });
 }
 
+/**
+ * Intelligence-write settlement (E2E-APP-002). Edit/regenerate/activate
+ * change per-message version state, so besides the conversation-level keys
+ * the message's own history entry is invalidated too — otherwise a history
+ * dialog opened before the edit keeps serving pre-edit versions indefinitely
+ * (global staleTime, no focus refetch, and nothing else invalidates it).
+ */
+export function invalidateIntelligence(
+  qc: QueryClient,
+  conversationId?: string | null,
+  messageId?: string | null,
+) {
+  const target = conversationId;
+  if (target) {
+    void qc.invalidateQueries({ queryKey: ["conversation", target] });
+    void qc.invalidateQueries({ queryKey: ["conversation-tree", target] });
+    void qc.invalidateQueries({ queryKey: ["conversation-path", target] });
+    void qc.invalidateQueries({ queryKey: ["branches", target] });
+    void qc.invalidateQueries({ queryKey: ["request-logs", target] });
+    void qc.invalidateQueries({ queryKey: ["shares", target] });
+  }
+  if (messageId) {
+    void qc.invalidateQueries({ queryKey: ["message-history", messageId] });
+  }
+  void qc.invalidateQueries({ queryKey: ["conversations"] });
+  void qc.invalidateQueries({ queryKey: ["analytics-widgets"] });
+}
+
 export function useIntelligenceMutations(conversationId: string | null) {
   const qc = useQueryClient();
-  const invalidate = (id?: string | null) => {
-    const target = id ?? conversationId;
-    if (target) {
-      void qc.invalidateQueries({ queryKey: ["conversation", target] });
-      void qc.invalidateQueries({ queryKey: ["conversation-tree", target] });
-      void qc.invalidateQueries({ queryKey: ["conversation-path", target] });
-      void qc.invalidateQueries({ queryKey: ["branches", target] });
-      void qc.invalidateQueries({ queryKey: ["request-logs", target] });
-      void qc.invalidateQueries({ queryKey: ["shares", target] });
-    }
-    void qc.invalidateQueries({ queryKey: ["conversations"] });
-    void qc.invalidateQueries({ queryKey: ["analytics-widgets"] });
+  const invalidate = (id?: string | null, messageId?: string | null) => {
+    invalidateIntelligence(qc, id ?? conversationId, messageId);
   };
 
   const edit = useMutation({
     mutationFn: ({ messageId, content }: { messageId: string; content: string }) =>
       editMessage(messageId, content),
-    onSuccess: (result) => invalidate(result.message.conversation_id),
+    onSuccess: (result, variables) =>
+      invalidate(result.message.conversation_id, variables.messageId),
   });
 
   const regenerate = useMutation({
     mutationFn: (messageId: string) => regenerateMessage(messageId),
-    onSuccess: (result) => invalidate(result.conversation_id),
+    onSuccess: (result, variables) => invalidate(result.conversation_id, variables),
   });
 
   const activate = useMutation({
     mutationFn: ({ messageId, runId }: { messageId: string; runId: string }) =>
       activateGeneration(messageId, runId),
-    onSuccess: (result) => invalidate(result.message.conversation_id),
+    onSuccess: (result, variables) =>
+      invalidate(result.message.conversation_id, variables.messageId),
   });
 
   const select = useMutation({
