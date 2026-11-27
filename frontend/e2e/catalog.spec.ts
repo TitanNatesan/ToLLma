@@ -116,7 +116,7 @@ test.describe("provider catalog", () => {
   test("admin catalog section shows stats + top providers (UI)", async ({ page, request }) => {
     const email = await verifiedSignupAndVerify(request, "catalog-admin");
     const { execSync } = await import("node:child_process");
-    execSync(`docker compose exec -T platform-py python scripts/promote_admin.py ${email}`, {
+    execSync(`docker compose exec -T platform-workspace python scripts/promote_admin.py ${email}`, {
       cwd: "/home/ond/Projects/ToLLms", shell: "/bin/bash", timeout: 60000,
     });
     // Fresh jar: the project storageState session is a non-admin user and

@@ -49,13 +49,13 @@ services:
   # Stage-1 Python deployables (S1-07). Same build context as `backend`
   # (the backend image now bakes in apps/ with PYTHONPATH=/app:/app/src),
   # same env_file, same dev bind-mount. Do NOT run these alongside `backend`
-  # + `platform-py` on the same host port: platform-py intentionally reuses
+  # + `platform-workspace` on the same host port: platform-workspace intentionally reuses
   # BACKEND_PORT so the frontend needs no URL change at cutover; stop
-  # `backend` before starting `platform-py` (orchestrator cuts over after
+  # `backend` before starting `platform-workspace` (orchestrator cuts over after
   # S1-08 — these services are defined but not started yet).
-  gateway-py:
+  gateway-python-legacy:
     build: { context: ./backend }
-    container_name: tollms-gateway-py
+    container_name: tollms-gateway-python-legacy
     env_file: [ .env ]
     extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
@@ -65,13 +65,16 @@ services:
     cpus: 2.0
     environment:
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
-      S2_BASE_URL: ${S2_BASE_URL:-http://runtime-py:8000}
-      S3_BASE_URL: ${S3_BASE_URL:-http://platform-py:8000}
-      S4_BASE_URL: ${S4_BASE_URL:-http://platform-py:8000}
+      S2_BASE_URL: ${S2_BASE_URL:-http://provider-runtime:8000}
+      S3_BASE_URL: ${S3_BASE_URL:-http://platform-workspace:8000}
+      S4_BASE_URL: ${S4_BASE_URL:-http://platform-workspace:8000}
     depends_on:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
     volumes: [ "./backend:/app" ]
+    networks:
+      default:
+        aliases: [ gateway-py ]
     healthcheck:
       test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)\"" ]
       interval: 10s
@@ -79,9 +82,9 @@ services:
       retries: 5
       start_period: 2s
 
-  runtime-py:
+  provider-runtime:
     build: { context: ./backend }
-    container_name: tollms-runtime-py
+    container_name: tollms-provider-runtime
     env_file: [ .env ]
     extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
@@ -91,13 +94,16 @@ services:
     cpus: 2.0
     environment:
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
-      S2_BASE_URL: ${S2_BASE_URL:-http://runtime-py:8000}
-      S3_BASE_URL: ${S3_BASE_URL:-http://platform-py:8000}
-      S4_BASE_URL: ${S4_BASE_URL:-http://platform-py:8000}
+      S2_BASE_URL: ${S2_BASE_URL:-http://provider-runtime:8000}
+      S3_BASE_URL: ${S3_BASE_URL:-http://platform-workspace:8000}
+      S4_BASE_URL: ${S4_BASE_URL:-http://platform-workspace:8000}
     depends_on:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
     volumes: [ "./backend:/app" ]
+    networks:
+      default:
+        aliases: [ runtime-py ]
     healthcheck:
       test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)\"" ]
       interval: 10s
@@ -105,9 +111,9 @@ services:
       retries: 5
       start_period: 2s
 
-  platform-py:
+  platform-workspace:
     build: { context: ./backend }
-    container_name: tollms-platform-py
+    container_name: tollms-platform-workspace
     env_file: [ .env ]
     extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
@@ -117,16 +123,19 @@ services:
     cpus: 2.0
     environment:
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
-      S2_BASE_URL: ${S2_BASE_URL:-http://runtime-py:8000}
-      # S3/S4 intentionally UNSET here (DECOMP-SELF-001): platform-py hosts
+      S2_BASE_URL: ${S2_BASE_URL:-http://provider-runtime:8000}
+      # S3/S4 intentionally UNSET here (DECOMP-SELF-001): platform-workspace hosts
       # the S3+S4 routers in-process, so the clients use same-process
       # fallbacks. Setting them to self would deadlock the single uvicorn
       # worker (HTTP call into its own server loop → 50s ReadTimeout → 502
-      # on every generation). gateway-py/runtime-py keep cross-process URLs.
+      # on every generation). gateway-python-legacy/provider-runtime keep cross-process URLs.
     depends_on:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
     volumes: [ "./backend:/app" ]
+    networks:
+      default:
+        aliases: [ platform-py ]
     healthcheck:
       test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)\"" ]
       interval: 10s

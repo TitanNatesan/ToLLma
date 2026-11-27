@@ -583,7 +583,7 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     // Throwaway admin via the documented bootstrap script.
     await apiEnsureUser(request, U("qa-admin"));
     const { execSync } = await import("node:child_process");
-    execSync(`docker compose exec -T platform-py python scripts/promote_admin.py ${U("qa-admin")}`, {
+    execSync(`docker compose exec -T platform-workspace python scripts/promote_admin.py ${U("qa-admin")}`, {
       cwd: "/home/ond/Projects/ToLLms", shell: "/bin/bash", timeout: 60000,
     });
     const admin = await mkPersona(browser, request, U("qa-admin"));

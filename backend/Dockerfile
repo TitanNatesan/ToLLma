@@ -31,8 +31,8 @@ EXPOSE 8000
 # Development startup: apply migrations, then serve with hot reload.
 # Default CMD is the monolith (tollms.main:app). The Stage-1 deployables share
 # this image and override the command per service (see docker-compose.yml):
-#   gateway-py:  uvicorn apps.gateway_app.main:app --host 0.0.0.0 --port 8000
-#   runtime-py:  uvicorn apps.runtime_app.main:app --host 0.0.0.0 --port 8000
-#   platform-py: uvicorn apps.platform_app.main:app --host 0.0.0.0 --port 8000
+#   gateway-python-legacy:  uvicorn apps.gateway_app.main:app --host 0.0.0.0 --port 8000
+#   provider-runtime:  uvicorn apps.runtime_app.main:app --host 0.0.0.0 --port 8000
+#   platform-workspace: uvicorn apps.platform_app.main:app --host 0.0.0.0 --port 8000
 # PYTHONPATH covers both /app (apps.*) and /app/src (tollms.*).
 CMD ["sh", "-c", "alembic upgrade heads && exec uvicorn tollms.main:app --host 0.0.0.0 --port 8000 --reload"]

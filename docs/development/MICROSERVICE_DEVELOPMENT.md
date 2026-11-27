@@ -2,14 +2,14 @@
 
 Three Python deployables share the `backend/` build context (one image,
 three commands). The monolith service `backend` stays until cutover
-(after S1-08). **Never run `backend` and `platform-py` at the same time** —
+(after S1-08). **Never run `backend` and `platform-workspace` at the same time** —
 both host-map `BACKEND_PORT`.
 
 | Service      | App module               | Host port (default) | Container port |
 |--------------|--------------------------|---------------------|----------------|
-| `gateway-py` | `apps.gateway_app.main`  | `GATEWAY_PORT` 8101 | 8000           |
-| `runtime-py` | `apps.runtime_app.main`  | `RUNTIME_PORT` 8102 | 8000           |
-| `platform-py`| `apps.platform_app.main` | `BACKEND_PORT` 8000 | 8000           |
+| `gateway-python-legacy` | `apps.gateway_app.main`  | `GATEWAY_PORT` 8101 | 8000           |
+| `provider-runtime` | `apps.runtime_app.main`  | `RUNTIME_PORT` 8102 | 8000           |
+| `platform-workspace`| `apps.platform_app.main` | `BACKEND_PORT` 8000 | 8000           |
 
 All compose commands use the stock file and the existing project/volumes —
 never change `-p tollms`, never recreate `tollms-postgres`/`tollms-valkey`:
@@ -21,13 +21,13 @@ export COMPOSE="docker compose -p tollms -f docker-compose.yml"
 ## Start all (after S1-08 cutover only — do not start yet)
 
 ```bash
-$COMPOSE up -d postgres valkey gateway-py runtime-py platform-py
+$COMPOSE up -d postgres valkey gateway-python-legacy provider-runtime platform-workspace
 ```
 
 ## Start one service (without touching postgres/valkey)
 
 ```bash
-$COMPOSE up -d gateway-py    # or: runtime-py | platform-py
+$COMPOSE up -d gateway-python-legacy    # or: provider-runtime | platform-workspace
 ```
 
 ## Local run without compose (hot reload, same code)
@@ -42,8 +42,8 @@ cd backend
 ```
 
 (`8100` locally so the monolith can keep `8000` while you exercise the
-platform app; under compose `platform-py` takes `BACKEND_PORT` 8000, so
-never run local-8100 and compose-`platform-py` against the same DB
+platform app; under compose `platform-workspace` takes `BACKEND_PORT` 8000, so
+never run local-8100 and compose-`platform-workspace` against the same DB
 without thinking about which one owns the port.)
 
 From the repo root instead:
@@ -87,37 +87,37 @@ fixture drops/recreates the named database, so names must not collide with
 Bind-mounts (`./backend:/app`) make rebuilds unnecessary for code edits.
 
 ```bash
-$COMPOSE build gateway-py runtime-py platform-py
-$COMPOSE up -d --force-recreate gateway-py runtime-py platform-py
+$COMPOSE build gateway-python-legacy provider-runtime platform-workspace
+$COMPOSE up -d --force-recreate gateway-python-legacy provider-runtime platform-workspace
 ```
 
 ## Health
 
 ```bash
-curl -s localhost:8101/health/ready; echo   # gateway-py
-curl -s localhost:8102/health/ready; echo   # runtime-py
-curl -s localhost:8000/health/ready; echo   # platform-py (or monolith pre-cutover)
-$COMPOSE ps gateway-py runtime-py platform-py
+curl -s localhost:8101/health/ready; echo   # gateway-python-legacy
+curl -s localhost:8102/health/ready; echo   # provider-runtime
+curl -s localhost:8000/health/ready; echo   # platform-workspace (or monolith pre-cutover)
+$COMPOSE ps gateway-python-legacy provider-runtime platform-workspace
 ```
 
 ## Logs
 
 ```bash
-$COMPOSE logs -f gateway-py    # or: runtime-py | platform-py
-$COMPOSE logs --tail=200 runtime-py
+$COMPOSE logs -f gateway-python-legacy    # or: provider-runtime | platform-workspace
+$COMPOSE logs --tail=200 provider-runtime
 ```
 
 ## Env wiring
 
 `GATEWAY_PORT` / `RUNTIME_PORT` live in `.env` (see `.env.example` for
-defaults); `BACKEND_PORT` is reused by `platform-py` so the frontend needs
+defaults); `BACKEND_PORT` is reused by `platform-workspace` so the frontend needs
 no URL change at cutover. Inter-service URLs default to compose DNS and can
 be overridden in `.env`:
 
 ```bash
-S2_BASE_URL=http://runtime-py:8000
-S3_BASE_URL=http://platform-py:8000
-S4_BASE_URL=http://platform-py:8000
+S2_BASE_URL=http://provider-runtime:8000
+S3_BASE_URL=http://platform-workspace:8000
+S4_BASE_URL=http://platform-workspace:8000
 ```
 
 ### INTERNAL_SERVICE_TOKEN (dev setup)
@@ -141,7 +141,7 @@ writing contract tests (`tests/s2_contract/conftest.py` uses
 ## Cutover note
 
 Pre-cutover the monolith `backend` owns `BACKEND_PORT=8000` and runs
-migrations on boot (`alembic upgrade heads`). The three `*-py` commands do
+migrations on boot (`alembic upgrade heads`). The three service commands do
 **not** run migrations — keep `backend` starting (or run
 `$COMPOSE run --rm backend alembic upgrade heads`) until the orchestrator
 declares cutover.

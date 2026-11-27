@@ -435,7 +435,7 @@ async function dbInviteToken(email: string): Promise<string | null> {
 async function verifyUiUser(page: Page, email: string) {
   const { execSync } = await import("node:child_process");
   const token = execSync(
-    `docker compose exec -T platform-py python /tmp/mint_verify.py '${email}'`,
+    `docker compose exec -T platform-workspace python /tmp/mint_verify.py '${email}'`,
     { cwd: "/home/ond/Projects/ToLLms", shell: "/bin/bash", timeout: 60000 },
   ).toString().trim();
   if (token === "ALREADY_VERIFIED") return;

@@ -88,3 +88,17 @@
 - Committed test fixes + tracker + register + discovery/spec/catalog + checkpoints as 7bdff4d (tracked tree clean).
 - REQUIREMENT_TRACKER.md closed: all 12 module rows VERIFIED with evidence.
 - FINAL_ACCEPTANCE_REPORT.md written → decision VERIFIED WITH ACCEPTED LIMITATIONS.
+
+## 2026-11-27 — Naming mission START (resume from 08b271f, HEAD now ea0dd40 user commit, preserved)
+- Prior: SERVICE_NAMING_AUDIT.md (Part 4, audit-only) + ADR-14 amendment ACCEPTED (canonical: gateway / gateway-python-legacy / provider-runtime / platform-workspace; Waves 1-3 deferred until module testing done → now unblocked by acceptance 08b271f).
+- This mission: full-repo audit (services + Python + Rust + frontend + DB + env + tests + docs + CI + agents) → NAMING_AUDIT.md → implement LOW-risk + wave-gated renames → verify → NAMING_FINAL_REPORT.md.
+- Audit cells dispatched (all read-only, no commits/pushes/container ops): explore inventory, backend Python, rust, frontend, db objects, general infra + gateway-ownership §4.
+
+## 2026-11-27 — Naming Wave 1 dispatched (general ses_de1fec766ffe7hAg2BPzcDOulg + tester ses_de1fec75affen4qPv2fu6t9KWd)
+- Scope: compose service renames + env values + old-DNS aliases + Dockerfile comments + runbook (general); e2e exec refs (tester, edits only, no runs during recreate).
+- Audit doc NAMING_AUDIT.md written; RENAME_TRACKER waves APPROVED (1 in progress, 2/3 pending, 4 SKIP, 5 DEFERRED; L1–L17 APPROVED post-Wave-3).
+
+## 2026-11-27 — Naming Wave 1 VERIFIED + committed
+- General: compose renames + canonical DNS values + old-DNS aliases + env.example + Dockerfile comments + runbook. `compose config` exit 0; 3 services recreated healthy (8101/8102/8000); DNS new+old resolve same IP; residual hits = intentional aliases only.
+- Tester: 3 e2e exec refs → platform-workspace; grep-after zero old refs; logic untouched.
+- Note: `up -d` materialized 3 new image names (cache-reused layers, no Dockerfile content change).
