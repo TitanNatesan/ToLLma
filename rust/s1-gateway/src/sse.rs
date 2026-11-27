@@ -518,7 +518,7 @@ impl StreamFormatter {
                         &format!(
                             concat!(
                                 r#"{{"type":"response.output_item.added","sequence_number":{seq},"output_index":{pos},"item":{{"#,
-                                r#""type":"function_call","id":{id},"call_id":{id},"name":{name}}}}}"#
+                                r#""type":"function_call","id":{id},"call_id":{id},"name":{name},"arguments":""}}}}"#
                             ),
                             seq = self.sequence,
                             pos = pos,

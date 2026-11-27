@@ -217,7 +217,7 @@ async fn chat_stream_sse_shape() {
 async fn auth_and_policy_order() {
     // No bearer → 401.
     let app = app_with(StubS2::with_chunks(chunks()), |_| {});
-    let (s, _, _) = post_json(
+    let (s, h, b) = post_json(
         app,
         "/v1/chat/completions",
         chat_body("default/m", false),
@@ -225,6 +225,15 @@ async fn auth_and_policy_order() {
     )
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // Wire-order parity with Python `to_payload`: `success` precedes `error`.
+    let text = String::from_utf8(b).unwrap();
+    assert!(text.contains(r#"{"success":false,"error":{"#), "{text}");
+    assert!(h
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("application/json"));
     // Disabled key → 403 with the exact public-edge message (B2).
     let app = app_with(StubS2::with_chunks(chunks()), |p| {
         p.base.ctx.as_mut().unwrap().enabled = false;
@@ -338,11 +347,17 @@ async fn idempotency_replay_is_zero_touch() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    // Replay returns the stored outcome (+replayed), not the live payload —
-    // the invariant is zero provider I/O with identical content.
+    // Replay rebuilds the full success shape (`_replay_stored` parity),
+    // not the stored envelope — identical content, zero provider I/O.
     let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
-    assert_eq!(v2["replayed"], true);
-    assert_eq!(v2["text"], "Hello world");
+    assert_eq!(v2["object"], "chat.completion");
+    assert_eq!(v2["model"], "default/m");
+    assert_eq!(v2["choices"][0]["message"]["content"], "Hello world");
+    assert_eq!(v2["choices"][0]["finish_reason"], "stop");
+    assert_eq!(v2["usage"]["prompt_tokens"], 10);
+    assert_eq!(v2["usage"]["completion_tokens"], 5);
+    assert_eq!(v2["usage"]["total_tokens"], 15);
+    assert!(v2.get("replayed").is_none());
     assert_eq!(calls.lock().await.len(), 1); // zero provider I/O on replay
                                              // Fingerprint mismatch → 422.
     let (s, _, _) = post_json(

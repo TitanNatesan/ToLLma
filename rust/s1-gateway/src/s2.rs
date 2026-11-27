@@ -375,14 +375,63 @@ impl ReqwestS2 {
         if !resp.status().is_success() {
             let status = resp.status().as_u16() as i64;
             let text = resp.text().await.unwrap_or_default();
-            // Proxy backend status codes unchanged on internal calls: surface
-            // the body, keep the provider signal on provider_status.
-            return Err(
-                classify_provider_failure(&text, Some(status)).with_provider(Some(status), None)
-            );
+            return Err(classify_s2_error(status, &text));
         }
         Ok(resp)
     }
+}
+
+/// S1→S2 contract §7 error mapping (pure, unit-tested): a 502 carrying the
+/// classified internal envelope propagates S2's code/message/retryable
+/// (provider taxonomy), never re-derived from the transport status — the
+/// same classification the same-process Python edge surfaces.
+/// Infra statuses (401/404/503) keep transport classification (fail-closed;
+/// internal auth/topology never leaks to edge clients).
+pub fn classify_s2_error(status: i64, text: &str) -> AppError {
+    if status == 502 {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+            let code = v
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(|c| c.as_str())
+                .unwrap_or("");
+            let provider_taxonomy = matches!(
+                code,
+                "PROVIDER_ERROR"
+                    | "MODEL_UNAVAILABLE"
+                    | "MODEL_NOT_FOUND"
+                    | "INVALID_CREDENTIALS"
+                    | "TIMEOUT"
+                    | "RATE_LIMITED"
+            );
+            if provider_taxonomy {
+                let msg = v
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("provider failed");
+                let retry = v
+                    .get("error")
+                    .and_then(|e| e.get("retryable"))
+                    .and_then(|r| r.as_bool())
+                    .unwrap_or(true);
+                let err_code: crate::error::ErrorCode =
+                    serde_json::from_value(serde_json::Value::String(code.into()))
+                        .unwrap_or(crate::error::ErrorCode::ProviderError);
+                let pst = v.get("provider_status").and_then(|s| s.as_i64());
+                let pcode = v
+                    .get("provider_code")
+                    .and_then(|c| c.as_str())
+                    .map(str::to_string);
+                let mut e = AppError::new(err_code, 502, msg);
+                e.retryable = retry;
+                return e.with_provider(pst, pcode);
+            }
+        }
+    }
+    // Proxy backend status codes unchanged on internal calls: surface
+    // the body, keep the provider signal on provider_status.
+    classify_provider_failure(text, Some(status)).with_provider(Some(status), None)
 }
 
 #[async_trait]
@@ -442,6 +491,35 @@ impl StreamUpstream for ReqwestS2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn s2_envelope_propagates_provider_taxonomy() {
+        // Live S2 502 envelope (stub 500 through runtime_app): the edge
+        // surfaces S2's code/message, not a transport re-classification.
+        let body = r#"{"success":false,"error":{"code":"PROVIDER_ERROR","message":"provider error 500: boom","retryable":true,"timestamp":"2026-11-27T00:00:00Z"},"provider_status":500,"provider_code":null,"request_id":"r"}"#;
+        let e = classify_s2_error(502, body);
+        assert_eq!(e.code, crate::error::ErrorCode::ProviderError);
+        assert_eq!(e.status, 502);
+        assert_eq!(e.message, "provider error 500: boom");
+        assert!(e.retryable);
+        assert_eq!(e.provider_status, Some(500));
+        // Non-envelope 502 still maps transport-side (MODEL_UNAVAILABLE).
+        let e2 = classify_s2_error(502, "upstream exploded");
+        assert_eq!(e2.code, crate::error::ErrorCode::ModelUnavailable);
+        // S2 infra 404 (redeem) never becomes an edge 404: transport
+        // classification keeps it a 502 MODEL_NOT_FOUND (fail-closed).
+        let e3 = classify_s2_error(
+            404,
+            r#"{"success":false,"error":{"code":"NOT_FOUND","message":"credential ref unknown","retryable":false}}"#,
+        );
+        assert_eq!(e3.status, 502);
+        assert_eq!(e3.code, crate::error::ErrorCode::ModelNotFound);
+        // S2 infra 401 (bad internal token) never becomes an edge 401.
+        let e4 = classify_s2_error(
+            401,
+            r#"{"success":false,"error":{"code":"UNAUTHENTICATED","message":"invalid internal service token"}}"#,
+        );
+        assert_eq!(e4.status, 502);
+    }
     #[test]
     fn absorb_last_seen_wins_and_strips_index() {
         let mut acc = ChatResultData::default();

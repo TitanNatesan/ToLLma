@@ -266,3 +266,59 @@ fn idem_fingerprint_parts_match_python_field_set() {
     assert!(py.contains("\"top_p\": null"));
     assert_eq!(digest.len(), 64);
 }
+
+#[test]
+fn idem_raw_matches_pydantic_dump_live_python() {
+    // Cross-edge replay parity: Python fingerprints `data.model_dump()`
+    // (every schema field present, absent optionals as explicit nulls), not
+    // the verbatim body. `dump_raw` in translate.rs reproduces the dump
+    // key-set so identical requests hash identically on both edges.
+    // Parts + digest below were computed LIVE with backend/.venv/bin/python
+    // (translators.from_openai_chat(ChatCompletionRequest(**body).model_dump())
+    // → service._idem_fingerprint) and are pinned byte-for-byte here.
+    use s1_gateway::routes::idem_fingerprint_parts;
+    use s1_gateway::s2::InvokeRequest;
+    let body = serde_json::json!({
+        "model": "custom/stub-mini",
+        "messages": [{"role": "user", "content": "idem first"}],
+        "stream": false,
+    });
+    let t = s1_gateway::translate::from_openai_chat(&body).unwrap();
+    let invoke = InvokeRequest {
+        endpoint: t.endpoint.clone(),
+        model_identifier: t.model_identifier.clone(),
+        messages: t.messages.clone(),
+        stream: t.stream,
+        system: t.system.clone(),
+        max_tokens: t.max_tokens,
+        temperature: t.temperature,
+        top_p: t.top_p,
+        stop: t.stop.clone(),
+        tools: t.tools.clone(),
+        tool_choice: t.tool_choice.clone(),
+        reasoning_level: t.reasoning_level.clone(),
+        prompt: t.prompt.clone(),
+        media_options: t.media_options.clone(),
+        raw: t.raw.clone(),
+        request_id: String::new(),
+        deadline_ms: 0,
+        credential_ref: None,
+        service_identity: String::new(),
+        idempotency_key: None,
+        response_format: t.response_format.clone(),
+    };
+    let parts = idem_fingerprint_parts(&invoke);
+    let want: serde_json::Value = serde_json::from_str(
+        r#"{"endpoint": "chat_completions", "max_tokens": null, "media_options": {}, "messages": [{"content": "idem first", "extra": {}, "media": [], "role": "user"}], "model": "custom/stub-mini", "prompt": "", "raw": {"max_completion_tokens": null, "max_tokens": null, "messages": [{"content": "idem first", "role": "user"}], "model": "custom/stub-mini", "stop": null, "stream": false, "temperature": null, "tool_choice": null, "tools": null, "top_p": null}, "reasoning_level": null, "response_format": "openai", "stop": null, "stream": false, "system": null, "temperature": null, "tool_choice": null, "tools": null, "top_p": null}"#,
+    )
+    .unwrap();
+    // Canonical-form equality: same Value, same bytes, same digest.
+    assert_eq!(
+        s1_gateway::idempotency::python_canonical(&parts),
+        s1_gateway::idempotency::python_canonical(&want)
+    );
+    assert_eq!(
+        s1_gateway::idempotency::fingerprint_value(&parts),
+        "3e54b542179e08dbd8ddafc20778ce12d441779708c25f0c00fd0b5630864f99"
+    );
+}

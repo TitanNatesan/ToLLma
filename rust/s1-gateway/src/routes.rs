@@ -18,7 +18,7 @@ use crate::{
     config::Settings,
     costing::{calculate, PriceSet},
     ctx::{request_context_middleware, CtxConfig, RequestContext},
-    error::{AppError, ErrorCode},
+    error::{AppError, ErrorCode, WireError},
     guardrails::{self, EvalResult, PolicyView},
     idempotency,
     limits::{self, LimitsDecision},
@@ -195,7 +195,20 @@ struct Prepared {
     model_id: String,
     /// Full `provider/model` identifier for frames and ledger rows.
     model_identifier: String,
+    /// Resolved provider UUID (S4 model-entry): mint input for the single-use
+    /// credential ref. Retained so retries can mint a FRESH ref per attempt —
+    /// a redeemed ref can never be reused (ADR-11 single-use).
+    provider_uuid: String,
+    /// Ledger labels (`model.model_id` / provider-type lower, Python
+    /// `_Prepared.model_label` / `provider_label` parity — never the raw
+    /// request hint).
+    entry_model_id: String,
+    entry_provider_label: String,
     entry_prices: PriceSet,
+    /// Cost-version pin (`models.dev:<ts>` / `registered-model`). No S4
+    /// ledger sink consumes it yet (relay staged) — retained so the settle
+    /// path can attach it without re-resolving the entry.
+    #[allow(dead_code)]
     pricing_pin: Option<String>,
     priced: bool,
     org_cap: Option<Decimal>,
@@ -256,7 +269,7 @@ pub fn finalize_usage(
     (usage, false)
 }
 
-fn denied(decision: &LimitsDecision, message: &str) -> (StatusCode, HeaderMap, serde_json::Value) {
+fn denied(decision: &LimitsDecision, message: &str) -> (StatusCode, HeaderMap, Json<WireError>) {
     let err = if decision.status_code == 429 {
         AppError {
             status: 429,
@@ -273,7 +286,7 @@ fn denied(decision: &LimitsDecision, message: &str) -> (StatusCode, HeaderMap, s
             headers.insert(axum::http::header::RETRY_AFTER, v);
         }
     }
-    (status, headers, err.payload())
+    (status, headers, Json(err.wire()))
 }
 
 /// Ordered key-policy gate (owner → enabled/expired 404-oracle → IP →
@@ -291,7 +304,7 @@ struct Gate<'a> {
 }
 
 /// Boxed denial triple (clippy::result_large_err): status + headers + payload.
-type Denied = Box<(StatusCode, HeaderMap, serde_json::Value)>;
+type Denied = Box<(StatusCode, HeaderMap, Json<WireError>)>;
 
 async fn enforce<C: Cache, D: Ports>(
     state: &AppState<C, D>,
@@ -303,7 +316,7 @@ async fn enforce<C: Cache, D: Ports>(
         return Err(Box::new((
             StatusCode::FORBIDDEN,
             HeaderMap::new(),
-            e.payload(),
+            Json(e.wire()),
         )));
     }
     if key_ctx.owner_pending_deletion {
@@ -311,7 +324,7 @@ async fn enforce<C: Cache, D: Ports>(
         return Err(Box::new((
             StatusCode::FORBIDDEN,
             HeaderMap::new(),
-            e.payload(),
+            Json(e.wire()),
         )));
     }
     // B2: the public edge denies disabled/expired keys with 403 and the
@@ -323,7 +336,7 @@ async fn enforce<C: Cache, D: Ports>(
         return Err(Box::new((
             StatusCode::FORBIDDEN,
             HeaderMap::new(),
-            e.payload(),
+            Json(e.wire()),
         )));
     }
     if key_ctx.is_expired(None) {
@@ -331,7 +344,7 @@ async fn enforce<C: Cache, D: Ports>(
         return Err(Box::new((
             StatusCode::FORBIDDEN,
             HeaderMap::new(),
-            e.payload(),
+            Json(e.wire()),
         )));
     }
     if !ip_allowed(&key_ctx.allow_rules, &key_ctx.deny_rules, gate.client_ip) {
@@ -340,7 +353,7 @@ async fn enforce<C: Cache, D: Ports>(
         return Err(Box::new((
             StatusCode::FORBIDDEN,
             HeaderMap::new(),
-            e.payload(),
+            Json(e.wire()),
         )));
     }
     if !key_ctx.model_allowed(gate.provider_id, gate.model_id) {
@@ -351,7 +364,7 @@ async fn enforce<C: Cache, D: Ports>(
         return Err(Box::new((
             StatusCode::FORBIDDEN,
             HeaderMap::new(),
-            e.payload(),
+            Json(e.wire()),
         )));
     }
     // Postgres spend fallback (fail-closed when unreadable).
@@ -398,7 +411,7 @@ async fn enforce<C: Cache, D: Ports>(
             return Err(Box::new((
                 StatusCode::SERVICE_UNAVAILABLE,
                 HeaderMap::new(),
-                e.payload(),
+                Json(e.wire()),
             )));
         }
     }
@@ -427,7 +440,7 @@ async fn enforce<C: Cache, D: Ports>(
         return Err(Box::new((
             StatusCode::SERVICE_UNAVAILABLE,
             HeaderMap::new(),
-            e.payload(),
+            Json(e.wire()),
         )));
     }
     let credential_ref = match state
@@ -440,7 +453,7 @@ async fn enforce<C: Cache, D: Ports>(
             // Fail closed 503: never send S2 an unbacked request. The broker
             // stub/HTTP layer already classifies (503 when unreachable).
             let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-            return Err(Box::new((status, HeaderMap::new(), e.payload())));
+            return Err(Box::new((status, HeaderMap::new(), Json(e.wire()))));
         }
     };
     let decision = limits::check_request(
@@ -476,6 +489,13 @@ async fn enforce<C: Cache, D: Ports>(
         provider_id: gate.provider_id.into(),
         model_id: gate.model_id.into(),
         model_identifier: gate.model_identifier.into(),
+        provider_uuid: provider_uuid.clone(),
+        entry_model_id: entry.model_id.clone(),
+        entry_provider_label: entry
+            .provider_type
+            .clone()
+            .unwrap_or_else(|| gate.provider_id.into())
+            .to_lowercase(),
         entry_prices,
         pricing_pin: entry.pricing_pin.clone(),
         priced,
@@ -608,15 +628,6 @@ pub fn guardrail_post(policies: &[PolicyView], text: &str) -> &'static str {
         }
     }
     worst
-}
-
-fn money_or_null(priced: bool, amount: Decimal) -> serde_json::Value {
-    if priced {
-        // Python `str()` wire formatting (recorded delta: exact match).
-        serde_json::Value::String(crate::costing::py_money_str(amount))
-    } else {
-        serde_json::Value::Null
-    }
 }
 
 async fn ledger_or_fail<C: Cache, D: Ports>(
@@ -767,7 +778,7 @@ async fn run_chat<C: Cache, D: Ports>(
         Ok(p) => p,
         Err(e) => {
             let (s, h, payload) = *e;
-            return (s, h, Json(payload)).into_response();
+            return (s, h, payload).into_response();
         }
     };
     prep.invoke.deadline_ms = rctx.outgoing_deadline_ms();
@@ -795,8 +806,15 @@ async fn run_chat<C: Cache, D: Ports>(
                 // body degrades to 500 rather than panicking (m6).
                 match claim.stored.as_ref() {
                     Some(stored) => {
-                        let out = idempotency::replay_response(stored);
-                        return Json(out).into_response(); // zero provider I/O, zero accounting
+                        // Rebuilt through the live per-format builders
+                        // (`_replay_stored` parity): full success shape,
+                        // zero provider I/O, zero accounting.
+                        return replay_stored(
+                            t.stream,
+                            &prep.invoke.response_format,
+                            &prep.model_identifier,
+                            stored,
+                        );
                     }
                     None => {
                         return AppError::new(
@@ -817,8 +835,12 @@ async fn run_chat<C: Cache, D: Ports>(
                 .await
                 {
                     Some(stored) => {
-                        let out = idempotency::replay_response(&stored);
-                        return Json(out).into_response();
+                        return replay_stored(
+                            t.stream,
+                            &prep.invoke.response_format,
+                            &prep.model_identifier,
+                            &stored,
+                        );
                     }
                     None => return idempotency::conflict_in_progress(5).into_response(),
                 }
@@ -864,12 +886,30 @@ async fn run_chat<C: Cache, D: Ports>(
         )
         .await;
     }
+    // Single-use refs (ADR-11) die on first redemption: each retry attempt
+    // mints a FRESH ref, or the retry reuses a consumed ref, always 404s,
+    // and masks the real provider error with MODEL_NOT_FOUND.
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let result = state
         .breakers
         .guarded_call(Some(&provider_key), 3, false, || {
             let state = state.clone();
-            let req = prep.invoke.clone();
-            async move { state.deps.invoke_once(&req, timeout).await }
+            let mut req = prep.invoke.clone();
+            let attempts = attempts.clone();
+            let provider_uuid = prep.provider_uuid.clone();
+            let request_id = request_id.clone();
+            async move {
+                let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n > 0 {
+                    req.credential_ref = Some(
+                        state
+                            .deps
+                            .mint_credential_ref(&provider_uuid, &request_id)
+                            .await?,
+                    );
+                }
+                state.deps.invoke_once(&req, timeout).await
+            }
         })
         .await;
     let result: ChatResultData = match result {
@@ -890,6 +930,25 @@ async fn run_chat<C: Cache, D: Ports>(
                 &chrono::Utc::now(),
             )
             .await;
+            // Failed-attempt audit row (Python `_log_request(status="failed")`
+            // parity): zero usage, NULL cost — best-effort, never masks the
+            // provider error.
+            let failed_row = api_log_row(
+                &prep,
+                &request_id,
+                "failed",
+                Some(&e.code_str()),
+                None,
+                None,
+                None,
+                false,
+                started.elapsed().as_secs_f64() * 1000.0,
+                false,
+            );
+            let _ = state
+                .deps
+                .ledger_append("api_request_logs", &request_id, &failed_row)
+                .await;
             // Proxy provider signal unchanged; edge mapping stays byte-identical.
             return provider_error_response(e);
         }
@@ -898,23 +957,27 @@ async fn run_chat<C: Cache, D: Ports>(
     let (usage, estimated) = finalize_usage(&result, &history_text);
     let breakdown = calculate(&usage, &prep.entry_prices);
     let total = usage.prompt + usage.completion;
-    // 10b. post guardrail audit (never raises; recorded, never downgraded).
-    let post_action = guardrail_post(&state.deps.policies("post").await, &result.text);
+    // Post-guardrail audit stays staged with `policies()` (m7): evaluation
+    // has no S4 record sink yet, so nothing is computed here.
     // 11. ledger-append (fail-closed), 12. settle/refund
     let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let row = serde_json::json!({
-        "request_id": request_id, "key_id": prep.bearer_key_id,
-        "provider": prep.provider_id, "model": prep.model_identifier,
-        "status": "success", "streaming": false,
-        "prompt_tokens": usage.prompt, "completion_tokens": usage.completion,
-        "total_tokens": total,
-        "input_cost": money_or_null(prep.priced, breakdown.input_cost),
-        "output_cost": money_or_null(prep.priced, breakdown.output_cost),
-        "total_cost": money_or_null(prep.priced, breakdown.total_cost),
-        "priced": prep.priced, "pricing_pin": prep.pricing_pin,
-        "usage_estimated": estimated, "latency_ms": latency_ms,
-        "guardrail_action": post_action,
-    });
+    let priced_total = if prep.priced {
+        Some(breakdown.total_cost)
+    } else {
+        None
+    };
+    let row = api_log_row(
+        &prep,
+        &request_id,
+        "success",
+        None,
+        Some(&usage),
+        Some(total),
+        priced_total,
+        estimated,
+        latency_ms,
+        false,
+    );
     if let Err(e) = ledger_or_fail(&state, "api_request_logs", &request_id, &row).await {
         if let Some(claim) = &claim {
             idempotency::fail(&state.cache, &claim.redis_key).await;
@@ -952,15 +1015,25 @@ async fn run_chat<C: Cache, D: Ports>(
         &chrono::Utc::now(),
     )
     .await;
+    // Stored outcome mirrors Python `_stored_chat_outcome` field-for-field
+    // so either edge can rebuild a replay from it (cross-edge Valkey).
     let outcome = serde_json::json!({
-        "request_id": request_id, "text": result.text,
+        "kind": "chat", "text": result.text,
         "usage": {"prompt": usage.prompt, "completion": usage.completion, "total": total,
                   "cache_read": usage.cache_read, "cache_write": usage.cache_write,
                   "reasoning": usage.reasoning},
-        "breakdown": {"input": money_or_null(prep.priced, breakdown.input_cost),
-                      "output": money_or_null(prep.priced, breakdown.output_cost),
-                      "total": money_or_null(prep.priced, breakdown.total_cost)},
-        "tool_calls": result.tool_calls, "finish_reason": result.finish_reason,
+        "total": total,
+        "cost": {"input": crate::costing::py_money_str(breakdown.input_cost),
+                 "output": crate::costing::py_money_str(breakdown.output_cost),
+                 "total": crate::costing::py_money_str(breakdown.total_cost),
+                 "cache_read": crate::costing::py_money_str(breakdown.cache_read_cost),
+                 "cache_write": crate::costing::py_money_str(breakdown.cache_write_cost),
+                 "reasoning": crate::costing::py_money_str(breakdown.reasoning_cost)},
+        "tool_calls": normalized_tool_calls(&result.tool_calls),
+        "finish_reason": result.finish_reason,
+        "estimated": estimated,
+        "model_identifier": prep.model_identifier,
+        "endpoint": prep.invoke.endpoint,
     });
     if let Some(claim) = &claim {
         idempotency::complete(&state.cache, &claim.redis_key, &claim.fingerprint, &outcome).await;
@@ -1038,6 +1111,22 @@ async fn stream_chat<C: Cache, D: Ports>(
             if let Some((redis_key, _)) = &claim_key {
                 idempotency::fail(&state.cache, redis_key).await;
             }
+            let failed_row = api_log_row(
+                &prep,
+                &request_id,
+                "failed",
+                Some("MODEL_UNAVAILABLE"),
+                None,
+                None,
+                None,
+                false,
+                started.elapsed().as_secs_f64() * 1000.0,
+                true,
+            );
+            let _ = state
+                .deps
+                .ledger_append("api_request_logs", &request_id, &failed_row)
+                .await;
             for f in formatter.error_frames("MODEL_UNAVAILABLE",
                 &format!("provider {provider_key} temporarily unavailable (circuit open)")) {
                 yield Ok(axum::body::Bytes::from(f));
@@ -1063,6 +1152,22 @@ async fn stream_chat<C: Cache, D: Ports>(
                 if let Some((redis_key, _)) = &claim_key {
                     idempotency::fail(&state.cache, redis_key).await;
                 }
+                let failed_row = api_log_row(
+                    &prep,
+                    &request_id,
+                    "failed",
+                    Some(&e.code_str()),
+                    None,
+                    None,
+                    None,
+                    false,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    true,
+                );
+                let _ = state
+                    .deps
+                    .ledger_append("api_request_logs", &request_id, &failed_row)
+                    .await;
                 for f in formatter.error_frames(&e.code_str(), &e.message) {
                     yield Ok(axum::body::Bytes::from(f));
                 }
@@ -1087,20 +1192,58 @@ async fn stream_chat<C: Cache, D: Ports>(
                             yield Ok(axum::body::Bytes::from(frame));
                         }
                     }
-                    if chunk.finish_reason.is_some() { break; }
+                    // No break on finish: S2 emits usage AFTER the finish
+                    // chunk (adapter yields finish then usage as separate
+                    // chunks). Draining to stream end matches Python, which
+                    // never breaks on finish_reason (`_stream_chat`).
                 }
                 Some(Err(e)) => {
-                    // Bytes already delivered ⇒ interrupt envelope first
-                    // (`result.text` parity); else the per-format error frame.
+                    // Provider failure mid- or pre-stream (Python `except`
+                    // parity): breaker records, reservation refunds (no
+                    // settle — partial bytes are never billed), claim fails
+                    // so a retry executes fresh, and a FAILED audit row lands
+                    // best-effort. Frames: interrupt envelope when bytes were
+                    // already delivered, else the per-format error frame —
+                    // then end of stream (no close frames after a failure).
+                    state.breakers.on_failure(Some(&provider_key), Some(&e));
+                    limits::record_usage(
+                        &state.cache,
+                        &prep.ctx,
+                        0,
+                        &Decimal::ZERO,
+                        &prep.provider_id,
+                        &prep.model_id,
+                        Some(&request_id),
+                        prep.org_cap.as_ref(),
+                        &chrono::Utc::now(),
+                    )
+                    .await;
+                    if let Some((redis_key, _)) = &claim_key {
+                        idempotency::fail(&state.cache, redis_key).await;
+                    }
+                    let failed_row = api_log_row(
+                        &prep,
+                        &request_id,
+                        "failed",
+                        Some(&e.code_str()),
+                        None,
+                        None,
+                        None,
+                        false,
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        true,
+                    );
+                    let _ = state
+                        .deps
+                        .ledger_append("api_request_logs", &request_id, &failed_row)
+                        .await;
                     if !acc.text.is_empty() {
                         yield Ok(axum::body::Bytes::from(sse::interrupted_frame(Some(&request_id))));
-                    } else {
-                        state.breakers.on_failure(Some(&provider_key), Some(&e));
-                        for f in formatter.error_frames(&e.code_str(), &e.message) {
-                            yield Ok(axum::body::Bytes::from(f));
-                        }
                     }
-                    break;
+                    for f in formatter.error_frames(&e.code_str(), &e.message) {
+                        yield Ok(axum::body::Bytes::from(f));
+                    }
+                    return;
                 }
                 None => break,
             }
@@ -1110,28 +1253,43 @@ async fn stream_chat<C: Cache, D: Ports>(
         let (usage, estimated) = finalize_usage(&acc, &history_text);
         let breakdown = calculate(&usage, &prep.entry_prices);
         let total = usage.prompt + usage.completion;
-        let post_action = guardrail_post(&state.deps.policies("post").await, &acc.text);
         let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let row = serde_json::json!({
-            "request_id": request_id, "key_id": prep.bearer_key_id,
-            "provider": prep.provider_id, "model": prep.model_identifier,
-            "status": "success", "streaming": true,
-            "prompt_tokens": usage.prompt, "completion_tokens": usage.completion,
-            "total_tokens": total,
-            "input_cost": money_or_null(prep.priced, breakdown.input_cost),
-            "output_cost": money_or_null(prep.priced, breakdown.output_cost),
-            "total_cost": money_or_null(prep.priced, breakdown.total_cost),
-            "priced": prep.priced, "pricing_pin": prep.pricing_pin,
-            "usage_estimated": estimated, "latency_ms": latency_ms,
-            "guardrail_action": post_action,
-        });
+        let priced_total = if prep.priced {
+            Some(breakdown.total_cost)
+        } else {
+            None
+        };
+        let row = api_log_row(
+            &prep,
+            &request_id,
+            "success",
+            None,
+            Some(&usage),
+            Some(total),
+            priced_total,
+            estimated,
+            latency_ms,
+            true,
+        );
         if state.deps.ledger_append("api_request_logs", &request_id, &row).await.is_ok() {
             limits::record_usage(&state.cache, &prep.ctx, total,
                 if prep.priced { &breakdown.total_cost } else { &Decimal::ZERO },
                 &prep.provider_id, &prep.model_id, Some(&request_id), prep.org_cap.as_ref(),
                 &chrono::Utc::now()).await;
             if let Some((ck, fp)) = claim_key {
-                let outcome = serde_json::json!({"text": acc.text, "usage": usage});
+                // Same `_stored_chat_outcome` shape as the non-stream path.
+                let outcome = serde_json::json!({
+                    "kind": "chat", "text": acc.text,
+                    "usage": {"prompt": usage.prompt, "completion": usage.completion, "total": total,
+                              "cache_read": usage.cache_read, "cache_write": usage.cache_write,
+                              "reasoning": usage.reasoning},
+                    "total": total,
+                    "tool_calls": normalized_tool_calls(&acc.tool_calls),
+                    "finish_reason": acc.finish_reason,
+                    "estimated": estimated,
+                    "model_identifier": prep.model_identifier,
+                    "endpoint": prep.invoke.endpoint,
+                });
                 idempotency::complete(&state.cache, &ck, &fp, &outcome).await;
             }
         } else {
@@ -1157,10 +1315,187 @@ async fn stream_chat<C: Cache, D: Ports>(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// `api_request_logs` ledger row in the exact S4 contract shape
+/// (`ledger_append.schema.json` + `_append_api_log` readers): attribution
+/// (`api_key_id`, `user_id`), money (`cost`), and token breakdown. Python
+/// writes the same keys from `_log_request`; any renamed key lands as NULL
+/// downstream (spend/audit blind). `priced_total=None` ⇒ NULL cost.
+#[allow(clippy::too_many_arguments)]
+fn api_log_row(
+    prep: &Prepared,
+    request_id: &str,
+    status: &str,
+    error_code: Option<&str>,
+    usage: Option<&crate::costing::UsageTokens>,
+    total: Option<i64>,
+    priced_total: Option<rust_decimal::Decimal>,
+    estimated: bool,
+    latency_ms: f64,
+    is_streaming: bool,
+) -> serde_json::Value {
+    let opt_uuid = |s: &str| {
+        if s.trim().is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::String(s.into())
+        }
+    };
+    // Python `_log_request` parity: failed rows carry NULL tokens/cost
+    // (nothing billable, nothing measured) — never zeros.
+    let toks = |f: fn(&crate::costing::UsageTokens) -> i64| {
+        usage
+            .map(f)
+            .map_or(serde_json::Value::Null, serde_json::Value::from)
+    };
+    serde_json::json!({
+        "request_id": request_id,
+        "api_key_id": prep.bearer_key_id,
+        "user_id": opt_uuid(&prep.ctx.user_id),
+        "org_id": prep
+            .ctx
+            .org_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map_or(serde_json::Value::Null, |s| {
+                serde_json::Value::String(s.into())
+            }),
+        "provider": prep.entry_provider_label,
+        "model": prep.entry_model_id,
+        "endpoint": prep.invoke.endpoint,
+        "status": status,
+        "error_code": error_code,
+        "latency_ms": latency_ms,
+        "cost": priced_total.map(crate::costing::py_money_str),
+        "input_tokens": toks(|u| u.prompt),
+        "output_tokens": toks(|u| u.completion),
+        "cache_read_tokens": toks(|u| u.cache_read),
+        "cache_write_tokens": toks(|u| u.cache_write),
+        "reasoning_tokens": toks(|u| u.reasoning),
+        "total_tokens": total.map_or(serde_json::Value::Null, serde_json::Value::from),
+        "is_streaming": is_streaming,
+        "usage_estimated": estimated,
+    })
+}
+
 /// Provider errors pass through with the taxonomy code; `Retry-After`
 /// preserved on 429/503 (edge mapping byte-identical to Python).
 fn provider_error_response(e: AppError) -> Response {
     e.into_response()
+}
+
+/// Idempotency replay rebuild (Python `_replay_stored` parity): the stored
+/// winner outcome is re-serialized through the SAME per-format builders as a
+/// live success — full OpenAI/Responses/Anthropic body (fresh ids, fresh
+/// timestamps) for non-stream requests, fresh SSE frames for streams. Zero
+/// provider I/O, zero accounting. No `replayed` marker: Python drops it when
+/// rebuilding (it lives only on the stored envelope both sides ignore here).
+fn replay_stored(
+    stream: bool,
+    response_format: &str,
+    model_fallback: &str,
+    stored: &serde_json::Value,
+) -> Response {
+    use serde_json::Value;
+    // `claim.stored` is the `{"status", "fingerprint", "outcome"}` envelope;
+    // the rebuild reads the outcome (same unwrap as `replay_response`).
+    let stored = stored.get("outcome").unwrap_or(stored);
+    let str_field = |key: &str| stored.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    let model = {
+        let m = str_field("model_identifier");
+        if m.is_empty() {
+            model_fallback
+        } else {
+            m
+        }
+    };
+    let text = str_field("text");
+    let u = stored.get("usage");
+    let num = |o: Option<&Value>, key: &str| {
+        o.and_then(|v| v.get(key))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+    };
+    let usage = crate::costing::UsageTokens {
+        prompt: num(u, "prompt"),
+        completion: num(u, "completion"),
+        cache_read: num(u, "cache_read"),
+        cache_write: num(u, "cache_write"),
+        reasoning: num(u, "reasoning"),
+    };
+    let total = stored
+        .get("total")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(usage.prompt + usage.completion);
+    let tool_calls: Vec<Value> = stored
+        .get("tool_calls")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let finish = stored.get("finish_reason").and_then(|v| v.as_str());
+    let now = chrono::Utc::now().timestamp();
+    let fmt = format_of(response_format);
+    if stream {
+        let mut formatter = StreamFormatter::new(fmt, model);
+        let mut frames = formatter.open_frames();
+        // `_ReplayAdapter` parity: tool deltas (arguments_delta form), then
+        // the full text as one delta, then usage-driven close frames.
+        for (pos, call) in tool_calls.iter().enumerate() {
+            let delta = serde_json::json!({
+                "index": pos,
+                "id": call.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                "name": call.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                "arguments_delta": call.get("arguments").and_then(|v| v.as_str()).unwrap_or(""),
+            });
+            frames.extend(formatter.tool_frames(&delta));
+        }
+        if !text.is_empty() {
+            frames.extend(formatter.delta_frames(text));
+        }
+        frames.extend(formatter.close_frames(&usage, total, text, &tool_calls, finish));
+        let body = futures::stream::iter(
+            frames
+                .into_iter()
+                .map(|f| Ok::<_, AppError>(axum::body::Bytes::from(f))),
+        );
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+            .header("x-accel-buffering", "no")
+            .body(axum::body::Body::from_stream(body))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    let payload = match fmt {
+        StreamFormat::Openai => sse::chat_completion_payload(
+            model,
+            text,
+            &tool_calls,
+            &usage,
+            total,
+            now,
+            &format!(
+                "chatcmpl-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..24]
+            ),
+        ),
+        StreamFormat::Responses => sse::responses_payload(
+            model,
+            text,
+            &tool_calls,
+            &usage,
+            total,
+            now,
+            &format!("resp_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]),
+        ),
+        StreamFormat::Anthropic => sse::anthropic_payload(
+            model,
+            text,
+            &tool_calls,
+            &usage,
+            &format!("msg_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]),
+        ),
+    };
+    Json(payload).into_response()
 }
 
 async fn internal_chat<C: Cache, D: Ports>(

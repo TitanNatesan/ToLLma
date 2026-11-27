@@ -148,6 +148,34 @@ fn reasoning_level(body: &serde_json::Map<String, Value>) -> Result<Option<Strin
     }
 }
 
+/// Pydantic `model_dump()` parity for the fingerprint-critical `raw` field.
+///
+/// The Python edge fingerprints `data.model_dump()`, not the verbatim body:
+/// every schema-declared field is present (client value or schema default),
+/// extras pass through (`extra="allow"`). Absent optionals therefore hash as
+/// explicit nulls — `payload.clone()` alone diverges. `defaults` lists the
+/// schema's `(field, default)` pairs; integer `temperature`/`top_p` values
+/// are rewritten as floats (Pydantic coerces `1` → `1.0`).
+fn dump_raw(payload: &Value, defaults: &[(&str, Value)]) -> Value {
+    let mut map = payload.as_object().cloned().unwrap_or_default();
+    for (key, default) in defaults {
+        if !map.contains_key(*key) {
+            map.insert((*key).to_string(), default.clone());
+        }
+    }
+    for key in ["temperature", "top_p"] {
+        if let Some(Value::Number(n)) = map.get(key) {
+            if n.is_i64() || n.is_u64() {
+                let f = n.as_f64().unwrap_or(0.0);
+                if let Some(flt) = serde_json::Number::from_f64(f) {
+                    map.insert(key.to_string(), Value::Number(flt));
+                }
+            }
+        }
+    }
+    Value::Object(map)
+}
+
 fn content_text(content: Option<&Value>, field: &str) -> Result<String, AppError> {
     match content {
         None | Some(Value::Null) => Ok(String::new()),
@@ -299,7 +327,19 @@ pub fn from_openai_chat(payload: &Value) -> Result<Translated, AppError> {
         // BUG-5: S2 `media_options: dict` rejects explicit null with 422;
         // emit {} when the public body carries no media options.
         media_options: empty_obj(),
-        raw: payload.clone(),
+        raw: dump_raw(
+            payload,
+            &[
+                ("stream", Value::Bool(false)),
+                ("max_tokens", Value::Null),
+                ("max_completion_tokens", Value::Null),
+                ("temperature", Value::Null),
+                ("top_p", Value::Null),
+                ("stop", Value::Null),
+                ("tools", Value::Null),
+                ("tool_choice", Value::Null),
+            ],
+        ),
         response_format: "openai".into(),
         ..Default::default()
     })
@@ -414,7 +454,18 @@ pub fn from_responses(payload: &Value) -> Result<Translated, AppError> {
         // BUG-5: S2 `media_options: dict` rejects explicit null with 422;
         // emit {} when the public body carries no media options.
         media_options: empty_obj(),
-        raw: payload.clone(),
+        raw: dump_raw(
+            payload,
+            &[
+                ("instructions", Value::Null),
+                ("stream", Value::Bool(false)),
+                ("max_output_tokens", Value::Null),
+                ("temperature", Value::Null),
+                ("top_p", Value::Null),
+                ("tools", Value::Null),
+                ("tool_choice", Value::Null),
+            ],
+        ),
         response_format: "responses".into(),
         ..Default::default()
     })
@@ -573,7 +624,18 @@ pub fn from_anthropic_messages(payload: &Value) -> Result<Translated, AppError> 
         // BUG-5: S2 `media_options: dict` rejects explicit null with 422;
         // emit {} when the public body carries no media options.
         media_options: empty_obj(),
-        raw: payload.clone(),
+        raw: dump_raw(
+            payload,
+            &[
+                ("system", Value::Null),
+                ("stream", Value::Bool(false)),
+                ("temperature", Value::Null),
+                ("top_p", Value::Null),
+                ("stop_sequences", Value::Null),
+                ("tools", Value::Null),
+                ("tool_choice", Value::Null),
+            ],
+        ),
         response_format: "anthropic".into(),
         ..Default::default()
     })

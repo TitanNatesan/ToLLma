@@ -136,15 +136,30 @@ impl AppError {
     }
 
     pub fn payload(&self) -> serde_json::Value {
-        serde_json::json!({
-            "success": false,
-            "error": {
-                "code": self.code_str(),
-                "message": self.message,
-                "retryable": self.retryable,
-                "timestamp": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
-            }
-        })
+        // Internal/test view: parsed-JSON equality. NOTE: `Value::Object`
+        // without the `preserve_order` feature is a BTreeMap, so key order
+        // here is alphabetical — the WIRE bytes come from `wire()` below,
+        // which serializes an ordered struct (`success` first, like Python).
+        serde_json::from_str(&self.payload_body()).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Ordered wire body. Struct serialization preserves declaration order,
+    /// so bytes match Python's `to_payload` insertion order exactly.
+    pub fn wire(&self) -> WireError {
+        WireError {
+            success: false,
+            error: WireDetail {
+                code: self.code_str(),
+                message: self.message.clone(),
+                retryable: self.retryable,
+                timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            },
+        }
+    }
+
+    /// Pre-serialized ordered envelope bytes.
+    pub fn payload_body(&self) -> String {
+        serde_json::to_string(&self.wire()).unwrap_or_else(|_| r#"{"success":false}"#.into())
     }
 
     /// Code string in the SCREAMING taxonomy (matches serde + Python values).
@@ -154,6 +169,24 @@ impl AppError {
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_else(|| "UNKNOWN_ERROR".into())
     }
+}
+
+/// Wire envelope with Python-identical field order (`success` first).
+/// Serialized directly (never via `serde_json::Value`, whose default
+/// BTreeMap would alphabetize keys to `error`-first).
+#[derive(Debug, Clone, Serialize)]
+pub struct WireError {
+    pub success: bool,
+    pub error: WireDetail,
+}
+
+/// Inner error object: `code, message, retryable, timestamp` (Python order).
+#[derive(Debug, Clone, Serialize)]
+pub struct WireDetail {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+    pub timestamp: String,
 }
 
 impl std::fmt::Display for AppError {
@@ -166,7 +199,7 @@ impl std::error::Error for AppError {}
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let mut resp = (status, Json(self.payload())).into_response();
+        let mut resp = (status, Json(self.wire())).into_response();
         if let Some(ra) = self.retry_after {
             if let Ok(v) = axum::http::HeaderValue::from_str(&ra.to_string()) {
                 resp.headers_mut()
