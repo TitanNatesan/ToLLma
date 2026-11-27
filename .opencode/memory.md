@@ -5428,3 +5428,7 @@ Implemented: D-1 KeyError hardening (.get both loops) + 20 seam/polarity/transpo
 Files Changed: services/guardrails/evaluation.py, tests/s1_verify_guard/*.
 Testing Performed: 243 pass + bridge/laya polarity suites; Rust parity noted (Python now matches Rust coerce-to-allow).
 Architecture Notes: Valkey DB collisions observed (cells must use coordinated isolated DBs, no shared flush); instructed DBs 21-23 invalid (server max 16).
+
+## 2026-11-27 - E2E-APP-001 fixed + sibling-contract ruling
+
+Requirement: rapid double-regenerate single-flight. Implemented: per-conversation threading spawn_guard (asyncio.Lock never wakes cross-loop acquirers) + adopt-instead-of-409 at entry/pre-insert/IntegrityError; loser reservation refunded. Pre-existing in org (byte-identical functions). Testing: threads+barrier race test (fail-without proven), 83+174 suites green. Ruling: generation.spec.ts:114 DB assertions encode in-place semantics contradicting pinned Rule A sibling regen (test never ran in CI) — spec must be updated to sibling contract (2 assistants, winner completed+content, winner 1 run). E2E-APP-004: no backend change; qualified-key pin + drawer hint.

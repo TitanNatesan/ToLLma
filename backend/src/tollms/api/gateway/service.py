@@ -2264,6 +2264,31 @@ def _estimate_and_gate(
     return request_id, ctx, org_cap
 
 
+def _live_generation_row(
+    db: Session, conv_id: uuid.UUID, user_id: uuid.UUID | None
+) -> Message | None:
+    """In-flight assistant row for regeneration single-flight adopt.
+
+    The manager registry is checked first (cheap, same-process); the DB row
+    is truth (covers cross-process drivers and rows orphaned by a crash).
+    Ownership-scoped like everything else: foreign/stale ids never adopt.
+    None when nothing is running.
+    """
+    gen_id = generation_engine.manager.is_active(conv_id)
+    if gen_id is not None:
+        row = db.get(Message, gen_id)
+        if (
+            row is not None
+            and not row.is_deleted
+            and row.conversation_id == conv_id
+            and row.role == Role.ASSISTANT
+            and row.status not in TERMINAL_STATUSES
+            and (user_id is None or row.user_id == user_id)
+        ):
+            return row
+    return active_assistant_message(db, conv_id, user_id)
+
+
 async def _spawn_sibling_assistant(
     db: Session,
     *,
@@ -2289,49 +2314,67 @@ async def _spawn_sibling_assistant(
     sibling version, and becomes the active leaf. Prior siblings keep
     their content, status, and generation runs; the new row's runs start
     from generation 1. The driver finalizes THIS row (never in place).
+
+    Single-flight: a concurrent caller loses here and ADOPTS the in-flight
+    row (returned as-is) instead of duplicating it or 409ing — rapid
+    double-regenerate settles on exactly one new sibling. The loser's
+    reservation is refunded (nothing was created under it).
     """
     adapter.prompt_cache = caching_for_model(db, provider, model, conv_id)
     started_at = datetime.now(timezone.utc)
     try:
-        async with generation_engine.manager.conv_lock(conv_id):
-            if generation_engine.manager.is_active(conv_id) is not None:
-                raise ConflictError(f"conversation {conv_id} already has an active generation")
-            if active_assistant_message(db, conv_id, user_id) is not None:
-                raise ConflictError(f"conversation {conv_id} already has an active generation")
-            assistant = add_message(
-                db, conv_id, Role.ASSISTANT, "",
-                provider_id=provider.id, model_id=model.id,
-                status=MessageStatus.RUNNING, started_at=started_at,
-                user_id=user_id, session_id=session_id, api_key_id=api_key_id,
-                parent_message_id=parent_id, use_active_leaf=False,
-            )
-            run = GenerationRun(
-                message_id=assistant.id,
-                user_id=user_id,
-                api_key_id=api_key_id,
-                generation_number=1,
-                provider_id=provider.id,
-                model_id=model.id,
-                content="",
-                status=MessageStatus.RUNNING.value,
-                is_active=False,
-            )
-            db.add(run)
-            db.commit()
-            db.refresh(assistant)
-            db.refresh(run)
+        # Threading guard first (cross-thread/cross-loop single-flight; the
+        # section is await-free), asyncio lock inside (ordering vs sends and
+        # compaction on this loop). Never the reverse — leaf-lock discipline.
+        with generation_engine.manager.spawn_guard(conv_id):
+            async with generation_engine.manager.conv_lock(conv_id):
+                live = _live_generation_row(db, conv_id, user_id)
+                if live is not None:
+                    _release_chat_reservation(ctx, provider, model, request_id, org_cap)
+                    logger.info(
+                        "regeneration adopted in-flight run: %s conv=%s", live.id, conv_id,
+                    )
+                    return live
+                assistant = add_message(
+                    db, conv_id, Role.ASSISTANT, "",
+                    provider_id=provider.id, model_id=model.id,
+                    status=MessageStatus.RUNNING, started_at=started_at,
+                    user_id=user_id, session_id=session_id, api_key_id=api_key_id,
+                    parent_message_id=parent_id, use_active_leaf=False,
+                )
+                run = GenerationRun(
+                    message_id=assistant.id,
+                    user_id=user_id,
+                    api_key_id=api_key_id,
+                    generation_number=1,
+                    provider_id=provider.id,
+                    model_id=model.id,
+                    content="",
+                    status=MessageStatus.RUNNING.value,
+                    is_active=False,
+                )
+                db.add(run)
+                db.commit()
+                db.refresh(assistant)
+                db.refresh(run)
     except ConflictError:
         # Gate already reserved but no generation proceeds — refund so the
         # 409 leaves no phantom spend (fail-closed direction, not a bypass).
         _release_chat_reservation(ctx, provider, model, request_id, org_cap)
         raise
     except IntegrityError:
-        # Lost an in-flight race: a live generation now exists — adopt the
-        # 409 rather than duplicating (sibling versions stay gapless).
+        # Lost an in-flight race (cross-process, or a sibling-version clash
+        # under the same parent): a live generation now exists — adopt it
+        # rather than duplicating or 409ing (sibling versions stay gapless).
         db.rollback()
         _release_chat_reservation(ctx, provider, model, request_id, org_cap)
-        if active_assistant_message(db, conv_id, user_id) is not None:
-            raise ConflictError(f"conversation {conv_id} already has an active generation")
+        live = _live_generation_row(db, conv_id, user_id)
+        if live is not None:
+            logger.info(
+                "regeneration adopted in-flight run after conflict: %s conv=%s",
+                live.id, conv_id,
+            )
+            return live
         raise
     except Exception:
         # Any other post-gate failure before spawn: refund the reservation.
@@ -2475,10 +2518,24 @@ async def start_regeneration(
     1. Key-gated exactly like chat send: a session user without `key_id`
     gets 422 KEY_REQUIRED, and the requested model must sit in the key's
     allow-list (403 otherwise).
+
+    Single-flight: when the conversation already has an in-flight run
+    (rapid double-regenerate), the second caller adopts it — same ids,
+    HTTP 200 — instead of inserting a duplicate or 409ing.
     """
     assistant = get_message(db, message_id, user_id)
     if assistant.role != Role.ASSISTANT:
         raise ValidationError("only assistant messages can be regenerated")
+    live = _live_generation_row(db, assistant.conversation_id, user_id)
+    if live is not None:
+        logger.info(
+            "regeneration adopted in-flight run at entry: %s conv=%s",
+            live.id, assistant.conversation_id,
+        )
+        return GenerationStarted(
+            conversation_id=live.conversation_id, generation_id=live.id,
+            message_id=live.id, status=live.status.value,
+        )
     if assistant.status not in TERMINAL_STATUSES:
         raise ConflictError("message is still generating")
 

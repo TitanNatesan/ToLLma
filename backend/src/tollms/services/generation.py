@@ -41,6 +41,7 @@ S1-05 generation lifecycle (inter-service split, Stage 1: same process):
 
 import asyncio
 import logging
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -315,6 +316,14 @@ class GenerationManager:
         self._persist = persist or DbPersistPort()
         self._active: dict[uuid.UUID, ActiveGeneration] = {}
         self._conv_locks: dict[uuid.UUID, asyncio.Lock] = {}
+        # Threading single-flight for the check-then-insert in
+        # _spawn_sibling_assistant: asyncio locks don't serialize callers on
+        # different event loops (threads), and a contended cross-loop acquire
+        # never wakes. The guarded section is await-free (sync DB only), so a
+        # threading lock is correct for same-loop and cross-thread callers.
+        # Always acquired OUTSIDE conv_lock (never the reverse) — leaf lock.
+        self._spawn_guards: dict[uuid.UUID, threading.Lock] = {}
+        self._spawn_guards_meta = threading.Lock()
 
     # -- test seam ------------------------------------------------------
     def configure(self, session_factory: Callable) -> "GenerationManager":
@@ -331,6 +340,15 @@ class GenerationManager:
             lock = asyncio.Lock()
             self._conv_locks[conversation_id] = lock
         return lock
+
+    def spawn_guard(self, conversation_id: uuid.UUID) -> threading.Lock:
+        """Per-conversation single-flight guard (thread-safe, any loop)."""
+        with self._spawn_guards_meta:
+            lock = self._spawn_guards.get(conversation_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._spawn_guards[conversation_id] = lock
+            return lock
 
     def is_active(self, conversation_id: uuid.UUID) -> uuid.UUID | None:
         for gen_id, active in self._active.items():
