@@ -21,6 +21,9 @@ import {
 interface RegisterModelDrawerProps {
   info: DiscoveredModelInfo | null;
   providerId: string;
+  /** Gateway provider type (OPENAI, ANTHROPIC_MESSAGES, …) — narrows the
+   *  step-3 repository import lookup to that provider's exact-key path. */
+  providerType?: string | null;
   open: boolean;
   /** When set, registers via the org models endpoint instead of the personal one. */
   orgId?: string;
@@ -47,6 +50,7 @@ function fmtCtx(v: unknown): string {
 export function RegisterModelDrawer({
   info,
   providerId,
+  providerType,
   open,
   initialStep = 0,
   onClose,
@@ -212,6 +216,7 @@ export function RegisterModelDrawer({
           <div data-testid="reg-step-2">
             <ModelForm
               key={info.model_id}
+              providerType={providerType}
               initial={fromSuggested(
                 {
                   ...suggested,

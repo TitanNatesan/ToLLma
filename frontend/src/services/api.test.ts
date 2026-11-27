@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   classifyChatKeyProblem,
   listProviders,
+  lookupRepositoryModel,
   policyDenialCopy,
   streamChat,
   uploadChatAttachment,
@@ -248,6 +249,49 @@ describe("uploadChatAttachment (XHR progress)", () => {
     }
     vi.stubGlobal("XMLHttpRequest", FailingXHR);
     await expect(uploadChatAttachment(new File(["x"], "a.bin"), null)).rejects.toThrow(/422/);
+  });
+});
+
+describe("lookupRepositoryModel provider_hint", () => {
+  // Mirrors the live tie-break: bare lookup("gpt-4o") arbitrates to the
+  // azure row; the hinted exact-key path returns the drawer's provider row.
+  const azureEntry = {
+    model_key: "azure/gpt-4o",
+    display_name: "azure/gpt-4o",
+    provider: "azure",
+    provider_model_id: "gpt-4o",
+    description: null,
+    context_window: null,
+    input_cost: null,
+    output_cost: null,
+  };
+  const openaiEntry = { ...azureEntry, model_key: "openai/gpt-4o", provider: "openai" };
+
+  function stubTieBreakBackend() {
+    const fetchMock = vi.fn(async (url: string) => {
+      const hint = new URL(url).searchParams.get("provider_hint");
+      const entry = hint === "openai" ? openaiEntry : azureEntry;
+      return new Response(JSON.stringify({ entry, suggested: {} }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.NEXT_PUBLIC_API_URL = "http://api:8000";
+    return fetchMock;
+  }
+
+  it("hinted query returns the hinted provider entry", async () => {
+    const fetchMock = stubTieBreakBackend();
+    const { entry } = await lookupRepositoryModel("gpt-4o", "openai");
+    expect(entry.model_key).toBe("openai/gpt-4o");
+    const [url] = fetchMock.mock.calls[0] as [string];
+    expect(url).toContain("provider_hint=openai");
+  });
+
+  it("unhinted behavior unchanged (no provider_hint param, legacy tie-break)", async () => {
+    const fetchMock = stubTieBreakBackend();
+    const { entry } = await lookupRepositoryModel("gpt-4o");
+    expect(entry.model_key).toBe("azure/gpt-4o");
+    const [url] = fetchMock.mock.calls[0] as [string];
+    expect(url).not.toContain("provider_hint");
   });
 });
 

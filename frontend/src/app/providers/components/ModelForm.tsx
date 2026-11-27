@@ -91,14 +91,38 @@ function parseLevels(text: string): string[] {
   return text.split(",").map((s) => s.trim()).filter(Boolean);
 }
 
+/** Gateway provider_type -> repository provider slug (first backend
+ *  PROVIDER_HINTS entry; CUSTOM has no hint). Sent as `provider_hint` so the
+ *  lookup tries the exact `<provider>/<query>` key before the fuzzy tie-break
+ *  (live: bare `lookup("gpt-4o")` matched azure/gpt-4o). Absent/unknown =
+ *  unhinted (legacy behavior, untouched). */
+const REPOSITORY_HINT_BY_PROVIDER_TYPE: Record<string, string> = {
+  OPENAI: "openai",
+  ANTHROPIC_MESSAGES: "anthropic",
+  GEMINI: "gemini",
+  VERTEX_AI: "vertex_ai",
+  BEDROCK_CONVERSE: "bedrock",
+};
+
+export function repositoryHintForProviderType(
+  providerType: string | null | undefined,
+): string | undefined {
+  if (!providerType) return undefined;
+  return REPOSITORY_HINT_BY_PROVIDER_TYPE[providerType.toUpperCase()];
+}
+
 export function ModelForm({
   initial,
   onSubmit,
   onCancel,
+  providerType,
 }: {
   initial: ModelFormState;
   onSubmit: (f: ModelFormState) => void;
   onCancel: () => void;
+  /** Gateway provider type the drawer is registering/editing under. Narrows
+   *  the repository import lookup to that provider's exact-key path. */
+  providerType?: string | null;
 }) {
   const [form, setForm] = useState(initial);
   const [repoQuery, setRepoQuery] = useState("");
@@ -122,7 +146,10 @@ export function ModelForm({
     }
     setImporting(true);
     try {
-      const { entry, suggested } = await lookupRepositoryModel(q);
+      const { entry, suggested } = await lookupRepositoryModel(
+        q,
+        repositoryHintForProviderType(providerType),
+      );
       const str = (v: unknown, fallback = "") =>
         v === null || v === undefined ? fallback : String(v);
       setForm((f) => {

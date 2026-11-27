@@ -1448,6 +1448,7 @@ export function ProviderWizardModal({
           <DialogContent className="max-w-2xl p-4" data-testid="wiz-edit-drawer">
             <ModelForm
               initial={editingModelId && forms[editingModelId] ? forms[editingModelId] : EMPTY_MODEL_FORM}
+              providerType={type}
               onSubmit={(f) => {
                 setForms((prev) => ({ ...prev, [editingModelId]: f }));
                 setEditingModelId(null);

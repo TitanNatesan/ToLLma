@@ -812,6 +812,7 @@ function ProvidersPageInner() {
                   <div className="mt-3">
                     <ModelForm
                       initial={fromModel(editingModel)}
+                      providerType={selected.provider_type}
                       onCancel={() => {
                         setShowEditForm(false);
                         setEditingModel(null);
@@ -987,6 +988,7 @@ function ProvidersPageInner() {
           key={`${selected?.id}:${registerInfo.model_id}:${registerStep}`}
           info={registerInfo}
           providerId={selected?.id ?? ""}
+          providerType={selected?.provider_type ?? null}
           open={!!registerInfo}
           orgId={orgId ?? undefined}
           initialStep={registerStep}
