@@ -90,6 +90,7 @@ test("model hero card shows name, endpoint badge, caps, and context usage", asyn
     supports_streaming: true,
     supports_tool_calling: true,
     supports_vision: true,
+    metadata: { reasoning_options: [{ type: "effort", values: ["low", "medium", "high"], default: "low" }] },
   });
 
   await page.goto("/");

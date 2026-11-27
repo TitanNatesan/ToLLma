@@ -24,9 +24,14 @@ async function seedUsage(page: Page, tag: string, messages = 2) {
   const m = await apiCreateModel(page.request, p.id, modelName, "2", "8", {
     supports_reasoning: true,
   });
+  // Session sends require a key_id (422 KEY_REQUIRED otherwise): the
+  // auto-provisioned Primary key serves every personal model (no permission
+  // rows = unrestricted), same key the composer would bind in the UI flow.
+  const keys = (await (await page.request.get(`${API}/api/v1/chat/keys`)).json()) as { id: string }[];
+  expect(keys.length, "chat key available").toBeGreaterThan(0);
   for (let i = 0; i < messages; i++) {
     const res = await page.request.post(`${API}/api/v1/gateway/chat`, {
-      data: { provider_id: p.id, model_id: m.id, message: `analytics probe ${i}` },
+      data: { provider_id: p.id, model_id: m.id, key_id: keys[0].id, message: `analytics probe ${i}` },
     });
     expect(res.ok(), await res.text()).toBeTruthy();
   }

@@ -13,8 +13,14 @@ async function setupChat(page: Page, tag: string, modelExtra: Record<string, unk
   const stamp = Date.now();
   const p = await apiCreateProvider(page.request, `pw-reason-${stamp}`);
   // "reasoner" avoids the mock's slow/think pacing modes.
+  // Reasoning UI requires declared options (read_model serves
+  // metadata.reasoning_options; explicit null hides the control): effort
+  // values low/medium/high plus the built-in none off-switch.
   const m = await apiCreateModel(page.request, p.id, `reasoner-${stamp}`, "2", "8", {
     supports_reasoning: true,
+    metadata: {
+      reasoning_options: [{ type: "effort", values: ["low", "medium", "high"], default: "low" }],
+    },
     ...modelExtra,
   });
   await page.goto("/");
@@ -157,7 +163,7 @@ test("selector hides for non-reasoning models and honors declared levels", async
   const plain = await apiCreateModel(page.request, p.id, `plain-${stamp}`);
   const custom = await apiCreateModel(page.request, p.id, `custom-${stamp}`, "2", "8", {
     supports_reasoning: true,
-    metadata: { reasoning_levels: ["low", "high"] },
+    metadata: { reasoning_options: [{ type: "effort", values: ["low", "high"], default: "low" }] },
   });
   await page.goto("/");
   await page.waitForLoadState("networkidle");

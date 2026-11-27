@@ -24,7 +24,11 @@ const SHOT = "/tmp/platform-qa";
 const PW = "Password123";
 const EMAIL_TIMEOUT = 90000;
 const D = "test.tollma.ai";
-const U = (n: string) => `${n}@${D}`;
+/** Run-scoped identities: fixed @test addresses poison across runs
+ * (unknown passwords, unverified leftovers). U() is the single choke point,
+ * so mapping here keeps every invite/filter/lookup consistent in-run. */
+const RUN = Date.now().toString(36);
+const U = (n: string) => `${n}-${RUN}@${D}`;
 
 const S: {
   org1?: string; org1slug?: string; org2?: string; org2slug?: string;
@@ -33,7 +37,9 @@ const S: {
 } = {};
 
 async function apiEnsureUser(request: APIRequestContext, email: string) {
-  const signup = await request.post(`${API}/auth/signup`, { data: { email, password: PW } });
+  // age_confirmed is required (422 otherwise): without it every signup
+  // silently falls through to UI login against a nonexistent account.
+  const signup = await request.post(`${API}/auth/signup`, { data: { email, password: PW, age_confirmed: true } });
   if (signup.ok()) {
     const token = (await signup.json()).debug_verification_token as string | null;
     if (token) await request.get(`${API}/auth/verify`, { params: { token } });
@@ -42,6 +48,9 @@ async function apiEnsureUser(request: APIRequestContext, email: string) {
 
 async function uiLogin(page: Page, email: string) {
   await page.goto("/login");
+  // Settle guard (D2 class): fill/click before hydration drops the submit.
+  await page.waitForLoadState("networkidle");
+  await expect(page.getByTestId("login-page")).toBeVisible({ timeout: 30000 });
   await page.getByTestId("login-email").fill(email);
   await page.getByTestId("login-password").fill(PW);
   await page.getByTestId("login-submit").click();
@@ -56,6 +65,8 @@ async function uiLogin(page: Page, email: string) {
 async function mkPersona(browser: Browser, request: APIRequestContext, email: string) {
   await apiEnsureUser(request, email);
   const ctx = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+  // The project storageState leaks into newContext; clear for real isolation.
+  await ctx.clearCookies();
   const page = await ctx.newPage();
   await uiLogin(page, email);
   return { ctx, page };
@@ -93,7 +104,8 @@ async function ensureMemberUI(rootPage: Page, orgId: string, email: string) {
   if (await rootPage.locator('[data-testid^="org-member-"]').filter({ hasText: email }).count()) return;
   await rootPage.getByTestId("org-invite-open").click();
   await rootPage.getByTestId("org-invite-email").fill(email);
-  await rootPage.getByTestId("org-invite-submit").click();
+  await rootPage.getByTestId("org-invite-review").click();
+  await rootPage.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
   // Idempotent: a pending invite from a prior run keeps the modal open with
   // an inline error — dismiss and let the caller accept the existing invite.
   await rootPage.waitForTimeout(3000);
@@ -112,7 +124,9 @@ async function ensureMemberUI(rootPage: Page, orgId: string, email: string) {
  * Same-named orgs from earlier runs are indistinguishable by name, so the
  * slug shown on each card is the only correct discriminator. */
 async function acceptInviteForSlugUI(page: Page, slug: string, orgName: string) {
-  await page.goto("/settings#organizations");
+  // Invites live on the dedicated inbox page (settings only lists
+  // memberships — see OrganizationsSection docstring).
+  await page.goto("/organizations/invites");
   const card = page.locator('[data-testid^="org-invite-"]').filter({ hasText: `/${slug}` }).first();
   await card.waitFor({ timeout: 15000 }).catch(() => null);
   // Idempotent: already a member from a prior run means no card — skip ahead.
@@ -297,7 +311,8 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     await dash(root.page, S.org1!, "members");
     await root.page.getByTestId("org-invite-open").click();
     await root.page.getByTestId("org-invite-email").fill(U("existing-user"));
-    await root.page.getByTestId("org-invite-submit").click();
+    await root.page.getByTestId("org-invite-review").click();
+    await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
     // Wait for the send to complete (SMTP-bound): only a closed modal proves it.
     await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
     // If already a member from a prior run, proceed; else accept via UI.
@@ -318,7 +333,8 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     await dash(root.page, S.org1!, "members");
     await root.page.getByTestId("org-invite-open").click();
     await root.page.getByTestId("org-invite-email").fill(U("existing-reject"));
-    await root.page.getByTestId("org-invite-submit").click();
+    await root.page.getByTestId("org-invite-review").click();
+    await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
     await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
     await rejecter.page.goto("/settings#organizations");
     const rcard = rejecter.page.locator('[data-testid^="org-invite-"]').filter({ hasText: "ToLLma QA Organization" }).first();
@@ -343,7 +359,8 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     await dash(root.page, S.org1!, "members");
     await root.page.getByTestId("org-invite-open").click();
     await root.page.getByTestId("org-invite-email").fill(U("new-user"));
-    await root.page.getByTestId("org-invite-submit").click();
+    await root.page.getByTestId("org-invite-review").click();
+    await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
     await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
     const newcomer = await mkPersona(browser, request, U("new-user"));
     await acceptInviteForSlugUI(newcomer.page, S.org1slug!, "ToLLma QA Organization");
@@ -351,7 +368,8 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     await dash(root.page, S.org1!, "members");
     await root.page.getByTestId("org-invite-open").click();
     await root.page.getByTestId("org-invite-email").fill(U("new-user-reject"));
-    await root.page.getByTestId("org-invite-submit").click();
+    await root.page.getByTestId("org-invite-review").click();
+    await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
     await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
     const decliner = await mkPersona(browser, request, U("new-user-reject"));
     await decliner.page.goto("/settings#organizations");
@@ -367,7 +385,8 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     await dash(root.page, S.org1!, "members");
     await root.page.getByTestId("org-invite-open").click();
     await root.page.getByTestId("org-invite-email").fill(U("resend-target"));
-    await root.page.getByTestId("org-invite-submit").click();
+    await root.page.getByTestId("org-invite-review").click();
+    await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
     await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
     await dashOps(root.page, S.org1!, "invitations");
     // Operations exposes only requests + invitations (keys moved to /api-keys).
@@ -564,7 +583,7 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     // Throwaway admin via the documented bootstrap script.
     await apiEnsureUser(request, U("qa-admin"));
     const { execSync } = await import("node:child_process");
-    execSync(`docker compose exec -T backend python scripts/promote_admin.py ${U("qa-admin")}`, {
+    execSync(`docker compose exec -T platform-py python scripts/promote_admin.py ${U("qa-admin")}`, {
       cwd: "/home/ond/Projects/ToLLms", shell: "/bin/bash", timeout: 60000,
     });
     const admin = await mkPersona(browser, request, U("qa-admin"));

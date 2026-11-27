@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext, type Browser, type Page } from "@playwright/test";
-import { API } from "./helpers";
+import { API, clickCoveredButton } from "./helpers";
 
 /**
  * Organization Invitation & Join Flow Validation (UI-first, multi-identity).
@@ -26,6 +26,14 @@ const EMAIL_TIMEOUT = 90000;
 const ORG_NAME = "Titan Test Organization";
 const PW = "Password123";
 
+/** Run stamp: fixed @test addresses poison across runs (unknown passwords,
+ * unverified leftovers from previous runs). Mapping keeps every in-run
+ * relationship (root vs existing vs newuser) while starting clean. */
+const RUN = Date.now().toString(36);
+function T(email: string): string {
+  return email.replace("@test.tollma.ai", `-${RUN}@test.tollma.ai`);
+}
+
 const state: { orgId?: string; orgSlug?: string } = {};
 
 function inviteCard(page: Page, slug: string) {
@@ -33,15 +41,27 @@ function inviteCard(page: Page, slug: string) {
 }
 
 async function mkIdentity(browser: Browser, request: APIRequestContext, email: string) {
-  const signup = await request.post(`${API}/auth/signup`, { data: { email, password: PW } });
+  email = T(email);
+  // age_confirmed is required (422 otherwise): without it every signup
+  // silently falls through to UI login against a nonexistent account.
+  const signup = await request.post(`${API}/auth/signup`, { data: { email, password: PW, age_confirmed: true } });
   if (signup.ok()) {
     const token = (await signup.json()).debug_verification_token as string | null;
     if (token) await request.get(`${API}/auth/verify`, { params: { token } });
   }
   // else: account already exists from a previous run — carry on to UI login.
   const ctx = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+  // The project storageState (ux empty-state account) leaks into newContext;
+  // without a clear the identity check below can pass as the WRONG user and
+  // every org assertion cascades. The docstring promises isolation: enforce it.
+  await ctx.clearCookies();
   const page = await ctx.newPage();
   await page.goto("/login");
+  // Settle guard (D2 class): the login shell is SSR HTML first — filling and
+  // clicking before React hydrates drops the submit with no error. networkidle
+  // means the bootstrap finished, so handlers are live.
+  await page.waitForLoadState("networkidle");
+  await expect(page.getByTestId("login-page")).toBeVisible({ timeout: 30000 });
   await page.getByTestId("login-email").fill(email);
   await page.getByTestId("login-password").fill(PW);
   await page.getByTestId("login-submit").click();
@@ -167,10 +187,10 @@ test.describe("org invitation & join validation", () => {
     }
     await expect(page.getByTestId("rail-org-chat")).toHaveAttribute("aria-current", "page");
     await expect(page.getByTestId("rail-nav-toggle")).toHaveAttribute("aria-label", "Hide navigation");
-    await page.getByTestId("rail-profile-menu").click();
+    await clickCoveredButton(page, "rail-profile-menu");
     await expect(page.getByTestId("workspace-menu")).toBeVisible();
     await page.keyboard.press("Escape");
-    await page.getByTestId("rail-expand").click();
+    await clickCoveredButton(page, "rail-expand");
     await expect(page.getByTestId("sidebar-org-nav")).toBeVisible({ timeout: 20000 });
     await openOrgDashboard(page, state.orgId!, "overview");
     // Chevron workspace button shows the current org; the identity block stays put.
@@ -189,11 +209,12 @@ test.describe("org invitation & join validation", () => {
   test("scenario 1: existing-user invite accept (full UI)", async ({ browser, request }) => {
     const root = await mkIdentity(browser, request, "root@test.tollma.ai");
     const invited = await mkIdentity(browser, request, "existing@test.tollma.ai");
-    await clearPendingInvitesFor(root.page, state.orgId!, "existing@test.tollma.ai");
+    await clearPendingInvitesFor(root.page, state.orgId!, T("existing@test.tollma.ai"));
     await openOrgDashboard(root.page, state.orgId!, "members");
     await root.page.getByTestId("org-invite-open").click();
-    await root.page.getByTestId("org-invite-email").fill("existing@test.tollma.ai");
-    await root.page.getByTestId("org-invite-submit").click();
+    await root.page.getByTestId("org-invite-email").fill(T("existing@test.tollma.ai"));
+    await root.page.getByTestId("org-invite-review").click();
+    await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
     await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
     await shot(root.page, "02-root-invite-sent");
     await invited.page.goto("/organizations/invites");
@@ -213,11 +234,12 @@ test.describe("org invitation & join validation", () => {
   test("scenario 2: existing-user invite reject (full UI)", async ({ browser, request }) => {
     const root = await mkIdentity(browser, request, "root@test.tollma.ai");
     const decliner = await mkIdentity(browser, request, "existing-reject@test.tollma.ai");
-    await clearPendingInvitesFor(root.page, state.orgId!, "existing-reject@test.tollma.ai");
+    await clearPendingInvitesFor(root.page, state.orgId!, T("existing-reject@test.tollma.ai"));
     await openOrgDashboard(root.page, state.orgId!, "members");
     await root.page.getByTestId("org-invite-open").click();
-    await root.page.getByTestId("org-invite-email").fill("existing-reject@test.tollma.ai");
-    await root.page.getByTestId("org-invite-submit").click();
+    await root.page.getByTestId("org-invite-email").fill(T("existing-reject@test.tollma.ai"));
+    await root.page.getByTestId("org-invite-review").click();
+    await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
     await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
     await decliner.page.goto("/organizations/invites");
     await expect(decliner.page.getByTestId("org-invites-page")).toContainText(ORG_NAME, { timeout: 20000 });
@@ -234,14 +256,15 @@ test.describe("org invitation & join validation", () => {
 
   test("scenario 3: new-user invite accept via email link (full UI)", async ({ browser, request }) => {
     const root = await mkIdentity(browser, request, "root@test.tollma.ai");
-    await clearPendingInvitesFor(root.page, state.orgId!, "newuser@test.tollma.ai");
+    await clearPendingInvitesFor(root.page, state.orgId!, T("newuser@test.tollma.ai"));
     await openOrgDashboard(root.page, state.orgId!, "members");
     await root.page.getByTestId("org-invite-open").click();
-    await root.page.getByTestId("org-invite-email").fill("newuser@test.tollma.ai");
-    await root.page.getByTestId("org-invite-submit").click();
+    await root.page.getByTestId("org-invite-email").fill(T("newuser@test.tollma.ai"));
+    await root.page.getByTestId("org-invite-review").click();
+    await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
     await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
     // Token fetched read-only from the DB (brief-permitted email substitute).
-    const token = await dbInviteToken("newuser@test.tollma.ai");
+    const token = await dbInviteToken(T("newuser@test.tollma.ai"));
     expect(token, "invite token readable").toBeTruthy();
     // Truly fresh identity: real UI registration, real UI verification page,
     // real UI login, then the email link lands on the invite - all UI clicks.
@@ -253,13 +276,13 @@ test.describe("org invitation & join validation", () => {
     await expect(page.getByRole("heading", { name: "Invitation", level: 1 })).toBeVisible({ timeout: 30000 });
     await shot(page, "06-newuser-auth-gate");
     await page.goto("/signup");
-    await page.getByTestId("signup-email").fill("newuser@test.tollma.ai");
+    await page.getByTestId("signup-email").fill(T("newuser@test.tollma.ai"));
     await page.getByTestId("signup-password").fill(PW);
     await page.getByTestId("signup-submit").click();
     await page.waitForTimeout(2500);
-    await verifyUiUser(page, "newuser@test.tollma.ai");
+    await verifyUiUser(page, T("newuser@test.tollma.ai"));
     await page.goto("/login");
-    await page.getByTestId("login-email").fill("newuser@test.tollma.ai");
+    await page.getByTestId("login-email").fill(T("newuser@test.tollma.ai"));
     await page.getByTestId("login-password").fill(PW);
     await page.getByTestId("login-submit").click();
     await page.goto("/settings#organizations");
@@ -279,13 +302,14 @@ test.describe("org invitation & join validation", () => {
 
   test("scenario 4: new-user invite decline (full UI)", async ({ browser, request }) => {
     const root = await mkIdentity(browser, request, "root@test.tollma.ai");
-    await clearPendingInvitesFor(root.page, state.orgId!, "newuser-decline@test.tollma.ai");
+    await clearPendingInvitesFor(root.page, state.orgId!, T("newuser-decline@test.tollma.ai"));
     await openOrgDashboard(root.page, state.orgId!, "members");
     await root.page.getByTestId("org-invite-open").click();
-    await root.page.getByTestId("org-invite-email").fill("newuser-decline@test.tollma.ai");
-    await root.page.getByTestId("org-invite-submit").click();
+    await root.page.getByTestId("org-invite-email").fill(T("newuser-decline@test.tollma.ai"));
+    await root.page.getByTestId("org-invite-review").click();
+    await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
     await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
-    const token = await dbInviteToken("newuser-decline@test.tollma.ai");
+    const token = await dbInviteToken(T("newuser-decline@test.tollma.ai"));
     expect(token, "invite token readable").toBeTruthy();
     const newcomer = await mkIdentity(browser, request, "newuser-decline@test.tollma.ai");
     await newcomer.page.goto(`/organizations/invites?token=${token}`);
@@ -300,7 +324,7 @@ test.describe("org invitation & join validation", () => {
   test("scenario 5: request-to-join approve (full UI)", async ({ browser, request }) => {
     const requester = await mkIdentity(browser, request, "request@test.tollma.ai");
     const root = await mkIdentity(browser, request, "root@test.tollma.ai");
-    await clearPendingRequestsFor(root.page, state.orgId!, "request@test.tollma.ai");
+    await clearPendingRequestsFor(root.page, state.orgId!, T("request@test.tollma.ai"));
     await requester.page.getByTestId("org-join-open").click();
     // Search the exact slug: several "Titan Test Organization" rows exist.
     await requester.page.getByTestId("org-join-search").fill(state.orgSlug!);
@@ -310,7 +334,7 @@ test.describe("org invitation & join validation", () => {
     await joinBtn.click();
     await expect(requester.page.getByTestId("org-join-dialog")).toBeHidden({ timeout: 20000 });
     await openOrgOperations(root.page, state.orgId!, "requests");
-    const reqCard = root.page.locator('[data-testid^="org-req-"]').filter({ hasText: "request@test.tollma.ai" }).first();
+    const reqCard = root.page.locator('[data-testid^="org-req-"]').filter({ hasText: T("request@test.tollma.ai") }).first();
     await expect(reqCard).toBeVisible({ timeout: 20000 });
     await shot(root.page, "10-root-requests");
     await reqCard.getByRole("button", { name: "Approve" }).click();
@@ -327,7 +351,7 @@ test.describe("org invitation & join validation", () => {
   test("scenario 6: request-to-join reject (full UI)", async ({ browser, request }) => {
     const requester = await mkIdentity(browser, request, "request-reject@test.tollma.ai");
     const root = await mkIdentity(browser, request, "root@test.tollma.ai");
-    await clearPendingRequestsFor(root.page, state.orgId!, "request-reject@test.tollma.ai");
+    await clearPendingRequestsFor(root.page, state.orgId!, T("request-reject@test.tollma.ai"));
     await requester.page.getByTestId("org-join-open").click();
     // Search the exact slug: several "Titan Test Organization" rows exist.
     await requester.page.getByTestId("org-join-search").fill(state.orgSlug!);
@@ -336,7 +360,7 @@ test.describe("org invitation & join validation", () => {
     await joinBtn.click();
     await expect(requester.page.getByTestId("org-join-dialog")).toBeHidden({ timeout: 20000 });
     await openOrgOperations(root.page, state.orgId!, "requests");
-    const reqCard = root.page.locator('[data-testid^="org-req-"]').filter({ hasText: "request-reject@test.tollma.ai" }).first();
+    const reqCard = root.page.locator('[data-testid^="org-req-"]').filter({ hasText: T("request-reject@test.tollma.ai") }).first();
     await expect(reqCard).toBeVisible({ timeout: 20000 });
     await reqCard.getByRole("button", { name: "Reject" }).click();
     await expect(reqCard).toHaveCount(0, { timeout: EMAIL_TIMEOUT });
@@ -349,14 +373,15 @@ test.describe("org invitation & join validation", () => {
   test("scenario 7: resend invitation (full UI)", async ({ browser, request }) => {
     const root = await mkIdentity(browser, request, "root@test.tollma.ai");
     const target = await mkIdentity(browser, request, "resend-ui@test.tollma.ai");
-    await clearPendingInvitesFor(root.page, state.orgId!, "resend-ui@test.tollma.ai");
+    await clearPendingInvitesFor(root.page, state.orgId!, T("resend-ui@test.tollma.ai"));
     await openOrgDashboard(root.page, state.orgId!, "members");
     await root.page.getByTestId("org-invite-open").click();
-    await root.page.getByTestId("org-invite-email").fill("resend-ui@test.tollma.ai");
-    await root.page.getByTestId("org-invite-submit").click();
+    await root.page.getByTestId("org-invite-email").fill(T("resend-ui@test.tollma.ai"));
+    await root.page.getByTestId("org-invite-review").click();
+    await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
     await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
     await openOrgOperations(root.page, state.orgId!, "invitations");
-    const invCard = root.page.locator('[data-testid^="org-inv-"]').filter({ hasText: "resend-ui@test.tollma.ai" }).first();
+    const invCard = root.page.locator('[data-testid^="org-inv-"]').filter({ hasText: T("resend-ui@test.tollma.ai") }).first();
     await expect(invCard).toBeVisible({ timeout: 20000 });
     const invId = (await invCard.getAttribute("data-testid"))?.replace("org-inv-", "");
     await root.page.getByTestId(`org-inv-resend-${invId}`).click();
@@ -377,8 +402,9 @@ test.describe("org invitation & join validation", () => {
     const root = await mkIdentity(browser, request, "root@test.tollma.ai");
     await openOrgDashboard(root.page, state.orgId!, "members");
     await root.page.getByTestId("org-invite-open").click();
-    await root.page.getByTestId("org-invite-email").fill("existing@test.tollma.ai");
-    await root.page.getByTestId("org-invite-submit").click();
+    await root.page.getByTestId("org-invite-email").fill(T("existing@test.tollma.ai"));
+    await root.page.getByTestId("org-invite-review").click();
+    await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
     // Active-member invite surfaces an inline dialog error (modal stays open).
     await expect(root.page.getByTestId("org-invite-dialog")).toContainText(/already a member/i, { timeout: 20000 });
     await shot(root.page, "13-duplicate-error");
@@ -409,7 +435,7 @@ async function dbInviteToken(email: string): Promise<string | null> {
 async function verifyUiUser(page: Page, email: string) {
   const { execSync } = await import("node:child_process");
   const token = execSync(
-    `docker compose exec -T backend python /tmp/mint_verify.py '${email}'`,
+    `docker compose exec -T platform-py python /tmp/mint_verify.py '${email}'`,
     { cwd: "/home/ond/Projects/ToLLms", shell: "/bin/bash", timeout: 60000 },
   ).toString().trim();
   if (token === "ALREADY_VERIFIED") return;

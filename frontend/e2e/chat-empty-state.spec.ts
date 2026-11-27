@@ -81,11 +81,16 @@ test("thinking level persists per model across switches", async ({ page }) => {
   await apiLoginAs(page, "thinkpersist");
   const stamp = Date.now();
   const p = await apiCreateProvider(page.request, `pw-persist-${stamp}`);
+  // Reasoning control needs declared options (metadata.reasoning_options);
+  // effort default low matches the test's default expectations.
+  const effort = { reasoning_options: [{ type: "effort", values: ["low", "medium", "high"], default: "low" }] };
   const a = await apiCreateModel(page.request, p.id, `persist-a-${stamp}`, "2", "8", {
     supports_reasoning: true,
+    metadata: effort,
   });
   const b = await apiCreateModel(page.request, p.id, `persist-b-${stamp}`, "2", "8", {
     supports_reasoning: true,
+    metadata: effort,
   });
   await page.goto("/");
   await page.waitForLoadState("networkidle");
@@ -108,7 +113,9 @@ test("thinking level persists per model across switches", async ({ page }) => {
 
   const stored = await page.evaluate(() => localStorage.getItem("tollma-chat"));
   expect(stored).not.toBeNull();
-  const levels = (JSON.parse(stored as string) as { thinkingLevels: Record<string, string> }).thinkingLevels;
+  // zustand persist nests the slice under `state` (see store/chat partialize).
+  const levels = (JSON.parse(stored as string) as { state: { thinkingLevels: Record<string, string> } }).state
+    .thinkingLevels;
   expect(levels[a.id]).toBe("high");
   expect(levels[b.id]).toBe("medium");
 });

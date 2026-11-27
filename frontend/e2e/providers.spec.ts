@@ -1,6 +1,6 @@
 // Scenario 1: wizard registration + persistence (nothing saved before step 4).
 import { expect, test } from "@playwright/test";
-import { API, MOCK_URL, wizardRegister, apiLoginAs } from "./helpers";
+import { API, MOCK_URL, wizardRegister, apiLoginAs, clickCoveredButton } from "./helpers";
 import { startMockLLM } from "./mock-server";
 
 test.beforeAll(async () => {
@@ -114,10 +114,10 @@ test("org scope renders org providers with scope chip and remounts per org", asy
   }
   await expect(page.getByTestId("rail-org-chat")).toHaveAttribute("aria-current", "page");
   await expect(page.getByTestId("rail-nav-toggle")).toHaveAttribute("aria-label", "Hide navigation");
-  await page.getByTestId("rail-profile-menu").click();
+  await clickCoveredButton(page, "rail-profile-menu");
   await expect(page.getByTestId("workspace-menu")).toBeVisible();
   await page.keyboard.press("Escape");
-  await page.getByTestId("rail-expand").click();
+  await clickCoveredButton(page, "rail-expand");
   await expect(page.getByTestId("sidebar-org-nav")).toBeVisible({ timeout: 20000 });
 });
 

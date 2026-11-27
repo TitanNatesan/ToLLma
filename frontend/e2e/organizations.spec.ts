@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext } from "@playwright/test";
-import { MOCK_URL, API } from "./helpers";
+import { MOCK_URL, API, clickCoveredButton, apiLoginAs } from "./helpers";
 
 /** Sign up + verify (org routes require a verified account). */
 async function signupVerified(request: APIRequestContext, tag: string): Promise<{ email: string }> {
@@ -30,7 +30,8 @@ async function orgAs(request: APIRequestContext, name: string) {
 test.describe("organizations phase A", () => {
   test.setTimeout(120000);
   test("scenario 1: create organization (UI)", async ({ page, request }) => {
-    await signupVerified(request, "org-create");
+    // Fresh page user: the shared storageState access cookie dies 15 min in.
+    await apiLoginAs(page, "org-create-ui");
     await page.goto("/settings#organizations");
     await page.getByTestId("org-create-open").click();
     const name = `E2E Org ${Date.now()}`;
@@ -40,6 +41,7 @@ test.describe("organizations phase A", () => {
   });
 
   test("scenario 2+4: invite existing user, accept via inbox (UI)", async ({ page, request, playwright }) => {
+    await apiLoginAs(page, "org-invite-root");
     const org = await orgAs(page.request, `Invite Org ${Date.now()}`);
     // Invitee lives in an isolated API context (page.request stays the root).
     const invitee = await playwright.request.newContext();
@@ -76,6 +78,7 @@ test.describe("organizations phase A", () => {
   });
 
   test("scenario 4: accept invitation via inbox UI", async ({ page, request }) => {
+    await apiLoginAs(page, "org-uiaccept-page");
     await signupVerified(request, "org-uiaccept");
     const org = await orgAs(request, `UIAccept Org ${Date.now()}`);
     const me = await page.request.get(`${API}/auth/me`);
@@ -168,6 +171,7 @@ test.describe("organizations phase A", () => {
   });
 
   test("scenario 9: permission set management (UI)", async ({ page, request }) => {
+    await apiLoginAs(page, "org-sets-root");
     const org = await orgAs(page.request, `Sets Org ${Date.now()}`);
     await page.goto(`/organizations/${org.id}?section=sets`);
     await expect(page.getByTestId("sidebar-org-sets")).toHaveAttribute("aria-current", "page");
@@ -180,6 +184,7 @@ test.describe("organizations phase A", () => {
   });
 
   test("scenario 10: organization switching (UI)", async ({ page, request }) => {
+    await apiLoginAs(page, "org-switch-root");
     await orgAs(page.request, `Switch A ${Date.now()}`);
     await orgAs(page.request, `Switch B ${Date.now()}`);
     await page.goto("/settings#organizations");
@@ -212,6 +217,7 @@ test.describe("organizations phase A", () => {
   });
 
   test("scenario 11: sidebar section navigation (UI)", async ({ page }) => {
+    await apiLoginAs(page, "org-nav-root");
     const org = await orgAs(page.request, `Nav Org ${Date.now()}`);
     await page.goto(`/organizations/${org.id}`);
     // Final nav rule: org scope shows ONLY the org nav (personal hidden).
@@ -292,15 +298,16 @@ test.describe("organizations phase A", () => {
     }
     await expect(page.getByTestId("rail-org-chat")).toHaveAttribute("aria-current", "page");
     await expect(page.getByTestId("rail-nav-toggle")).toHaveAttribute("aria-label", "Hide navigation");
-    await page.getByTestId("rail-profile-menu").click();
+    await clickCoveredButton(page, "rail-profile-menu");
     await expect(page.getByTestId("workspace-menu")).toBeVisible();
     await page.keyboard.press("Escape");
-    await page.getByTestId("rail-expand").click();
+    await clickCoveredButton(page, "rail-expand");
     await expect(page.getByTestId("sidebar-org-nav")).toBeVisible({ timeout: 20000 });
     await expect(page.getByTestId("sidebar-org-chat")).toHaveAttribute("aria-current", "page");
   });
 
   test("scenario 12: unified org scope pages render org data (UI)", async ({ page }) => {
+    await apiLoginAs(page, "org-scope-root");
     const org = await orgAs(page.request, `Scope Org ${Date.now()}`);
     const prov = await page.request.post(`${API}/api/v1/orgs/${org.id}/providers`, {
       data: { name: `ScopeProv ${Date.now()}`, provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },

@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext } from "@playwright/test";
-import { API, selectDropdown } from "./helpers";
+import { API, MOCK_URL, selectDropdown } from "./helpers";
 
 async function verifiedSignupAndVerify(request: APIRequestContext, tag: string): Promise<string> {
   const email = `pw-${tag}-${Date.now()}-${Math.floor(Math.random() * 1e6)}@tollma.ai`;
@@ -39,7 +39,9 @@ test.describe("provider catalog", () => {
     await expect(card).toContainText("Gateway supported");
     const imgs = card.locator("img");
     if (await imgs.count()) {
-      await expect(imgs.first()).toHaveAttribute("src", "https://models.dev/logos/anthropic.svg");
+      // Vendored official mark wins over the remote URL by design (ProviderLogo:
+      // no hotlinking — local first, remote fallback, generic icon last).
+      await expect(imgs.first()).toHaveAttribute("src", "/providers/anthropic.svg");
       await expect(imgs.first()).toHaveAttribute("alt", /Anthropic logo/);
     }
     // Catalog-only filter hides gateway-supported rows.
@@ -104,23 +106,33 @@ test.describe("provider catalog", () => {
   test("provider connections keep working (API)", async ({ request }) => {
     await verifiedSignupAndVerify(request, "catalog-conn");
     const prov = await request.post(`${API}/api/v1/providers`, {
-      data: { name: "CatalogConn", provider_type: "CUSTOM", credentials: { base_url: "http://mock" } },
+      data: { name: "CatalogConn", provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },
     });
     expect(prov.ok(), await prov.text()).toBeTruthy();
     const val = await request.post(`${API}/api/v1/providers/${(await prov.json()).id}/validate`, { data: {} });
-    expect([200, 422]).toContain(val.status());
+    expect(val.status()).toBe(200);
   });
 
   test("admin catalog section shows stats + top providers (UI)", async ({ page, request }) => {
     const email = await verifiedSignupAndVerify(request, "catalog-admin");
     const { execSync } = await import("node:child_process");
-    execSync(`docker compose exec -T backend python scripts/promote_admin.py ${email}`, {
+    execSync(`docker compose exec -T platform-py python scripts/promote_admin.py ${email}`, {
       cwd: "/home/ond/Projects/ToLLms", shell: "/bin/bash", timeout: 60000,
     });
+    // Fresh jar: the project storageState session is a non-admin user and
+    // would hit the forbidden gate if the login submit is ever dropped.
+    await page.context().clearCookies();
     await page.goto("/login");
+    // Settle guard (D2 class): fill/click before hydration drops the submit.
+    await page.waitForLoadState("networkidle");
+    await expect(page.getByTestId("login-page")).toBeVisible({ timeout: 30000 });
     await page.getByTestId("login-email").fill(email);
     await page.getByTestId("login-password").fill("Password123");
     await page.getByTestId("login-submit").click();
+    // Let the login round-trip settle before navigating (else goto aborts it).
+    await page.waitForURL("**/", { timeout: 30000 });
+    const me = await page.request.get(`${API}/auth/me`);
+    expect(me.ok(), "admin login stuck a session").toBeTruthy();
     await page.goto("/admin#catalog");
     await expect(page.getByTestId("admin-catalog")).toBeVisible({ timeout: 30000 });
     await expect(page.getByTestId("admin-catalog-active")).not.toBeEmpty({ timeout: 30000 });

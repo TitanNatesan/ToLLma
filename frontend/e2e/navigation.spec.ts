@@ -1,6 +1,6 @@
 // Sidebar-first navigation: personal nav renders directly (no gear toggle).
 import { expect, test } from "@playwright/test";
-import { MOCK_URL, API, apiLoginAs } from "./helpers";
+import { MOCK_URL, API, apiLoginAs, clickCoveredButton } from "./helpers";
 
 test("personal nav renders directly without the gear toggle", async ({ page }) => {
   await apiLoginAs(page, "nav");
@@ -514,9 +514,9 @@ test("collapsed rail mirrors scope, controls, and shared nav visibility", async 
   const railToggle = page.getByTestId("rail-nav-toggle");
   await expect(railToggle).toBeVisible();
   await expect(railToggle).toHaveAttribute("aria-label", "Hide navigation");
-  await railToggle.click();
+  await clickCoveredButton(page, "rail-nav-toggle");
   await expect(railToggle).toHaveAttribute("aria-label", "Show navigation");
-  await page.getByTestId("rail-expand").click();
+  await clickCoveredButton(page, "rail-expand");
   await expect(page.getByTestId("sidebar-personal-nav")).toBeHidden({ timeout: 10000 });
   await expect(page.getByTestId("logout-btn")).toBeHidden({ timeout: 10000 });
   await expect(page.getByTestId("sidebar-footer")).toBeVisible();
@@ -543,7 +543,7 @@ test("collapsed rail mirrors scope, controls, and shared nav visibility", async 
   // Avatar opens the same workspace menu as the profile trigger.
   await page.getByTestId("left-sidebar-toggle").click();
   await expect(page.getByTestId("sidebar-reveal-rail")).toBeVisible({ timeout: 20000 });
-  await page.getByTestId("rail-profile-menu").click();
+  await clickCoveredButton(page, "rail-profile-menu");
   await expect(page.getByTestId("workspace-menu")).toBeVisible();
   await expect(page.getByTestId("workspace-menu-personal")).toBeVisible();
   await expect(page.getByTestId("workspace-menu-new-org")).toBeVisible();
@@ -556,7 +556,7 @@ test("collapsed rail mirrors scope, controls, and shared nav visibility", async 
   });
   expect(orgRes.ok(), await orgRes.text()).toBeTruthy();
   const orgId = (await orgRes.json()).id as string;
-  await page.getByTestId("rail-expand").click();
+  await clickCoveredButton(page, "rail-expand");
   await expect(page.getByTestId("sidebar-personal-nav")).toBeVisible({ timeout: 20000 });
   await page.goto(`/organizations/${orgId}`);
   await expect(page.getByTestId("sidebar-org-nav")).toBeVisible({ timeout: 20000 });
@@ -578,7 +578,7 @@ test("collapsed rail mirrors scope, controls, and shared nav visibility", async 
   await expect(page.getByTestId("rail-org-overview")).not.toHaveAttribute("aria-current", "page");
   // Personal icons are gone in org scope; expanding restores the org nav.
   await expect(page.getByTestId("rail-nav-chat")).toHaveCount(0);
-  await page.getByTestId("rail-expand").click();
+  await clickCoveredButton(page, "rail-expand");
   await expect(page.getByTestId("sidebar-org-nav")).toBeVisible({ timeout: 20000 });
   await expect(page.getByTestId("sidebar-org-providers")).toHaveAttribute("aria-current", "page");
 });
@@ -603,14 +603,14 @@ test("workspace menu is click-only, hover does not open it", async ({ page }) =>
   await expect(menu).toBeHidden({ timeout: 10000 });
 
   // Click opens, second click closes.
-  await trigger.click();
+  await trigger.click({ force: true });
   await expect(menu).toBeVisible({ timeout: 10000 });
   await expect(page.getByTestId("workspace-menu-personal")).toBeVisible({ timeout: 10000 });
-  await trigger.click();
+  await trigger.click({ force: true });
   await expect(menu).toBeHidden({ timeout: 10000 });
 
   // Click opens again, Escape closes.
-  await trigger.click();
+  await trigger.click({ force: true });
   await expect(menu).toBeVisible({ timeout: 10000 });
   await page.keyboard.press("Escape");
   await expect(menu).toBeHidden({ timeout: 10000 });

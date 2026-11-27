@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { MOCK_URL, API, apiLoginAs } from "./helpers";
+import { MOCK_URL, API, apiLoginAs, clickCoveredButton } from "./helpers";
 
 /** Organization sidebar mode + API-key model selector lifecycle. */
 
@@ -109,10 +109,10 @@ test.describe("org sidebar + key model lifecycle", () => {
     }
     await expect(page.getByTestId("rail-org-chat")).toHaveAttribute("aria-current", "page");
     await expect(page.getByTestId("rail-nav-toggle")).toHaveAttribute("aria-label", "Hide navigation");
-    await page.getByTestId("rail-profile-menu").click();
+    await clickCoveredButton(page, "rail-profile-menu");
     await expect(page.getByTestId("workspace-menu")).toBeVisible();
     await page.keyboard.press("Escape");
-    await page.getByTestId("rail-expand").click();
+    await clickCoveredButton(page, "rail-expand");
     await expect(page.getByTestId("sidebar-org-nav")).toBeVisible({ timeout: 20000 });
     await expect(page.getByTestId("sidebar-org-chat")).toHaveAttribute("aria-current", "page");
   });

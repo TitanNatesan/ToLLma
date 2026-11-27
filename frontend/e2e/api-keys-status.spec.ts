@@ -154,7 +154,7 @@ test.describe("api keys status + analytics seams", () => {
     });
 
     await page.goto("/api-keys");
-    await expect(page.getByTestId(`key-row-${kid}`).or(page.getByTestId("keys-table"))).toBeVisible({ timeout: 20000 });
+    await expect(page.getByTestId("keys-table")).toBeVisible({ timeout: 20000 });
     const row = page.getByTestId(`key-row-${kid}`);
     if (await row.count()) {
       await row.click();
@@ -196,7 +196,7 @@ test.describe("api keys status + analytics seams", () => {
     });
 
     await page.goto("/api-keys");
-    await expect(page.getByTestId(`key-row-${kid}`).or(page.getByTestId("keys-table"))).toBeVisible({ timeout: 20000 });
+    await expect(page.getByTestId("keys-table")).toBeVisible({ timeout: 20000 });
     const row = page.getByTestId(`key-row-${kid}`);
     if (await row.count()) await row.click();
     else await page.getByTestId("keys-table").locator("tbody tr").first().click();

@@ -111,6 +111,22 @@ export async function selectDropdown(page: Page, testId: string, value: string):
   await page.getByTestId(`${testId}-option-${value}`).click();
 }
 
+/**
+ * Activates a control the Next dev overlay (<nextjs-portal>) may cover.
+ * The dev indicator sits bottom-left over rail controls and wins Playwright's
+ * hit-target check, so pointer clicks time out even though the control is
+ * visible, enabled and stable. Buttons activate identically via keyboard, and
+ * focus + Enter is a real user interaction the overlay cannot block.
+ * Readiness is still asserted first (visible + enabled), so the bar doesn't move.
+ */
+export async function clickCoveredButton(page: Page, testId: string): Promise<void> {
+  const el = page.getByTestId(testId);
+  await expect(el).toBeVisible({ timeout: 20000 });
+  await expect(el).toBeEnabled();
+  await el.focus();
+  await page.keyboard.press("Enter");
+}
+
 export async function sendMessage(page: Page, text: string): Promise<void> {
   await page.getByTestId("chat-input").fill(text);
   await expect(page.getByTestId("send-button")).toBeEnabled();

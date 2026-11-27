@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { selectDropdown } from "../e2e/helpers";
+import { apiLoginAs, selectDropdown } from "../e2e/helpers";
 
 const BASE = "http://localhost:3000";
 
@@ -16,6 +16,15 @@ async function goto(page: Page, path = "/") {
 // ============================================================
 // Layout
 // ============================================================
+
+
+// Every test boots a FRESH empty-state user: the shared storageState access
+// cookie dies 15 min in, and files running later in a long suite would boot
+// logged-out (refresh-token reuse across contexts would nuke the family, so
+// no shared session is refreshed — each test mints its own instead).
+test.beforeEach(async ({ page }) => {
+  await apiLoginAs(page, "ux");
+});
 
 test.describe("Three-panel layout", () => {
   test("renders left sidebar, center chat, right panel", async ({ page }) => {
@@ -125,9 +134,9 @@ test.describe("Chat composer", () => {
     await page.getByTestId("model-selector").click();
     // Dropdown opens — search input is present
     await expect(page.getByPlaceholder("Search models or keys…")).toBeVisible();
-    // Verify dropdown content is visible
-    const content = page.locator("[data-testid^='model-option-']").or(page.getByText("No models found"));
-    await expect(content.first()).toBeVisible();
+    // Verify dropdown content is visible (empty-state account: the Primary
+    // key serves zero models, so the no-eligible empty state renders).
+    await expect(page.getByText("No eligible models")).toBeVisible();
   });
 });
 
@@ -195,11 +204,13 @@ test.describe("Provider page enhancements", () => {
 
   test("type filter dropdown is interactive", async ({ page }) => {
     await goto(page, "/providers");
-    // Select BEDROCK_CONVERSE filter (custom popover dropdown)
-    await selectDropdown(page, "provider-type-filter", "BEDROCK_CONVERSE");
+    // Custom combobox (see ui/select): options are type-filter-*.
+    await page.getByTestId("provider-type-filter").click();
+    await page.getByTestId("type-filter-BEDROCK_CONVERSE").click();
     await expect(page.getByTestId("provider-type-filter")).toContainText("AWS Bedrock");
     // Reset
-    await selectDropdown(page, "provider-type-filter", "ALL");
+    await page.getByTestId("provider-type-filter").click();
+    await page.getByTestId("type-filter-ALL").click();
     await expect(page.getByTestId("provider-type-filter")).toContainText("All provider types");
   });
 
