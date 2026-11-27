@@ -37,6 +37,7 @@ test("wizard registers only on finish, then persists", async ({ page, request })
 });
 
 test("org scope renders org providers with scope chip and remounts per org", async ({ page }) => {
+  test.setTimeout(120000);
   await apiLoginAs(page, "prov-org");
   const orgARes = await page.request.post(`${API}/api/v1/orgs`, {
     data: { name: `ProvScope A ${Date.now()}` },

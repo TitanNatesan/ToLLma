@@ -87,9 +87,9 @@ test("regeneration preserves every response and navigates between them", async (
 
   const nav = page.locator('[data-testid^="generation-nav-"]').last();
   await expect(nav).toBeVisible({ timeout: 25000 });
-  await expect(page.getByTestId("generation-page")).toContainText("Response 2 of 2");
-  await page.getByTestId("generation-prev").click();
-  await expect(page.getByTestId("generation-page")).toContainText("Response 1 of 2");
+  await expect(nav.getByTestId("generation-page")).toContainText("Response 2 of 2");
+  await nav.getByTestId("generation-prev").click();
+  await expect(nav.getByTestId("generation-page")).toContainText("Response 1 of 2");
 });
 
 test("branching from a message creates a linked conversation", async ({ page }) => {

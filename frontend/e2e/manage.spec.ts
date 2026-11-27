@@ -45,6 +45,11 @@ test("delete removes conversation and database row", async ({ page, request }) =
   const row = item.locator("..");
   await row.hover();
   await row.getByTitle("Delete", { exact: true }).click();
+  // Delete opens a confirm dialog (ConfirmDialog: key-confirm-dialog /
+  // key-confirm-action). The test must confirm or the row persists with the
+  // background marked aria-hidden/inert.
+  await expect(page.getByTestId("key-confirm-dialog")).toBeVisible({ timeout: 10000 });
+  await page.getByTestId("key-confirm-action").click();
   await expect(item).toHaveCount(0);
 
   await page.reload();
