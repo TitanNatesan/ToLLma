@@ -97,3 +97,29 @@ def test_probe_rejects_unknown_provider_type(s2_client, auth_headers):
 
 def test_probe_needs_auth(s2_client):
     assert s2_client.post("/internal/v1/probe", json=_probe_body()).status_code == 401
+
+
+def test_probe_cached_invalid_is_502_with_same_body(auth_headers):
+    """D1: cached-invalid probe returns the same 502 as fresh (status parity)."""
+    async def failing_probe(provider_type, credentials):
+        return False, "provider rejected credentials (401)", 12.0, []
+
+    seen: list = []
+    app = create_app(credential_provider=FakeCredentialProvider(),
+                     adapter_factory=make_adapter_factory(seen), probe_fn=failing_probe)
+    with TestClient(app) as client:
+        body = _probe_body(credentials={"api_key": "drift-cached-bad"})
+        fresh = client.post("/internal/v1/probe", json=body, headers=auth_headers)
+        assert fresh.status_code == 502, fresh.text
+        cached = client.post("/internal/v1/probe", json=body, headers=auth_headers)
+        assert cached.status_code == 502, cached.text
+        assert cached.json() == fresh.json()
+
+
+def test_probe_valid_still_200_cached_and_fresh(s2_client, auth_headers):
+    """D1: valid probes stay 200 on both fresh and cached paths."""
+    body = _probe_body(credentials={"api_key": "drift-valid"})
+    fresh = s2_client.post("/internal/v1/probe", json=body, headers=auth_headers)
+    cached = s2_client.post("/internal/v1/probe", json=body, headers=auth_headers)
+    assert fresh.status_code == 200 and cached.status_code == 200, (fresh.text, cached.text)
+    assert fresh.json()["valid"] is True and cached.json()["valid"] is True

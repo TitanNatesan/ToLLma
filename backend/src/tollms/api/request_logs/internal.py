@@ -366,8 +366,13 @@ def post_ledger_append(
 ) -> LedgerAppendResponse:
     header_rid = _require_request_id(x_request_id)
     # Envelope request_id must match the transport header (end-to-end §3).
-    if data.request_id != header_rid and data.row.get("request_id", data.request_id) != header_rid:
+    if data.request_id != header_rid:
         raise ValidationError("envelope request_id must match X-Request-ID")
+    # Fail-closed consistency: a row-carried request_id must agree with the
+    # envelope instead of being silently adopted (contract §3).
+    row_rid = data.row.get("request_id")
+    if row_rid is not None and str(row_rid) != data.request_id:
+        raise ValidationError("row request_id must match envelope request_id")
     _check_idempotency_shape(idempotency_key if idempotency_key is not None else data.idempotency_key)
     try:
         deduped, row_id = ledger_append(db, target=data.target, request_id=data.request_id, row=data.row)

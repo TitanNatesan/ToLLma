@@ -185,3 +185,27 @@ def test_health_endpoints_need_no_auth_or_db(s2_client):
     ready = s2_client.get("/health/ready")
     assert ready.status_code == 200
     assert ready.json()["valkey"] in ("reachable", "bypass")
+
+
+def test_invoke_non_stream_sets_request_id_header(s2_client, auth_headers):
+    """D4: non-stream invoke echoes X-Request-ID (parity with streaming)."""
+    body = invoke_body(request_id="drift-req-1")
+    resp = s2_client.post("/internal/v1/invoke", json=body, headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.headers.get("x-request-id") == "drift-req-1"
+
+
+def test_invoke_embeddings_sets_request_id_header(s2_client, auth_headers):
+    """D4: embeddings passthrough (JSONResponse branch) also echoes the header."""
+    body = invoke_body(endpoint="embeddings", prompt="embed me", request_id="drift-req-2")
+    resp = s2_client.post("/internal/v1/invoke", json=body, headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.headers.get("x-request-id") == "drift-req-2"
+
+
+def test_invoke_stream_sets_request_id_header(s2_client, auth_headers):
+    """D4 parity pin: streaming invoke already echoes X-Request-ID."""
+    body = invoke_body(stream=True, request_id="drift-req-3")
+    resp = s2_client.post("/internal/v1/invoke", json=body, headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.headers.get("x-request-id") == "drift-req-3"

@@ -61,7 +61,10 @@ async def probe(body: ProbeRequest, request: Request):
     hit = await manager.get(cache_key)
     if isinstance(hit, dict) and "valid" in hit:
         logger.info("s2 probe cache hit: %s", provider_type.value)
-        return ProbeResponse(**hit).model_dump(mode="json")
+        content = ProbeResponse(**hit).model_dump(mode="json")
+        if not content.get("valid", True):
+            return JSONResponse(status_code=502, content=content)
+        return content
 
     probe_fn = getattr(request.app.state, "probe_fn", None) or default_probe_fn
     valid, message, latency, discovered = await probe_fn(provider_type, credentials)

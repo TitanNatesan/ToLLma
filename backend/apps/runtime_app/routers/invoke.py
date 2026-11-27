@@ -81,8 +81,12 @@ async def invoke(body: UnifiedProviderRequest, request: Request):
         status, payload = provider_error_payload(exc, body.request_id)
         return JSONResponse(status_code=status, content=payload)
     if isinstance(result, JSONResponse):
+        result.headers["X-Request-ID"] = body.request_id
         return result
-    return ProviderResponseBody(**result).model_dump(mode="json")
+    return JSONResponse(
+        content=ProviderResponseBody(**result).model_dump(mode="json"),
+        headers={"X-Request-ID": body.request_id},
+    )
 
 
 async def _non_stream(adapter, body: UnifiedProviderRequest, endpoint: str, provider_key: str):
