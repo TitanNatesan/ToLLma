@@ -28,7 +28,7 @@ Global rules apply to every contract (§1–§3). Per-contract §4–§18 give f
 |---|---|---|
 | `X-Request-ID` | yes | Opaque correlation id, created at ingress, propagated every hop. NEW as a header; today only a local 8-hex access id (`main.py:182`) and `ClientMeta.request_id = uuid4 hex` (`api/public_gateway/service.py:117`). |
 | `X-Deadline-Ms` | yes | **Remaining** budget ms at send time; each hop decrements and takes `min(remaining, local timeout)`. NEW. |
-| `X-Service-Name/Version` | yes | e.g. `s1-gateway/0.1.0`. Callee rejects unknown callers. NEW. |
+| `X-Service-Name/Version` | yes | e.g. `gateway/0.1.0`. Callee rejects unknown callers. NEW. |
 | `Idempotency-Key` | no | Opaque ≤128 chars, shape `^[A-Za-z0-9:_\-.]{1,128}$` (`services/reliability/idempotency.py:59,61-84`); overlong/shape-bad ⇒ 422, never silent truncate/disable. |
 | `X-Tollma-Session-Key` | no | Opaque ≤128 cross-plane grouping, never auth (`api/public_gateway/service.py:113`). |
 

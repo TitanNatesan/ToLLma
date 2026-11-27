@@ -16,7 +16,8 @@ from fastapi import Request
 
 from tollms.core.exceptions import AuthenticationError, ForbiddenError, ServiceUnavailableError
 
-SERVICE_CALLER_PREFIX = "s1-"
+SERVICE_CALLER_PREFIX = "s1-"  # legacy-for-one-release: drop after gateway rename cutover
+GATEWAY_CALLER_PREFIX = "gateway"
 
 
 def _expected_token() -> str:
@@ -36,6 +37,7 @@ async def require_internal_auth(request: Request) -> None:
 
 
 def require_service_identity(identity: str | None, *, field: str = "service_identity") -> None:
-    """S2 accepts S1 callers only (``s1-<name>/<version>``). 403 otherwise."""
-    if not identity or not identity.lower().startswith(SERVICE_CALLER_PREFIX):
-        raise ForbiddenError(f"{field} must identify an s1 caller (got {identity!r})")
+    """S2 accepts ``s1-<name>/<version>`` (legacy) and the renamed ``gateway`` identity. 403 otherwise."""
+    lowered = (identity or "").lower()
+    if not lowered or not (lowered.startswith(SERVICE_CALLER_PREFIX) or lowered.startswith(GATEWAY_CALLER_PREFIX)):
+        raise ForbiddenError(f"{field} must identify an s1/gateway caller (got {identity!r})")

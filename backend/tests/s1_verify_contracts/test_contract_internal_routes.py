@@ -241,7 +241,7 @@ def test_s2_wire_guards_shape(monkeypatch):
     assert runtime_auth.SERVICE_CALLER_PREFIX == "s1-"
     with pytest.raises(ForbiddenError):
         runtime_auth.require_service_identity("evil/9.9")
-    runtime_auth.require_service_identity("s1-gateway/0.1.0")  # no raise
+    runtime_auth.require_service_identity("gateway/0.1.0")  # no raise
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "contracts-pytest-token")
     with pytest.raises(AuthenticationError):
         asyncio.run(runtime_auth.require_internal_auth(Request({"type": "http", "headers": []})))

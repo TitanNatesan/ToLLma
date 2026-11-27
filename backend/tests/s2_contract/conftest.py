@@ -55,7 +55,7 @@ def invoke_body(**overrides) -> dict:
         "request_id": uuid.uuid4().hex,
         "deadline_ms": 60000,
         "credential_ref": future_ref(),
-        "service_identity": "s1-gateway/0.1.0",
+        "service_identity": "gateway/0.1.0",
     }
     body.update(overrides)
     return body

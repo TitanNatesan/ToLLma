@@ -17,7 +17,7 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-SERVICE_NAME = "s1-gateway"
+SERVICE_NAME = "gateway"
 SERVICE_VERSION = "0.1.0"
 
 _INTERNAL_TIMEOUT_S = 50.0

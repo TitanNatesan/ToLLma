@@ -15,8 +15,8 @@
     },
     "service_identity": {
       "type": "string",
-      "pattern": "^s[1-4]-[a-z-]+/.+$",
-      "description": "e.g. 's1-gateway/0.1.0'. NEW."
+      "pattern": "^(s[1-4]-[a-z-]+/|gateway/).+$",
+      "description": "e.g. 'gateway/0.1.0'. NEW."
     },
     "idempotency_key": {
       "type": [

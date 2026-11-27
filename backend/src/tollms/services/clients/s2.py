@@ -34,7 +34,7 @@ def invoke_envelope(
     deadline_ms: int | None = None,
     credential_ref: dict[str, Any] | None = None,
     idempotency_key: str | None = None,
-    service_identity: str = "s1-gateway",
+    service_identity: str = "gateway",
 ) -> dict[str, Any]:
     """Contract-shaped ``UnifiedProviderRequest`` body (§4).
 

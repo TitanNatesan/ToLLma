@@ -26,7 +26,7 @@ from apps.runtime_app.wiring import default_adapter_factory, default_probe_fn
 
 logger = logging.getLogger(__name__)
 
-SERVICE_NAME = "s2-provider-runtime"
+SERVICE_NAME = "provider-runtime"
 SERVICE_VERSION = "0.1.0"
 
 
@@ -45,7 +45,7 @@ def create_app(
 ) -> FastAPI:
     """Seams are injectable for contract tests; production uses the defaults."""
     app = FastAPI(
-        title="ToLLma Provider Runtime (S2)",
+        title="ToLLma Provider Runtime",
         description="Versioned internal provider execution: invoke + probe.",
         version=SERVICE_VERSION,
         lifespan=lifespan,

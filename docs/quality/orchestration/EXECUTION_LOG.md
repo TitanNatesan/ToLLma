@@ -102,3 +102,12 @@
 - General: compose renames + canonical DNS values + old-DNS aliases + env.example + Dockerfile comments + runbook. `compose config` exit 0; 3 services recreated healthy (8101/8102/8000); DNS new+old resolve same IP; residual hits = intentional aliases only.
 - Tester: 3 e2e exec refs → platform-workspace; grep-after zero old refs; logic untouched.
 - Note: `up -d` materialized 3 new image names (cache-reused layers, no Dockerfile content change).
+
+## 2026-11-27 — Naming Wave 2 dispatched (backend + tester + general, parallel file ownership)
+- backend: W2.1–W2.4 code (SERVICE_NAME/bodies/titles, base.py + s2.py sender flip, gateway_app wording, auth.py dual-accept).
+- tester: test literals → gateway + dual-accept test extension (edits only; joint suite run after all land).
+- general: contracts schemas/fixtures + INTER_SERVICE_CONTRACTS identity values only.
+
+## 2026-11-27 — Naming Wave 2 VERIFIED + committed
+- Joint run: 68 passed + 5 env-docs fails (pre-existing container-missing-docs, green on host); identity tests green, dual-accept proven both prefixes, evil rejected; no schema-pattern hit in tests.
+- Schema pattern widened to dual-accept (behavior-verified: gateway/legacy match, evil/versionless reject).

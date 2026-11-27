@@ -235,7 +235,7 @@
     },
     "service_identity": {
       "type": "string",
-      "description": "Caller identity 's1-gateway/<version>' (NEW; S2 accepts only S1)."
+      "description": "Caller identity 'gateway/<version>' (NEW; S2 accepts only S1)."
     }
   },
   "required": [

@@ -191,6 +191,11 @@ def test_invoke_auth_matrix(s2_client, monkeypatch, auth_headers):
 
 
 def test_invoke_rejects_non_s1_identity(s2_client, auth_headers):
+    for ok_identity in ("gateway/0.1.0", "s1-gateway/0.1.0"):  # renamed + legacy-for-one-release
+        resp = s2_client.post("/internal/v1/invoke",
+                               json=invoke_body(service_identity=ok_identity),
+                               headers=auth_headers)
+        assert resp.status_code == 200, (ok_identity, resp.text)
     resp = s2_client.post("/internal/v1/invoke",
                            json=invoke_body(service_identity="evil/9.9"),
                            headers=auth_headers)

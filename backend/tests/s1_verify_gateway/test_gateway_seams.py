@@ -51,7 +51,7 @@ def test_service_headers_never_carry_secrets():
     )
     assert headers["X-Request-ID"] == "r1"
     assert headers["X-Deadline-Ms"] == "500"
-    assert headers["X-Service-Name"] == "s1-gateway"
+    assert headers["X-Service-Name"] == "gateway"
     assert headers["Idempotency-Key"] == "k" * 128  # capped, never raw bulk
     assert "Authorization" not in headers
     assert all("key" not in k.lower() or k == "Idempotency-Key"
@@ -85,7 +85,7 @@ def test_invoke_envelope_contract_shape():
     assert env["endpoint"] == "chat_completions"
     assert env["request_id"] == "req-1"
     assert env["deadline_ms"] == 1000
-    assert env["service_identity"] == "s1-gateway"
+    assert env["service_identity"] == "gateway"
     assert env["idempotency_key"] == "idem"
     assert env["messages"][0] == {
         "role": "user", "content": "hi", "media": [], "extra": {},
