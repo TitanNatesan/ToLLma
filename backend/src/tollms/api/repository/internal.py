@@ -109,6 +109,20 @@ def model_entry(db: Session, *, model_id: str, provider_type: str | None = None)
         model = db.scalar(
             select(AIModel).join(AIModel.provider).where(AIModel.model_id == text).limit(1)
         )
+    if model is None:
+        # Hint-prefixed labels (``provider/model``) address the bare tail:
+        # ``AIModel.model_id`` rows store the tail, and the edge
+        # ``resolve_model`` splits hint/tail the same way. Exact full-label
+        # rows keep priority — this tail fallback only runs on exact miss.
+        from tollms.services.gateway.model_resolution import _split_hint
+
+        _, tail = _split_hint(text)
+        if tail != text:
+            model = db.scalar(select(AIModel).where(AIModel.model_id == tail).limit(1))
+            if model is None and provider_type:
+                model = db.scalar(
+                    select(AIModel).join(AIModel.provider).where(AIModel.model_id == tail).limit(1)
+                )
     repo = None
     try:
         repo = find_for_model(db, provider_type, text)
