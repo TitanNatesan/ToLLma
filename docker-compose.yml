@@ -21,6 +21,7 @@ services:
     build: { context: ./backend }
     container_name: tollms-backend
     env_file: [ .env ]
+    extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
     ports: [ "${BACKEND_PORT}:8000" ]
     # Backstop only (Stage 8): 4g / 2cpu headroom cap pending real memory
@@ -56,6 +57,7 @@ services:
     build: { context: ./backend }
     container_name: tollms-gateway-py
     env_file: [ .env ]
+    extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
     ports: [ "${GATEWAY_PORT:-8101}:8000" ]
     command: [ "uvicorn", "apps.gateway_app.main:app", "--host", "0.0.0.0", "--port", "8000" ]
@@ -81,6 +83,7 @@ services:
     build: { context: ./backend }
     container_name: tollms-runtime-py
     env_file: [ .env ]
+    extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
     ports: [ "${RUNTIME_PORT:-8102}:8000" ]
     command: [ "uvicorn", "apps.runtime_app.main:app", "--host", "0.0.0.0", "--port", "8000" ]
@@ -106,6 +109,7 @@ services:
     build: { context: ./backend }
     container_name: tollms-platform-py
     env_file: [ .env ]
+    extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
     ports: [ "${BACKEND_PORT:-8000}:8000" ]
     command: [ "uvicorn", "apps.platform_app.main:app", "--host", "0.0.0.0", "--port", "8000" ]

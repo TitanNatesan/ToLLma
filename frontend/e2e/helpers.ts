@@ -128,8 +128,22 @@ export async function wizardRegister(
   opts: { name: string; type?: string; baseUrl?: string; onlyModelIds?: string[] },
 ): Promise<void> {
   await page.goto("/providers");
-  await page.evaluate(() => localStorage.clear());
+  // D2: settle before touching storage. Reloading mid-hydration drops the
+  // session client-side and the reloaded page falls back to the login form
+  // (deterministic in probes: bare goto -> immediate reload == /login, even
+  // with no clear at all). Only reload once bootstrap has finished.
+  await expect(page.getByTestId("add-provider")).toBeVisible({ timeout: 20000 });
+  // A full clear would also wipe `tollma_access_token` (src/store/auth.ts),
+  // logging the user out the same way. Preserve the token; every other key
+  // is still cleared as before (wizard drafts reset, the point of this).
+  await page.evaluate(() => {
+    const token = localStorage.getItem("tollma_access_token");
+    localStorage.clear();
+    if (token !== null) localStorage.setItem("tollma_access_token", token);
+  });
   await page.reload();
+  // Re-bootstrap before the caller clicks: same race, same guard.
+  await expect(page.getByTestId("add-provider")).toBeVisible({ timeout: 20000 });
   await page.getByTestId("add-provider").click();
   await page.getByTestId("provider-name").fill(opts.name);
   if (opts.type) await page.getByTestId(`provider-platform-${opts.type}`).click();

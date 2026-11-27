@@ -18,7 +18,19 @@ test("signup, verify, login, me, logout", async ({ page }) => {
   await page.getByTestId("signup-password").fill("Password123");
   await page.getByTestId("signup-age-confirm").check();
   await page.getByTestId("signup-submit").click();
-  await expect(page).toHaveURL("/", { timeout: 15000 });
+  // Backend branches on SMTP delivery: SMTP-down reports
+  // verification_sent=false and the app auto-logs-in to "/"; SMTP-up
+  // reports verification_sent=true and the app shows the verification-sent
+  // UI and lands on "/login" (AuthCard gate). Accept either; the dedicated
+  // SMTP-up test below pins the mocked branch contract.
+  await expect(page).toHaveURL(/\/(\?.*)?$|\/login(\?.*)?$/, { timeout: 15000 });
+  if (new URL(page.url()).pathname === "/login") {
+    await expect(page.getByTestId("login-page")).toBeVisible();
+    await expect(page.getByText("Verification email sent")).toBeVisible();
+    // Signup still planted the session cookies, so the app is authenticated
+    // behind the gate; continue the session assertions from "/".
+    await page.goto("/");
+  }
 
   // Session bootstrapped: avatar shows the account.
   await expect(page.getByTestId("user-avatar")).toBeVisible({ timeout: 15000 });
@@ -41,6 +53,42 @@ test("signup, verify, login, me, logout", async ({ page }) => {
   await expect(page).toHaveURL(/\/login/);
   await page.goto("/providers");
   await expect(page).toHaveURL(/\/login/);
+});
+
+test("signup with SMTP up shows verification-sent UI and lands on login", async ({ page }) => {
+  // D3: the live-backend test above covers the SMTP-down path
+  // (verification_sent=false → auto-login to "/"). SMTP availability is
+  // environment-dependent and cannot be toggled per-test against the real
+  // backend, so this test mocks a verification_sent=true signup response to
+  // deterministically cover the SMTP-up branch (AuthCard gate:
+  // verification_sent !== false → toast + router.push("/login")).
+  // Two explicit tests beat one env-conditional test: each path asserts its
+  // own contract and neither can silently mask the other.
+  await page.route("**/auth/signup", async (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        user: {
+          id: "22222222-2222-2222-2222-222222222222",
+          email: "pw-smtp-up@tollma.ai",
+          email_verified: false,
+        },
+        access_token: "mock-smtp-up-token",
+        verification_sent: true,
+        debug_verification_token: null,
+      }),
+    }),
+  );
+  await page.goto("/signup");
+  await page.getByTestId("signup-email").fill("pw-smtp-up@tollma.ai");
+  await page.getByTestId("signup-password").fill("Password123");
+  await page.getByTestId("signup-age-confirm").check();
+  await page.getByTestId("signup-submit").click();
+  // SMTP-up contract: verification-sent UI, NOT an auto-login to "/".
+  await expect(page).toHaveURL(/\/login/, { timeout: 15000 });
+  await expect(page.getByTestId("login-page")).toBeVisible({ timeout: 15000 });
+  await expect(page.getByText("Verification email sent")).toBeVisible({ timeout: 15000 });
 });
 
 test("login rejects bad credentials", async ({ page }) => {
