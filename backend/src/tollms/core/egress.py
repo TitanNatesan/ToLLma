@@ -4,6 +4,14 @@
 (rejects private/loopback/link-local/multicast/reserved/unspecified for
 EVERY resolved A/AAAA record — kills DNS rebinding), and `safe_join`
 re-validates each redirect hop. Timeouts/response caps enforced by callers.
+
+Non-prod exception: the exact hostname `host.docker.internal` (any port) is
+allowed when `settings.environment != "prod"` so the containerized backend
+can reach the host-side local e2e mock LLM server
+(frontend/e2e/helpers.ts `MOCK_URL`). The hostname still resolves to a
+private address, so its resolved-IP pinning is skipped as well — but ONLY
+for this exact hostname, and NEVER in prod (prod behavior is byte-identical
+to the deny-all path). No other private/loopback/metadata host is exempted.
 """
 
 import ipaddress
@@ -11,10 +19,27 @@ import logging
 import socket
 import urllib.parse
 
+from tollms.core.config import get_settings
+
 logger = logging.getLogger(__name__)
 
 MAX_URL_LEN = 2048
 RESOLVE_TIMEOUT_SECONDS = 5.0
+
+# Exact Docker Desktop / bridge magic hostname for the dev host. Matched by
+# equality only — never suffix/prefix — so subdomains
+# (`evil.host.docker.internal`) and lookalikes
+# (`host.docker.internal.evil.com`) still fall through to the deny path.
+_E2E_MOCK_HOST = "host.docker.internal"
+
+
+def _non_prod_env() -> bool:
+    """True unless the app runs in prod. Fail-closed: unreadable settings deny."""
+    try:
+        env = get_settings().environment
+    except Exception:
+        return False
+    return str(env or "").strip().lower() != "prod"
 
 
 class UnsafeEgressError(ValueError):
@@ -50,8 +75,15 @@ def assert_safe_url(raw_url: str, *, resolve_dns: bool = True) -> str:
     if "@" in (parts.netloc or ""):
         raise UnsafeEgressError("provider URL must not embed credentials")
     host = parts.hostname.lower()
-    if host == "localhost" or host.endswith(
-        (".localhost", ".local", ".internal", ".lan", ".localdomain", ".invalid")
+    # SECURITY: narrow non-prod exception for the local e2e mock LLM server
+    # (containerized backend -> host gateway). Exact hostname + non-prod only;
+    # every other private/local/metadata host is still refused in ALL envs.
+    e2e_mock_host = host == _E2E_MOCK_HOST and _non_prod_env()
+    if not e2e_mock_host and (
+        host == "localhost"
+        or host.endswith(
+            (".localhost", ".local", ".internal", ".lan", ".localdomain", ".invalid")
+        )
     ):
         raise UnsafeEgressError("refused egress to non-public address (local)")
     try:
@@ -75,9 +107,13 @@ def assert_safe_url(raw_url: str, *, resolve_dns: bool = True) -> str:
         raise UnsafeEgressError("provider host does not resolve")
     for info in infos:
         try:
-            _reject_ip(ipaddress.ip_address(info[4][0]), what="resolved")
+            resolved = ipaddress.ip_address(info[4][0])
         except ValueError:
             raise UnsafeEgressError("provider host does not resolve") from None
+        # The e2e mock host deliberately resolves to a private gateway IP;
+        # its exemption was granted above (exact host + non-prod only).
+        if not e2e_mock_host:
+            _reject_ip(resolved, what="resolved")
     return parts.geturl()
 
 
