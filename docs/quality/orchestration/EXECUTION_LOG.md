@@ -82,3 +82,9 @@
 - Evidence: host 3-file 32 passed (/tmp/be-paths-host-20261127-2201.log); container 3-file 20 passed + 12 FileNotFoundError /docs (docs/ absent in platform-py: compose mounts ./backend:/app only, image never COPYs docs — INFRA, not test-fixable); container C5 + failover matrix 33 passed (/tmp/be-c5-20261127_2203.log). No assertion weakened.
 - Decision: NO compose/image change now (keep running stack stable through acceptance); 12 container docs-fails documented as staged test-env improvement (mount ./docs:/docs:ro into py services or COPY docs/ into image; tests go green unmodified). Authoritative for docs-dependent suites = host run (green).
 - Reviewer dispatched (ses_de22376ddffeccFPC5bj5zzpha) on the 4 test files.
+
+## 2026-11-27 — Review APPROVED + acceptance written
+- Reviewer (ses_de22376ddffeccFPC5bj5zzpha): 4/4 test files APPROVED, no rework (one optional comment nit at test_infra_e2e.py:411, logged as future nit, no behavior impact).
+- Committed test fixes + tracker + register + discovery/spec/catalog + checkpoints as 7bdff4d (tracked tree clean).
+- REQUIREMENT_TRACKER.md closed: all 12 module rows VERIFIED with evidence.
+- FINAL_ACCEPTANCE_REPORT.md written → decision VERIFIED WITH ACCEPTED LIMITATIONS.
