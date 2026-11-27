@@ -100,7 +100,9 @@ def test_edit_creates_sibling_leaving_original_untouched(
     assert body["message"]["parent_message_id"] is None
     assert body["regeneration_started"] is True
     assert body["regenerating_message_id"] not in (None, str(user_message.id))
-    assert body["versions"] == []
+    assert [(v["version_number"], v["content"]) for v in body["versions"]] == [
+        (1, "first version"), (2, "second version"),
+    ]
     assert body["current_version"] == 2
 
     db.expire_all()
@@ -123,6 +125,47 @@ def test_edit_creates_sibling_leaving_original_untouched(
     path = client.get(f"/api/v1/conversations/{conversation.id}/path").json()
     assert [m["id"] for m in path["path"]][-2:] == [body["message"]["id"], body["regenerating_message_id"]]
     assert path["active_leaf_id"] == body["regenerating_message_id"]
+
+
+def test_edit_message_snapshots_versions(
+    db: Session, client, user_factory, provider_factory, model_factory, fake
+):
+    """Rule B audit trail: the sibling carries v1 (pre-edit) + v2 (edited) snapshots.
+
+    versions_count feeds the history affordance in message_reads and
+    GET .../history serves the dialog payload; the original node keeps
+    no versions and stays byte-identical.
+    """
+    from tollms.api.keys.service import ensure_primary_key
+
+    user_factory()
+    provider = provider_factory()
+    model = model_factory(provider["id"])
+    _conversation, user_message, _ = _seed(db, client, provider, model, with_assistant=False)
+    user_id = uuid.UUID(client.get("/auth/me").json()["id"])
+    key_id = ensure_primary_key(db, user_id).id
+
+    r = client.patch(
+        f"/api/v1/messages/{user_message.id}",
+        params={"key_id": str(key_id)},
+        json={"content": "second version"},
+    )
+    assert r.status_code == 200, r.text
+    sibling_id = r.json()["message"]["id"]
+    assert sibling_id != str(user_message.id)
+
+    assert client.get(f"/api/v1/messages/{sibling_id}").json()["versions_count"] == 2
+
+    history = client.get(f"/api/v1/messages/{sibling_id}/history").json()
+    assert history["current_content"] == "second version"
+    assert history["current_version"] == 2
+    assert [(v["version_number"], v["content"]) for v in history["versions"]] == [
+        (1, "first version"), (2, "second version"),
+    ]
+
+    db.expire_all()
+    assert get_message(db, user_message.id).content == "first version"
+    assert client.get(f"/api/v1/messages/{user_message.id}/history").json()["versions"] == []
 
 
 def test_edit_message_regenerates_following_response(

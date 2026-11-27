@@ -46,3 +46,4 @@ Source: module-cell 14-item reports. Only the orchestrator adds rows and disposi
 | E2E-APP-003 | manage UI delete | P3 | FIXED 2026-11-27, VERIFY PENDING e2e | UI reports delete success but row resurrects after reload (backend DELETE verified working via API) | frontend cache/invalidation fix | pending | cell-e2e-triage |
 | E2E-APP-004 | model repository lookup | P4 | FIXED 2026-11-27 | Tie-break stands by ruling; spec pins openai/gpt-4o (green) + drawer threads providerHint (16/16 vitest, tsc clean) | qualified pin + hint passthrough | cell-tester + cell-frontend |
 
+| E2E-APP-005 | message history versions | P3 | FIXED 2026-11-27, VERIFY PENDING e2e | Rule B branching wrote no MessageVersion snapshots, so history dialog/test contract unmeetable (pre-existing design gap) | write v1/v2 snapshots on edit + assistant gate on version_number | hermetic version tests green; conv-intel:37 e2e pending | orchestrator ruling (Option A) |

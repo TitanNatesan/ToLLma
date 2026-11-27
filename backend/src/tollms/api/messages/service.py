@@ -144,8 +144,10 @@ async def edit_message(
 ) -> tuple[Message, list[MessageVersion], Message | None]:
     """Branching edit (Rule B): new user sibling + new assistant child.
 
-    The edited node stays untouched (no MessageVersion snapshots — the node
-    itself is new, so legacy per-node history is left alone). The sibling
+    The edited node stays untouched; the sibling carries the edit lineage
+    as MessageVersion snapshots (v1 = pre-edit content, v2 = edited
+    content), so message_reads versions_count and GET .../history expose
+    the v1 -> v2 audit trail the history dialog renders. The sibling
     takes the edited node's parent (NULL root included: Rule B multi-root),
     the child hangs under the sibling, and the active leaf moves to the
     child. The key gate runs BEFORE any mutation, so a denied regeneration
@@ -229,13 +231,25 @@ async def edit_message(
         if conv_service._sibling_version_conflict(exc):
             raise ConflictError("message version conflict, retry the edit")
         raise
+    versions = [
+        MessageVersion(
+            message_id=edited.id, user_id=user_id, version_number=1,
+            content=message.content, edited_by="user",
+        ),
+        MessageVersion(
+            message_id=edited.id, user_id=user_id, version_number=2,
+            content=edited.content, edited_by="user",
+        ),
+    ]
+    db.add_all(versions)
+    db.commit()
     child = await start_child_assistant(
         db, prompt_msg=edited, parent_id=edited.id,
         user_id=user_id, provider_id=target_provider_id, model_id=target_model_id,
         key_id=key_id, transport=transport, session_factory=session_factory,
         session_id=session_id, client_ip=client_ip,
     )
-    return edited, [], child
+    return edited, versions, child
 
 
 async def regenerate_message(

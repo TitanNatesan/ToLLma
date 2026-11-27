@@ -478,7 +478,7 @@ function MessageViewInner({
   );
   // History exists only when the message has edit versions (user) or more
   // than one generation (assistant).
-  const hasHistory = isUser ? (msg.versions_count ?? 0) > 1 : generations.length > 1;
+  const hasHistory = isUser ? (msg.versions_count ?? 0) > 1 : generations.length > 1 || (msg.version_number ?? 1) > 1;
 
   const metadata = msg.metadata;
   const sources = (metadata?.sources as CitationSource[] | undefined) ?? messageSources;
