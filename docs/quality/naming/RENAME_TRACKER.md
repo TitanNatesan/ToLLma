@@ -16,16 +16,16 @@ Only the orchestrator moves rows to APPROVED/VERIFIED. Source of truth for mappi
 | Wave | Scope | Status |
 |---|---|---|
 | 0 Decision | canonical set recorded | DONE (pre-existing) |
-| 1 Compose + env values + runbook | W1.1–W1.5 (service renames + canonical DNS values + old-DNS aliases + docs/exec parity) | APPROVED — in progress |
-| 2 Python identity strings | W2.1–W2.5 (SERVICE_NAME/bodies/titles, caller prefix dual-accept, fixtures) | APPROVED — pending Wave 1 green |
-| 3 Rust crate + identity | W3.1–W3.6 (dir+crate, upstream renames, identity/headers/keys, hardenings, rules path) | APPROVED — pending Wave 2 green |
+| 1 Compose + env values + runbook | W1.1–W1.5 (service renames + canonical DNS values + old-DNS aliases + docs/exec parity) | VERIFIED (config parses; 3 services healthy; DNS both ways; e2e catalog proof green) |
+| 2 Python identity strings | W2.1–W2.5 (SERVICE_NAME/bodies/titles, caller prefix dual-accept, fixtures + schema pattern dual-accept) | VERIFIED (68 passed; 5 env-docs fails green-on-host; dual-accept proven; evil still 403) |
+| 3 Rust crate + identity | W3.1–W3.6 (dir+crate, upstream renames, identity/headers/keys dual-publish, hardenings, rules path) | VERIFIED (87/87, clippy 0, fmt clean; 1 Wave-2-induced failure fixed in-wave) |
 | 4 Env versioning | SKIP (default, never requested) | SKIP |
 | 5 Frontend + monolith retirement | rides traffic cutover, never solo | DEFERRED |
 
 ## Low-risk renames (non-service)
 | Current | Proposed | Location | Status | Evidence |
 |---|---|---|---|---|
-| L1–L17 (audit §3B) | per mapping | backend (L1–L5) / frontend (L6–L11, L15–L16) / e2e (L12–L14, L17) | APPROVED — batched after Wave 3 | NAMING_AUDIT.md §3B |
+| L1–L17 (audit §3B) | per mapping | VERIFIED — backend L1–L5 (facade deleted, zero dangling), frontend (542 vitest, tsc/lint clean), tester L12–L14/L17 + L8/L10 unblock; stale test-name fixed; `useIntelligenceMutations` export KEPT | NAMING_AUDIT.md §3B |
 
 ## High-risk renames (separate)
 | Current | Proposed | Location | Status | Reason blocked or gate |

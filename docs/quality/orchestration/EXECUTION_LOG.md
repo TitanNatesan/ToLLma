@@ -129,3 +129,9 @@
 - backend L1–L5 all DONE (incl. L3 repoint-to-two-targets + facade delete; zero dangling refs; container import checks ok).
 - frontend L6–L11, L15–L16 all DONE (542 vitest, tsc + lint clean); Shell/AppShell split documented.
 - tester L12–L14, L17 DONE (renames as R, discovery intact, titles split bodies-verbatim); L8/L10 unblocked via test updates, landed + fully green; useIntelligenceMutations export name KEPT.
+
+## 2026-11-27 — Naming mission CLOSED
+- Waves 1+2+3 + L-series all VERIFIED (implementation + gates + independent review 4/4 APPROVED + e2e live proof green).
+- Leftovers closed: stale test-name, schema wording, report command line, rust stale comment (all verified).
+- Final sweep: zero unexplained stale refs (compat/history/by-design classified in NAMING_FINAL_REPORT).
+- Tracker: all waves + L-series VERIFIED (Wave 4 SKIP, Wave 5 DEFERRED). Report: docs/quality/naming/NAMING_FINAL_REPORT.md.

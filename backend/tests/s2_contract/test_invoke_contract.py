@@ -190,7 +190,7 @@ def test_invoke_auth_matrix(s2_client, monkeypatch, auth_headers):
     assert unconfigured.status_code == 503  # fail closed, never open
 
 
-def test_invoke_rejects_non_s1_identity(s2_client, auth_headers):
+def test_invoke_identity_gate_accepts_canonical_and_legacy(s2_client, auth_headers):
     for ok_identity in ("gateway/0.1.0", "s1-gateway/0.1.0"):  # renamed + legacy-for-one-release
         resp = s2_client.post("/internal/v1/invoke",
                                json=invoke_body(service_identity=ok_identity),

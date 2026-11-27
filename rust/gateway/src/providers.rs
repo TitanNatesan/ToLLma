@@ -228,7 +228,7 @@ pub trait LedgerSink: Clone + Send + Sync + 'static {
     ) -> Result<(), AppError>;
 }
 
-// --- stub (tests + local dev without platform-py) ----------------------------
+// --- stub (tests + local dev without platform-workspace) ----------------------------
 
 #[derive(Debug, Clone, Default)]
 pub struct StubProviders {
