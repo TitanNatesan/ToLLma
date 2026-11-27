@@ -295,6 +295,19 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
   // Reply sources derived from the turn's attachments (stable identities so
   // MessageView memoization survives streaming re-renders).
   const sourcesByMessage = useMemo(() => deriveSources(allMessages), [allMessages]);
+  // Parent-user version counts per message (edited exchanges): the assistant
+  // answer to an edited prompt inherits the exchange's history affordance
+  // (see MessageView hasHistory). Map lookups keep render O(1).
+  const parentVersionsById = useMemo(() => {
+    const byId = new Map(allMessages.map((m) => [m.id, m]));
+    const out = new Map<string, number>();
+    for (const m of allMessages) {
+      const parent = m.parent_message_id ? byId.get(m.parent_message_id) : undefined;
+      const count = parent?.versions_count;
+      if (typeof count === "number") out.set(m.id, count);
+    }
+    return out;
+  }, [allMessages]);
 
   // Follow-new-messages preference: AI Elements Conversation (stick-to-bottom)
   // when on, a plain scroll container when the user opted out.
@@ -1205,6 +1218,7 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
               sources={sourcesByMessage.get(m.id)}
               onActivateGeneration={handleActivateGeneration}
               siblingIds={siblingIdsById.get(m.id)}
+              exchangeVersionsCount={parentVersionsById.get(m.id)}
               onSelectSibling={!isOpt && !streaming ? handleSelectBranch : undefined}
               siblingBusy={selectMutation.isPending}
               // Editing, regenerating, or branching mid-stream would race the

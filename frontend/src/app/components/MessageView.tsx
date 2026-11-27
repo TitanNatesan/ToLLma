@@ -280,6 +280,10 @@ export interface ChatMessageProps {
   onActivateGeneration?: (messageId: string, runId: string) => void;
   /** Same-parent message ids (version order) for branch navigation. */
   siblingIds?: string[] | null;
+  /** Versions on the parent user message (edited exchanges): the assistant
+      answer to an edited prompt inherits the exchange's history affordance.
+      The version dialog itself always reads the opened message's own rows. */
+  exchangeVersionsCount?: number | null;
   onSelectSibling?: (messageId: string) => void;
   siblingBusy?: boolean;
 }
@@ -398,6 +402,7 @@ function MessageViewInner({
   onBranch,
   onActivateGeneration,
   siblingIds,
+  exchangeVersionsCount,
   onSelectSibling,
   siblingBusy,
 }: ChatMessageProps) {
@@ -477,8 +482,12 @@ function MessageViewInner({
     generations.findIndex((run) => run.id === msg.active_generation_id),
   );
   // History exists only when the message has edit versions (user) or more
-  // than one generation (assistant).
-  const hasHistory = isUser ? (msg.versions_count ?? 0) > 1 : generations.length > 1 || (msg.version_number ?? 1) > 1;
+  // than one generation (assistant). An assistant answer to an edited
+  // prompt also inherits the exchange's affordance via the parent's
+  // versions; the dialog itself always reads the opened message's rows.
+  const hasHistory = isUser
+    ? (msg.versions_count ?? 0) > 1
+    : generations.length > 1 || (exchangeVersionsCount ?? 0) > 1;
 
   const metadata = msg.metadata;
   const sources = (metadata?.sources as CitationSource[] | undefined) ?? messageSources;
@@ -934,6 +943,7 @@ export const MessageView = memo(MessageViewInner, (prev, next) => (
   !!prev.onBranch === !!next.onBranch &&
   !!prev.onActivateGeneration === !!next.onActivateGeneration &&
   prev.siblingIds === next.siblingIds &&
+  prev.exchangeVersionsCount === next.exchangeVersionsCount &&
   !!prev.onSelectSibling === !!next.onSelectSibling &&
   prev.siblingBusy === next.siblingBusy
 ));
