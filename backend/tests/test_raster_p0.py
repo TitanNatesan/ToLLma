@@ -96,9 +96,12 @@ def _encrypted_pdf() -> bytes:
 class _FakeOcr:
     """OCR stub returning one sufficient page per input image, in order."""
 
-    def __init__(self, markers: list[str] | None = None, fail: bool = False):
+    def __init__(self, markers: list[str] | None = None, fail: bool = False,
+                 code: str = "PROVIDER_ERROR", message: str = "provider down"):
         self.markers = markers
         self.fail = fail
+        self.code = code
+        self.message = message
         self.calls: list[list[dict]] = []
 
     async def extract(self, documents, idempotency_key=None):
@@ -108,8 +111,8 @@ class _FakeOcr:
             n = len(d["images_b64"])
             if self.fail:
                 out.append({"doc_id": d["doc_id"], "status": "failed",
-                            "result": None, "error": "provider down",
-                            "error_code": "PROVIDER_ERROR"})
+                            "result": None, "error": self.message,
+                            "error_code": self.code})
                 continue
             pages = []
             for i in range(n):
@@ -212,6 +215,24 @@ def test_ocr_failure_fails_closed():
                   data=_scanned_pdf(1), extraction_service=fake)
     assert res.status == "failed" and res.text == ""
     assert res.error_code == "PROVIDER_ERROR"
+
+
+def test_ocr_empty_content_failure_is_validation_error():
+    """Empty-content OCR outcome (service ran, found no text) is 422, not 502.
+
+    Contract pin for the blank-scanned-PDF taxonomy: deterministic empty
+    content is a client/content matter (VALIDATION_ERROR, never retryable)
+    and indexes nothing. PROVIDER_ERROR stays reserved for genuine provider
+    failures (provider-down still 502, see test_ocr_failure_fails_closed).
+    """
+    fake = _FakeOcr(fail=True, code="VALIDATION_ERROR",
+                    message="no text detected in 1 page(s)")
+    res = _ingest(filename="scan.pdf", content_type="application/pdf",
+                  data=_blank_pdf(), extraction_service=fake)
+    assert res.status == "failed" and res.text == ""
+    assert res.method == "ocr"
+    assert res.error_code == "VALIDATION_ERROR"
+    assert "no text detected" in res.error
 
 
 # --- fail-closed limits ---

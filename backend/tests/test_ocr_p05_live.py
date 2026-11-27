@@ -221,8 +221,12 @@ def test_scanned_pdf_without_service_is_model_unavailable():
 
 def test_scanned_pdf_live_service_fails_closed_no_images():
     """Capability is confirmed, so a blank PDF reaches the service and fails
-    closed on content (no page images, no native text) -- VALIDATION_ERROR,
-    never fabricated text. No vision calls (zero images posted)."""
+    closed on content (no extractable text) -- VALIDATION_ERROR, never
+    fabricated text. The rasterizer sends the rendered blank page (so the
+    service runs inference and reports no text); the pre-rasterizer
+    "no page images" wire shape no longer applies, but the taxonomy pin --
+    empty content is a 422 validation matter, never a 502 provider failure
+    -- is unchanged."""
     base = _discover_ocr_base()
     if base is None:
         pytest.skip("INFRA ocr unreachable from host")
@@ -232,7 +236,7 @@ def test_scanned_pdf_live_service_fails_closed_no_images():
     assert res.status == "failed"
     assert res.method == "ocr"
     assert res.error_code == "VALIDATION_ERROR"  # confirmed capability, empty content
-    assert "no page images" in res.error
+    assert "no text detected" in res.error
 
 
 def test_live_extract_native_shortcut_needs_no_images():

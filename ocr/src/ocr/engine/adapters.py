@@ -30,6 +30,7 @@ from ocr.engine.types import (
     ExtractionNotCapableError,
     ExtractionResult,
     ExtractionUnavailableError,
+    ValidationError,
     OCRBlock,
     OCRPage,
     OCRTable,
@@ -515,8 +516,13 @@ class PaddleOCRExtractor(DocumentExtractor):
             raise ExtractionUnavailableError(str(exc)[:300]) from exc
         pages = [self._page_from_result(r, i + 1, *img.size)
                  for i, (r, img) in enumerate(zip(raw, decoded))]
+        # Empty inference result (valid image, engine healthy, nothing
+        # found) is an empty-CONTENT outcome, not a provider failure: 422
+        # VALIDATION_ERROR like every sibling empty-content case (empty
+        # images list, corrupt image, empty final text). PROVIDER_ERROR is
+        # 502 + retryable -- retrying a blank page never yields text.
         if not any(p.text.strip() for p in pages):
-            raise ExtractionError(
+            raise ValidationError(
                 f"no text detected in {len(pages)} page(s)")
         return _assemble(pages, model=self._model, adapter=self.metadata.name)
 

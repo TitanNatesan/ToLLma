@@ -602,10 +602,14 @@ def test_wf_f_memory_eval_traces_live(client, db, user_factory) -> None:
     pid, chat_mid, _ = _ow_provider_model(client, user_factory, f"f{tag}")
     me = client.get("/auth/me").json()
     # platform-default row: the memory initial-embed queue resolves it
+    # via the registry. embd serves the deployment id case-sensitively --
+    # the sanitized registry key 404s on the wire (MODEL_NOT_FOUND), so the
+    # live dims probe uses the deployment ref (BGE_DEPLOY), exactly like the
+    # KB workflows (C/D) do. Registry key stays for rows/collections only.
     from tollms.core.config import get_settings
     _platform_model(client, db, me["id"],
                     get_settings().embedding_platform_default,
-                    _live_dims(get_settings().embedding_platform_default))
+                    _live_dims(BGE_DEPLOY))
     # user-scoped memory
     r = client.post("/api/v1/memory", json={
         "scope_type": "user", "scope_id": me["id"],
