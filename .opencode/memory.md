@@ -5468,3 +5468,11 @@ Implementation Summary: inventory proved trio are the only variable-named files 
 Files Changed: clients/ 4 renames + 8 src importers/prose + seams test + 5 rust files + ADDENDUM-clients-rename.md. Commits 96a0b58 (20 files, 4 R).
 Testing Performed: compileall + container import ok; seams 49 passed isolated; rust fmt clean; stale-ref grep clean; no behavior change (same symbols/targets).
 Architecture Notes: exception bar documented for future frozen-vocab renames. Never pushed; org untouched; tree clean.
+
+## 2026-11-29 - B132 permanent fix (profile-gate retired monolith)
+
+Requirement: bare `docker compose up -d --build` failed twice on tollms-backend :8000 bind collision (platform-workspace holds it), cascading to compose frontend.
+Implementation Summary: gated `backend` + `frontend` behind `profiles: ["monolith"]` (frontend gates on backend healthy; nothing depends on frontend); bare up -d starts 9 live services; runbook updated (bare up -d = live stack, monolith opt-in with stop-first rollback); reviewer Minor (migration cmd profile flag) fixed in-wave.
+Files Changed: docker-compose.yml, docs/development/MICROSERVICE_DEVELOPMENT.md. Commit 6421636 (review APPROVED, worktree clean).
+Testing Performed: config exit 0 (9 live / 11 profiled); real bare up -d exit 0 zero errors; 3 renamed services healthy; readiness 200 :8000/:8101/:8102; DNS resolves.
+Architecture Notes: rollback = stop platform-workspace, `--profile monolith up -d backend`; compose frontend stays stopped by design (UI via host next dev :3000). Never pushed; org untouched.
