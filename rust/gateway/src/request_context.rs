@@ -44,7 +44,7 @@ impl RequestContext {
 
     /// Headers to attach to an internal downstream call.
     /// BUG-2: split `X-Service-Name` / `X-Service-Version` per
-    /// `clients/base.py::service_headers` (never the combined form).
+    /// `clients/transport.py::service_headers` (never the combined form).
     pub fn downstream_headers(&self) -> Vec<(String, String)> {
         let (name, version) = crate::upstream::split_service_identity(&self.service_identity);
         vec![

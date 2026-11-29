@@ -48,9 +48,9 @@ from tollms.services.cost_estimator import (
     estimate_video_cost,
     media_rate_card,
 )
-from tollms.services.clients import s2 as s2_client
-from tollms.services.clients import s3 as s3_client
-from tollms.services.clients import s4 as s4_client
+from tollms.services.clients import provider_runtime as provider_runtime_client
+from tollms.services.clients import platform as platform_client
+from tollms.services.clients import workspace as workspace_client
 from tollms.services.reliability import breaker as reliability
 from tollms.services.reliability import idempotency as idem_store
 from tollms.services.reliability import reconcile as accounting
@@ -81,8 +81,8 @@ from tollms.services.observability.events import emit, incr_counter
 # services/clients; Stage 2: HTTP). These module-global names are the
 # long-standing patch surface for tests — keep them stable and call them
 # (never the engines directly).
-find_for_model = s4_client.find_model_entry
-log_request = s3_client.append_api_log
+find_for_model = workspace_client.find_model_entry
+log_request = platform_client.append_api_log
 
 logger = logging.getLogger(__name__)
 
@@ -783,7 +783,7 @@ def _guardrail_pre(db: Session, ctx: KeyContext, unified: UnifiedRequest,
     try:
         # STAGE1-SEAM: S4 guardrail-eval (POST /internal/v1/guardrail-eval,
         # stage=pre); same-process fallback is check_pre_sync verbatim.
-        s4_client.guardrail_pre(
+        workspace_client.guardrail_pre(
             db, text=_guardrail_text(unified),
             action_text=_guardrail_action_text(unified),
             user_id=ctx.user_id, org_id=getattr(ctx, "org_id", None),
@@ -806,7 +806,7 @@ def _guardrail_post(db: Session, prepared: "_Prepared", text: str, *,
     try:
         # STAGE1-SEAM: S4 guardrail-eval (POST /internal/v1/guardrail-eval,
         # stage=post); same-process fallback is record_post_sync verbatim.
-        return s4_client.guardrail_post(
+        return workspace_client.guardrail_post(
             db, text=text or "",
             action_text=_guardrail_post_action_text(text or "", tool_calls),
             user_id=prepared.ctx.user_id,
@@ -856,7 +856,7 @@ async def _promptlog_capture(db: Session, prepared: _Prepared, *,
                 "stop": unified.stop,
             }.items() if v is not None
         }
-        s4_client.enqueue_promptlog(
+        workspace_client.enqueue_promptlog(
             db, input_text=input_text, output_text=output_text,
             user_id=ctx.user_id, org_id=getattr(ctx, "org_id", None),
             api_key_id=ctx.key_id,
@@ -1265,7 +1265,7 @@ async def _execute_chat(db: Session, prepared: _Prepared) -> ChatOutcome:
         # STAGE1-SEAM: provider execution runs through the S2 client (POST
         # /internal/v1/invoke in Stage 2); same-process fallback below is
         # today's breaker-guarded adapter call verbatim.
-        result = await s2_client.chat(
+        result = await provider_runtime_client.chat(
             prepared.adapter, prepared.messages,
             provider_key=str(prepared.provider.id),
             request_id=prepared.meta.request_id,
@@ -1380,7 +1380,7 @@ async def _execute_media(db: Session, prepared: _Prepared) -> MediaOutcome:
     try:
         if unified.endpoint == "videos":
             # STAGE1-SEAM: S2 invoke (media endpoint) via the client.
-            payload = await s2_client.call_endpoint(
+            payload = await provider_runtime_client.call_endpoint(
                 adapter,
                 "video/generations",
                 provider_key=str(prepared.provider.id),
@@ -1408,7 +1408,7 @@ async def _execute_media(db: Session, prepared: _Prepared) -> MediaOutcome:
             count = max(1, int(options.get("n") or 1))
             payloads = [
                 # STAGE1-SEAM: S2 invoke (media endpoint) via the client.
-                await s2_client.call_endpoint(
+                await provider_runtime_client.call_endpoint(
                     adapter, "images/generations", provider_key=str(prepared.provider.id),
                     request_id=prepared.meta.request_id,
                     prompt=unified.prompt, options=kwargs,
@@ -1949,7 +1949,7 @@ async def _stream_chat(
     try:
         # STAGE1-SEAM: S2 invoke (SSE) via the client; same-process fallback
         # is today's direct adapter iteration verbatim (no retry after bytes).
-        async for chunk in s2_client.chat_stream(
+        async for chunk in provider_runtime_client.chat_stream(
             prepared.adapter, prepared.messages,
             request_id=prepared.meta.request_id,
             unified=prepared.unified, **tool_kwargs,

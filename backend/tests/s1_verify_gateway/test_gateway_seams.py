@@ -11,10 +11,10 @@ import asyncio
 
 import pytest
 
-from tollms.services.clients import base as client_base
-from tollms.services.clients import s2 as s2_client
-from tollms.services.clients import s3 as s3_client
-from tollms.services.clients import s4 as s4_client
+from tollms.services.clients import platform
+from tollms.services.clients import provider_runtime
+from tollms.services.clients import transport
+from tollms.services.clients import workspace
 from tollms.services.gateway.adapters.base import (
     ChatMessage,
     ChatResult,
@@ -40,13 +40,13 @@ def _unified(**kw) -> UnifiedRequest:
 def test_no_base_url_in_stage1(monkeypatch):
     for var in ("S2_BASE_URL", "S3_BASE_URL", "S4_BASE_URL"):
         monkeypatch.delenv(var, raising=False)
-    assert client_base.base_url("s2") is None
-    assert client_base.base_url("s3") is None
-    assert client_base.base_url("s4") is None
+    assert transport.base_url("s2") is None
+    assert transport.base_url("s3") is None
+    assert transport.base_url("s4") is None
 
 
 def test_service_headers_never_carry_secrets():
-    headers = client_base.service_headers(
+    headers = transport.service_headers(
         request_id="r1", deadline_ms=500, idempotency_key="k" * 200,
     )
     assert headers["X-Request-ID"] == "r1"
@@ -60,21 +60,21 @@ def test_service_headers_never_carry_secrets():
 
 def test_http_ready_requires_both_url_and_credential(monkeypatch):
     env = _unified()
-    envelope = s2_client.invoke_envelope(env, request_id="r")
+    envelope = provider_runtime.invoke_envelope(env, request_id="r")
     assert envelope["credential_ref"] is None
-    assert s2_client._http_ready(envelope) is False
+    assert provider_runtime._http_ready(envelope) is False
     # Even with a URL, a missing credential_ref stays on the fallback path.
-    monkeypatch.setattr(client_base, "base_url", lambda svc: "http://s2:1")
-    monkeypatch.setattr(s2_client, "base_url", lambda svc: "http://s2:1")
-    assert s2_client._http_ready(envelope) is False
-    ready = s2_client.invoke_envelope(
+    monkeypatch.setattr(transport, "base_url", lambda svc: "http://s2:1")
+    monkeypatch.setattr(provider_runtime, "base_url", lambda svc: "http://s2:1")
+    assert provider_runtime._http_ready(envelope) is False
+    ready = provider_runtime.invoke_envelope(
         env, request_id="r", credential_ref={"ref": "abc"},
     )
-    assert s2_client._http_ready(ready) is True
+    assert provider_runtime._http_ready(ready) is True
 
 
 def test_invoke_envelope_contract_shape():
-    env = s2_client.invoke_envelope(
+    env = provider_runtime.invoke_envelope(
         _unified(
             system="sys", max_tokens=5, temperature=0.5, tools=[{"type": "f"}],
             prompt="p", media_options={"size": "s"},
@@ -94,7 +94,7 @@ def test_invoke_envelope_contract_shape():
 
 
 def test_result_from_wire_maps_usage_and_tools():
-    out = s2_client._result_from_wire({
+    out = provider_runtime._result_from_wire({
         "text": "hello",
         "usage": {"prompt": 3, "completion": 4, "total": 7,
                   "cache_read": 1, "cache_write": 2, "reasoning": 0},
@@ -139,7 +139,7 @@ def test_s2_chat_fallback_is_guarded_call(monkeypatch):
 
     monkeypatch.setattr(breaker, "guarded_call", _guarded)
     out = asyncio.run(
-        s2_client.chat(adapter, [{"role": "user"}], provider_key="pk-1")
+        provider_runtime.chat(adapter, [{"role": "user"}], provider_key="pk-1")
     )
     assert out.text == "ok"
     assert seen["key"] == "pk-1"  # breaker still owns the call
@@ -150,7 +150,7 @@ def test_s2_chat_stream_fallback_no_retry_after_bytes():
     chunks = [StreamChunk(delta="a"), StreamChunk(delta="b")]
 
     async def _main():
-        return [c async for c in s2_client.chat_stream(
+        return [c async for c in provider_runtime.chat_stream(
             _FakeAdapter(ChatResult(text=""), chunks), [{"role": "user"}]
         )]
 
@@ -165,7 +165,7 @@ def test_s2_call_endpoint_falls_back_to_dispatch(monkeypatch):
 
     monkeypatch.setattr(dispatch, "call_endpoint", _fake)
     out = asyncio.run(
-        s2_client.call_endpoint(object(), "embeddings", provider_key="p",
+        provider_runtime.call_endpoint(object(), "embeddings", provider_key="p",
                                 inputs=["x"])
     )
     assert out == ("endpoint", "embeddings", "p", {"inputs": ["x"]})
@@ -177,11 +177,11 @@ def test_s4_model_entry_fallback_and_http_parse(monkeypatch, db):
     monkeypatch.setattr(
         lookup, "find_for_model", lambda _db, pt, ml: f"repo:{pt}:{ml}"
     )
-    assert s4_client.find_model_entry(db, "OPENAI", "m") == "repo:OPENAI:m"
+    assert workspace.find_model_entry(db, "OPENAI", "m") == "repo:OPENAI:m"
 
     # Stage-2 transport: per-1M Decimal-as-string -> per-token floats.
     async def _post(service, path, **kw):
-        assert service == "s4" and path == s4_client.MODEL_ENTRY_PATH
+        assert service == "s4" and path == workspace.MODEL_ENTRY_PATH
         return {
             "pricing": {"input": "3000000", "output": "10000000",
                         "cache_read": None, "cache_write": "500000",
@@ -190,9 +190,9 @@ def test_s4_model_entry_fallback_and_http_parse(monkeypatch, db):
             "pricing_pin": "pin-1",
         }
 
-    monkeypatch.setattr(s4_client, "base_url", lambda svc: "http://s4:1")
-    monkeypatch.setattr(s4_client, "internal_post", _post)
-    entry = s4_client.find_model_entry(db, "OPENAI", "m")
+    monkeypatch.setattr(workspace, "base_url", lambda svc: "http://s4:1")
+    monkeypatch.setattr(workspace, "internal_post", _post)
+    entry = workspace.find_model_entry(db, "OPENAI", "m")
     assert entry.input_cost == pytest.approx(3.0)
     assert entry.output_cost == pytest.approx(10.0)
     assert entry.cache_read_cost is None
@@ -211,15 +211,15 @@ def test_s4_guardrail_fallbacks_are_verbatim(monkeypatch, db):
     monkeypatch.setattr(
         enforcement, "record_post_sync", lambda *a, **k: "post-ok"
     )
-    assert s4_client.guardrail_pre(db, text="t") == "pre-ok"
-    assert s4_client.guardrail_post(db, text="t") == "post-ok"
+    assert workspace.guardrail_pre(db, text="t") == "pre-ok"
+    assert workspace.guardrail_post(db, text="t") == "post-ok"
 
 
 def test_s4_request_log_fallback_records(monkeypatch, db):
     from tollms.services import request_logs as engine
 
     monkeypatch.setattr(engine, "record", lambda _db, entry: "recorded")
-    assert s4_client.append_request_log(db, object()) == "recorded"
+    assert workspace.append_request_log(db, object()) == "recorded"
 
 
 def test_s3_key_context_round_trip():
@@ -237,7 +237,7 @@ def test_s3_key_context_round_trip():
         "owner_pending_deletion": False,
         "future_field": "ignored",
     }
-    ctx = s3_client._context_from_wire(wire)
+    ctx = platform._context_from_wire(wire)
     assert str(ctx.key_id) == wire["key_id"]
     assert str(ctx.user_id) == wire["user_id"]
     assert ctx.policy.rpm == 60
@@ -251,6 +251,6 @@ def test_seam_bindings_are_the_patch_surface():
     from tollms.api.gateway import service as inapp
     from tollms.api.public_gateway import service as public
 
-    assert inapp.find_for_model is s4_client.find_model_entry
-    assert public.find_for_model is s4_client.find_model_entry
-    assert public.log_request is s3_client.append_api_log
+    assert inapp.find_for_model is workspace.find_model_entry
+    assert public.find_for_model is workspace.find_model_entry
+    assert public.log_request is platform.append_api_log

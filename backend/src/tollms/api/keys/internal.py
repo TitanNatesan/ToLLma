@@ -149,7 +149,7 @@ class KeyHashIn(BaseModel):
 
 @internal_router.post("/key-context", response_model=KeyContextOut | None)
 def read_key_context_by_hash(body: KeyHashIn, db: Session = Depends(get_db)) -> KeyContextOut | None:
-    """KeyContext by sha256 hash (Stage-2 form spoken by `services/clients/s3`).
+    """KeyContext by sha256 hash (Stage-2 form spoken by `services/clients/platform`).
 
     Hash-on-wire never moves raw secrets. Hit -> 200 context; miss ->
     200 null (the S1 client maps falsy to 401 upstream); malformed hash ->

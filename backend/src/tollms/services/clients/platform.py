@@ -10,7 +10,7 @@ import logging
 from decimal import Decimal
 from typing import Any
 
-from tollms.services.clients.base import base_url, internal_post
+from tollms.services.clients.transport import base_url, internal_post
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +35,7 @@ def authenticate_key(db: Any, raw_key: str) -> Any | None:
 def _http_authenticate(raw_key: str) -> Any | None:
     """Stage-2 transport. Unreached until S3 deploys (no base URL in Stage 1)."""
     from tollms.services.api_keys import keys as key_engine
-    from tollms.services.clients.base import run_blocking
+    from tollms.services.clients.transport import run_blocking
 
     body = run_blocking(
         internal_post(
@@ -170,6 +170,6 @@ def _http_append_api_log(entry: Any) -> None:
         "s3", LEDGER_APPEND_PATH, request_id=row.get("request_id") or "",
         payload={"target": "api_request_logs", "request_id": row.get("request_id"), "row": row},
     )
-    from tollms.services.clients.base import run_blocking
+    from tollms.services.clients.transport import run_blocking
 
     run_blocking(awaitable)

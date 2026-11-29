@@ -159,3 +159,8 @@
 - fastapi-backend.md (247) + axum-backend.md (181) migrated with staleness fixes + evidenced expansion; 10 doc references updated.
 - Graphify refreshed to HEAD (30704 nodes, rust_* 630); watch-mode BLOCKED (watchdog missing) documented.
 - Review R-FINAL: 6/6 APPROVED, 3 minors closed. Structure docs written (audit, mapping, tracker, final report).
+
+## 2026-11-29 — Variable-filename mission (s2/s3/s4/base) complete
+- Inventory: trio are the only variable-named files; zero dynamic imports/patch strings; c/kb/mcp/dsr/v1/e2e/db legitimately kept.
+- Renamed (git mv): s2→provider_runtime, s3→platform, s4→workspace, base→transport + all src importers/aliases, seams test, rust comments, docs addendum recording the F3/ADR-14 exception (env keys + base_url keys intentionally kept).
+- Validation: compileall + container import ok; seams suite 49 passed (isolated DB dropped); rust fmt clean; repo-wide stale-ref grep clean; review APPROVED (1 medium process note → addendum; 2 low closed).

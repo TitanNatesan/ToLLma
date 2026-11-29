@@ -76,7 +76,7 @@ fn empty_json_object() -> serde_json::Value {
 pub struct InvokeMessage {
     pub role: String,
     pub content: String,
-    /// Wire tool payloads the translators stash here (`base.py:31-36`).
+    /// Wire tool payloads the translators stash here (`adapters/base.py:31-36`).
     #[serde(default = "empty_json_object")]
     pub extra: serde_json::Value,
     /// Media parts (fingerprint uses kind/mime/len only, never bytes).
@@ -152,7 +152,7 @@ impl ChatResultData {
             reasoning: self.reasoning_tokens,
         }
     }
-    /// Terminal usage extraction: last-seen wins (`base.py:218-245`).
+    /// Terminal usage extraction: last-seen wins (`adapters/base.py:218-245`).
     pub fn absorb(&mut self, chunk: &ProviderStreamChunk) {
         self.text.push_str(&chunk.delta);
         if chunk.finish_reason.is_some() {
@@ -181,7 +181,7 @@ impl ChatResultData {
 }
 
 /// Normalized tool calls with the fragment `index` stripped
-/// (`base.py:242-243`): `[{id, name, arguments}]` (arguments is a JSON string).
+/// (`adapters/base.py:242-243`): `[{id, name, arguments}]` (arguments is a JSON string).
 /// Empty ids fall back to `call_{pos}` at the call site (Python parity).
 pub fn normalized_tool_calls(calls: &[serde_json::Value]) -> Vec<serde_json::Value> {
     calls
@@ -316,7 +316,7 @@ pub struct ReqwestUpstream {
 }
 
 /// Split `gateway/0.1.0` into (`gateway`, `0.1.0`) for the separate
-/// `X-Service-Name` / `X-Service-Version` headers (`clients/base.py` parity).
+/// `X-Service-Name` / `X-Service-Version` headers (`clients/transport.py` parity).
 pub fn split_service_identity(identity: &str) -> (String, String) {
     match identity.split_once('/') {
         Some((name, version)) => (name.to_string(), version.to_string()),

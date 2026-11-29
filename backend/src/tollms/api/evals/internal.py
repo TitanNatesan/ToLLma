@@ -44,7 +44,7 @@ class GuardrailEvalRequest(BaseModel):
     policies (resolution engine), evaluates, records triggers/notifies via
     the existing aftermath path, and returns the worst action.
 
-    Payload keys match services/clients/s4.py::_http_guardrail (Stage-2
+    Payload keys match services/clients/workspace.py::_http_guardrail (Stage-2
     transport, currently same-process fallback). ``policy_id`` narrows to one
     policy for audit/debug; absent means all applicable policies.
     """

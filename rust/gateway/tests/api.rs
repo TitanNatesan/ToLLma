@@ -860,7 +860,7 @@ async fn stream_prebytes_failure_releases_and_fails_claim() {
 async fn full_model_identifier_reaches_entry_and_ledger() {
     // BUG-4 (orchestrator ruling: FULL identifier wins): with a slashed
     // identifier the catalog model-entry call and the ledger row must carry the
-    // full form (service.py:1162, s4.py:42), never the split tail.
+    // full form (service.py:1162, workspace.py:42), never the split tail.
     use gateway::routes::AppState;
     use std::sync::Arc;
     let mut ports = TestPorts {

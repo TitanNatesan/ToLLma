@@ -329,9 +329,9 @@ def _deny_over_pools(
     # STAGE1-SEAM: S3 budget-pool check (no contract path yet; holds API in
     # §11 covers reserve/settle/refund) via the client; same-process
     # fallback is today's check_pools verbatim, including fail-open polarity.
-    from tollms.services.clients import s3 as s3_client
+    from tollms.services.clients import platform as platform_client
 
-    hit = s3_client.check_pools(db, ctx, Decimal(str(estimated_cost or 0)))
+    hit = platform_client.check_pools(db, ctx, Decimal(str(estimated_cost or 0)))
     if hit is None:
         return None
     return hit

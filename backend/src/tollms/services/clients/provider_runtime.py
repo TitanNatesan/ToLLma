@@ -18,7 +18,7 @@ import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
-from tollms.services.clients.base import base_url, internal_post
+from tollms.services.clients.transport import base_url, internal_post
 
 logger = logging.getLogger(__name__)
 
@@ -187,7 +187,7 @@ async def _http_chat_stream(
 
     import httpx
 
-    from tollms.services.clients.base import service_headers
+    from tollms.services.clients.transport import service_headers
     from tollms.services.gateway.adapters.base import StreamChunk
 
     base = base_url("s2")

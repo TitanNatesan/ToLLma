@@ -58,8 +58,8 @@ from tollms.models.message import TERMINAL_STATUSES, Message, MessageStatus
 from tollms.services.api_keys.keys import KeyContext
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.manager import get_manager
-from tollms.services.clients import s2 as s2_client
-from tollms.services.clients import s4 as s4_client
+from tollms.services.clients import provider_runtime as provider_runtime_client
+from tollms.services.clients import workspace as workspace_client
 from tollms.services.gateway import key_policy
 from tollms.services.gateway.adapters.base import (
     THINK_CLOSE,
@@ -487,7 +487,7 @@ class GenerationManager:
         # STAGE1-SEAM: S2 invoke (SSE) via the client; same-process fallback
         # is today's direct adapter iteration verbatim (cancel propagates as
         # close + Valkey flag in _cancellable_stream, unchanged).
-        provider_iter = s2_client.chat_stream(
+        provider_iter = provider_runtime_client.chat_stream(
             spec.adapter, spec.history, request_id=spec.key_request_id
         )
         run_wall = time.monotonic()
@@ -656,7 +656,7 @@ class GenerationManager:
         try:
             # STAGE1-SEAM: S4 model-entry (GET /internal/v1/model-entry) via
             # the client; same-process fallback keeps pricing byte-identical.
-            repo = s4_client.find_model_entry(db, spec.provider_type, spec.model_label)
+            repo = workspace_client.find_model_entry(db, spec.provider_type, spec.model_label)
         except Exception:
             logger.warning("generation %s: repository pricing lookup failed", spec.generation_id, exc_info=True)
             repo = None
@@ -723,7 +723,7 @@ class GenerationManager:
             # STAGE1-SEAM: prompt-log ledger write moves behind ledger-append
             # when S4 defines its target (no contract yet); same-process
             # fallback below is today's enqueue_post verbatim.
-            s4_client.enqueue_promptlog(
+            workspace_client.enqueue_promptlog(
                 db, input_text=spec.history_text, output_text=text,
                 user_id=spec.user_id, org_id=spec.org_id,
                 api_key_id=spec.api_key_id, key_provenance=None,
@@ -755,7 +755,7 @@ class GenerationManager:
         try:
             # STAGE1-SEAM: S4 guardrail-eval (POST /internal/v1/guardrail-eval,
             # stage=post) via the client; same-process fallback is verbatim.
-            s4_client.guardrail_post(
+            workspace_client.guardrail_post(
                 db, text=text or "", user_id=spec.user_id, org_id=spec.org_id,
                 provider_id=spec.provider_id, model_id=spec.model_id,
                 api_key_id=spec.api_key_id, source="internal", endpoint="chat",
@@ -818,7 +818,7 @@ class GenerationManager:
         cost = breakdown.legacy_triplet()
         # STAGE1-SEAM: S4 request_logs (POST /internal/v1/ledger-append,
         # target=request_logs) via the client; same-process fallback below.
-        s4_client.append_request_log(
+        workspace_client.append_request_log(
             db,
             request_log_engine.RequestLogEntry(
                 user_id=spec.user_id,

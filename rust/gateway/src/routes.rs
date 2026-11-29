@@ -423,7 +423,7 @@ async fn enforce<C: Cache, D: ProviderPorts>(
     }
     // Model resolution (catalog): miss ⇒ registered-model prices, never blocks.
     // BUG-4: the catalog takes the FULL model identifier (`model: model_label`,
-    // s4.py:42) — never the split tail.
+    // workspace.py:42) — never the split tail.
     let entry = state
         .deps
         .model_entry(gate.provider_id, gate.model_identifier)

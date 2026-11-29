@@ -79,8 +79,8 @@ from tollms.api.gateway.schemas import (
 from tollms.api.models.schemas import ModelRead, read_model
 from tollms.services import generation as generation_engine
 from tollms.services.api_keys import keys as key_engine
-from tollms.services.clients import s2 as s2_client
-from tollms.services.clients import s4 as s4_client
+from tollms.services.clients import provider_runtime as provider_runtime_client
+from tollms.services.clients import workspace as workspace_client
 from tollms.services.gateway import key_policy
 from tollms.services.generation import GenerationSpec
 from tollms.services.gateway.adapters.base import ChatMessage, StreamChunk
@@ -93,7 +93,7 @@ from tollms.api.providers.service import decrypted_credentials, get_provider, re
 # services/clients; Stage 2: HTTP). This module-global name is the
 # long-standing patch surface for tests — keep it stable and call it
 # (never the engine directly).
-find_for_model = s4_client.find_model_entry
+find_for_model = workspace_client.find_model_entry
 
 logger = logging.getLogger(__name__)
 
@@ -376,7 +376,7 @@ class _MediaGenerationAdapter(BaseProviderAdapter):
                     yield StreamChunk(delta=f"Generating image ({index + 1} of {self.count})…\n")
                 payloads.append(
                     # STAGE1-SEAM: S2 invoke (media endpoint) via the client.
-                    await s2_client.call_endpoint(
+                    await provider_runtime_client.call_endpoint(
                         self.adapter, endpoint, provider_key=None,
                         prompt=self.prompt, options=options,
                     )
@@ -664,7 +664,7 @@ def _enforce_chat_key(
         try:
             # STAGE1-SEAM: S4 guardrail-eval (POST /internal/v1/guardrail-eval,
             # stage=pre); same-process fallback is check_pre_sync verbatim.
-            s4_client.guardrail_pre(
+            workspace_client.guardrail_pre(
                 db, text=pre_text, user_id=pre_user_id,
                 provider_id=provider.id, model_id=model.id,
                 api_key_id=api_key.id if api_key is not None else None,
@@ -706,7 +706,7 @@ def _guardrail_post(
     try:
         # STAGE1-SEAM: S4 guardrail-eval (POST /internal/v1/guardrail-eval,
         # stage=post); same-process fallback is record_post_sync verbatim.
-        return s4_client.guardrail_post(
+        return workspace_client.guardrail_post(
             db, text=text or "", user_id=user_id,
             org_id=org_attribution(db, provider, user_id),
             provider_id=provider.id, model_id=model.id, api_key_id=api_key_id,
@@ -758,7 +758,7 @@ async def _promptlog_capture(
         # STAGE1-SEAM: prompt-log ledger write moves behind ledger-append
         # when S4 defines its target (no contract yet); same-process
         # fallback below is today's enqueue_post verbatim.
-        s4_client.enqueue_promptlog(
+        workspace_client.enqueue_promptlog(
             db, input_text=input_text, output_text=output_text, user_id=user_id,
             org_id=org_id, api_key_id=getattr(api_key, "id", None),
             key_provenance=None,
@@ -1296,7 +1296,7 @@ async def run_chat(
         # STAGE1-SEAM: provider execution runs through the S2 client (POST
         # /internal/v1/invoke in Stage 2); same-process fallback below is
         # today's breaker-guarded adapter call verbatim.
-        result = await s2_client.chat(
+        result = await provider_runtime_client.chat(
             adapter, history,
             provider_key=str(provider.id),
             request_id=request_id,
@@ -1371,7 +1371,7 @@ async def run_chat(
         # STAGE1-SEAM: S4 request_logs (POST /internal/v1/ledger-append,
         # target=request_logs); same-process fallback keeps the caller-owned
         # commit semantics verbatim.
-        s4_client.append_request_log(
+        workspace_client.append_request_log(
             db,
             request_log_engine.RequestLogEntry(
                 user_id=user_id,
@@ -1466,7 +1466,7 @@ async def run_chat(
                 failed_org_id = None
             # STAGE1-SEAM: S4 request_logs (POST /internal/v1/ledger-append,
             # target=request_logs); same-process fallback is verbatim.
-            s4_client.append_request_log(
+            workspace_client.append_request_log(
                 db,
                 request_log_engine.RequestLogEntry(
                     user_id=user_id,

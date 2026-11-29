@@ -235,7 +235,7 @@ def get_model_entry(
 
 
 class ModelEntryPostRequest(BaseModel):
-    """Stage-2 transport shape spoken by services/clients/s4.py
+    """Stage-2 transport shape spoken by services/clients/workspace.py
     (payload {"provider_type", "model"}). Same lookup, client-nested reply."""
 
     provider_type: str | None = None

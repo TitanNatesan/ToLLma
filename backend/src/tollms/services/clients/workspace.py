@@ -9,7 +9,7 @@ in-process (identical semantics); each function is marked with its target
 import logging
 from typing import Any
 
-from tollms.services.clients.base import base_url, internal_post, run_blocking
+from tollms.services.clients.transport import base_url, internal_post, run_blocking
 
 logger = logging.getLogger(__name__)
 

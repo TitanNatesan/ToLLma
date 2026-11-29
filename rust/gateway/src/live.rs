@@ -16,7 +16,7 @@
 //!
 //! BUG-2 audit: EVERY internal call below sends `X-Request-ID` (platform-workspace 422s
 //! without it), split `X-Service-Name` / `X-Service-Version`
-//! (`clients/base.py::service_headers` parity), and `Authorization: Bearer
+//! (`clients/transport.py::service_headers` parity), and `Authorization: Bearer
 //! <INTERNAL_SERVICE_TOKEN>` (provider-runtime/platform-workspace 401/503 without it). There are no
 //! headerless internal calls left; the per-path tests assert this.
 
@@ -127,7 +127,7 @@ impl HttpPorts {
 
     /// §3 headers for every internal call (BUG-2): request id always present,
     /// split service name/version, internal bearer. Never secrets or key
-    /// material — `service_headers` parity with `clients/base.py`.
+    /// material — `service_headers` parity with `clients/transport.py`.
     fn headers(&self, request_id: &str, deadline_ms: Option<u64>) -> Vec<(String, String)> {
         let (name, version) = split_service_identity(&self.service_identity);
         let mut out = vec![
@@ -186,7 +186,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 /// sha256 hex of the raw bearer — the Stage-2 key-hash form
-/// (`services/clients/s3.py::_http_authenticate`). Raw secrets never move.
+/// (`services/clients/platform.py::_http_authenticate`). Raw secrets never move.
 fn key_hash(bearer: &str) -> String {
     let mut h = Sha256::new();
     h.update(bearer.as_bytes());
@@ -312,7 +312,7 @@ impl ModelCatalog for HttpPorts {
         provider_type: &str,
         model_identifier: &str,
     ) -> Result<ModelEntry, AppError> {
-        // Best-effort (§9, `s4.py::_http_model_entry`): POST
+        // Best-effort (§9, `services/clients/workspace.py::_http_model_entry`): POST
         // {provider_type, model} with §3 headers; miss ⇒ registered-model
         // prices, never blocks. m11: every miss path pins `registered-model`.
         let fallback = || ModelEntry {

@@ -19,6 +19,6 @@ Rules for this package (it is shared read-only by sibling engineers):
   branch — just the fallback plus a CUTOVER pointer.
 """
 
-from tollms.services.clients import base, s2, s3, s4
+from tollms.services.clients import platform, provider_runtime, transport, workspace
 
-__all__ = ["base", "s2", "s3", "s4"]
+__all__ = ["platform", "provider_runtime", "transport", "workspace"]
