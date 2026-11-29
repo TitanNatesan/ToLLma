@@ -2,7 +2,7 @@
 
 import { Download, GitBranch, History, Pencil, Share2 } from "lucide-react";
 import { SectionCard } from "./KpiCard";
-import { fmtNumber } from "../format";
+import { fmtNumber } from "@/lib/format";
 import type { AnalyticsWidgets } from "@/types";
 
 export interface AnalyticsWidgetsPanelProps {

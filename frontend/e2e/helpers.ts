@@ -1,3 +1,4 @@
+// Convention: `testId` prop on shared components, `data-testid` on DOM nodes (matches PageContainer/AuthShell passthrough).
 import { expect, type APIRequestContext, type Page } from "@playwright/test";
 
 export const API = "http://localhost:8000";

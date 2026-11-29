@@ -8,9 +8,8 @@
  *
  * Connection lifecycle:
  * - `EventSource` with `withCredentials: true` (cross-origin session cookie),
- *   against the same resolved API base as `@/services/admin` (whose helper is
- *   module-private and out of scope for this change, so the pattern lives here
- *   again).
+ *   against the shared `apiUrl` origin from `@/services/api` (same precedence
+ *   BACKEND_URL ?? NEXT_PUBLIC_API_URL ?? localhost:8000).
  * - Every parsed event appends a sample; the rolling window is capped at
  *   `MAX_SAMPLES` (60 ≈ 2 minutes at the 2s cadence), oldest dropped first.
  * - On error the native stream is closed (the browser would otherwise retry on
@@ -24,20 +23,13 @@
  */
 
 import { useEffect, useState } from "react";
+import { apiUrl } from "@/services/api";
 import type { LiveHealthSample, LiveHealthStreamStatus } from "@/types/admin";
 
 const STREAM_PATH = "/api/admin/health/stream";
 const MAX_SAMPLES = 60;
 const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 10_000] as const;
 const FORBIDDEN_MESSAGE = "Live health stream requires platform admin access (403).";
-
-// Mirrors `apiBase()` in `@/services/admin`: browser clients resolve the
-// host-mapped backend port, SSR/build-time evaluation falls back to env.
-function apiBase(): string {
-  if (typeof window !== "undefined") {
-  }
-  return process.env.BACKEND_URL ?? process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-}
 
 function reconnectDelay(attempt: number): number {
   return RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)];
@@ -105,7 +97,7 @@ export function useAdminHealthStream(): AdminHealthStream {
       const controller = new AbortController();
       probe = controller;
       try {
-        const response = await fetch(`${apiBase()}${STREAM_PATH}`, {
+        const response = await fetch(apiUrl(STREAM_PATH), {
           headers: { Accept: "text/event-stream" },
           credentials: "include",
           cache: "no-store",
@@ -152,7 +144,7 @@ export function useAdminHealthStream(): AdminHealthStream {
     function connect() {
       if (cancelled || stopped) return;
       source?.close();
-      const next = new EventSource(`${apiBase()}${STREAM_PATH}`, { withCredentials: true });
+      const next = new EventSource(apiUrl(STREAM_PATH), { withCredentials: true });
       source = next;
       next.onopen = () => {
         if (cancelled || stopped || source !== next) return;

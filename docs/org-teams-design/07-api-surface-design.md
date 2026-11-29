@@ -1,6 +1,6 @@
 # 07 — API Surface Design (FINAL v1 companion, design-level)
 
-Layering per backend.md: `api/orgs|teams|sets|members|keys|budgets|analytics|audit/` trios (router/schemas/service), engines in `services/`, ORM in `models/`. Every non-health/auth route: `get_current_user` + active-context + permission check. Cross-scope reads → 404.
+Layering per fastapi-backend.md: `api/orgs|teams|sets|members|keys|budgets|analytics|audit/` trios (router/schemas/service), engines in `services/`, ORM in `models/`. Every non-health/auth route: `get_current_user` + active-context + permission check. Cross-scope reads → 404.
 
 ## Endpoints (prefix `/api/v1`, context header `X-Tollma-Context: personal | org:<id>`; gateway keys resolve context server-side)
 

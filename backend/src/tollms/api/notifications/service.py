@@ -3,23 +3,12 @@
 import uuid
 from datetime import datetime, timezone
 
-from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from tollms.api.notifications.schemas import NotificationRead
 from tollms.core.exceptions import NotFoundError
 from tollms.models.organization import Notification
-
-
-class NotificationRead(BaseModel):
-    id: uuid.UUID
-    org_id: uuid.UUID | None
-    kind: str
-    title: str
-    body: str | None
-    ref: dict
-    read_at: datetime | None
-    created_at: datetime
 
 
 def _read(n: Notification) -> NotificationRead:

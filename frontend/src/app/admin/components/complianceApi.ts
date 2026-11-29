@@ -6,7 +6,7 @@
  * Report PII appears on detail reads only, behind the page's isAdmin gate.
  */
 
-import { ApiError } from "@/services/api";
+import { ApiError, apiUrl } from "@/services/api";
 import { getAccessToken } from "@/store/auth";
 import type {
   AbuseReviewItem,
@@ -16,20 +16,11 @@ import type {
 } from "@/types/trust";
 import { adminComplianceFetch, getComplianceCase, patchComplianceCase } from "@/services/trust";
 
-function apiBase(): string {
-  if (typeof window !== "undefined") {
-    if (window.location.hostname && window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1") {
-      return `${window.location.protocol}//${window.location.hostname}:8000`;
-    }
-  }
-  return process.env.BACKEND_URL ?? process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-}
-
 async function adminWrite<T>(method: "POST" | "PATCH", path: string, body: unknown): Promise<T> {
   const headers = new Headers({ "Content-Type": "application/json" });
   const token = getAccessToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(`${apiBase()}${path}`, {
+  const res = await fetch(apiUrl(path), {
     method,
     headers,
     credentials: "include",

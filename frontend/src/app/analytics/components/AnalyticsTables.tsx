@@ -2,7 +2,7 @@
 
 import { Badge } from "@/components/ui";
 import { fmtCompactTokens } from "@/lib/utils";
-import { fmtMoney, fmtMs, fmtNumber } from "../format";
+import { fmtMoney, fmtMs, fmtNumber } from "@/lib/format";
 import type { AnalyticsBreakdownRow, ConversationAnalyticsRow } from "@/types";
 
 export function ModelsTable({ rows }: { rows: AnalyticsBreakdownRow[] }) {

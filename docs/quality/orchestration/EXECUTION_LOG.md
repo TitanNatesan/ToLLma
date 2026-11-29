@@ -135,3 +135,27 @@
 - Leftovers closed: stale test-name, schema wording, report command line, rust stale comment (all verified).
 - Final sweep: zero unexplained stale refs (compat/history/by-design classified in NAMING_FINAL_REPORT).
 - Tracker: all waves + L-series VERIFIED (Wave 4 SKIP, Wave 5 DEFERRED). Report: docs/quality/naming/NAMING_FINAL_REPORT.md.
+
+## 2026-11-29 — Structure+Orchestrator mission START (resume from c44b79f, clean tree)
+- Prior naming mission complete (waves 1-3 + L-series, report docs/quality/naming/NAMING_FINAL_REPORT.md).
+- This mission: (A) delta naming/structure audit (no redo of verified renames) + remaining renames; (B) orchestrator-first AGENTS.md, fastapi-backend.md + axum-backend.md rule migration/expansion, Graphify-as-preferred-tool, agent responsibility matrix.
+- Graphify MCP configured (local, graphify-out/graph.json). Phase 1-2 audit cells dispatched (read-only).
+
+## 2026-11-29 — Structure mission Phase 1-2 complete; implementation dispatched
+- 5 audit cells green. Delta: 10/10 prior renames hold; new items B1-B6, N2-N4/N6 (N1/N5/N7/N8 doc-only).
+- Rules prep: backend.md S1-S11 (package lists 4x stale, facade gone, trio exceptions, auth ladder, uniqueness); rust.md S1-S9 (count 85→91, dual vector dirs, 2 OnceLock exceptions); actual deps captured (thiserror/SQLx DO-NOT-ADD).
+- Graphify index STALE (Nov 9, no rust_*/apps nodes, watcher broken) → refresh prerequisite.
+- 10 orchestrator-implementation conflicts catalogued for AGENTS.md rewrite.
+- Cells: backend B1-B3+B6, frontend N2-N4, tester B4+N6, general-A orchestrator architecture, general-B rules migration (parallel, disjoint files).
+
+## 2026-11-29 — Structure mission verification complete
+- 5 audit cells green; delta: 10/10 prior renames hold; new items B1-B6, N2-N4/N6 implemented; N1/N5/N7/N8 + B5 documented.
+- Validation: backend compileall + container import ok; frontend tsc/lint clean + 542 vitest; backend delta pytest 20 passed; e2e naming proof green; cargo unchanged since 87/87 gate; Graphify refreshed to HEAD (30704 nodes, rust_* 630).
+- Review R-FINAL: 6/6 APPROVED, 3 minors (AGENTS chain range, superseded-doc banner, GRAPHIFY generic wording) in fix.
+
+## 2026-11-29 — Structure mission implementation complete, under review/commit
+- Delta renames (B1-B6, B4, N2-N4, N6) implemented + validated (backend import ok, tsc/lint clean, 542 vitest, 20 pytest).
+- AGENTS.md strict-orchestrator rewrite + workflow/commands scoping + 3 agents docs written.
+- fastapi-backend.md (247) + axum-backend.md (181) migrated with staleness fixes + evidenced expansion; 10 doc references updated.
+- Graphify refreshed to HEAD (30704 nodes, rust_* 630); watch-mode BLOCKED (watchdog missing) documented.
+- Review R-FINAL: 6/6 APPROVED, 3 minors closed. Structure docs written (audit, mapping, tracker, final report).

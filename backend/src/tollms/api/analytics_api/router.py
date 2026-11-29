@@ -2,6 +2,8 @@
 
 All endpoints are session-authenticated. ``/platform`` requires
 ``platform_admin_required``; per-key routes are user-scoped (foreign keys 404).
+
+Split: platform-admin + per-API-key gateway traffic here; user dashboard analytics live in api/analytics.
 """
 
 import uuid

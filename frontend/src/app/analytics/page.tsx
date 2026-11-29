@@ -63,7 +63,8 @@ import { cn } from "@/lib/utils";
 import { KpiCard, SectionCard } from "./components/KpiCard";
 import { AnalyticsRangePicker } from "@/components/ui/RangePicker";
 import { ConversationRankList, ModelsTable, ProvidersTable } from "./components/AnalyticsTables";
-import { PRESET_LABELS, fmtBucket, fmtBucketFull, fmtFloat, fmtMoney, fmtMs, fmtNumber, fmtPct } from "./format";
+import { fmtBucket, fmtBucketFull, fmtFloat, fmtMoney, fmtMs, fmtNumber, fmtPct } from "@/lib/format";
+import { PRESET_LABELS } from "./format";
 import type {
   AnalyticsDataset,
   AnalyticsGranularity,

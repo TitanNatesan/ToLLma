@@ -62,7 +62,7 @@
 ## 3. Commands (normative)
 
 ```bash
-# Backend (serial — queue + sqlite; never parallel per backend.md)
+# Backend (serial — queue + sqlite; never parallel per fastapi-backend.md)
 cd backend && python -m pytest tests/test_prompt_logging*.py tests/test_request_logs.py -q
 cd backend && python -m pytest tests/test_observability_acceptance.py -q   # new §15 file(s)
 # Frontend unit

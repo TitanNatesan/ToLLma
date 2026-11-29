@@ -399,9 +399,9 @@ test.describe("STUBBED fallbacks (live BLOCKED — same UI paths, no egress)", (
     await expect(page.getByTestId("message-assistant")).toHaveCount(1);
     expect(streamCalls).toBe(1);
     expect(state.streamPayloads[0].provider_id).toBe(PROVIDER_ID);
-    await page.screenshot({ path: "/tmp/opencode/s1-stubbed-send-desktop.png", fullPage: false });
+    await page.screenshot({ path: "/tmp/opencode/gateway-stubbed-send-desktop.png", fullPage: false });
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.screenshot({ path: "/tmp/opencode/s1-stubbed-send-mobile.png", fullPage: false });
+    await page.screenshot({ path: "/tmp/opencode/gateway-stubbed-send-mobile.png", fullPage: false });
   });
 
   test("STUBBED reasoning None sends none; Low retained after reload + Send enabled", async ({ page }) => {
@@ -509,12 +509,12 @@ test.describe("STUBBED fallbacks (live BLOCKED — same UI paths, no egress)", (
     await expect(page.getByTestId("conversation-flow-graph")).toBeVisible({ timeout: 20000 });
     await expect(page.getByTestId(`flow-node-${U2B}`)).toHaveAttribute("aria-current", "true", { timeout: 15000 });
     await expect(page.getByTestId("message-user").last()).toContainText("chloroplasts (edited)");
-    await page.screenshot({ path: "/tmp/opencode/s1-stubbed-branch-desktop.png", fullPage: false });
+    await page.screenshot({ path: "/tmp/opencode/gateway-stubbed-branch-desktop.png", fullPage: false });
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`/c/${CONV_ID}`);
     await page.getByTestId("right-sidebar-toggle").first().click();
     await expect(page.getByTestId("conversation-flow-graph")).toBeVisible({ timeout: 20000 });
-    await page.screenshot({ path: "/tmp/opencode/s1-stubbed-branch-mobile.png", fullPage: false });
+    await page.screenshot({ path: "/tmp/opencode/gateway-stubbed-branch-mobile.png", fullPage: false });
   });
 
   test("STUBBED sharing: exact warning dialog, read-only public, revoke 404", async ({ page }) => {
@@ -557,11 +557,11 @@ test.describe("STUBBED fallbacks (live BLOCKED — same UI paths, no egress)", (
       await expect(pub.getByTestId("chat-input")).toHaveCount(0);
       await expect(pub.getByTestId("send-button")).toHaveCount(0);
       expect(seen).toEqual([]);
-      await pub.screenshot({ path: "/tmp/opencode/s1-stubbed-share-desktop.png", fullPage: false });
+      await pub.screenshot({ path: "/tmp/opencode/gateway-stubbed-share-desktop.png", fullPage: false });
       await pub.setViewportSize({ width: 390, height: 844 });
       await pub.goto("/share/stub-token-1");
       await expect(pub.getByTestId("public-share-page")).toBeVisible({ timeout: 20000 });
-      await pub.screenshot({ path: "/tmp/opencode/s1-stubbed-share-mobile.png", fullPage: false });
+      await pub.screenshot({ path: "/tmp/opencode/gateway-stubbed-share-mobile.png", fullPage: false });
     } finally {
       await pub.close();
       await incognito.close();

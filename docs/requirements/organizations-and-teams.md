@@ -96,7 +96,7 @@
 ## 24. API Design Requirements — [DERIVED 2026-09-28, needs owner approval]
 - Org-scoped CRUD for orgs/teams/memberships/invites/approvals/keys/budgets/providers/analytics/audit; every endpoint enforces active-org context + permission check; key-issuance binds (org, user, budget, model-list); chat resolves key restrictions + hard-stop.
 ## 25. Database Requirements — [DERIVED 2026-09-28, needs owner approval]
-- New tables carry UUID PKs, created_at/updated_at, soft-delete (is_deleted/deleted_at/deleted_by) per database.md; org_id-indexed; no secrets at rest (Fernet per backend.md); single-head Alembic migrations; per-(org,user) uniqueness where applicable.
+- New tables carry UUID PKs, created_at/updated_at, soft-delete (is_deleted/deleted_at/deleted_by) per database.md; org_id-indexed; no secrets at rest (Fernet per fastapi-backend.md); single-head Alembic migrations; per-(org,user) uniqueness where applicable.
 - SERVER-DERIVED ATTRIBUTION [DECIDED 2026-09-28 — ANTI-FORGERY INVARIANT]: organization_id on usage events is derived server-side from the resolving key, never client-supplied.
 ## 26. Future Billing Compatibility — [DECIDED 2026-09-28: org is billable unit]
 - Plans/subscriptions/invoices attach to the ORGANIZATION. No team-level billing. Usage rollups per-org (+per-key/per-user) already support this.

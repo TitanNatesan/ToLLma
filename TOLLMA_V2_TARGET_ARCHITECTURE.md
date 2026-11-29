@@ -14,7 +14,7 @@
 - Single FastAPI app factory — EXISTS `backend/src/tollms/main.py:118` (`create_app`),
   routers composed in EXISTS `backend/src/tollms/main.py:192-210` (one
   `include_router` per package; brief cited 192-223, actual file ends the block at 210).
-- Thin-router convention is documented in `.opencode/rules/backend.md` but has known
+- Thin-router convention is documented in `.opencode/rules/fastapi-backend.md` but has known
   violations: `services/generation.py` lazily imports `tollms.api.attachments`
   (EXISTS `backend/src/tollms/services/generation.py:617-618`) and
   `services/guardrails/llm.py` lazily imports `tollms.api.models/pro superiors`
@@ -277,7 +277,7 @@ backend/src/tollms/
   models/           one module per table group; aggregate import in models/__init__.py (EXISTS rule)
 ```
 
-Rules carried over (EXISTS, from `.opencode/rules/backend.md` + `database.md`):
+Rules carried over (EXISTS, from `.opencode/rules/fastapi-backend.md` + `database.md`):
 UUID PKs; `created_at/updated_at` on all tables; business tables get
 `is_deleted/deleted_at/deleted_by`; explicit FK + `relationship` +
 `back_populates`; indexes on `organization_id`, `created_at`, `status`, FKs;

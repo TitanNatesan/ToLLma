@@ -28,7 +28,7 @@ Existing capabilities reused, not rebuilt:
 | OSS + DevSecOps | G | — | — | — | `docs/opensource/`, `docs/security/devsecops/` |
 | Independent audit | H | `backend/tests/test_audit_*.py`, `frontend/e2e/trust-security/` | — | — | `docs/security/audit/` |
 
-## Layering (backend.md, binding)
+## Layering (fastapi-backend.md, binding)
 
 - New feature packages follow `api/<pkg>/{router.py,schemas.py,service.py}` trio. No `tollms.modules.*` anywhere.
 - Routers: endpoints only, `get_current_user` on everything except public legal reads. Services own CRUD. Engines only if 3+ callers.

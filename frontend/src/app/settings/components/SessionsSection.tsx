@@ -5,7 +5,7 @@ import { Laptop, LogOut, Monitor, Smartphone } from "lucide-react";
 import { toast } from "@/lib/notify";
 import { Badge, Button, EmptyState, LoadingState } from "@/components/ui";
 import { useSessionMutations, useSessions } from "@/hooks/useSettings";
-import { fmtRelative } from "@/app/analytics/format";
+import { fmtRelative } from "@/lib/format";
 import { authProviderLabel } from "@/lib/authProvider";
 import { fmtTokens } from "@/lib/utils";
 

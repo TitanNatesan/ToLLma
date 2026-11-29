@@ -1,4 +1,4 @@
-"""gateway-python-legacy deployable (Stage 1: Python; Rust arrives in Stage 2).
+"""gateway-python-legacy deployable (Python edge; Rust gateway not yet serving).
 
 Standalone FastAPI app serving ONLY the S1 gateway surface:
 
@@ -86,7 +86,7 @@ def create_gateway_app() -> FastAPI:
     )
     app = FastAPI(
         title=f"{settings.project_name} gateway",
-        description="gateway-python-legacy: public provider API + in-app chat (Stage 1).",
+        description="gateway-python-legacy: public provider API + in-app chat (Python edge; Rust gateway not yet serving).",
         debug=settings.debug,
         lifespan=lifespan,
     )

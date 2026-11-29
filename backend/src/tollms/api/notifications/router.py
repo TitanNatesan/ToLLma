@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from tollms.api.notifications import service
-from tollms.api.notifications.service import NotificationRead
+from tollms.api.notifications.schemas import NotificationRead
 from tollms.core.deps import get_db
 from tollms.core.security import require_active_user
 from tollms.models.user import User

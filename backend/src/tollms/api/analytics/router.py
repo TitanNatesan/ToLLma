@@ -1,4 +1,7 @@
-"""Analytics endpoints only. All aggregation happens in service.py."""
+"""Analytics endpoints only. All aggregation happens in service.py.
+
+User-scoped dashboard analytics (messages ledger); platform/key traffic lives in api/analytics_api.
+"""
 
 from datetime import date
 

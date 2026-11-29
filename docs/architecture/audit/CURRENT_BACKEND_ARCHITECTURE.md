@@ -9,7 +9,7 @@ A single Python 3.12 FastAPI monolith (`create_app()` in `main.py:118`), ~330 so
 
 ## 2. Layering (enforced by convention + one boundary test)
 
-Per `.opencode/rules/backend.md` and `docs/ARCHITECTURE.md:5`:
+Per `.opencode/rules/fastapi-backend.md` and `docs/ARCHITECTURE.md:5`:
 
 ```
 api/<feature>/{router.py, schemas.py, service.py}   (feature/application services)

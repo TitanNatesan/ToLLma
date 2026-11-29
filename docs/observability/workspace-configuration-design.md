@@ -3,7 +3,7 @@
 - **Phase:** 1 READ-ONLY. This doc is the only write.
 - **Pre-check:** `git status --short` → only untracked `docs/observability/` drafts.
 - **Builds on (not duplicates):** Agent 1 `langfuse-capability-inventory.md` (Langfuse surface), Agent 2 `backend-gap-audit.md` (ToLLma capture→storage→API evidence, §§1–15). Normative code refs below are the contract; the backend-gap handoff note ("settings model + resolution semantics … reuse verbatim") is honored in §2.
-- **Rules honored:** `backend.md` (feature-service layering, no new top-level package without trio), `database.md` (XOR ownership, UUID PKs, indexes), `AGENTS.md` (no hacks, no duplicated logic).
+- **Rules honored:** `fastapi-backend.md` (feature-service layering, no new top-level package without trio), `database.md` (XOR ownership, UUID PKs, indexes), `AGENTS.md` (no hacks, no duplicated logic).
 
 ## 1. Actual ownership model (as implemented)
 
@@ -151,7 +151,7 @@ L0 platform defaults (code + column defaults; capture OFF)
 ## Completion contract
 
 - [x] `git status --short` pre-check (read-only; only `docs/observability/` untracked).
-- [x] Read `AGENTS.md`, `.opencode/rules/backend.md`, `.opencode/rules/database.md`, `FILE_OWNERSHIP.md`, Agent 1 inventory, Agent 2 gap audit — built on, not duplicated.
+- [x] Read `AGENTS.md`, `.opencode/rules/fastapi-backend.md`, `.opencode/rules/database.md`, `FILE_OWNERSHIP.md`, Agent 1 inventory, Agent 2 gap audit — built on, not duplicated.
 - [x] Inspected `models/organization.py`, `models/user.py`, `models/api_key.py`, orgs permissions (`api/orgs/common/guards.py`), prompt-logging settings ownership (`models/prompt_logging.py`, `api/prompt_logging/settings.py`, `services/prompt_logging/resolution.py`), key auth (`services/api_keys/keys.py`, `api/keys/service.py`, `api/keys/organization_service.py`), proxy/middleware workspace resolution (`api/gateway/service.py`, `api/public_gateway/service.py`, `services/generation.py`), privacy retention interplay (`models/privacy.py`, `api/privacy/service.py`).
 - [x] Delivered (a) ownership model + evidence, (b) precedence as implemented, (c) cross-workspace risks, (d) hierarchy + per-setting table + downward rule + no-teams + independence guarantee, all implementable with named settings/checks/tables.
 - [x] Wrote ONLY `docs/observability/workspace-configuration-design.md`. No other files, no git writes.

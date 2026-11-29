@@ -14,7 +14,7 @@ Backend package name is `tollms` (do not rename). Frontend lives under `frontend
 
 ## Workflow
 
-1. Read `.opencode/rules/workflow.md` first, then the layered guides (`database.md`, `backend.md`, `frontend.md`, `test.md`, `docker.md`, `coding-standards.md`). Rule priority is workflow → database → backend → frontend → test → docker → coding-standards.
+1. Read `.opencode/rules/workflow.md` first, then the layered guides (`database.md`, `fastapi-backend.md`, `frontend.md`, `test.md`, `docker.md`, `coding-standards.md`). Rule priority is workflow → database → fastapi-backend → frontend → test → docker → coding-standards.
 2. Keep the layering: routers thin → API services → `services/` engines → `models/`. Services never import from `api/`.
 3. Never ship TODO implementations, hacks, duplicated business logic, or untested code.
 

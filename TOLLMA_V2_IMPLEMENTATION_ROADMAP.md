@@ -35,7 +35,7 @@
 | Queue depth/last-error surfaced in `retention_info` (`GET /retention`) | `docs/observability/backend-gap-audit.md:131` |
 | Single-process generation + single worker thread (`promptlog-sync` bridge, sessions never cross threads) | `services/prompt_logging/capture.py:203-229` |
 | Structured error envelope: `ErrorCode` + `ApplicationException`, `status_code`, 429 + `Retry-After` | `backend/src/tollms/core/exceptions.py:22-176` |
-| 404-oracle (cross-owner → 404, never 403/200) | `.opencode/rules/backend.md:91`, `services/api_keys/keys.py:431` |
+| 404-oracle (cross-owner → 404, never 403/200) | `.opencode/rules/fastapi-backend.md:91`, `services/api_keys/keys.py:431` |
 | Fernet at rest (provider creds, prompt bodies) | `backend/src/tollms/core/crypto.py`, `models/prompt_logging.py:203` |
 | SHA-256 virtual-key hash (`hash_key`, indexed `key_hash` lookup) | `services/api_keys/keys.py:40-41` |
 | Tombstone revoke (outlives context cache) | `services/api_keys/keys.py:28`, `:160-163` |

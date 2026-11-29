@@ -9,7 +9,7 @@ For every task:
 1. Analyze requirement.
 2. Identify impacted modules.
 3. Explain implementation plan.
-4. Implement.
+4. Delegate implementation to owning subagent(s).
 5. Verify.
 6. Report.
 
