@@ -5460,3 +5460,11 @@ Implementation Summary: 5 read-only audit cells (delta 10/10 prior renames hold;
 Files Changed: AGENTS.md, .opencode/rules+commands, backend 10 files, frontend ~12 files + format.ts, e2e 2 files, docs/quality/{structure,agents}, 10 reference docs, superseded banner. Commits 7ca8f9a (47 files) + c937b4d (banner).
 Testing Performed: compileall + container import ok; 20 pytest isolated; tsc/eslint/vitest full; catalog e2e 2 passed; compose config+health+DNS (prior wave, stack re-verified Up); cargo unchanged since 87/87 gate; grep sweeps zero unexplained.
 Architecture Notes: MUST-NOT list honored (routes, DB, secrets, env, module dirs, vocab, history). Unowned-path ownership decided in matrix. Invocation convention-only (documented limitation). Wave 4 SKIP, Wave 5 cutover-gated, compat removals scheduled. Never pushed; org untouched; tree clean.
+
+## 2026-11-29 - Variable-filename rename (clients s2/s3/s4/base)
+
+Requirement: filenames must state responsibility, not variables; rename trio + every variable-named file repo-wide.
+Implementation Summary: inventory proved trio are the only variable-named files (c/ public URL, kb/mcp/dsr/v1/e2e/db all legitimately kept). git mv: s2→provider_runtime, s3→platform, s4→workspace, base→transport; rewired 9-file import graph (aliases provider_runtime_client/platform_client/workspace_client), seams test imports+patch targets, 11 rust comment refs, docs addendum recording the F3/ADR-14 exception (env keys + base_url keys kept by policy). Review APPROVED.
+Files Changed: clients/ 4 renames + 8 src importers/prose + seams test + 5 rust files + ADDENDUM-clients-rename.md. Commits 96a0b58 (20 files, 4 R).
+Testing Performed: compileall + container import ok; seams 49 passed isolated; rust fmt clean; stale-ref grep clean; no behavior change (same symbols/targets).
+Architecture Notes: exception bar documented for future frozen-vocab renames. Never pushed; org untouched; tree clean.
