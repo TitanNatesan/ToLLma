@@ -5491,3 +5491,11 @@ Requirement: explain boot ERRORs; ensure correct startup order.
 Implementation Summary: all errors traced to unmigrated fresh DB (sweep warning handled, sync crash rescheduled — services all reached startup complete; depends_on order already correct, gap is no auto-migrate). Migrated via port-less one-off monolith (15 steps, head 1cc5e1d21232, 101 tables); restarted platform-workspace only; catalog 0 → 10132; all readiness 200, DNS ok. Stray tollms_test_* FATALs = something probing dropped test DBs (observed only).
 Files Changed: none (ops only). No commit for ops work besides this memory entry.
 Architecture Notes: startup lifespan jobs assume schema exists (sweep + sync crash on empty DB, both caught); candidate hardening: UndefinedTable guard in lifespan jobs. Monolith profile-gating held (backend never alongside platform-workspace).
+
+## 2026-11-29 - Lifespan empty-DB boot tracebacks: root-caused and fixed (LOOP-GREEN)
+
+Requirement: are fresh-boot UndefinedTable tracebacks safe; fix root cause; wipe-rebuild-monitor loop until gone.
+Implementation Summary: root cause = lifespan jobs (sweep_stale_running, catalog _sync_job) queried tables before any migration ran (nothing auto-migrates, by design). Added schema-readiness guards (has_table probe; probe failure falls through; genuine errors still raise with traceback). 6-test/8-case regression file pins skip values, single clean log, no exception. Review APPROVED. Wipe-rebuild loop: fresh boot 0/6 old signatures, 3 clean skip lines; post-migration recovery (head 1cc5e1d21232, 101 tables, catalog 10132, clean sync run, readiness 200).
+Files Changed: backend/src/.../generation.py + model_repository/scheduler.py, backend/tests/test_lifespan_schema_guard.py. Commit 79965ef (reviewed, tree clean).
+Testing Performed: 31/31 pytest (new 8 + 23 neighbors, isolated DB dropped); cargo untouched (no rust changes); boot-log forensics pre/post; DNS/readiness/catalog counts.
+Architecture Notes: auto-migrate deliberately NOT implemented (concurrent writers + Alembic locking); manual migrate + restart remains the fresh-DB path. The ccache/HF/Paddle warnings, test-DB FATAL probes, and keyless-401s are benign/environmental, not app defects. Never pushed; org untouched.
