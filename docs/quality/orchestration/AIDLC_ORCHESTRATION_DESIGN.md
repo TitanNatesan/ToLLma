@@ -1,5 +1,7 @@
 # AIDLC Orchestration Design (adapted — no AIDLC installed)
 
+> Superseded by docs/quality/agents/ORCHESTRATOR_ARCHITECTURE.md (orchestrator-first redesign, 2026-11-29). Retained as a dated design record; `backend.md`/`rust.md`/`s1-gateway` references below describe the pre-rename tree.
+
 Branch: `rust-dev` · Date: 2026-11-26
 Constraint: use ONLY the 8 real agents (`backend`, `db`, `debugger`, `explore`, `frontend`, `general`, `reviewer`, `tester`) + builtin `plan`. No invented names. AIDLC engine/stages/sensors do not exist in this repo (see Audit doc §6) — this design ports the `DISCOVER→…→VERIFY` loop onto what exists.
 
