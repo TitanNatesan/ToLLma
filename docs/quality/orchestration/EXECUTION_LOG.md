@@ -164,3 +164,10 @@
 - Inventory: trio are the only variable-named files; zero dynamic imports/patch strings; c/kb/mcp/dsr/v1/e2e/db legitimately kept.
 - Renamed (git mv): s2→provider_runtime, s3→platform, s4→workspace, base→transport + all src importers/aliases, seams test, rust comments, docs addendum recording the F3/ADR-14 exception (env keys + base_url keys intentionally kept).
 - Validation: compileall + container import ok; seams suite 49 passed (isolated DB dropped); rust fmt clean; repo-wide stale-ref grep clean; review APPROVED (1 medium process note → addendum; 2 low closed).
+
+## 2026-11-29 — B132 post-rebuild recovery (user ran up -d --build; orchestrator dispatched OPS-RECOVER)
+- backend monolith stopped (left in place); platform-workspace/provider-runtime/gateway-python-legacy up healthy (:8000/:8102/:8101 all 200); DNS resolves; host next dev already running (:3000 → 307 /login redirect, correct).
+- Compose frontend stays stopped by design (depends on retired monolith; UI served from host).
+
+## 2026-11-29 — B132 profile-gating landed (OPS-PROFILE + reviewer minor fix)
+- B132 profile-gating landed: backend+frontend profiles monolith; bare up -d green; reviewer APPROVED with minor fixed.

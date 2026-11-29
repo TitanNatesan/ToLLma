@@ -18,6 +18,7 @@ services:
       start_period: 2s
 
   backend:
+    profiles: ["monolith"]
     build: { context: ./backend }
     container_name: tollms-backend
     env_file: [ .env ]
@@ -53,6 +54,14 @@ services:
   # BACKEND_PORT so the frontend needs no URL change at cutover; stop
   # `backend` before starting `platform-workspace` (orchestrator cuts over after
   # S1-08 — these services are defined but not started yet).
+  # B132: retired monolith `backend` shares host ${BACKEND_PORT}=8000 with
+  # `platform-workspace` by design, so every bare `up -d --build` failed on
+  # the `tollms-backend` bind collision and cascaded to compose `frontend`
+  # (which `depends_on backend` healthy). `backend` and compose `frontend`
+  # now carry `profiles: ["monolith"]`, so day-to-day bare `up -d` skips
+  # both (compose UI is superseded by host `next dev :3000`). Rollback /
+  # monolith opt-in: stop `platform-workspace` first (it holds :8000), then
+  # `docker compose -p tollms --profile monolith up -d backend`.
   gateway-python-legacy:
     build: { context: ./backend }
     container_name: tollms-gateway-python-legacy
@@ -254,6 +263,7 @@ services:
       start_period: 2s
 
   frontend:
+    profiles: ["monolith"]  # compose UI superseded by host `next dev`; rollback together with backend
     build: { context: ./frontend }
     container_name: tollms-frontend
     restart: unless-stopped

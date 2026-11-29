@@ -18,10 +18,25 @@ never change `-p tollms`, never recreate `tollms-postgres`/`tollms-valkey`:
 export COMPOSE="docker compose -p tollms -f docker-compose.yml"
 ```
 
-## Start all (after S1-08 cutover only — do not start yet)
+## Start all (live stack; bare `up -d` skips retired monolith)
 
 ```bash
-$COMPOSE up -d postgres valkey gateway-python-legacy provider-runtime platform-workspace
+$COMPOSE up -d
+```
+
+Bare `up -d` starts the live stack (`postgres`, `valkey`, `qdrant`,
+`embd`, `ocr`, `laya`, `gateway-python-legacy`, `provider-runtime`,
+`platform-workspace`). The retired monolith `backend` and compose
+`frontend` carry `profiles: ["monolith"]` (B132: both share port/host
+assumptions with the live stack by design — `backend` binds
+`BACKEND_PORT=8000`, also held by `platform-workspace`; compose UI is
+superseded by host `next dev :3000`), so day-to-day `up -d` skips them.
+
+Monolith opt-in (rollback only — stop `platform-workspace` first, it holds :8000):
+
+```bash
+$COMPOSE stop platform-workspace
+$COMPOSE --profile monolith up -d backend
 ```
 
 ## Start one service (without touching postgres/valkey)
@@ -141,7 +156,8 @@ writing contract tests (`tests/s2_contract/conftest.py` uses
 ## Cutover note
 
 Pre-cutover the monolith `backend` owns `BACKEND_PORT=8000` and runs
-migrations on boot (`alembic upgrade heads`). The three service commands do
-**not** run migrations — keep `backend` starting (or run
-`$COMPOSE run --rm backend alembic upgrade heads`) until the orchestrator
+migrations on boot (`alembic upgrade heads`). None of the three live
+uvicorn services runs migrations — keep `backend` starting (or run
+`$COMPOSE --profile monolith run --rm backend alembic upgrade heads`; the
+`backend` service is profile-gated) until the orchestrator
 declares cutover.
