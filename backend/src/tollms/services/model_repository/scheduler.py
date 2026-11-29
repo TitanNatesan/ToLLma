@@ -5,7 +5,10 @@ import os
 
 from apscheduler.schedulers.background import BackgroundScheduler
 
+from sqlalchemy import inspect as sa_inspect
+
 from tollms.db.session import SessionLocal
+from tollms.models.model_repository import SyncRun
 from tollms.services.cache import constants as cache_ttl
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.locks import locked_sync
@@ -16,6 +19,22 @@ logger = logging.getLogger(__name__)
 _scheduler: BackgroundScheduler | None = None
 
 
+def _schema_missing(db) -> bool:
+    """True only on a positive 'sync-runs table absent' answer.
+
+    Any probe failure (no bind, connection down, ...) returns False so the
+    caller falls through to the normal sync path, which reports the genuine
+    error exactly as before. Never raises.
+    """
+    try:
+        bind = db.get_bind()
+        if bind is None:
+            return False
+        return not sa_inspect(bind).has_table(SyncRun.__tablename__)
+    except Exception:
+        return False
+
+
 def _sync_job() -> None:
     with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
         if not acquired:
@@ -23,6 +42,12 @@ def _sync_job() -> None:
             return
         db = SessionLocal()
         try:
+            if _schema_missing(db):
+                logger.info(
+                    "schema not ready (model_repository_sync_runs missing), "
+                    "skipping scheduled model repository sync; will retry on next run"
+                )
+                return
             run = run_sync(db)
             logger.info("scheduled model repository sync finished: %s", run.status)
         except Exception:

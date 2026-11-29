@@ -171,3 +171,6 @@
 
 ## 2026-11-29 — B132 profile-gating landed (OPS-PROFILE + reviewer minor fix)
 - B132 profile-gating landed: backend+frontend profiles monolith; bare up -d green; reviewer APPROVED with minor fixed.
+
+## 2026-11-29 — Lifespan schema guards landed
+- Lifespan schema guards landed: sweep + sync skip cleanly on empty DB; 31/31 green; review APPROVED; wipe-rebuild loop LOOP-GREEN (0 tracebacks fresh boot, catalog 10132 post-recovery)

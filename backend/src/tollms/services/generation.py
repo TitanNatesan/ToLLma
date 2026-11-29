@@ -50,6 +50,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Protocol
 
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
 
 from tollms.db.session import SessionLocal
@@ -1045,11 +1046,33 @@ def _price_holder(spec: GenerationSpec) -> _PriceHolder:
     return _PriceHolder(spec)
 
 
+def _schema_missing(db, table_name: str) -> bool:
+    """True only on a positive 'table absent' answer.
+
+    Any probe failure (no bind, connection down, ...) returns False so the
+    caller falls through to the normal query path, which reports the genuine
+    error exactly as before. Never raises.
+    """
+    try:
+        bind = db.get_bind()
+        if bind is None:
+            return False
+        return not sa_inspect(bind).has_table(table_name)
+    except Exception:
+        return False
+
+
 def sweep_stale_running(db, *, reason: str) -> int:
     """Startup/shutdown: anything left running/queued is dead — mark failed.
 
     Runs in the request/startup session. Returns rows marked.
     """
+    if _schema_missing(db, Message.__tablename__):
+        logger.info(
+            "schema not ready (messages missing), "
+            "skipping stale-generation sweep; will retry on next run"
+        )
+        return 0
     try:
         rows = list(
             db.scalars(
