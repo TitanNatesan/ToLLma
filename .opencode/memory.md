@@ -5484,3 +5484,10 @@ Implementation Summary: user confirmed data loss after explicit warning (safe al
 Files Changed: none (ops only). No commits for ops work; memory entry this file.
 Testing Performed: ps table all Up; :8000/:8101/:8102 readiness 200; getent DNS ok; DB counts (tables 101, catalog 10131); host :3000 307.
 Architecture Notes: fresh DBs need manual `alembic upgrade heads` (no auto-migrate on startup); startup sync races empty pre-migration DB (single attempt, +6h retry) — restart-after-migrate is the recovery path. Never pushed; org untouched.
+
+## 2026-11-29 - Fresh-boot UndefinedTable recovery (second wipe cycle)
+
+Requirement: explain boot ERRORs; ensure correct startup order.
+Implementation Summary: all errors traced to unmigrated fresh DB (sweep warning handled, sync crash rescheduled — services all reached startup complete; depends_on order already correct, gap is no auto-migrate). Migrated via port-less one-off monolith (15 steps, head 1cc5e1d21232, 101 tables); restarted platform-workspace only; catalog 0 → 10132; all readiness 200, DNS ok. Stray tollms_test_* FATALs = something probing dropped test DBs (observed only).
+Files Changed: none (ops only). No commit for ops work besides this memory entry.
+Architecture Notes: startup lifespan jobs assume schema exists (sweep + sync crash on empty DB, both caught); candidate hardening: UndefinedTable guard in lifespan jobs. Monolith profile-gating held (backend never alongside platform-workspace).
