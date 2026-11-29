@@ -5476,3 +5476,11 @@ Implementation Summary: gated `backend` + `frontend` behind `profiles: ["monolit
 Files Changed: docker-compose.yml, docs/development/MICROSERVICE_DEVELOPMENT.md. Commit 6421636 (review APPROVED, worktree clean).
 Testing Performed: config exit 0 (9 live / 11 profiled); real bare up -d exit 0 zero errors; 3 renamed services healthy; readiness 200 :8000/:8101/:8102; DNS resolves.
 Architecture Notes: rollback = stop platform-workspace, `--profile monolith up -d backend`; compose frontend stays stopped by design (UI via host next dev :3000). Never pushed; org untouched.
+
+## 2026-11-29 - Full wipe rebuild (user-confirmed down -v) + recovery
+
+Requirement: down -v, rebuild all services, verify every service started properly.
+Implementation Summary: user confirmed data loss after explicit warning (safe alternative offered). down -v removed 6 volumes (postgres_data etc.; external embd cache survived). Bare up -d --build exit 0, 9 live services (profiles held, no B132). Schema NOT auto-applied: migrated via port-less one-off monolith (15 steps, head 1cc5e1d21232, 101 tables). All readiness 200, DNS ok. Startup catalog sync had crashed pre-migration (UndefinedTable race); single platform-workspace restart re-triggered empty-DB sync: model_repository 0 → 10131 rows, service healthy.
+Files Changed: none (ops only). No commits for ops work; memory entry this file.
+Testing Performed: ps table all Up; :8000/:8101/:8102 readiness 200; getent DNS ok; DB counts (tables 101, catalog 10131); host :3000 307.
+Architecture Notes: fresh DBs need manual `alembic upgrade heads` (no auto-migrate on startup); startup sync races empty pre-migration DB (single attempt, +6h retry) — restart-after-migrate is the recovery path. Never pushed; org untouched.
