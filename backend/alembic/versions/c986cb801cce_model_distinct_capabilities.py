@@ -23,7 +23,10 @@ filter (the provider/active scoping indexes do the real work).
 Backfill marks rows ONLY from explicit repository statements (models.dev
 `type` / `modalities` in the persisted raw_source_payload of the linked
 model_repository row); everything else stays False. Downgrade drops the
-columns (user overrides on them are discarded with the columns).
+columns (user overrides on them are discarded with the columns) but does
+NOT reset supports_embeddings: rows this backfill flipped to TRUE keep
+that value after downgrade. Re-upgrade is idempotent — the same explicit
+statements re-mark the same rows.
 
 All text comparisons are case-insensitive (lower()) to mirror the runtime
 matcher (`lookup._is_ocr_modality` / `_is_text_modality` lowercase before

@@ -121,4 +121,39 @@ Source: `docs/quality/audit/TOLLMA_COMPREHENSIVE_CODEBASE_AUDIT.md` @ `f4e7deb`.
 | INF-02 stale URL + INF-03 loopback + INF-04 sidecar gates | VERIFIED | general + backend + tester | URL pairing comment, 127.0.0.1 binds live (recreate proven), embd/ocr service_healthy gates live; coordinated restart green (all healthy, readiness ok); retry proof justified gates; reviewer APPROVED |
 | INF-01/05/06/07/08 | ACCEPTED (no change) | explore | Rollback profile-gating, Qdrant NONE-healthcheck, ephemeral laya, internal-only exposure, Rust out-of-traffic-path — all by design with evidence. |
 | NM-01–04 doc-only naming | VERIFIED | general | Mechanical seds (28+1+2+3): s1-gateway→gateway, ctx.rs→request_context.rs, platform-py→platform-workspace, rust/live.rs→rust/gateway/src/live.rs; grep-zero proof; tests/s1_* suite dirs intentionally kept (staging vocabulary, not internal names) |
-- Full 116-ID disposition table + final report: pending; will live in this file (no competing tracker).
+- Full 116-ID disposition table: COMPLETE except 15 reconciliation gaps (below) + final report `docs/quality/FINAL_RELEASE_READINESS_REPORT.md` (no competing tracker).
+
+## Final verification mission — gap closure + new findings (2026-11-30)
+
+Independent re-verification (fresh runs, no trust in prior claims). Reconciliation proved the "all 116
+dispositioned" claim FALSE: 15 audit IDs had no tracker row. Closed below.
+
+| ID | Status | Owner | Evidence/Next |
+|---|---|---|---|
+| ENV-01 STORAGE_DIR dead | VERIFIED | explore + reviewer | `config.py:170-174` `AliasChoices("STORAGE_DIR","LOCAL_STORAGE_PATH")` — dead name aliased; reviewer CONFIRMED |
+| ENV-02 SERVICE_JWT_SECRET nowhere | VERIFIED | explore + reviewer | `.env.example:188-194` documents cutover-only var (citation corrected after review); `main.rs:24-27` fail-closed CONFIRMED; intentionally unwired pre-cutover per audit |
+| ENV-03 OCR_MODEL double-read | VERIFIED | explore + reviewer | `defaults.py:20` single reader + `adapters.py:300` pinned value CONFIRMED; backend-zero-readers per explore grep |
+| PERF-03 agent_runs index | VERIFIED (narrow) | explore | `models/agents.py:268` single-column index; composite variant deferred (see ACCEPTED_RISKS) |
+| PERF-06 pinned-DNS lock | INVALIDATED_WITH_EVIDENCE | explore | INFORMATIONAL tradeoff, self-documented (`tools/security.py:12-19,85-96`); no defect |
+| REL-03 health-always-200 | INVALIDATED_WITH_EVIDENCE | explore + rust | By design, documented in code (`routes.rs:202-203`); Python PG-gate differs intentionally |
+| A-06 Rust staged gaps | INVALIDATED_WITH_EVIDENCE | explore + rust | Informational staged gaps, all present-by-design until cutover (`live.rs:437-443`) |
+| START-01 migration gate | VERIFIED | backend + reviewer | Runbook step CONFIRMED (`MICROSERVICE_DEVELOPMENT.md:174-178`); enforced by reviewed readiness gate |
+| START-02/DB-01 readiness gate | VERIFIED | backend + tester + reviewer | `health/router.py:18-57,66-111` version==head else 503 + `catalog_seeded` reported-never-gating; tests 3/3; reviewer APPROVED; live 200 both apps |
+| DB-04 data-loss surface | VERIFIED (policy) | orchestrator + reviewer | Forward-destructive rule in `MIGRATION_SAFETY.md:46-58` (count-and-log + backup + never-edit-applied-DDL); reviewer APPROVED; historical DELETEs already executed, disclosed |
+| REL-04 shutdown sweep | VERIFIED | general + reviewer | `stop_grace_period: 30s` on embd/ocr/qdrant (`docker-compose.yml:174,194,235`); reviewer APPROVED |
+| A-02 dual mounts | DEFERRED_WITH_JUSTIFICATION | explore | Temporary gateway-owned mounts labeled in code (`platform_app/main.py:13-16,45-46`); removal needs cutover (same gate as DUP-01) |
+| FE-10 ai-elements dup | DEFERRED_WITH_JUSTIFICATION | explore | See ACCEPTED_RISKS; no user-facing defect |
+| FE-12 silent catch | VERIFIED | frontend + tester + reviewer | User mutations routed through `toastApiError`; background paths commented-silent; tsc 0 + eslint 0 + vitest 542/542; reviewer APPROVED |
+| FE-13 toast inconsistency | VERIFIED | frontend + tester + reviewer | Raw toasts → `toastApiError`, copy preserved; same suites green; reviewer APPROVED |
+| M1 0.0.0.0 API ports | VERIFIED | general + reviewer | All five pinned `127.0.0.1:` (`docker-compose.yml:29,74,107,140,301`); reviewer APPROVED; live bring-up healthy |
+| M2 JWT/SECRET_KEY no gate | VERIFIED | backend + tester + reviewer | `ensure_prod_secrets` prod-only (`config.py:357-407`), wired in monolith + 3 split apps; tests 19/19; reviewer APPROVED; dev boots unchanged |
+| M3 split gates | VERIFIED | general + reviewer | embd/ocr/qdrant gates on all three split services (`:83-88,116-121,153-158`); live healthy |
+| m1/m2/m3/m4/I4 compose-example | VERIFIED | general + reviewer | Logging limits 11/11, laya volume, CREDENTIAL_* + GEOIP comments; render exit 0; reviewer APPROVED |
+| m4 purge Valkey residue | VERIFIED | backend + tester + reviewer | `_purge_user_valkey` best-effort scoped delete (`scheduler.py:271,401,682`); tests 11/11; reviewer APPROVED |
+| m3 docstring drift | VERIFIED | backend + reviewer | Sites corrected (67/227/245/578 + org 102); reviewer APPROVED |
+| m2-media double-bill | ACCEPTED (design decision needed) | backend + reviewer | STOP-AGREED (no safe smaller change); see ACCEPTED_RISKS; log-disclosed |
+| F2/F3/F9 batch fallout | VERIFIED | backend + tester + reviewer | Depends reorder (root-cause), same-object re-exports; single-test + scope green; reviewer APPROVED |
+| F4/F5 batch fallout | VERIFIED | tester + reviewer | Token fixtures mirror contracts conftest; re-export-resolving assertions (stronger); reviewer APPROVED |
+| F1/F7/F8 DNS egress | BLOCKED_INFRASTRUCTURE | tester | Tests attempt real external HTTP; sandbox has no external DNS — env-blocked, not code defects |
+| Flake/order-dependence | RECORDED (limitation) | tester | Batch-fail/isolated-pass signature (shared-process pollution); `retries: 0` kept; hermeticity investigation recommended, not started |
+| E2E browser stack | PRIOR-EVIDENCE ONLY | tester | Not re-run (no servers started by tester); FE-core 19/19 + batch 15/19 + 4 legitimate skips stand |

@@ -354,6 +354,59 @@ def ensure_internal_service_token(settings: Settings) -> None:
     )
 
 
+_PROD_SECRET_PLACEHOLDER_MARKERS: tuple[str, ...] = (
+    # Matches this repo's own dev defaults (.env.example):
+    #   SECRET_KEY=local-dev-secret-key-change-in-prod-32chars!!
+    #   INTERNAL_EMBED_TOKEN=INTERNAL_OCR_TOKEN=change-me-in-prod-min-32-chars
+    # plus the usual committed-secret smells. Substring match on the
+    # lowercased value; kept tight so real secrets never collide.
+    "changeme",
+    "change-me",
+    "change-in-prod",
+    "placeholder",
+)
+
+
+def _is_placeholder_secret(value: str) -> bool:
+    """Blank or an obvious dev/placeholder secret (never a real secret)."""
+    text = value.strip()
+    if not text:
+        return True
+    lowered = text.lower()
+    return any(marker in lowered for marker in _PROD_SECRET_PLACEHOLDER_MARKERS)
+
+
+def ensure_prod_secrets(settings: Settings) -> None:
+    """
+    Fail closed at boot when prod runs on dev/placeholder secrets (M2).
+
+    Non-prod (``ENVIRONMENT`` anything but ``prod*``) boots unchanged — empty
+    ``JWT_SECRET`` and placeholder ``SECRET_KEY`` stay legal there so local
+    dev is untouched. In prod, a blank ``jwt_secret`` or a blank/placeholder
+    ``secret_key``/``jwt_secret`` refuses boot with the variable named
+    (ENV-05 fail-closed pattern, same as ``ensure_internal_service_token``).
+
+    :param settings: Effective application settings.
+    :return:
+    """
+    if not settings.environment.strip().lower().startswith("prod"):
+        return
+    if _is_placeholder_secret(settings.jwt_secret):
+        raise ConfigurationError(
+            "JWT_SECRET is required in production but is empty or a placeholder "
+            f"(environment={settings.environment!r}). Set JWT_SECRET to a "
+            "unique, randomly generated secret in the environment or .env "
+            "file. Refusing to boot (fail-closed)."
+        )
+    if _is_placeholder_secret(settings.secret_key):
+        raise ConfigurationError(
+            "SECRET_KEY is required in production but is empty or a placeholder "
+            f"(environment={settings.environment!r}). Set SECRET_KEY to a "
+            "unique, randomly generated secret in the environment or .env "
+            "file. Refusing to boot (fail-closed)."
+        )
+
+
 @lru_cache
 def get_settings() -> Settings:
     return Settings()

@@ -21,8 +21,16 @@ from apps.platform_app.main import app as platform_app
 from tollms.core.deps import get_db
 
 
+TEST_TOKEN = "tail-fallback-pytest-token"
+
+
 @pytest.fixture()
-def pclient(db):
+def pclient(db, monkeypatch: pytest.MonkeyPatch):
+    # Test-only service token (same pattern as
+    # tests/s1_verify_contracts/conftest.py:35); the no/wrong/unset-token
+    # 401/503 polarity lives in tests/test_internal_auth_gates.py.
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TEST_TOKEN)
+
     def _override():
         yield db
 
@@ -39,7 +47,10 @@ def _post(pclient: TestClient, label: str, provider_type: str | None = "CUSTOM")
     return pclient.post(
         "/internal/v1/model-entry",
         json=payload,
-        headers={"X-Request-ID": f"tail-fb-{uuid.uuid4().hex[:8]}"},
+        headers={
+            "X-Request-ID": f"tail-fb-{uuid.uuid4().hex[:8]}",
+            "Authorization": f"Bearer {TEST_TOKEN}",
+        },
     )
 
 

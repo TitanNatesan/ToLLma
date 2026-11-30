@@ -76,7 +76,11 @@ from tollms.api.repository.internal import internal_router as repository_interna
 from tollms.api.request_logs.internal import internal_router as ledger_internal_router  # workspace-OWNED
 from tollms.api.evals.internal import internal_router as guardrail_internal_router  # workspace-OWNED
 from tollms.api.conversations.internal import internal_router as summarize_internal_router  # workspace-OWNED
-from tollms.core.config import ensure_internal_service_token, get_settings
+from tollms.core.config import (
+    ensure_internal_service_token,
+    ensure_prod_secrets,
+    get_settings,
+)
 from tollms.core.exceptions import register_handlers
 from tollms.api.lifespan import (
     register_kb_purge_backends,
@@ -114,6 +118,10 @@ async def _shutdown_generations() -> None:
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    # Fail-closed boot gates (monolith mirror): prod placeholder secrets
+    # (M2) + required internal service token. Non-prod boots unchanged.
+    ensure_prod_secrets(settings)
+    ensure_internal_service_token(settings)
     logging.basicConfig(
         level=settings.log_level,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",

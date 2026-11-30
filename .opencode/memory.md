@@ -5532,3 +5532,26 @@ Implementation Summary:
 Files Changed (staged, 314 files +22374/-10403, no commit): 4 alembic migrations; new modules (gateway _shared/chat/tree/stream/policy/media/attachments, public _shared/execution/idem/accounting, kb 6 clusters, provider_credentials cache, core ports, internal_auth); tracked mods backend/frontend/rust/compose/example/root docs; docs/quality records (CUTOVER_CHECKLIST, ACCEPTED_RISKS, REQUIREMENT_TRACKER, MIGRATION_SAFETY, REGISTRY/LEDGER_OWNERSHIP); audit report preserved staged; .env never staged.
 Testing Performed: final backend affected-scope 377 PASS + residual sweep 81/81 (red 15 -> canonical _shared retargets) + sdk-compat/token-vector retargets; frontend tsc 0 + vitest 542/542 + eslint 0; all lane suites green (gateway 60, media 50, public 184+71, KB 70, keys 7, creds-cache 10, core-ports 28-scope, pricing/analytics/token vectors); full tests/ (216 entries) over 20-min budget — outside-subset interference unverified (recorded residual).
 Architecture Notes: canonical-home discipline (patch the module the executing path reads); fail-closed money paths, fail-open prompt-log/Valkey; services->core direction restored via ports; intentional seam (_shared) over churn splits; cutover/rollback/rotation gates require explicit owner authorization.
+
+## 2026-11-30 - Final independent verification + release gate (staged, uncommitted)
+
+Requirement: independently verify the reported remediation, close every actionable repo-level gap, and deliver an evidence-backed release-readiness verdict — no commits, no prod actions, no weakened tests.
+Implementation Summary:
+- Reconciliation proved "all 116 dispositioned" FALSE: 15 audit IDs had no row (ENV-01/02/03 already fixed in code; START-01 runbook exists; PERF-03 narrow fixed; PERF-06/REL-03/A-06 informational-by-design; 10 genuinely open).
+- Closed genuinely open: readiness version gate (503 on mismatch, seeded reported-never-gating, live 200 both apps) + prod-only JWT/SECRET gate (wired monolith + 3 split apps) + compose hardening (loopback pins, split embd/ocr/qdrant gates, logging caps, grace, laya volume, example docs) + FE-12/13 (mutations toast, background commented-silent) + purge Valkey erasure + migration docstring corrections + DB-04 policy section + F2/F3/F9 source fixes + F4/F5/sibling test fixes.
+- STOP-agreed (no safe smaller change): m2-media 409 reuse (transient contract), FE-10 (churn > value), prod overlay (spec'd, needs prod target).
+- Verification: backend full suite batched (2796 passed, 98 env-skips legitimate, residual reds = sandbox-DNS only); Rust 93/0/clean CONFIRMED; frontend tsc/eslint/vitest green; stack force-recreated healthy on hardened compose; every fix reviewer-APPROVED (batch, gates, compose, docs, purge).
+- Records: tracker final-verification section (honest statuses after review), ACCEPTED_RISKS +9 rows, MIGRATION_SAFETY DB-04 rule, README/CHANGELOG/OPERATIONS OSS gaps closed, FINAL_RELEASE_READINESS_REPORT.md (17 sections).
+- BLOCKED on owner (unchanged +3): rotation, cutover (6 gates), legal seed, harness script, M3/i3/m2 decisions, SEC-12a/c.
+Files Changed (staged, uncommitted): verification-phase delta over prior 314 (gates, fixes, tests, compose, docs, report); audit report preserved; .env never staged.
+Testing Performed: full backend batches w/ matrix + skip inventory; fresh cargo+clippy+fmt; fresh tsc+eslint+vitest; gate suites 19+3; purge 11/11; throttle/cache/ports lanes; live stack re-proof 200s.
+Architecture Notes: fail-closed ledger vs fail-open reservation is the cross-cutting design (both languages); same-object re-export discipline for seams; readiness asserts version==head, never catalog-gating (fresh-dev rationale); prod gates key on ENVIRONMENT prod*, DEBUG orthogonal.
+
+## 2026-11-30 - Verification closeout: owner commit + Rust re-verified (staged, uncommitted)
+
+- Owner commit `da00fc9` (Natesan, 17:18 IST) committed the 314-file remediation bulk; no agent committed.
+  Verified: `.env` absent from commit (exact-match + stat), audit report byte-identical (570/570).
+- Commit carried ~20 extra insertions vs the verified staged set (upstream/SSE refactor); Rust re-verified
+  on the committed tree: 93/0/clean holds, delta fail-closed-preserving + bounded-memory hardening.
+- FINAL_RELEASE_READINESS_REPORT.md §§1-2,9 updated for the commit; verification-phase delta = 39 staged
+  files; zero unstaged tracked leftovers; `.env` never staged.

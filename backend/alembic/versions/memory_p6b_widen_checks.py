@@ -12,7 +12,10 @@ Revises: memory_p6
   has no ``memory_facts`` parent, then ensure the P6 FK exists (no-op
   when ``memory_p6`` already created it).
 
-Downgrade restores the three narrow CHECKs.
+Downgrade restores the three narrow CHECKs and fails loudly when wide rows
+exist (delete/re-scope them first — the CHECK violation names the rows).
+No data rewrite: PostgreSQL validates existing rows against the restored
+CHECK and aborts (no rows touched) while wide rows exist.
 """
 from collections.abc import Sequence
 

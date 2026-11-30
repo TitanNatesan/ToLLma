@@ -59,3 +59,19 @@ All jobs are lock-guarded, per-item exception-safe, and skipped under pytest —
 a failed job never takes down the process or other jobs. Purge outcomes are
 recorded in `PurgeAuditLog` rows (`ok` with per-resource counts, `failed`
 with the error); counts also go to the ops log as the audit trail.
+
+## Operator upgrade (migrate on upgrade)
+
+1. Backup first: `pg_dump` per `docs/security/devsecops/BACKUP_RESTORE.md`
+   (take a safety snapshot before any migrate/restore).
+2. Pull the new revision, then run migrations explicitly (live services do
+   not migrate on boot — see `docs/development/MICROSERVICE_DEVELOPMENT.md`
+   cutover note):
+   `docker compose --profile monolith run --rm backend alembic upgrade heads`
+3. Confirm a single head and version agreement (`alembic check`;
+   `alembic heads`).
+4. Verify: `GET /health/ready` returns 200 on each service, and seeded
+   content loads in the UI.
+5. Rollback: `docs/quality/CUTOVER_CHECKLIST.md` (rollback procedure) +
+   `BACKUP_RESTORE.md` restore flow (`pg_restore --clean --if-exists` to
+   staging first).

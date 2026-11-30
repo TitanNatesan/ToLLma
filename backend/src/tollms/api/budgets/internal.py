@@ -115,8 +115,8 @@ def read_spend_snapshot(
 @internal_router.post("/budget-reserve", response_model=BudgetHoldOut, status_code=201)
 def reserve_budget(
     body: BudgetReservationIn,
-    _: None = Depends(require_internal_auth),
     db: Session = Depends(get_db),
+    _: None = Depends(require_internal_auth),
 ) -> BudgetHoldOut:
     """Insert a `held` reservation mirror (`create_hold`: 422 on bad scope/amount).
 
@@ -162,8 +162,8 @@ def _hold_payload(hold: BudgetHold, request_id: str, extra: dict | None = None) 
 @internal_router.post("/budget-settle", response_model=BudgetHoldOut)
 def settle_budget(
     body: BudgetSettlementIn,
-    _: None = Depends(require_internal_auth),
     db: Session = Depends(get_db),
+    _: None = Depends(require_internal_auth),
 ) -> BudgetHoldOut:
     """held -> settled (row guard `status == 'held'`; replay returns current row)."""
     try:
@@ -204,8 +204,8 @@ def settle_budget(
 @internal_router.post("/budget-refund", response_model=BudgetHoldOut)
 def refund_budget(
     body: BudgetRefundIn,
-    _: None = Depends(require_internal_auth),
     db: Session = Depends(get_db),
+    _: None = Depends(require_internal_auth),
 ) -> BudgetHoldOut:
     """held -> refunded, 0/0 reservation release (row guard; replay is idempotent).
 

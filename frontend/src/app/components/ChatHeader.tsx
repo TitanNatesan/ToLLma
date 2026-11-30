@@ -88,7 +88,9 @@ export function ChatHeader() {
 
   async function handleExport(format: "md" | "json" | "pdf") {
     if (!activeConversationId) {
-      toast.error("No conversation to export");
+      toastApiError(new Error("No conversation to export"), {
+        title: "No conversation to export",
+      });
       return;
     }
     try {

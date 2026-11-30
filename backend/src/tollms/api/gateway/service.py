@@ -27,6 +27,9 @@ from sqlalchemy.orm import Session
 
 from tollms.api.conversations.service import get_message
 from tollms.api.gateway._shared import (
+    # Re-exported for the long-standing test patch surface (canonical home:
+    # tollms.api.gateway._shared, itself bound to workspace.find_model_entry).
+    find_for_model as find_for_model,
     _cross_key_clash,
     _eligible_models,
     _enforce_key_model,

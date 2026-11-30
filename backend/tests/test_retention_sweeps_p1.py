@@ -3,6 +3,7 @@
 Expired vs non-expired for every sweep; reruns purge zero (idempotent).
 """
 
+import fnmatch
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -14,6 +15,8 @@ from tollms.models.privacy import RetentionPolicy
 from tollms.models.prompt_logging import PromptLog
 from tollms.services.budgets import holds as hold_engine
 from tollms.services.budgets import pools as pools_engine
+from tollms.services.cache import manager as cache_manager
+from tollms.services.jobs import scheduler as scheduler_mod
 from tollms.services.jobs.scheduler import JOB_DEFS
 from tollms.services.kb import sweeper as sweeper_engine
 from tollms.services.prompt_logging import retention as retention_engine
@@ -181,3 +184,121 @@ def test_scheduler_retention_and_worker_wiring() -> None:
     assert worker["trigger"] == "interval" and worker["minutes"] == 5
     for job in JOB_DEFS:
         assert callable(job["func"])
+
+
+# --- account-purge Valkey erasure (m4) ---
+
+
+class _FakeValkey:
+    """Dict-backed stand-in for Valkey glob invalidation (hermetic, no live Valkey)."""
+
+    def __init__(self, keys=()):
+        self.store = {k: "v" for k in keys}
+
+    def __call__(self, *specs):
+        removed = 0
+        for spec in specs:
+            for key in [k for k in self.store if fnmatch.fnmatchcase(k, spec)]:
+                del self.store[key]
+                removed += 1
+        return removed
+
+
+def _valkey_seed(uid, kid1, kid2, other_uid, other_kid):
+    return [
+        f"tollma:idem:{kid1}:req-a",  # owned idem outcomes (carry response text)
+        f"tollma:idem:{kid1}:req-b",
+        f"tollma:idem:{kid2}:req-a",
+        f"tollma:analytics:{uid}:day",  # owned analytics/search payloads
+        f"tollma:search:{uid}:abc123",
+        f"tollma:idem:{other_kid}:req-a",  # foreign user: must survive
+        f"tollma:analytics:{other_uid}:day",
+        f"tollma:search:{other_uid}:abc123",
+        # IP-keyed abuse scopes: never user-attributed, expire by TTL instead.
+        "tollma:ratelimit:login:1.2.3.4",
+        "tollma:login_attempts:deadbeef",
+        "tollma:session:sess-1",  # sessions are revoked separately by the caller
+    ]
+
+
+def test_purge_user_valkey_deletes_owned_idem_keys(monkeypatch) -> None:
+    uid, other_uid = uuid.uuid4(), uuid.uuid4()
+    kid1, kid2, other_kid = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    fake = _FakeValkey(_valkey_seed(uid, kid1, kid2, other_uid, other_kid))
+    monkeypatch.setattr(cache_manager, "cache_invalidate_sync", fake)
+
+    removed = scheduler_mod._purge_user_valkey([kid1, kid2], uid)
+
+    assert removed == 5  # 3 idem records + analytics + search
+    for gone in (
+        f"tollma:idem:{kid1}:req-a",
+        f"tollma:idem:{kid1}:req-b",
+        f"tollma:idem:{kid2}:req-a",
+        f"tollma:analytics:{uid}:day",
+        f"tollma:search:{uid}:abc123",
+    ):
+        assert gone not in fake.store
+
+
+def test_purge_user_valkey_leaves_foreign_idem_untouched(monkeypatch) -> None:
+    uid, other_uid = uuid.uuid4(), uuid.uuid4()
+    kid1, kid2, other_kid = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    before = _valkey_seed(uid, kid1, kid2, other_uid, other_kid)
+    fake = _FakeValkey(before)
+    monkeypatch.setattr(cache_manager, "cache_invalidate_sync", fake)
+
+    scheduler_mod._purge_user_valkey([kid1, kid2], uid)
+
+    foreign = [k for k in before if str(other_uid) in k or other_kid in k]
+    assert len(foreign) == 3  # foreign idem + analytics + search
+    for key in foreign:
+        assert fake.store[key] == "v"
+    # Abuse/session scopes are never broad-flushed either.
+    for key in (
+        "tollma:ratelimit:login:1.2.3.4",
+        "tollma:login_attempts:deadbeef",
+        "tollma:session:sess-1",
+    ):
+        assert fake.store[key] == "v"
+
+
+def test_purge_user_valkey_fail_open_when_valkey_down(monkeypatch) -> None:
+    def _boom(*specs):
+        raise ConnectionError("valkey down")
+
+    monkeypatch.setattr(cache_manager, "cache_invalidate_sync", _boom)
+    assert scheduler_mod._purge_user_valkey([str(uuid.uuid4())], uuid.uuid4()) == 0
+
+
+def test_purge_user_data_counts_unchanged_when_valkey_down(
+    db, user_factory, monkeypatch
+) -> None:
+    def _boom(*specs):
+        raise ConnectionError("valkey down")
+
+    # Valkey-down run: purge must still succeed with PG-only counts.
+    monkeypatch.setattr(cache_manager, "cache_invalidate_sync", _boom)
+    down_uid = uuid.UUID(user_factory("v-down@tollma.ai")["id"])
+    _log(db, user_id=down_uid)
+    down_counts = scheduler_mod._purge_user_data(db, down_uid)
+
+    # Valkey-up run on an identically built account, with seeded cache rows.
+    up_uid = uuid.UUID(user_factory("v-up@tollma.ai")["id"])
+    _log(db, user_id=up_uid)
+    fake = _FakeValkey(
+        [f"tollma:analytics:{up_uid}:day", f"tollma:search:{up_uid}:x"]
+    )
+    monkeypatch.setattr(cache_manager, "cache_invalidate_sync", fake)
+    up_counts = scheduler_mod._purge_user_data(db, up_uid)
+
+    # PG counts never depend on Valkey state. key_hashes holds the
+    # signup-minted primary key hash (random per user), so it is compared
+    # by shape while every other count must match exactly.
+    down_hashes = down_counts.pop("key_hashes")
+    up_hashes = up_counts.pop("key_hashes")
+    assert down_counts == up_counts
+    assert len(down_hashes) == len(up_hashes) == 1
+    assert down_counts["api_keys"] == 1
+    assert down_counts["prompt_logs"] == 1
+    assert not any(k.startswith("valkey") for k in down_counts)
+    assert fake.store == {}  # up-path really erased the seeded rows

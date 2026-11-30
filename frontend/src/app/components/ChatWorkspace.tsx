@@ -82,6 +82,7 @@ function readPendingSend(): { key: string; ts: number } | null {
     if (typeof parsed.key !== "string" || typeof parsed.ts !== "number") return null;
     return { key: parsed.key, ts: parsed.ts };
   } catch {
+    // sessionStorage unavailable — no pending send to recover, stay on route
     return null;
   }
 }
@@ -102,6 +103,7 @@ function readPendingConversation(): string | null {
   try {
     return sessionStorage.getItem(PENDING_CONVERSATION_KEY);
   } catch {
+    // sessionStorage unavailable — treat as no pending conversation
     return null;
   }
 }
@@ -118,7 +120,7 @@ function clearPendingConversation(): void {
   try {
     sessionStorage.removeItem(PENDING_CONVERSATION_KEY);
   } catch {
-    // ignore
+    // sessionStorage unavailable — nothing persisted, nothing to clear
   }
 }
 
@@ -509,7 +511,10 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
         onSettled?.();
         prevError(m);
       },
-    }).catch(() => {});
+    }).catch(() => {
+      // Stream failures already surface via the onError toast above; this
+      // only suppresses the unhandled rejection on abort/detach.
+    });
   }, [
     setConversation,
     setStreaming,
@@ -556,14 +561,26 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
     void (async () => {
       if (!target) return;
       const cached = qc.getQueryData<{ title?: string }>(["conversation", target]);
-      const title = cached?.title ?? (await getConversation(target).catch(() => null))?.title;
+      const title =
+        cached?.title ??
+        (
+          await getConversation(target).catch(() => {
+            // Best-effort title lookup for the auto-rename below; a miss
+            // keeps the stale title silently (the rename toasts on failure).
+            return null;
+          })
+        )?.title;
       if (title !== "New conversation") return;
       const autoTitle = (
         text.slice(0, 60) ||
         (payload.attachments[0] ? `Attachment: ${payload.attachments[0].name}` : "")
       ).slice(0, 60);
       if (!autoTitle) return;
-      await renameConversation(target, autoTitle).catch(() => null);
+      await renameConversation(target, autoTitle).catch((error: unknown) => {
+        // Auto-rename is cosmetic: keep the stale title and surface the failure.
+        toastApiError(error, { title: "Could not update title" });
+        return null;
+      });
       void qc.invalidateQueries({ queryKey: ["conversations"] });
     })();
 
@@ -596,7 +613,11 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
             setPendingConversation(found.conversation_id);
             router.replace(`/c/${found.conversation_id}`);
           })
-          .catch(() => null);
+          .catch(() => {
+            // Best-effort idempotency-key probe; a miss leaves the pending
+            // key for the next tick (the send still settles via stream meta).
+            return null;
+          });
         if (tries >= 12) stopDraftProbe();
       }, 700);
     }
@@ -632,7 +653,13 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
           removeOptimistic(userMsgId);
           const convId = target ?? useChatStore.getState().activeConversationId;
           void (async () => {
-            const live = convId ? await getActiveGeneration(convId).catch(() => null) : null;
+            const live = convId
+              ? await getActiveGeneration(convId).catch(() => {
+                  // Best-effort conflict adoption read; a miss falls through
+                  // to the settled state below with cached truth.
+                  return null;
+                })
+              : null;
             if (live && (live.status === "running" || live.status === "queued") && convId) {
               const adoptCtrl = new AbortController();
               abortRef.current = adoptCtrl;
@@ -734,7 +761,12 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
    *  if anything below throws; the abort only drops this tab's subscription. */
   const stop = useCallback(() => {
     const gen = useChatStore.getState().activeGeneration;
-    const cancelReq = gen ? cancelGeneration(gen.id).catch(() => null) : null;
+    const cancelReq = gen
+      ? cancelGeneration(gen.id).catch(() => {
+          // Best-effort cancel; the terminal-state poll below settles truth.
+          return null;
+        })
+      : null;
     abortRef.current?.abort();
     setStreaming(false);
     const settle = () => {
@@ -754,6 +786,8 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
           const current = await getGeneration(gen.id);
           if (current.status !== "running" && current.status !== "queued") break;
         } catch {
+          // Best-effort terminal-state poll; a read error ends polling and
+          // settles with cached truth below.
           break;
         }
         await new Promise((r) => setTimeout(r, 500));
@@ -888,6 +922,8 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
         try {
           active = await getActiveGeneration(activeId);
         } catch {
+          // Best-effort recovery probe; a miss means nothing running — stay
+          // on cached truth.
           active = null;
         }
         if (!active || (active.status !== "running" && active.status !== "queued")) {
@@ -897,7 +933,10 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
         attachToGeneration(activeId, active, ctrl, () => {
           settled = true;
         });
-      })().catch(() => {});
+      })().catch(() => {
+        // Best-effort refresh recovery; a failed probe leaves cached truth
+        // in place (the error panel/retry covers a real outage).
+      });
       return () => {
         if (!settled) {
           recoveredFor.current = null;
@@ -916,7 +955,10 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
     pendingChecked.current = true;
     const routeAtProbe = routeIdRef.current;
     void (async () => {
-      const found = await getGenerationByClientKey(pending.key).catch(() => null);
+      const found = await getGenerationByClientKey(pending.key).catch(() => {
+        // Best-effort idempotency-key adoption; a miss clears the stale key.
+        return null;
+      });
       if (!found) {
         clearPendingSend();
         return;
@@ -935,7 +977,10 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
         setConversation(found.conversation_id);
         refreshAll(found.conversation_id);
       }
-    })().catch(() => {});
+    })().catch(() => {
+      // Best-effort pending-send adoption; a failed probe leaves cached
+      // truth in place (the error panel/retry covers a real outage).
+    });
   }, [activeId, attachToGeneration, refreshAll, setConversation, router]);
 
   const [searchOpen, setSearchOpen] = useState(false);

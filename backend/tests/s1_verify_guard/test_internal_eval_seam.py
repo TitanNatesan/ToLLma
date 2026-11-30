@@ -22,6 +22,17 @@ from tollms.models.guardrail import GuardrailEvaluatorConfig, GuardrailPolicy, G
 
 SECRET = "sk-abcdefgh12345678"
 
+# Test-only service token for the internal gate (same pattern as
+# tests/s1_verify_contracts/conftest.py:35); the no/wrong/unset-token
+# 401/503 polarity lives in tests/test_internal_auth_gates.py.
+TEST_TOKEN = "eval-seam-pytest-token"
+
+
+def _auth(headers: dict | None = None) -> dict:
+    base = dict(headers or {})
+    base.setdefault("Authorization", f"Bearer {TEST_TOKEN}")
+    return base
+
 
 def _policy(db: Session, uid: uuid.UUID, name: str, **kw) -> GuardrailPolicy:
     kw.setdefault("enforcement", "block")
@@ -205,9 +216,12 @@ def test_pure_eval_unknown_enforcement_falls_back_to_warn_floor(
     db.rollback()
 
 
-def test_endpoint_requires_request_id(db: Session, user_factory) -> None:
+def test_endpoint_requires_request_id(
+    db: Session, user_factory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from tollms.core.exceptions import ValidationError
 
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TEST_TOKEN)
     user = user_factory()
     uid = uuid.UUID(user["id"])
     _policy(db, uid, "SeamEp")
@@ -216,19 +230,20 @@ def test_endpoint_requires_request_id(db: Session, user_factory) -> None:
     # propagates instead of rendering 422 — pin the required-header rule.
     with pytest.raises(ValidationError):
         client.post("/internal/v1/guardrail-eval",
-                    json={"stage": "pre", "text": "hi"})
+                    headers=_auth(), json={"stage": "pre", "text": "hi"})
 
 
 def test_endpoint_pre_block_and_narrowed_verdict(
-    db: Session, user_factory,
+    db: Session, user_factory, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TEST_TOKEN)
     user = user_factory()
     uid = uuid.UUID(user["id"])
     policy = _policy(db, uid, "SeamEpBlock")
     _rule(db, policy, "secret_leakage")
     client = _mounted(db)
     r = client.post("/internal/v1/guardrail-eval",
-                    headers={"X-Request-ID": "r-seam-1"},
+                    headers=_auth({"X-Request-ID": "r-seam-1"}),
                     json={"stage": "pre", "text": f"key={SECRET}",
                           "user_id": str(uid), "policy_id": str(policy.id)})
     assert r.status_code == 200, r.text
@@ -241,35 +256,37 @@ def test_endpoint_pre_block_and_narrowed_verdict(
 
 
 def test_endpoint_pre_allow_and_bad_stage(
-    db: Session, user_factory,
+    db: Session, user_factory, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TEST_TOKEN)
     user = user_factory()
     uid = uuid.UUID(user["id"])
     _policy(db, uid, "SeamEpAllow")
     client = _mounted(db)
     r = client.post("/internal/v1/guardrail-eval",
-                    headers={"X-Request-ID": "r-seam-2"},
+                    headers=_auth({"X-Request-ID": "r-seam-2"}),
                     json={"stage": "pre", "text": "calm hello",
                           "user_id": str(uid)})
     assert r.status_code == 200, r.text
     assert r.json()["action"] == "allowed"
     r = client.post("/internal/v1/guardrail-eval",
-                    headers={"X-Request-ID": "r-seam-3"},
+                    headers=_auth({"X-Request-ID": "r-seam-3"}),
                     json={"stage": "sideways", "text": "hi",
                           "user_id": str(uid)})
     assert r.status_code in (400, 422), r.text
 
 
 def test_endpoint_post_records_blocked_without_raising(
-    db: Session, user_factory,
+    db: Session, user_factory, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TEST_TOKEN)
     user = user_factory()
     uid = uuid.UUID(user["id"])
     policy = _policy(db, uid, "SeamEpPost")
     _rule(db, policy, "secret_leakage")
     client = _mounted(db)
     r = client.post("/internal/v1/guardrail-eval",
-                    headers={"X-Request-ID": "r-seam-4"},
+                    headers=_auth({"X-Request-ID": "r-seam-4"}),
                     json={"stage": "post", "text": f"leak {SECRET}",
                           "user_id": str(uid), "policy_id": str(policy.id)})
     assert r.status_code == 200, r.text

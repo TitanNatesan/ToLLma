@@ -62,7 +62,10 @@ def invalidate_decrypted_credentials(provider_id: uuid.UUID) -> None:
       (re-encrypt on read when KEK rotates)
     - backend/src/tollms/api/providers/service.py:227
       (update_provider credential replacement)
-    - backend/src/tollms/api/providers/service.py:577
+    - backend/src/tollms/api/providers/service.py:245
+      (delete_provider cache drop — soft-delete writes no credential,
+      but any cached plaintext must go)
+    - backend/src/tollms/api/providers/service.py:578
       (rotate path credential replacement)
     - backend/src/tollms/api/providers/organization_service.py:102
       (org provider create — defensive; fresh id rarely cached)

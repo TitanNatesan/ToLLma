@@ -300,13 +300,21 @@ def test_audit_no_platform_or_request_scope() -> None:
     from tollms.services.prompt_logging import capture as cap
 
     assert "allow_store" in inspect.signature(cap.build_row_kwargs).parameters
-    for module_path, func in (
-        ("tollms.api.gateway.chat_service", "_promptlog_capture"),
-        ("tollms.services.generation", "GenerationDriver._promptlog_capture"),
-        ("tollms.api.public_gateway._shared", "_promptlog_capture"),
+    import tollms.api.gateway.chat_service as _chat_mod
+    import tollms.api.public_gateway._shared as _shared_mod
+    import tollms.api.public_gateway.accounting as _acct_mod
+    from tollms.services import generation as _gen_mod
+
+    # _shared re-exports the canonical accounting hook (same object); the
+    # allow_store=True pin lives in accounting.py.
+    assert _shared_mod._promptlog_capture is _acct_mod._promptlog_capture
+    for owner, func_name in (
+        (_chat_mod, "_promptlog_capture"),
+        (_gen_mod.GenerationManager, "_promptlog_capture"),
+        (_acct_mod, "_promptlog_capture"),
     ):
-        src = inspect.getsource(__import__(module_path, fromlist=["x"]))
-        assert "allow_store=True" in src, module_path
+        src = inspect.getsource(getattr(owner, func_name))
+        assert "allow_store=True" in src, f"{owner.__name__}.{func_name}"
 
 
 # --- content vs metadata -----------------------------------------------------

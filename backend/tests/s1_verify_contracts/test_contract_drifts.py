@@ -14,6 +14,16 @@ from sqlalchemy.orm import Session
 
 RID = "drifts-pytest"
 
+# Test-only service token (same value the iclient fixture puts in
+# INTERNAL_SERVICE_TOKEN; mirrors test_contract_internal_routes.py:28-40).
+# Every open-oracle call below carries it via _auth.
+TEST_TOKEN = "contracts-pytest-token"
+
+
+def _auth(headers: dict | None = None) -> dict:
+    base = dict(headers or {})
+    base.setdefault("Authorization", f"Bearer {TEST_TOKEN}")
+    return base
 
 
 def test_ledger_append_row_envelope_mismatch_is_422_and_writes_no_row(iclient, db: Session):
@@ -25,7 +35,7 @@ def test_ledger_append_row_envelope_mismatch_is_422_and_writes_no_row(iclient, d
         "row": {"request_id": other, "endpoint": "chat_completions",
                 "status": "success", "latency_ms": 10,
                 "input_tokens": 1, "output_tokens": 1, "total_tokens": 2}},
-        headers={"X-Request-ID": env})
+        headers=_auth({"X-Request-ID": env}))
     assert r.status_code == 422, r.text
     from tollms.models.api_key import ApiRequestLog
 
@@ -44,7 +54,7 @@ def test_ledger_append_envelope_header_mismatch_with_matching_row_is_422(iclient
         "row": {"request_id": hdr, "endpoint": "chat_completions",
                 "status": "success", "latency_ms": 10,
                 "input_tokens": 1, "output_tokens": 1, "total_tokens": 2}},
-        headers={"X-Request-ID": hdr})
+        headers=_auth({"X-Request-ID": hdr}))
     assert r.status_code == 422, r.text
     from tollms.models.api_key import ApiRequestLog
 
@@ -60,6 +70,6 @@ def test_ledger_append_match_still_200(iclient):
         "row": {"request_id": rid, "endpoint": "chat_completions",
                 "status": "success", "latency_ms": 10,
                 "input_tokens": 1, "output_tokens": 1, "total_tokens": 2}},
-        headers={"X-Request-ID": rid})
+        headers=_auth({"X-Request-ID": rid}))
     assert r.status_code == 200, r.text
     assert r.json()["deduped"] is False

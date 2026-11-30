@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { toast } from "@/lib/notify";
-import { parseApiError } from "@/lib/errors";
+import { toastApiError } from "@/lib/errors";
 import { useProviderMutations } from "@/hooks/useProviders";
 
 /**
@@ -34,10 +34,10 @@ export function useProviderHealthActions(opts?: {
         if (r.valid) {
           toast.success("Credentials valid", { description: `${r.latency_ms.toFixed(0)}ms` });
         } else {
-          toast.error("Credentials invalid", { description: r.message });
+          toastApiError(new Error(r.message ?? "Credentials invalid"), { title: "Credentials invalid" });
         }
       } catch (e) {
-        toast.error(parseApiError(e).message);
+        toastApiError(e);
       }
     });
   }
@@ -49,7 +49,7 @@ export function useProviderHealthActions(opts?: {
         opts?.onDiscovered?.(id, d.message);
         toast.success("Model discovery finished", { description: d.message });
       } catch (e) {
-        toast.error(parseApiError(e).message);
+        toastApiError(e);
       }
     });
   }

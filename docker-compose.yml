@@ -10,6 +10,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     ports: [ "127.0.0.1:${POSTGRES_PORT}:5432" ]
     volumes: [ postgres_data:/var/lib/postgresql/data ]
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     healthcheck:
       test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}" ]
       interval: 3s
@@ -24,7 +25,8 @@ services:
     env_file: [ .env ]
     extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
-    ports: [ "${BACKEND_PORT}:8000" ]  # ENV-11: host-publish only (container 8000 fixed)
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+    ports: [ "127.0.0.1:${BACKEND_PORT}:8000" ]  # ENV-11: host-publish only (container 8000 fixed)
     # Backstop only (Stage 8): 4g / 2cpu headroom cap pending real memory
     # profiling — deliberately generous so the write path can never OOM on
     # the cap. Lower only with measured RSS/p95 data, never pre-emptively.
@@ -68,7 +70,8 @@ services:
     env_file: [ .env ]
     extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
-    ports: [ "${GATEWAY_PORT:-8101}:8000" ]
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+    ports: [ "127.0.0.1:${GATEWAY_PORT:-8101}:8000" ]
     command: [ "uvicorn", "apps.gateway_app.main:app", "--host", "0.0.0.0", "--port", "8000" ]
     mem_limit: 4g
     cpus: 2.0
@@ -80,6 +83,9 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
+      qdrant: { condition: service_started }
+      embd: { condition: service_healthy }
+      ocr: { condition: service_healthy }
     volumes: [ "./backend:/app" ]
     networks:
       default:
@@ -97,7 +103,8 @@ services:
     env_file: [ .env ]
     extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
-    ports: [ "${RUNTIME_PORT:-8102}:8000" ]
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+    ports: [ "127.0.0.1:${RUNTIME_PORT:-8102}:8000" ]
     command: [ "uvicorn", "apps.runtime_app.main:app", "--host", "0.0.0.0", "--port", "8000" ]
     mem_limit: 4g
     cpus: 2.0
@@ -109,6 +116,9 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
+      qdrant: { condition: service_started }
+      embd: { condition: service_healthy }
+      ocr: { condition: service_healthy }
     volumes: [ "./backend:/app" ]
     networks:
       default:
@@ -126,7 +136,8 @@ services:
     env_file: [ .env ]
     extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
-    ports: [ "${BACKEND_PORT:-8000}:8000" ]
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+    ports: [ "127.0.0.1:${BACKEND_PORT:-8000}:8000" ]
     command: [ "uvicorn", "apps.platform_app.main:app", "--host", "0.0.0.0", "--port", "8000" ]
     mem_limit: 4g
     cpus: 2.0
@@ -142,6 +153,9 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
+      qdrant: { condition: service_started }
+      embd: { condition: service_healthy }
+      ocr: { condition: service_healthy }
     volumes: [ "./backend:/app", "./docs:/docs:ro" ]
     networks:
       default:
@@ -157,6 +171,8 @@ services:
     image: qdrant/qdrant:v1.12.4
     container_name: tollms-qdrant
     restart: unless-stopped
+    stop_grace_period: 30s
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     # Backend reaches Qdrant over the compose network (QDRANT_URL default
     # http://qdrant:6333); no host port to avoid clashing with scratch
     # test containers. Add "127.0.0.1:6333:6333" temporarily for debugging.
@@ -175,6 +191,8 @@ services:
     container_name: tollms-embd
     env_file: [ .env ]
     restart: unless-stopped
+    stop_grace_period: 30s
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     # No host port: internal-only (INTERNAL_EMBED_TOKEN Bearer). Backend
     # reaches it as http://embd:8002 (EMBEDDING_BASE_URL default).
     # Model-agnostic self-hosted weights live in the named volume below
@@ -214,6 +232,8 @@ services:
     container_name: tollms-ocr
     env_file: [ .env ]
     restart: unless-stopped
+    stop_grace_period: 30s
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     # No host port: internal-only (INTERNAL_OCR_TOKEN Bearer). Backend
     # reaches it as http://ocr:8003 (OCR_BASE_URL default).
     # Local PaddleOCR (PP-OCRv5 det+rec) on CPU: 2g / 2 cpu cap from measured
@@ -239,9 +259,13 @@ services:
     build: { context: ./laya }
     container_name: tollms-laya
     restart: unless-stopped
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     # Backend reaches Laya over the compose network; the host port is only a
     # loopback debugging affordance, never a public exposure.
     ports: [ "127.0.0.1:8001:8001" ]
+    # Checkpoint cache persisted across restarts (mirrors embd_model_cache
+    # pattern; HF_HUB_CACHE=/app/.cache/huggingface in the image).
+    volumes: [ laya_model_cache:/app/.cache ]
     healthcheck:
       test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=3)\"" ]
       interval: 10s
@@ -253,6 +277,7 @@ services:
     image: valkey/valkey:8@sha256:3fbd2e3e4b6e85e046c1e7c215e8f79087bc0357789184305806664e320996f3
     container_name: tollms-valkey
     restart: unless-stopped
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     ports: [ "127.0.0.1:${VALKEY_PORT}:6379" ]
     volumes: [ valkey_data:/data ]
     command: [ valkey-server, --appendonly, "yes" ]
@@ -268,11 +293,12 @@ services:
     build: { context: ./frontend }
     container_name: tollms-frontend
     restart: unless-stopped
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     env_file: [ .env ]
     environment:
       # INF-02: in-profile pairing — compose frontend (profiles: ["monolith"]) targets monolith backend; mixed-profile with platform-workspace must use http://platform-workspace:8000.
       BACKEND_URL: http://backend:8000
-    ports: [ "${FRONTEND_PORT}:3000" ]
+    ports: [ "127.0.0.1:${FRONTEND_PORT}:3000" ]
     depends_on:
       backend: { condition: service_healthy }
     volumes:
@@ -287,5 +313,6 @@ volumes:
   qdrant_data:
   embd_model_cache:
   ocr-model-cache:
+  laya_model_cache:
   frontend_node_modules:
   frontend_next:

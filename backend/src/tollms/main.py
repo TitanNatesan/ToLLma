@@ -52,12 +52,18 @@ from tollms.api.memory.router import router as memory_router
 from tollms.api.request_logs.router import router as request_logs_router
 from tollms.api.search.router import router as search_router
 from tollms.api.shares.router import router as shares_router
-from tollms.core.config import get_settings
+from tollms.core.config import (
+    ensure_internal_service_token,
+    ensure_prod_secrets,
+    get_settings,
+)
 from tollms.core.exceptions import register_handlers
 from tollms.api.lifespan import (
     configure_core_ports,
     log_scheduler_ownership,
+    log_scheduler_ownership as _log_scheduler_ownership,
     log_seam_visibility,
+    log_seam_visibility as _log_seam_visibility,
     register_kb_purge_backends,
     shutdown_generations,
     start_schedulers,
@@ -93,6 +99,11 @@ def create_app() -> FastAPI:
     # entry points — scheduler jobs, tests — get the same wiring).
     configure_core_ports()
     settings = get_settings()
+    # Fail-closed boot gates: prod placeholder secrets (M2) + required
+    # internal service token when split-service URLs are wired or prod.
+    # Non-prod dev boots unchanged (empty JWT + placeholder key allowed).
+    ensure_prod_secrets(settings)
+    ensure_internal_service_token(settings)
     logging.basicConfig(
         level=settings.log_level,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",

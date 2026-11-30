@@ -80,10 +80,13 @@ Requirements: Docker Engine (Linux native daemon), ports 3000 / 8000 / 5432 / 63
 ```bash
 cp .env.example .env
 # edit .env — at minimum SECRET_KEY and POSTGRES_PASSWORD
+# Default dev set (bare up skips profile-gated monolith backend + frontend):
 docker compose up -d --build
+# Monolith opt-in only — stop platform-workspace first (it holds :8000), then:
+# docker compose -p tollms --profile monolith up -d backend
 ```
 
-Then open `http://localhost:3000`, sign up, and verify your email.
+Then open `http://localhost:3000` (default dev set: host `next dev :3000`; monolith opt-in: compose `frontend`), sign up, and verify your email.
 
 ## Local Development
 

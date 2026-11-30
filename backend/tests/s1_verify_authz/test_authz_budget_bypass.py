@@ -37,10 +37,18 @@ class _FakeAdapter:
 
 
 def _bind(monkeypatch: pytest.MonkeyPatch) -> list:
-    from tollms.api.public_gateway import service as pg_service
+    # Canonical home: service.execute_unified delegates to
+    # _shared.execute_unified, and the adapter is built via the _shared
+    # module-global build_adapter (_shared.py:494). Patching
+    # service.build_adapter misses the executing path (same object today —
+    # service.build_adapter is _shared.build_adapter — but only _shared's
+    # binding is read at call time), leaking to real DNS egress.
+    from tollms.api.public_gateway import _shared as pg_shared
+    from tollms.services.gateway import factory as gateway_factory
 
+    assert pg_shared.build_adapter is gateway_factory.build_adapter
     adapter = _FakeAdapter([])
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(pg_shared, "build_adapter", lambda *a, **k: adapter)
     return adapter._calls
 
 

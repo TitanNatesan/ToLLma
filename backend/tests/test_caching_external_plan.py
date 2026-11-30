@@ -18,6 +18,7 @@ import pytest
 
 from tollms.api.gateway import _shared
 from tollms.api.public_gateway import service as pg_service
+from tollms.api.public_gateway import _shared as pg_shared
 from tollms.models.provider import ProviderType
 from tollms.services.gateway import caching
 from tollms.services.gateway.adapters.base import ChatMessage
@@ -83,24 +84,24 @@ def _bind_prepare(
 ) -> SimpleNamespace:
     """Stub every _prepare dependency except the real caching engine plan."""
     monkeypatch.setattr(
-        pg_service, "resolve_model",
+        pg_shared, "resolve_model",
         lambda db, ident, uid, org_ids=None: SimpleNamespace(provider=provider, model=model),
     )
-    monkeypatch.setattr(pg_service, "decrypted_credentials", lambda p: {})
+    monkeypatch.setattr(pg_shared, "decrypted_credentials", lambda p: {})
     fake_adapter = SimpleNamespace(prompt_cache=None, max_output_tokens=None)
-    monkeypatch.setattr(pg_service, "build_adapter", lambda p, m, creds: fake_adapter)
-    monkeypatch.setattr(pg_service, "_guardrail_pre", lambda *a, **k: None)
-    monkeypatch.setattr(pg_service, "_org_cap_usd", lambda db, c: None)
-    monkeypatch.setattr(pg_service, "_estimated_cost", lambda db, p, m, u: Decimal(0))
+    monkeypatch.setattr(pg_shared, "build_adapter", lambda p, m, creds: fake_adapter)
+    monkeypatch.setattr(pg_shared, "_guardrail_pre", lambda *a, **k: None)
+    monkeypatch.setattr(pg_shared, "_org_cap_usd", lambda db, c: None)
+    monkeypatch.setattr(pg_shared, "_estimated_cost", lambda db, p, m, u: Decimal(0))
     monkeypatch.setattr(
         pg_service.key_policy_engine, "postgres_deny", lambda db, c, cost: None
     )
     monkeypatch.setattr(
-        pg_service, "check_request",
+        pg_shared, "check_request",
         lambda c, **kw: SimpleNamespace(allowed=True, reason=None, status_code=200, retry_after=None),
     )
     monkeypatch.setattr(
-        _shared, "find_for_model",
+        pg_shared, "find_for_model",
         lambda db, ptype, mid: SimpleNamespace(supports_prompt_caching=supported),
     )
     return fake_adapter

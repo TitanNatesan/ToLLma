@@ -18,8 +18,10 @@ changes — indexes only:
 - memory_facts.supersedes_id
 - agent_approvals.step_id, decided_by
 
-budget_holds.run_id is intentionally excluded (db03 owns it; staged but
-unapplied by policy — its live absence is expected, not drift).
+budget_holds.run_id is intentionally excluded: its index+FK are owned and
+applied by ancestor db03_budget_hold_run_fk (unconditional DDL, verified
+live). This migration adds only the 15 listed indexes and performs no
+budget_holds work.
 
 Index note: plain CREATE INDEX (not CONCURRENTLY) because env.py runs
 migrations inside `context.begin_transaction()`

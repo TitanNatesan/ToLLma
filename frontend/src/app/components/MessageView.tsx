@@ -9,6 +9,7 @@ import rehypeHighlight from "rehype-highlight";
 import "katex/dist/katex.min.css";
 import remarkGfm from "remark-gfm";
 import { toast } from "@/lib/notify";
+import { toastApiError } from "@/lib/errors";
 import {
   AlertCircle,
   Check,
@@ -80,8 +81,8 @@ function copyText(text: string) {
       if (!ok) throw new Error("copy unavailable");
       toast.success("Copied!");
     } catch {
-      toast.error("Could not copy to clipboard", {
-        description: "Select the text manually to copy it.",
+      toastApiError(new Error("Select the text manually to copy it."), {
+        title: "Could not copy to clipboard",
       });
     }
   })();

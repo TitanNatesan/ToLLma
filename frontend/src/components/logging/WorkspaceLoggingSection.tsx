@@ -70,7 +70,7 @@ export function WorkspaceLoggingSection({ orgId, canManage }: {
         key_states: s.key_states,
       });
       if (err) {
-        toast.error(err);
+        toastApiError(new Error(err), { title: err });
         return;
       }
     }

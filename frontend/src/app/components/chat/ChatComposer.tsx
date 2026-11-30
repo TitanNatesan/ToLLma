@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "@/lib/notify";
+import { toastApiError } from "@/lib/errors";
 import { useQueryClient } from "@tanstack/react-query";
 import { useChatStore } from "@/store/chat";
 import { useChatKeyStore } from "./chatKeyStore";
@@ -423,7 +424,7 @@ export function ChatComposer({ streaming, disabled = false, continuityKind = nul
     const message = unsupportedMessage(kind, fileName);
     const suggestions = suggestModels(eligibleModels, kind, modelId);
     setRejection({ message, kind, suggestions });
-    toast.error(message);
+    toastApiError(new Error(message), { title: message });
   }
 
   /**
@@ -438,11 +439,13 @@ export function ChatComposer({ streaming, disabled = false, continuityKind = nul
     const accepted: Array<{ file: File; kind: AttachmentKind; entry: ComposerAttachment }> = [];
     for (const file of files) {
       if (attachments.length + accepted.length >= MAX_ATTACHMENTS) {
-        toast.error(`Maximum ${MAX_ATTACHMENTS} attachments`);
+        const limitMessage = `Maximum ${MAX_ATTACHMENTS} attachments`;
+        toastApiError(new Error(limitMessage), { title: limitMessage });
         break;
       }
       if (file.size > MAX_ATTACHMENT_BYTES) {
-        toast.error(`${file.name} exceeds 25 MB`);
+        const sizeMessage = `${file.name} exceeds 25 MB`;
+        toastApiError(new Error(sizeMessage), { title: sizeMessage });
         continue;
       }
       const kind = kindForFile(file);
@@ -487,7 +490,7 @@ export function ChatComposer({ streaming, disabled = false, continuityKind = nul
       } catch (e) {
         const message = e instanceof Error ? e.message : "unknown error";
         updateAttachment(entry.id, { status: "error", error: message });
-        toast.error(`Upload failed: ${file.name}`, { description: message });
+        toastApiError(e, { title: `Upload failed: ${file.name}` });
       }
     }
   }
@@ -536,14 +539,14 @@ export function ChatComposer({ streaming, disabled = false, continuityKind = nul
       return;
     }
     if (!keyId) {
-      toast.error("Select a model to send", {
-        description: "Pick a model above — its API key is selected automatically.",
+      toastApiError(new Error("Pick a model above — its API key is selected automatically."), {
+        title: "Select a model to send",
       });
       return;
     }
     if (modelId && keyModels !== undefined && !keyModelsError && !eligibleIds.has(modelId)) {
-      toast.error("That model isn't available for this key", {
-        description: "Pick another model to continue.",
+      toastApiError(new Error("Pick another model to continue."), {
+        title: "That model isn't available for this key",
       });
       return;
     }

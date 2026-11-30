@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { Check, Palette } from "lucide-react";
-import { toast } from "@/lib/notify";
+import { toastApiError } from "@/lib/errors";
 import { Input, SettingItem } from "@/components/ui";
 import { useUpdatePreferences } from "@/hooks/useSettings";
 import { ACCENT_BASES, ACCENT_ORDER, HEX_COLOR_RE, hslToHex, hexToHsl } from "@/lib/accent";
@@ -22,7 +22,7 @@ export function AccentPicker() {
   function choose(accentName: AccentName, custom?: string) {
     update.mutate(
       { accent: accentName, ...(custom ? { accent_color: custom } : {}) },
-      { onError: (e) => toast.error("Could not save accent", { description: e.message }) },
+      { onError: (e) => toastApiError(e, { title: "Could not save accent" }) },
     );
   }
 

@@ -29,7 +29,11 @@ from tollms.api.gateway.router import chat_router as gateway_chat_router
 from tollms.api.gateway.router import router as gateway_router
 from tollms.api.health.router import router as health_router
 from tollms.api.public_gateway.router import router as public_gateway_router
-from tollms.core.config import ensure_internal_service_token, get_settings
+from tollms.core.config import (
+    ensure_internal_service_token,
+    ensure_prod_secrets,
+    get_settings,
+)
 from tollms.core.exceptions import register_handlers
 from tollms.api.middleware import (
     GATEWAY_HSTS_VALUE,
@@ -84,6 +88,10 @@ async def _shutdown_generations() -> None:
 
 def create_gateway_app() -> FastAPI:
     settings = get_settings()
+    # Fail-closed boot gates (monolith mirror): prod placeholder secrets
+    # (M2) + required internal service token. Non-prod boots unchanged.
+    ensure_prod_secrets(settings)
+    ensure_internal_service_token(settings)
     logging.basicConfig(
         level=settings.log_level,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",

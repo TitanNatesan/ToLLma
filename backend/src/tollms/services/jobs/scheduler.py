@@ -268,6 +268,35 @@ def _ensure_org_transfer(db, user_id: uuid.UUID) -> None:
             logger.info("account purge: org %s root transferred", org_id)
 
 
+def _purge_user_valkey(key_ids: list[str], user_id: uuid.UUID) -> int:
+    """Best-effort Valkey erasure for one purged account. Never raises.
+
+    Only user-attributable scopes are scanned: per-API-key idempotency
+    records (``tollma:idem:{key_id}:*`` — completed outcomes carry response
+    text) plus the user_id-scoped analytics/search patterns. Auth
+    ratelimit and login-attempt counters are keyed by client IP /
+    sha256(email|ip) (core/rate_limit.py, cache/keys.py) and cannot be
+    attributed to a user — they are never broad-flushed and expire by TTL
+    instead. Sessions are revoked separately by the caller.
+    """
+    try:
+        from tollms.services.cache.manager import cache_invalidate_sync
+
+        specs = [
+            cache_keys._key("idem", f"{key_id}:*")  # noqa: SLF001
+            for key_id in key_ids
+        ]
+        specs.append(cache_keys.analytics_pattern(user_id))
+        specs.append(cache_keys.search_pattern(user_id))
+        removed = int(cache_invalidate_sync(*specs) or 0)
+        if removed:
+            logger.info("account purge dropped %d valkey keys", removed)
+        return removed
+    except Exception:
+        logger.warning("account purge: valkey erasure failed", exc_info=True)
+        return 0
+
+
 def _purge_user_data(db, user_id: uuid.UUID) -> dict[str, int]:
     """Hard-delete one account's data in dependency order. No commit."""
     from sqlalchemy import delete, func, select, update
@@ -364,6 +393,12 @@ def _purge_user_data(db, user_id: uuid.UUID) -> dict[str, int]:
     key_hashes = [
         row[0]
         for row in db.execute(select(ApiKey.key_hash).where(ApiKey.user_id == user_id)).all()
+    ]
+    # Valkey scoping needs live key ids (idem records are per-key_id);
+    # captured before the ApiKey delete below.
+    key_ids = [
+        str(row[0])
+        for row in db.execute(select(ApiKey.id).where(ApiKey.user_id == user_id)).all()
     ]
     api_keys = db.execute(delete(ApiKey).where(ApiKey.user_id == user_id)).rowcount or 0
     aggregates = db.execute(
@@ -641,6 +676,10 @@ def _purge_user_data(db, user_id: uuid.UUID) -> dict[str, int]:
     # pointers (SET NULL). AbuseReport.reporter_user_id is CASCADE: the
     # reporter's own intake dies with the account (intended — reporter
     # erasure covers their reports; cascade direction unchanged).
+    # Valkey erasure last: PG rows are gone; cached copies (idem response
+    # bodies, analytics/search payloads) must not outlive them. Fail-open —
+    # a Valkey loss never fails the purge (counts stay PG-only).
+    _purge_user_valkey(key_ids, user_id)
     return {
         "conversations": conversations,
         "attachments": len(paths),

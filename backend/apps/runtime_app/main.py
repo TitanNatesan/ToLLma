@@ -17,7 +17,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from tollms import __version__ as SERVICE_VERSION
-from tollms.core.config import ensure_internal_service_token, get_settings
+from tollms.core.config import (
+    ensure_internal_service_token,
+    ensure_prod_secrets,
+    get_settings,
+)
 from tollms.core.exceptions import register_handlers
 from tollms.services import cache as cache_service
 
@@ -33,6 +37,9 @@ SERVICE_NAME = "provider-runtime"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # Fail-closed boot gates (monolith mirror, lifespan is this app's
+    # settings-resolving startup path — the factory stays seam-injectable).
+    ensure_prod_secrets(get_settings())
     ensure_internal_service_token(get_settings())
     await cache_service.connect()  # probe caching only; tolerant when down
     yield
