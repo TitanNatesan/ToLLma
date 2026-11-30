@@ -1,23 +1,21 @@
-"""S3 internal seam: key-context compile for S1 (Stage 1, same-process).
+"""platform internal seam: key-context compile for gateway (same-process).
 
 Contract: INTER_SERVICE_CONTRACTS §8 (KeyContext + KeyPolicy + ModelPermission,
 cache `CONTEXT_TTL_SECONDS = 30`, tombstones +60s). Thin wrapper over
 `services.api_keys.keys.authenticate` — TTL, tombstone, 404-oracle and
 fail-polarity semantics are the service's, unchanged.
 
-Unknown/revoked key -> 404-oracle (S1 maps to 401 upstream, never 403);
-disabled/expired/owner-blocked key -> 200 with context (S1 maps to 403).
+Unknown/revoked key -> 404-oracle (gateway maps to 401 upstream, never 403);
+disabled/expired/owner-blocked key -> 200 with context (gateway maps to 403).
 
-# STAGE1-SEAM: same-process callers only. The HTTP cut (S1-06+) must add
+# SEAM: same-process callers only. The HTTP cut must add
 X-Service-Name/Version caller checks per §3 and must NOT accept raw secrets
 (credential_ref per ADR-11, pending human approval).
 """
 
 from __future__ import annotations
 
-import hmac
 import logging
-import os
 import re
 import secrets
 import uuid
@@ -29,9 +27,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from tollms.api.internal_auth import require_internal_auth
 from tollms.core.deps import get_db
+from tollms.api.keys.schemas import CredentialRedeemIn, CredentialRedeemOut
 from tollms.core.exceptions import (
-    AuthenticationError,
+    ForbiddenError,
     NotFoundError,
     ServiceUnavailableError,
     ValidationError,
@@ -126,6 +126,7 @@ def _serialize(ctx: key_engine.KeyContext) -> KeyContextOut:
 
 @internal_router.get("/key-context", response_model=KeyContextOut)
 def read_key_context(
+    _: None = Depends(require_internal_auth),
     db: Session = Depends(get_db),
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None),
@@ -148,11 +149,15 @@ class KeyHashIn(BaseModel):
 
 
 @internal_router.post("/key-context", response_model=KeyContextOut | None)
-def read_key_context_by_hash(body: KeyHashIn, db: Session = Depends(get_db)) -> KeyContextOut | None:
-    """KeyContext by sha256 hash (Stage-2 form spoken by `services/clients/platform`).
+def read_key_context_by_hash(
+    body: KeyHashIn,
+    _: None = Depends(require_internal_auth),
+    db: Session = Depends(get_db),
+) -> KeyContextOut | None:
+    """KeyContext by sha256 hash (HTTP-cut form spoken by `services/clients/platform`).
 
     Hash-on-wire never moves raw secrets. Hit -> 200 context; miss ->
-    200 null (the S1 client maps falsy to 401 upstream); malformed hash ->
+    200 null (the gateway client maps falsy to 401 upstream); malformed hash ->
     422. Tombstone, 30s TTL, org-liveness and owner-verdict semantics mirror
     `authenticate` exactly — same helpers, no parallel logic.
     """
@@ -161,7 +166,7 @@ def read_key_context_by_hash(body: KeyHashIn, db: Session = Depends(get_db)) -> 
     key_hash = (body.key_hash or "").strip().lower()
     if not _HASH_RE.fullmatch(key_hash):
         raise ValidationError("key_hash must be a sha256 hex digest")
-    if key_engine._is_tombstoned(key_hash):  # noqa: SLF001 (S3-owned seam)
+    if key_engine._is_tombstoned(key_hash):  # noqa: SLF001 (platform-owned seam)
         return None
     cached = cache_get_sync(key_engine._cache_key(key_hash))  # noqa: SLF001
     if isinstance(cached, dict):
@@ -206,10 +211,10 @@ def read_key_context_by_hash(body: KeyHashIn, db: Session = Depends(get_db)) -> 
 
 
 # --- Credential broker mint (ADR-11, APPROVED 2026-11-26) -------------------
-# S3 mints short-lived single-use per-request credential refs. Additive only:
+# platform mints short-lived single-use per-request credential refs. Additive only:
 # nothing above is touched. Auth is a shared service token (same shape as the
-# S2 `require_internal_auth` stub); CUTOVER: mTLS + X-Service-Name/Version
-# caller checks per §3. S1 pass-through wiring is CUTOVER C-02 (not here).
+# provider-runtime `require_internal_auth` stub); CUTOVER: mTLS + X-Service-Name/Version
+# caller checks per §3. gateway pass-through wiring is CUTOVER C-02 (not here).
 
 CREDENTIAL_REF_PREFIX = "vault:s3-cred:"
 CREDENTIAL_REF_TTL_SECONDS = 60
@@ -228,9 +233,9 @@ async def mint_credential_ref(
 
     Fail-closed: a store write failure raises instead of handing out an
     unbacked ref. The single-use consume side lives in
-    `apps.runtime_app.credentials.BrokerCredentialProvider` (Stage 1 reads
+    `apps.runtime_app.credentials.BrokerCredentialProvider` (same-process reads
     this same store same-process via atomic `consume_credential_ref`;
-    CUTOVER is the S3 redeem endpoint, same atomic semantics server-side).
+    CUTOVER is the platform redeem endpoint, same atomic semantics server-side).
     """
     from tollms.services.cache.manager import get_manager
 
@@ -260,22 +265,6 @@ async def consume_credential_ref(ref: str, *, manager=None) -> dict | None:
     return entry if isinstance(entry, dict) else None
 
 
-def _require_mint_token(
-    authorization: str | None, x_internal_token: str | None,
-) -> None:
-    """Shared service token via `Authorization: Bearer` or `X-Internal-Token`
-    (constant-time compare). Unset token => fail CLOSED (503, never open).
-    CUTOVER: mTLS."""
-    expected = os.environ.get("INTERNAL_SERVICE_TOKEN", "")
-    if not expected:
-        raise ServiceUnavailableError("credential mint not configured")
-    auth = authorization or ""
-    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-    candidate = token or (x_internal_token or "").strip()
-    if not candidate or not hmac.compare_digest(candidate, expected):
-        raise AuthenticationError("invalid internal service token")
-
-
 class CredentialMintIn(BaseModel):
     provider_id: uuid.UUID
     request_id: str = Field(min_length=1)
@@ -290,12 +279,10 @@ class CredentialMintOut(BaseModel):
 @internal_router.post("/credential-mint", response_model=CredentialMintOut)
 async def mint_credential(
     body: CredentialMintIn,
-    authorization: str | None = Header(default=None),
-    x_internal_token: str | None = Header(default=None),
+    _: None = Depends(require_internal_auth),
 ) -> CredentialMintOut:
     """Mint one single-use credential ref (60s TTL). Purpose-only audit log:
     never secret material, never the ref value."""
-    _require_mint_token(authorization, x_internal_token)
     ref, expires_at = await mint_credential_ref(
         body.provider_id, request_id=body.request_id,
     )
@@ -303,3 +290,47 @@ async def mint_credential(
         "credential.mint request_id=%s purpose=%s", body.request_id, body.purpose,
     )
     return CredentialMintOut(credential_ref=ref, expires_at=expires_at)
+
+
+@internal_router.post("/credential/redeem", response_model=CredentialRedeemOut)
+async def redeem_credential(
+    body: CredentialRedeemIn,
+    _: None = Depends(require_internal_auth),
+    db: Session = Depends(get_db),
+) -> CredentialRedeemOut:
+    """Redeem one single-use credential ref (atomic GETDEL, request-bound).
+
+    Miss (unknown/expired/already-redeemed/store-down) -> 404; request
+    binding mismatch -> 403. On hit the provider row is read and its
+    credentials decrypted server-side via the canonical path. Purpose-only
+    audit log: never secret material, never args, never the ref value.
+    Auth mirrors `/credential-mint` (`require_internal_auth` only; CUTOVER
+    adds mTLS + X-Service-Name/Version caller checks per §3).
+    """
+    from tollms.models.provider import Provider
+    from tollms.services.provider_health import decrypted_credentials
+
+    raw = (body.credential_ref or "").strip()
+    entry = await consume_credential_ref(raw)
+    if entry is None:
+        raise NotFoundError("credential ref unknown, expired, or already redeemed")
+    if entry.get("request_id") != body.request_id:
+        raise ForbiddenError("credential ref bound to a different request")
+    try:
+        provider_id = uuid.UUID(str(entry.get("provider_id")))
+    except ValueError:
+        raise ValidationError("malformed credential binding") from None
+    provider = db.get(Provider, provider_id)
+    if provider is None or provider.is_deleted:
+        raise NotFoundError(f"provider {provider_id} not found")
+    credentials = decrypted_credentials(provider)
+    provider_type = provider.provider_type.value
+    logger.info(
+        "credential.redeem request_id=%s purpose=%s provider_type=%s",
+        body.request_id, body.purpose, provider_type,
+    )
+    return CredentialRedeemOut(
+        credentials=credentials,
+        provider_type=provider_type,
+        provider_id=str(provider_id),
+    )

@@ -1,6 +1,6 @@
 //! Binary: binds the Axum app with live (HTTP + Valkey) ports.
 //!
-//! Cutover wiring (see `live::HttpPorts`) — inert until platform-workspace + provider-runtime live.
+//! Cutover wiring (see `gateway::live::HttpPorts`) — inert until platform-workspace + provider-runtime live.
 //! Refuses to start without `SERVICE_JWT_SECRET` (fail-closed at startup;
 //! empty/missing ⇒ bail before binding). `INTERNAL_SERVICE_TOKEN` is NOT a
 //! startup gate: an empty token fails each internal call closed with 503
@@ -9,12 +9,11 @@
 use gateway::{
     breaker::Breakers,
     config::{init_tracing, Settings},
+    live::{HttpPorts, HttpPortsConfig},
     routes::AppState,
     store::ValkeyCache,
 };
 use std::sync::Arc;
-
-mod live;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -35,10 +34,10 @@ async fn main() -> anyhow::Result<()> {
         "guardrail resolution staged: policies() returns vec![] until catalog guardrail-eval wiring lands"
     );
     let spend_snapshot_url = std::env::var("SPEND_SNAPSHOT_URL").ok();
-    let deps = live::HttpPorts::new(live::HttpPortsConfig {
-        invoke: settings.s2_base_url.clone(),
-        broker: settings.s3_base_url.clone(),
-        catalog: settings.s4_base_url.clone(),
+    let deps = HttpPorts::new(HttpPortsConfig {
+        invoke: settings.invoke_base_url.clone(),
+        broker: settings.broker_base_url.clone(),
+        catalog: settings.catalog_base_url.clone(),
         valkey: cache.clone(),
         spend_snapshot_url,
         service_identity: settings.service_identity.clone(),
@@ -54,9 +53,6 @@ async fn main() -> anyhow::Result<()> {
     let app = gateway::routes::app(state);
     let listener = tokio::net::TcpListener::bind(&settings.bind_addr).await?;
     tracing::info!(bind = %settings.bind_addr, service = %settings.service_identity, "gateway listening");
-    // One-release compat: keep the old stage name greppable in startup logs
-    // for existing `s1-gateway listening` alerts/dashboards. Remove next release.
-    tracing::info!("s1-gateway listening (legacy service name; now gateway)");
     axum::serve(listener, app).await?;
     Ok(())
 }

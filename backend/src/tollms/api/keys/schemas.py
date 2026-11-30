@@ -211,3 +211,19 @@ class RoutingDecisionRead(BaseModel):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class CredentialRedeemIn(BaseModel):
+    """Platform redeem request (mirrors the runtime HTTP client payload)."""
+
+    credential_ref: str = Field(min_length=1)
+    request_id: str = Field(min_length=1)
+    purpose: str = Field(min_length=1)
+
+
+class CredentialRedeemOut(BaseModel):
+    """Redeemed material + provider identity (runtime maps 404/410→NotFound)."""
+
+    credentials: dict
+    provider_type: str
+    provider_id: str

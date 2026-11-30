@@ -29,13 +29,19 @@ from tollms.models.attachment import Attachment
 from tollms.models.conversation import Conversation
 from tollms.models.message import Message, MessageStatus, Role
 from tollms.models.message_history import GenerationRun, MessageVersion
-from tollms.models.provider import Provider
-from tollms.models.registered_model import AIModel
 from tollms.services import search as search_engine
+from tollms.services.conversation_reads import run_payloads
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.manager import cache_delete_sync, cache_invalidate_sync
 
 logger = logging.getLogger(__name__)
+
+# REL-02 fork guardrails: bound the branch copy loop (messages + attachments;
+# versions/runs ride along per copied message). Caps reject with 422 — never
+# silent truncation, no user data is dropped quietly. Generous defaults; fork
+# from a later message to copy fewer rows.
+MAX_BRANCH_MESSAGES = 500
+MAX_BRANCH_ATTACHMENTS = 200
 
 
 def _invalidate_conversation_caches(conversation_id: uuid.UUID, user_id: uuid.UUID | None) -> None:
@@ -80,39 +86,9 @@ def _runs(db: Session, message_id: uuid.UUID) -> list[GenerationRun]:
     )
 
 
-def _names(db: Session, runs: list[GenerationRun]) -> dict[uuid.UUID, tuple[str | None, str | None]]:
-    provider_ids = {run.provider_id for run in runs if run.provider_id}
-    model_ids = {run.model_id for run in runs if run.model_id}
-    providers = dict(
-        db.execute(select(Provider.id, Provider.name).where(Provider.id.in_(provider_ids or [None]))).all()
-    )
-    models = dict(
-        db.execute(select(AIModel.id, AIModel.name).where(AIModel.id.in_(model_ids or [None]))).all()
-    )
-    return {run.id: (providers.get(run.provider_id), models.get(run.model_id)) for run in runs}
-
-
 def run_reads(db: Session, runs: list[GenerationRun]) -> list[GenerationRunRead]:
-    names = _names(db, runs)
-    return [
-        GenerationRunRead(
-            id=run.id,
-            generation_number=run.generation_number,
-            provider_id=run.provider_id,
-            model_id=run.model_id,
-            provider_name=names[run.id][0],
-            model_name=names[run.id][1],
-            content=run.content,
-            status=run.status,
-            is_active=run.is_active,
-            total_tokens=run.total_tokens,
-            total_cost=run.total_cost,
-            latency_ms=float(run.latency_ms) if run.latency_ms is not None else None,
-            error=run.error,
-            created_at=run.created_at,
-        )
-        for run in runs
-    ]
+    """Generation runs -> read models (thin shell over services.conversation_reads)."""
+    return [GenerationRunRead(**payload) for payload in run_payloads(db, runs)]
 
 
 def message_history(db: Session, message_id: uuid.UUID, user_id: uuid.UUID | None) -> MessageHistoryRead:
@@ -378,8 +354,25 @@ def create_branch(
     if position is None:
         raise NotFoundError("conversation not found")
     copied = ordered[: position + 1]
+    if len(copied) > MAX_BRANCH_MESSAGES:
+        raise ValidationError(
+            f"conversation too large to fork "
+            f"({len(copied)} messages, max {MAX_BRANCH_MESSAGES}); "
+            "fork from a later message to copy fewer messages"
+        )
 
     old_ids = [message.id for message in copied]
+    attachment_total = db.execute(
+        select(func.count(Attachment.id)).where(
+            Attachment.message_id.in_(old_ids), Attachment.is_deleted.is_(False)
+        )
+    ).scalar_one()
+    if attachment_total > MAX_BRANCH_ATTACHMENTS:
+        raise ValidationError(
+            f"conversation has too many attachments to fork "
+            f"({attachment_total} attachments, max {MAX_BRANCH_ATTACHMENTS}); "
+            "fork from a later message to copy fewer attachments"
+        )
     attachments_by_message: dict[uuid.UUID, list[Attachment]] = {}
     for row in db.execute(
         select(Attachment)
@@ -494,7 +487,10 @@ def create_branch(
                     error=row.error,
                 )
             )
-    db.commit()
+    # Single commit after indexing: the title document is staged in the same
+    # transaction, so a crash leaves nothing behind (rollback) instead of a
+    # committed-but-unindexed branch. Cache invalidation stays best-effort.
+    db.flush()
     db.refresh(branch)
     search_engine.index_conversation(db, branch)
     db.commit()

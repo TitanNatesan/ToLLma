@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from tollms.services.tokens import estimate_tokens
+
 logger = logging.getLogger(__name__)
 
 _UNIT = Decimal(1_000_000)
@@ -131,3 +133,44 @@ def prices_for_model(model, repo_entry=None) -> PriceSet:
     except Exception:
         logger.exception("costing: repository price merge failed, using model prices")
     return prices
+
+
+
+
+
+def finalize(
+    history_text: str,
+    result: Any,
+    model,
+    repo: Any | None,
+) -> tuple[UsageTokens, int, CostBreakdown, bool, str | None, bool]:
+    """Single terminal chat costing: estimate-missing-tokens fallback + shared engine.
+
+    Consolidates the former per-plane `_finalize_usage` adapters (internal
+    gateway + public gateway), which were line-for-line the same formula.
+    Repository pricing wins per-field (per-token, scaled); model prices fill
+    the gaps. Returns (tokens, total_tokens, breakdown, estimated,
+    pricing_pin, priced) — the exact tuple shape both adapters returned.
+
+    `result` is ChatResult-like (prompt/completion/total/cache_read/
+    cache_write/reasoning tokens + text). Billing invariant: identical inputs
+    produce identical outputs. `estimated` is True only when BOTH provider
+    counters were missing (text fallback); pre-flight reservation figures
+    never leak in here.
+    """
+    estimated = False
+    prompt, completion = result.prompt_tokens, result.completion_tokens
+    if not prompt and not completion:
+        prompt, completion = estimate_tokens(history_text), estimate_tokens(result.text)
+        estimated = True
+    total = result.total_tokens or (prompt + completion)
+    tokens = UsageTokens(
+        prompt=prompt,
+        completion=completion,
+        cache_read=result.cache_read_tokens or 0,
+        cache_write=result.cache_write_tokens or 0,
+        reasoning=result.reasoning_tokens or 0,
+    )
+    prices = prices_for_model(model, repo)
+    breakdown = calculate(tokens, prices)
+    return tokens, total, breakdown, estimated, pricing_pin(repo), is_priced(prices)

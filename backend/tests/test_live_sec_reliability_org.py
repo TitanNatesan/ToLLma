@@ -490,16 +490,22 @@ def test_valkey_outage_documented_behavior() -> None:
     print("observed idempotency: begin->None (duplicates execute; documented fail-open)")
 
     from tollms.core import sessions as sess
-    with patch.object(sess, "get_manager", return_value=dead):
+    sess.configure_session_store(dead)
+    try:
         with pytest.raises(ServiceUnavailableError):
             _a.run(sess.create_session(uuid.uuid4(), "u@x.ai", "local"))
+    finally:
+        sess.reset_session_store()
     print("observed sessions: create_session->503 (fail-closed, documented)")
 
     from tollms.core import rate_limit as rl
-    with patch.object(rl, "get_manager", return_value=dead):
+    rl.configure_rate_limit_client(dead.resolved_client)
+    try:
         with pytest.raises(ServiceUnavailableError):
             _a.run(rl.check_fixed_window(key="tollma:sec:probe", limit=5,
                                          window_seconds=60, scope="sec"))
+    finally:
+        rl.reset_rate_limit_client()
     print("observed rate-limit: auth paths->503 (fail-closed, documented)")
 
     from tollms.services.gateway import limits

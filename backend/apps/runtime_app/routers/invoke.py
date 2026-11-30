@@ -1,8 +1,8 @@
-"""POST /internal/v1/invoke — S1->S2 provider execution (contract §4-§7).
+"""POST /internal/v1/invoke — gateway->provider-runtime provider execution (contract §4-§7).
 
 Streaming: canonical ``adapter.chat_stream`` forwarded chunk-for-chunk as
-SSE ``data:`` events (verbatim ``StreamChunk`` JSON, §5). S2 adds nothing —
-S1 applies the terminal-chunk convention and runs finalize exactly once.
+SSE ``data:`` events (verbatim ``StreamChunk`` JSON, §5). provider-runtime adds nothing —
+gateway applies the terminal-chunk convention and runs finalize exactly once.
 Mid-stream failure => canonical ``interrupted`` envelope (§5); breaker is
 fed success/failure exactly like the generation driver (no retries after
 bytes may have been delivered).

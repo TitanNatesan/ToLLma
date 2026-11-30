@@ -11,7 +11,7 @@ import base64
 import httpx
 from fastapi.testclient import TestClient
 
-from tollms.api.public_gateway import service as gateway_service
+from tollms.api.public_gateway import _shared as gateway_shared  # moved-home seam (identical: factory.build_adapter)
 from tollms.services.gateway.factory import build_adapter as real_build_adapter
 
 SSE_BODY = (
@@ -49,7 +49,7 @@ def _bind_mock(monkeypatch) -> None:
     def fake_build_adapter(provider, model, credentials):
         return real_build_adapter(provider, model, credentials, transport)
 
-    monkeypatch.setattr(gateway_service, "build_adapter", fake_build_adapter)
+    monkeypatch.setattr(gateway_shared, "build_adapter", fake_build_adapter)
 
 
 def _make_key(client: TestClient) -> str:
@@ -248,7 +248,7 @@ def _bind_cached_mock(monkeypatch) -> None:
     def fake_build_adapter(provider, model, credentials):
         return real_build_adapter(provider, model, credentials, transport)
 
-    monkeypatch.setattr(gateway_service, "build_adapter", fake_build_adapter)
+    monkeypatch.setattr(gateway_shared, "build_adapter", fake_build_adapter)
 
 
 def test_openai_chat_usage_surfaces_cached_tokens(

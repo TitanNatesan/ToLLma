@@ -8,6 +8,7 @@ the pre-check scan text includes tool definitions and arguments.
 from fastapi.testclient import TestClient
 
 from tollms.api.public_gateway import service as gateway_service
+from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
 from tollms.services.gateway import translators
 from tollms.services.gateway.adapters.base import ChatResult
 
@@ -53,7 +54,7 @@ def test_disabled_guardrails_allow_tools(
     model_factory(provider["id"], model_id="tool-model", supports_tool_calling=True)
     calls: list = []
     monkeypatch.setattr(
-        gateway_service, "build_adapter", lambda *a, **k: _FakeToolAdapter(calls)
+        _pg_shared, "build_adapter", lambda *a, **k: _FakeToolAdapter(calls)
     )
     raw = _make_key(client)
 
@@ -132,7 +133,7 @@ def test_plain_requests_unchanged_without_tools(
     model_factory(provider["id"], model_id="plain-model")
     calls: list = []
     monkeypatch.setattr(
-        gateway_service, "build_adapter", lambda *a, **k: _FakeToolAdapter(calls)
+        _pg_shared, "build_adapter", lambda *a, **k: _FakeToolAdapter(calls)
     )
     raw = _make_key(client)
 
@@ -181,7 +182,7 @@ def test_tools_rejected_when_only_chat_stream_lacks_tools_param(
     provider = provider_factory("BaseChatProv")
     model_factory(provider["id"], model_id="base-chat-model", supports_tool_calling=True)
     monkeypatch.setattr(
-        gateway_service, "build_adapter", lambda *a, **k: _FakeBaseChatNoStreamToolsAdapter()
+        _pg_shared, "build_adapter", lambda *a, **k: _FakeBaseChatNoStreamToolsAdapter()
     )
     raw = _make_key(client)
 
@@ -207,7 +208,7 @@ def test_tools_rejected_when_adapter_lacks_tools_param(
     # Model flag passes the capability gate; the adapter shape must still deny.
     model_factory(provider["id"], model_id="no-tools-model", supports_tool_calling=True)
     monkeypatch.setattr(
-        gateway_service, "build_adapter", lambda *a, **k: _FakeNoToolsAdapter()
+        _pg_shared, "build_adapter", lambda *a, **k: _FakeNoToolsAdapter()
     )
     raw = _make_key(client)
 
@@ -244,7 +245,7 @@ def test_tools_rejected_when_adapter_lacks_tools_param_streaming(
     provider = provider_factory("NoToolsStreamProv")
     model_factory(provider["id"], model_id="no-tools-stream-model", supports_tool_calling=True)
     monkeypatch.setattr(
-        gateway_service, "build_adapter", lambda *a, **k: _FakeNoToolsAdapter()
+        _pg_shared, "build_adapter", lambda *a, **k: _FakeNoToolsAdapter()
     )
     raw = _make_key(client)
 

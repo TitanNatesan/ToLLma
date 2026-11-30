@@ -23,6 +23,7 @@ from tollms.api.keys.schemas import (
     RoutingConfigRead,
     RoutingDecisionRead,
 )
+from tollms.core import rate_limit
 from tollms.core.deps import get_db
 from tollms.core.security import require_active_user
 from tollms.models.api_key import ApiKey
@@ -64,7 +65,10 @@ def _read(db: Session, key: ApiKey, names: tuple | None = None) -> KeyRead:
 
 @router.post("", response_model=KeyCreated, status_code=201)
 def create(
-    data: ApiKeyCreate, db: Session = Depends(get_db), user: User = Depends(require_active_user)
+    data: ApiKeyCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_active_user),
+    _: None = Depends(rate_limit.limit("keys:create")),
 ) -> KeyCreated:
     """Create a key. `raw_key` in the response is shown exactly once."""
     key, raw_key = service.create_key(db, data, user.id)
@@ -99,14 +103,20 @@ def update(
 
 @router.delete("/{key_id}", status_code=204)
 def delete(
-    key_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(require_active_user)
+    key_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_active_user),
+    _: None = Depends(rate_limit.limit("keys:delete")),
 ) -> None:
     service.delete_key(db, key_id, user.id)
 
 
 @router.post("/{key_id}/rotate", response_model=KeyCreated)
 def rotate(
-    key_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(require_active_user)
+    key_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_active_user),
+    _: None = Depends(rate_limit.limit("keys:rotate")),
 ) -> KeyCreated:
     """Replace the stored hash: the old raw key stops working immediately."""
     key, raw_key = service.rotate_key(db, key_id, user.id)
@@ -152,6 +162,7 @@ def analytics(
     preset: str = Query(default="last_7d", description="today | last_7d | last_30d | last_90d | this_month"),
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limit.limit("keys:analytics")),
 ) -> KeyAnalytics:
     return key_analytics.get_analytics(db, key_id, user.id, preset)
 
@@ -171,6 +182,7 @@ def patch_routing(
     data: RoutingConfigIn,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limit.limit("keys:routing")),
 ) -> RoutingConfigRead:
     """Upsert the key routing switch."""
     return RoutingConfigRead.model_validate(key_routing.put_routing(db, key_id, data, user.id))
@@ -182,6 +194,7 @@ def routing_decisions(
     limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limit.limit("keys:decisions")),
 ) -> list[RoutingDecisionRead]:
     """Decision audit trail for one key (newest first, owner-scoped)."""
     return [

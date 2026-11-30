@@ -1,11 +1,11 @@
-"""S2 Provider Runtime app factory. Standalone deployable::
+"""provider-runtime app factory. Standalone deployable::
 
     cd backend && ../.venv/bin/uvicorn apps.runtime_app.main:app --port 8002
 
 Lifespan is Valkey-only (probe-result caching): no schedulers, no DB engine,
-no generation state. S2 owns no tables — the only DB touch in Stage 1 is the
+no generation state. provider-runtime owns no tables — the only DB touch in same-process is the
 ``LocalCredentialProvider`` read-only provider-row lookup, which moves behind
-the broker redeem on CUTOVER (then S2 opens no DB connections at all).
+the broker redeem on CUTOVER (then provider-runtime opens no DB connections at all).
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from tollms import __version__ as SERVICE_VERSION
+from tollms.core.config import ensure_internal_service_token, get_settings
 from tollms.core.exceptions import register_handlers
 from tollms.services import cache as cache_service
 
@@ -32,6 +33,7 @@ SERVICE_NAME = "provider-runtime"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    ensure_internal_service_token(get_settings())
     await cache_service.connect()  # probe caching only; tolerant when down
     yield
     await cache_service.disconnect()
@@ -61,7 +63,7 @@ def create_app(
 
     @app.get("/health/ready")
     async def ready() -> dict:
-        # S2 serves from code+adapters; Valkey is best-effort (bypass on
+        # provider-runtime serves from code+adapters; Valkey is best-effort (bypass on
         # outage), so readiness reports its state instead of 503ing on it.
         reachable = await cache_service.ping()
         return {

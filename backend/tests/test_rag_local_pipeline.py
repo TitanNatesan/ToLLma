@@ -74,7 +74,12 @@ def test_backend_rag_defaults_are_internal(monkeypatch):
     assert s.embedding_base_url == "http://embd:8002"
     assert s.ocr_provider == "internal"
     assert s.ocr_base_url == "http://ocr:8003"
-    assert s.ocr_model == OCR_BUNDLE
+    # ocr_model removed from Settings (backend/src/tollms/core/config.py:182-187
+    # has no ocr_model field; OcrClient reads URL/token only
+    # backend/src/tollms/services/ocr/client.py:34-45). Backend records the
+    # service-reported model as IngestResult.model provenance
+    # (backend/src/tollms/services/kb/ingestion.py:137,229), already asserted
+    # at test_rag_local_pipeline.py:258 (res.model == paddleocr-local:bundle).
 
 
 def test_url_env_fallbacks(monkeypatch):

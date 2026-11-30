@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from tollms.core.config import get_settings
 from tollms.core.exceptions import (
     ModelNotFoundError,
     ModelUnavailableError,
@@ -37,10 +38,9 @@ class OcrClient:
     def __init__(self, base_url: str | None = None, token: str | None = None,
                  timeout: float = 120.0,
                  transport: httpx.AsyncBaseTransport | None = None) -> None:
-        # Canonical OCR_BASE_URL first, legacy OCR_URL fallback.
-        self._base_url = (base_url
-                          or os.environ.get("OCR_BASE_URL")
-                          or os.environ.get("OCR_URL", "http://ocr:8003")).rstrip("/")
+        # Single slot: Settings owns canonical OCR_BASE_URL + legacy
+        # OCR_URL fallback via AliasChoices — no second winner here.
+        self._base_url = (base_url or get_settings().ocr_base_url).rstrip("/")
         self._token = (token if token is not None
                        else os.environ.get("INTERNAL_OCR_TOKEN"))
         self._timeout = timeout

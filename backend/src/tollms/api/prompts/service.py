@@ -37,7 +37,7 @@ from tollms.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
-from tollms.models.organization import Membership
+from tollms.models.organization import Membership, MembershipState
 from tollms.models.prompts import (
     ARCHIVED,
     DRAFT,
@@ -46,6 +46,8 @@ from tollms.models.prompts import (
     PromptTemplate,
     PromptVersion,
 )
+from tollms.services.prompts import execution as prompt_execution
+from tollms.services.tokens import estimate_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +62,7 @@ def _member_org_ids(db: Session, user_id: uuid.UUID) -> list[uuid.UUID]:
             select(Membership.org_id).where(
                 Membership.user_id == user_id,
                 Membership.is_deleted.is_(False),
-                Membership.state == "ACTIVE",
+                Membership.state == MembershipState.ACTIVE.value,
             )
         )
     )
@@ -290,7 +292,7 @@ def create_version(
     template = get_template(db, template_id, user_id)
     _require_prompt_editor(db, template, user_id)
     if data.agent_version_id is not None:
-        _require_agent_version_visible(db, data.agent_version_id, user_id)
+        prompt_execution.require_agent_version_visible(db, data.agent_version_id, user_id)
     if db.scalar(
         select(PromptVersion.id).where(
             PromptVersion.template_id == template.id,
@@ -443,21 +445,6 @@ def _normalize_slot(slot: str | None) -> str:
     return name
 
 
-def _require_agent_version_visible(
-    db: Session, agent_version_id: uuid.UUID, user_id: uuid.UUID,
-):
-    """404-oracle: the agent version must exist and its agent must be
-    visible to the caller. Never 403, never leaks other scopes."""
-    from tollms.api.agents import service as agent_service
-    from tollms.models.agents import AgentVersion
-
-    version = db.get(AgentVersion, agent_version_id)
-    if version is None:
-        raise NotFoundError("agent version not found")
-    agent_service.get_agent(db, version.agent_id, user_id)
-    return version
-
-
 def _live_bound_version(
     db: Session, agent_version_id: uuid.UUID, slot: str,
 ) -> tuple[PromptVersion, PromptTemplate]:
@@ -504,11 +491,9 @@ def bind_agent_slot(
             "only published prompt versions can be bound to an agent slot")
     template = get_template(db, version.template_id, user_id)
     _require_prompt_editor(db, template, user_id)
-    agent_version = _require_agent_version_visible(db, agent_version_id, user_id)
-    from tollms.api.agents import service as agent_service
-
-    agent_service._require_role(
-        db, agent_service.get_agent(db, agent_version.agent_id, user_id),
+    agent_version = prompt_execution.require_agent_version_visible(db, agent_version_id, user_id)
+    prompt_execution.require_agent_role(
+        db, prompt_execution.get_visible_agent(db, agent_version.agent_id, user_id),
         user_id, "editor")
     if db.scalar(
         select(PromptAssociation.id).where(
@@ -544,7 +529,7 @@ def resolve_agent_slot(
 ) -> dict:
     """Resolve one agent-version slot to its live bound version (read-only)."""
     name = _normalize_slot(slot)
-    _require_agent_version_visible(db, agent_version_id, user_id)
+    prompt_execution.require_agent_version_visible(db, agent_version_id, user_id)
     version, template = _live_bound_version(db, agent_version_id, name)
     _scope_check(db, template, user_id)
     return {
@@ -562,36 +547,10 @@ def render_agent_slot(
 ) -> dict:
     """Render the live bound version for one agent-version slot."""
     name = _normalize_slot(slot)
-    _require_agent_version_visible(db, agent_version_id, user_id)
+    prompt_execution.require_agent_version_visible(db, agent_version_id, user_id)
     version, template = _live_bound_version(db, agent_version_id, name)
     _scope_check(db, template, user_id)
     return _render_version(version, variables)
-
-
-def validate_agent_slot_bindings(db: Session, agent_version_id: uuid.UUID) -> None:
-    """Agent pre-publish gate: the LIVE binding per slot (latest created
-    per ``(agent_version_id, slot)``) must still resolve to a published
-    version. Superseded history rows are ignored, never deleted — the
-    ledger stays append-only. Unknown/deleted templates fail the publish."""
-    rows = list(db.scalars(
-        select(PromptAssociation).where(
-            PromptAssociation.agent_version_id == agent_version_id
-        ).order_by(PromptAssociation.slot,
-                   PromptAssociation.created_at.desc(),
-                   PromptAssociation.id.desc())))
-    seen: set[str] = set()
-    for row in rows:
-        if row.slot in seen:
-            continue  # superseded history: validated only at its own time
-        seen.add(row.slot)
-        version = db.get(PromptVersion, row.prompt_version_id)
-        template = (db.get(PromptTemplate, version.template_id)
-                    if version is not None else None)
-        if (version is None or template is None or template.is_deleted
-                or version.status != PUBLISHED):
-            raise ValidationError(
-                f"agent slot '{row.slot}' references an unknown or "
-                "unpublished prompt template")
 
 
 def _render_version(version: PromptVersion,
@@ -672,7 +631,7 @@ async def run_prompt_test(
         gateway_service._release_chat_reservation(ctx, provider, model, request_id, org_cap)
         raise ForbiddenError("prompt test blocked by guardrail")
     tokens = UsageTokens(
-        prompt=result.prompt_tokens or max(1, len(history_text) // 4),
+        prompt=result.prompt_tokens or estimate_tokens(history_text),
         completion=result.completion_tokens,
     )
     repo = find_for_model(db, provider.provider_type.value, model.model_id)

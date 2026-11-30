@@ -8,7 +8,7 @@
 //! lands. Remote evaluator failures therefore degrade per `failure_action`
 //! (fail-open unless a blocking policy demands `block`).
 //!
-//! S1-08b probe parity note: invalid/unknown credentials yield 401
+//! Probe parity note: invalid/unknown credentials yield 401
 //! UNAUTHENTICATED on every path — fresh-miss (platform-workspace 404/5xx/unreachable) and
 //! cached-hit alike. Cached entries are ≤30s-old *valid* contexts (§8), so a
 //! "cache-hit 200" means the key was valid ≤30s ago; it is not a bypass.
@@ -20,15 +20,15 @@
 //! <INTERNAL_SERVICE_TOKEN>` (provider-runtime/platform-workspace 401/503 without it). There are no
 //! headerless internal calls left; the per-path tests assert this.
 
-use async_trait::async_trait;
-use gateway::{
+use crate::{
     error::{AppError, ErrorCode},
     guardrails::PolicyView,
-    providers::{KeyContext, LedgerSink, ModelCatalog, ModelEntry, SpendProvider},
+    providers::{KeyContext, LedgerSink, LedgerTarget, ModelCatalog, ModelEntry, SpendProvider},
     routes::PolicySource,
     store::{Cache, MemoryCache},
     upstream::{split_service_identity, CredentialRef, ReqwestUpstream},
 };
+use async_trait::async_trait;
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 
@@ -45,7 +45,7 @@ pub const KEY_CACHE_CAP: usize = 10_000;
 /// this SLO.
 pub const INTERNAL_SLO_MS: u64 = 50;
 
-/// Where spend figures come from (M5). `S3Snapshot` is used when
+/// Where spend figures come from (M5). `BrokerSnapshot` is used when
 /// `SPEND_SNAPSHOT_URL` is configured; otherwise the edge falls back to a
 /// direct Valkey read of the lifetime period counter (conservative:
 /// over-estimates windowed spend, so it can only over-deny, never under-).
@@ -53,8 +53,8 @@ pub const INTERNAL_SLO_MS: u64 = 50;
 /// silently 503 at cutover.
 #[derive(Debug, Clone)]
 pub enum SpendSource {
-    S3Snapshot { url: String },
-    ValkeyFallback { cache: gateway::store::ValkeyCache },
+    BrokerSnapshot { url: String },
+    ValkeyFallback { cache: crate::store::ValkeyCache },
 }
 
 #[derive(Debug, Clone)]
@@ -79,7 +79,7 @@ pub struct HttpPortsConfig {
     pub invoke: String,
     pub broker: String,
     pub catalog: String,
-    pub valkey: gateway::store::ValkeyCache,
+    pub valkey: crate::store::ValkeyCache,
     pub spend_snapshot_url: Option<String>,
     pub service_identity: String,
     pub service_secret: String,
@@ -101,7 +101,7 @@ impl HttpPorts {
         let spend_source = match spend_snapshot_url {
             Some(url) if !url.is_empty() => {
                 tracing::info!(url = %url, "spend source: platform-workspace snapshot endpoint");
-                SpendSource::S3Snapshot { url }
+                SpendSource::BrokerSnapshot { url }
             }
             _ => {
                 tracing::warn!(
@@ -164,7 +164,7 @@ impl HttpPorts {
     fn cache_key(bearer: &str) -> String {
         let mut h = Sha256::new();
         h.update(bearer.as_bytes());
-        format!("tollma:s1:keyctx:{}", hex_encode(&h.finalize()))
+        format!("tollma:gateway:keyctx:{}", hex_encode(&h.finalize()))
     }
 
     async fn cache_insert(&self, key: &str, ctx: &KeyContext) {
@@ -185,7 +185,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// sha256 hex of the raw bearer — the Stage-2 key-hash form
+/// sha256 hex of the raw bearer — the broker key-hash form
 /// (`services/clients/platform.py::_http_authenticate`). Raw secrets never move.
 fn key_hash(bearer: &str) -> String {
     let mut h = Sha256::new();
@@ -194,7 +194,7 @@ fn key_hash(bearer: &str) -> String {
 }
 
 #[async_trait]
-impl gateway::providers::KeyContextProvider for HttpPorts {
+impl crate::providers::KeyContextProvider for HttpPorts {
     async fn key_context(&self, bearer: &str, request_id: &str) -> Result<KeyContext, AppError> {
         if bearer.is_empty() {
             return Err(AppError::unauthenticated("missing bearer token"));
@@ -206,7 +206,7 @@ impl gateway::providers::KeyContextProvider for HttpPorts {
                 return Ok(ctx);
             }
         }
-        // Stage-2 form: POST {"key_hash"} (never the raw bearer on the wire).
+        // Broker form: POST {"key_hash"} (never the raw bearer on the wire).
         // BUG-2: §3 headers required — platform-workspace 422s headerless calls.
         let resp = self
             .apply_headers(
@@ -237,14 +237,9 @@ impl gateway::providers::KeyContextProvider for HttpPorts {
 
 #[async_trait]
 impl SpendProvider for HttpPorts {
-    async fn spend_since(
-        &self,
-        ctx: &KeyContext,
-        _since: &str,
-        request_id: &str,
-    ) -> Result<Decimal, AppError> {
+    async fn spend_since(&self, ctx: &KeyContext, request_id: &str) -> Result<Decimal, AppError> {
         match &self.spend_source {
-            SpendSource::S3Snapshot { url } => {
+            SpendSource::BrokerSnapshot { url } => {
                 // platform-workspace `GET /internal/v1/spend-snapshot?scope_type=key&scope_id=…`
                 // → `{spent_usd}` Decimal-as-string. Any failure ⇒ 503.
                 let resp = self
@@ -284,7 +279,7 @@ impl SpendProvider for HttpPorts {
                 // Conservative fallback: lifetime period counter (m5). It can
                 // only over-estimate windowed spend ⇒ fail-closed-safe.
                 tracing::warn!("spend fallback active: Valkey lifetime counter read");
-                let key = gateway::limits::spend_key(
+                let key = crate::limits::spend_key(
                     &ctx.key_id,
                     ctx.policy.budget_reset_days,
                     &chrono::Utc::now(),
@@ -334,16 +329,23 @@ impl ModelCatalog for HttpPorts {
             .send()
             .await;
         match resp {
-            Ok(r) if r.status().is_success() => {
-                Ok(r.json::<ModelEntry>().await.unwrap_or_else(|_| fallback()))
-            }
+            Ok(r) if r.status().is_success() => match r.json::<ModelEntry>().await {
+                Ok(entry) => Ok(entry),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "catalog model-entry malformed; falling back to registered-model prices"
+                    );
+                    Ok(fallback())
+                }
+            },
             _ => Ok(fallback()),
         }
     }
 }
 
 #[async_trait]
-impl gateway::providers::CredentialBroker for HttpPorts {
+impl crate::providers::CredentialBroker for HttpPorts {
     async fn mint_credential_ref(
         &self,
         provider_id: &str,
@@ -399,14 +401,12 @@ impl gateway::providers::CredentialBroker for HttpPorts {
 impl LedgerSink for HttpPorts {
     async fn ledger_append(
         &self,
-        target: &str,
+        target: LedgerTarget,
         request_id: &str,
         row: &serde_json::Value,
     ) -> Result<(), AppError> {
-        let owner = if target == "api_request_logs" {
-            &self.broker
-        } else {
-            &self.catalog
+        let owner = match target {
+            LedgerTarget::ApiRequestLogs => &self.broker,
         };
         // BUG-2/BUG-3: X-Request-ID is REQUIRED and the envelope request_id
         // must match it (`request_logs/internal.py:367-369`); without the
@@ -419,7 +419,7 @@ impl LedgerSink for HttpPorts {
                 request_id,
                 Some(50),
             )
-            .json(&serde_json::json!({"target": target, "request_id": request_id, "row": row}))
+            .json(&serde_json::json!({"target": target.as_str(), "request_id": request_id, "row": row}))
             .send()
             .await
             .map_err(|_| AppError::new(ErrorCode::DatabaseError, 503, "ledger unreachable"))?;
@@ -443,19 +443,19 @@ impl PolicySource for HttpPorts {
 }
 
 #[async_trait]
-impl gateway::upstream::StreamUpstream for HttpPorts {
+impl crate::upstream::StreamUpstream for HttpPorts {
     async fn invoke_stream(
         &self,
-        req: &gateway::upstream::InvokeRequest,
+        req: &crate::upstream::InvokeRequest,
         t: f64,
-    ) -> Result<gateway::upstream::ChunkStream, AppError> {
+    ) -> Result<crate::upstream::ChunkStream, AppError> {
         self.invoke.invoke_stream(req, t).await
     }
     async fn invoke_once(
         &self,
-        req: &gateway::upstream::InvokeRequest,
+        req: &crate::upstream::InvokeRequest,
         t: f64,
-    ) -> Result<gateway::upstream::ChatResultData, AppError> {
+    ) -> Result<crate::upstream::ChatResultData, AppError> {
         self.invoke.invoke_once(req, t).await
     }
 }
@@ -463,7 +463,7 @@ impl gateway::upstream::StreamUpstream for HttpPorts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gateway::providers::{CredentialBroker, KeyContextProvider, ModelCatalog};
+    use crate::providers::{CredentialBroker, KeyContextProvider, ModelCatalog};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -472,7 +472,7 @@ mod tests {
             invoke: "http://invoke".into(),
             broker: "http://broker".into(),
             catalog: "http://catalog".into(),
-            valkey: gateway::store::ValkeyCache::new("redis://localhost:6379/0", false).unwrap(),
+            valkey: crate::store::ValkeyCache::new("redis://localhost:6379/0", false).unwrap(),
             spend_snapshot_url: None,
             service_identity: "gateway/0.1.0".into(),
             service_secret: "test-secret".into(),
@@ -485,7 +485,7 @@ mod tests {
         let a = HttpPorts::cache_key("sk-live-AAAAAAAAAAAAAAAA");
         let b = HttpPorts::cache_key("sk-live-BBBBBBBBBBBBBBBB");
         assert_ne!(a, b, "B1: distinct same-length tokens must not collide");
-        assert_eq!(a.len(), "tollma:s1:keyctx:".len() + 64);
+        assert_eq!(a.len(), "tollma:gateway:keyctx:".len() + 64);
         assert!(!a.contains("sk-live"));
         // Deterministic.
         assert_eq!(a, HttpPorts::cache_key("sk-live-AAAAAAAAAAAAAAAA"));
@@ -631,7 +631,7 @@ mod tests {
         let mut p = ports();
         p.broker = base.clone();
         p.catalog = base.clone();
-        p.spend_source = SpendSource::S3Snapshot {
+        p.spend_source = SpendSource::BrokerSnapshot {
             url: format!("{base}/internal/v1/spend-snapshot"),
         };
 
@@ -640,9 +640,13 @@ mod tests {
         p.mint_credential_ref("11111111-1111-4111-8111-111111111111", "req-1")
             .await
             .unwrap();
-        p.ledger_append("api_request_logs", "req-1", &serde_json::json!({"a": 1}))
-            .await
-            .unwrap();
+        p.ledger_append(
+            LedgerTarget::ApiRequestLogs,
+            "req-1",
+            &serde_json::json!({"a": 1}),
+        )
+        .await
+        .unwrap();
         let spent = p
             .spend_since(
                 &KeyContext {
@@ -650,7 +654,6 @@ mod tests {
                     user_id: "u".into(),
                     ..Default::default()
                 },
-                "2026-11-26T00:00:00Z",
                 "req-1",
             )
             .await
@@ -699,7 +702,7 @@ mod tests {
                 "BUG-2: {path} missing internal bearer"
             );
         }
-        // Stage-2 key-hash form: raw bearer never on the wire.
+        // Broker key-hash form: raw bearer never on the wire.
         let body = cap
             .hits
             .lock()
@@ -733,7 +736,7 @@ mod tests {
         let mut p = ports();
         p.broker = format!("http://{addr}");
         let err = p
-            .ledger_append("api_request_logs", "r1", &serde_json::json!({}))
+            .ledger_append(LedgerTarget::ApiRequestLogs, "r1", &serde_json::json!({}))
             .await
             .unwrap_err();
         assert_eq!(err.status, 503);

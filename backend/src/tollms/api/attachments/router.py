@@ -12,7 +12,6 @@ from tollms.core.security import require_active_user
 from tollms.models.user import User
 from tollms.api.attachments import service
 from tollms.api.attachments.schemas import AttachmentRead, AttachmentUploadResponse
-from tollms.services.gateway.attachments import max_bytes, storage_root
 
 router = APIRouter(prefix="/api/v1/chat/attachments", tags=["attachments"])
 
@@ -28,7 +27,7 @@ async def upload(
     # Cap BEFORE the full read (same cap the service enforces): Content-Length
     # short-circuits oversize bodies, then a chunked read enforces the same
     # cap on lying clients — an unbounded ``await file.read()`` is an OOM.
-    cap = max_bytes()
+    cap = service.max_bytes()
     try:
         declared = int((request.headers.get("content-length", "0")
                         if request is not None else "0") or "0")
@@ -70,7 +69,7 @@ def content(
 ) -> FileResponse:
     row, _ = service.read_content(db, attachment_id, user.id)
     return FileResponse(
-        path=storage_root() / row.storage_path,
+        path=service.storage_root() / row.storage_path,
         media_type=row.mime_type,
         filename=row.filename,
     )

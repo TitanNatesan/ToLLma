@@ -7,19 +7,19 @@ from datetime import datetime, timezone
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.api.orgs.common.audit import _audit
-from tollms.api.orgs.common.guards import (
+from tollms.services.orgs.audit import audit as _audit
+from tollms.services.orgs.guards import (
     PERMISSION_CATALOG,
-    _any_membership,
-    _check_grantable,
-    _clamp_limit,
-    _clamp_offset,
-    _live_membership,
-    _member_org,
-    _require_perm,
-    _resolve_sets,
-    _search_like,
-    _set_codes,
+    any_membership as _any_membership,
+    check_grantable as _check_grantable,
+    clamp_limit as _clamp_limit,
+    clamp_offset as _clamp_offset,
+    live_membership as _live_membership,
+    member_org as _member_org,
+    require_perm as _require_perm,
+    resolve_sets as _resolve_sets,
+    search_like as _search_like,
+    set_codes as _set_codes,
 )
 from tollms.api.orgs.schemas import TeamDetail, TeamMemberRead, TeamRead, TeamSetRead
 from tollms.core.exceptions import ConflictError, NotFoundError, ValidationError

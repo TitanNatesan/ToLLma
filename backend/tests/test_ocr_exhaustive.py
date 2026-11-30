@@ -71,6 +71,7 @@ except Exception:
 
 import httpx
 
+from tollms.core.config import get_settings
 from tollms.core.exceptions import ValidationError
 from tollms.services.gateway import attachments as ATT
 from tollms.services.kb import ingestion as ING
@@ -459,10 +460,14 @@ def test_N408_bad_encoding_txt_latin1_fallback():
 
 def test_N409_size_limit_over_rejected_at_allowed(monkeypatch):
     monkeypatch.setenv("KB_MAX_DOC_BYTES", "10")
-    with pytest.raises(ValidationError):
-        ING.validate_file("a.txt", "text/plain", b"0123456789X")  # 11 > 10
-    meta = ING.validate_file("a.txt", "text/plain", b"0123456789")  # == limit ok
-    assert meta.size_bytes == 10
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(ValidationError):
+            ING.validate_file("a.txt", "text/plain", b"0123456789X")  # 11 > 10
+        meta = ING.validate_file("a.txt", "text/plain", b"0123456789")  # == limit ok
+        assert meta.size_bytes == 10
+    finally:
+        get_settings.cache_clear()
 
 
 def test_N410_empty_page_pdf_fails_closed():

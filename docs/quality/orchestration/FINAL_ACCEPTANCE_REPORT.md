@@ -79,7 +79,7 @@ All required achievable acceptance criteria pass. P0–P2 resolved with regressi
 ## Exact test commands
 - Backend: `docker compose -p tollms exec -T -e TOLLMS_TEST_DB=<own> -e VALKEY_DB=11 platform-py python -m pytest -q -rf`
 - Rust: `cargo test --locked --offline`; `cargo clippy --all-targets --locked --offline`; `cargo fmt --check` (workdir `rust/s1-gateway`, PATH+=`~/.cargo/bin`)
-- Contracts (authoritative): `POSTGRES_HOST=localhost VALKEY_HOST=localhost TOLLMS_TEST_DB=<own> VALKEY_DB=15 backend/.venv/bin/python -m pytest backend/tests/s1_verify_contracts backend/tests/s2_contract ... -v`
+- Contracts (authoritative): `POSTGRES_HOST=localhost VALKEY_HOST=localhost TOLLMS_TEST_DB=<own> VALKEY_DB=15 backend/.venv/bin/python -m pytest backend/tests/s1_verify_contracts backend/tests/runtime_contract ... -v`
 - E2E: `npx playwright test --project=chromium --output=/tmp/pw-<name> --reporter=line e2e/<spec>` (serially; frontend dev :3000 + platform-py healthy)
 - Alembic: `docker compose -p tollms exec -T platform-py alembic heads|check|current`
 

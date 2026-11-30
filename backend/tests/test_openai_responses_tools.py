@@ -8,6 +8,7 @@ import httpx
 from fastapi.testclient import TestClient
 
 from tollms.api.public_gateway import service as gateway_service
+from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
 from tollms.services.gateway import translators
 from tollms.services.gateway.adapters.base import ChatResult, StreamChunk
 from tollms.services.gateway.adapters.openai import OpenAIResponsesAdapter
@@ -49,7 +50,7 @@ class _FakeResponsesAdapter:
 
 def _bind(monkeypatch, calls: list) -> None:
     monkeypatch.setattr(
-        gateway_service, "build_adapter", lambda *a, **k: _FakeResponsesAdapter(calls)
+        _pg_shared, "build_adapter", lambda *a, **k: _FakeResponsesAdapter(calls)
     )
 
 

@@ -127,6 +127,7 @@ from tollms.services import generation as generation_engine
 from tollms.services.gateway import attachments as attachment_engine
 from tollms.services.gateway.adapters.base import ChatMessage, MediaPart
 from tollms.services.model_repository.lookup import find_for_model
+from tollms.services.tokens import estimate_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -195,8 +196,8 @@ STRUCTURE (use exactly these headings; write "None" when a section is empty):
 
 
 def estimate_text_tokens(text: str | None) -> int:
-    """Conservative char-based estimator (same len//4 rule as the engine)."""
-    return max(1, len(text or "") // 4)
+    """Conservative char-based estimator (delegates to the canonical utility)."""
+    return estimate_tokens(text)
 
 
 def estimate_assembled(
@@ -216,7 +217,6 @@ def estimate_assembled(
     stored rows, base-only for pending parts — see ``media_reserve_for_row``).
     """
     segments = [system or "", summary_text or "", *tail_contents, pending_text or ""]
-    body_chars = sum(len(part) for part in segments if part)
     count = sum(
         [
             1 if system else 0,
@@ -225,7 +225,7 @@ def estimate_assembled(
             1 if pending_text else 0,
         ]
     )
-    return max(1, body_chars // 4) + PER_MESSAGE_OVERHEAD_TOKENS * count + max(0, media_tokens), count
+    return estimate_tokens("".join(segments)) + PER_MESSAGE_OVERHEAD_TOKENS * count + max(0, media_tokens), count
 
 
 def base_media_reserve(kind: str) -> int:

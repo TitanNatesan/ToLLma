@@ -301,6 +301,7 @@ function RichCodeBlock({
               }}
               disabled={streaming}
               aria-pressed={view === "preview"}
+              aria-label={view === "preview" ? "Show source code" : "Preview rendered website"}
               title={streaming ? "Preview is available when the response completes" : view === "preview" ? "Show source code" : "Preview rendered website"}
               data-testid="html-preview-toggle"
               className={cn(
@@ -326,6 +327,7 @@ function RichCodeBlock({
                 ? "bg-zinc-800 text-zinc-100 font-medium"
                 : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200",
             )}
+            aria-label={editing ? "Close editor" : "Edit code"}
             title={editing ? "Close editor" : "Edit code (local scratch, not saved to the message)"}
           >
             <Pencil className="size-3" />
@@ -340,6 +342,7 @@ function RichCodeBlock({
                 ? "bg-zinc-800 text-zinc-100 font-medium"
                 : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200",
             )}
+            aria-label={wrap ? "Disable text wrapping" : "Enable text wrapping"}
             title={wrap ? "Disable text wrapping" : "Enable text wrapping"}
           >
             <WrapText className="size-3" />
@@ -349,6 +352,7 @@ function RichCodeBlock({
             type="button"
             onClick={handleDownload}
             className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 transition-colors"
+            aria-label="Download code snippet"
             title="Download code snippet"
           >
             <Download className="size-3" />
@@ -363,6 +367,7 @@ function RichCodeBlock({
                 ? "bg-tollma-500/20 text-tollma-400"
                 : "bg-zinc-800 text-zinc-200 hover:bg-zinc-700 hover:text-white",
             )}
+            aria-label={copied ? "Copied" : "Copy code"}
             title="Copy code"
           >
             {copied ? (
@@ -579,6 +584,7 @@ function RichTable({ children }: { children: React.ReactNode }) {
           type="button"
           onClick={handleCopyTable}
           className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-zinc-500 hover:bg-zinc-200/60 dark:text-zinc-400 dark:hover:bg-zinc-800 transition-colors"
+          aria-label={copied ? "Copied table" : "Copy table contents"}
           title="Copy table contents"
         >
           {copied ? (

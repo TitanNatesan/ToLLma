@@ -77,6 +77,12 @@ class Provider(SoftDeleteMixin, TimestampedModel):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     provider_type: Mapped[ProviderType] = mapped_column(Enum(ProviderType, name="provider_type"), nullable=False)
     credentials_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    # KEK id that sealed credentials_encrypted (crypto.DEFAULT_KID;
+    # legacy rows backfilled 'v1'). The ciphertext envelope carries the
+    # authoritative kid; this column is bookkeeping for rotation audits.
+    credentials_kek_id: Mapped[str] = mapped_column(
+        String(32), default="v1", server_default="v1", nullable=False
+    )
     metadata_: Mapped[dict] = mapped_column("metadata", JSONB, default=dict, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     validation_status: Mapped[str] = mapped_column(String(16), default="unknown", nullable=False)

@@ -23,7 +23,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from tollms.core.exceptions import ForbiddenError, NotFoundError, ValidationError
-from tollms.models.organization import Membership
+from tollms.models.organization import Membership, MembershipState
 from tollms.models.tools import TOOL_RISKS, Tool, ToolCredential, ToolInvocation
 from tollms.services.tools import security as security_engine
 
@@ -152,7 +152,7 @@ def args_hash(args: dict) -> str:
 def _org_member(db: Session, org_id: uuid.UUID, user_id: uuid.UUID) -> bool:
     return db.query(Membership.id).filter(
         Membership.org_id == org_id, Membership.user_id == user_id,
-        Membership.is_deleted.is_(False), Membership.state == "ACTIVE",
+        Membership.is_deleted.is_(False), Membership.state == MembershipState.ACTIVE.value,
     ).first() is not None
 
 

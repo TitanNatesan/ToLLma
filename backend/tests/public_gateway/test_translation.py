@@ -14,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from tollms.api.public_gateway import service
+from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: limits.record_usage/factory.build_adapter)
 from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.models.provider import ProviderType
 from tollms.services.gateway import model_resolution, translators
@@ -445,9 +446,9 @@ def test_streaming_wire_shapes(response_format):
     recorded: list[dict] = []
     logged: list[object] = []
     with (
-        patch.object(service, "find_for_model", return_value=None),
-        patch.object(service, "record_usage", lambda *a, **k: recorded.append(k)),
-        patch.object(service, "log_request", lambda db, entry: logged.append(entry)),
+        patch.object(_pg_shared, "find_for_model", return_value=None),
+        patch.object(_pg_shared, "record_usage", lambda *a, **k: recorded.append(k)),
+        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
     ):
         frames = asyncio.run(_collect_stream(service._stream_chat(prepared, db=None)))
 
@@ -515,9 +516,9 @@ def test_streaming_failure_logs_once_and_emits_error():
     prepared.adapter = _Failing()
     logged: list[object] = []
     with (
-        patch.object(service, "find_for_model", return_value=None),
-        patch.object(service, "record_usage", lambda *a, **k: None),
-        patch.object(service, "log_request", lambda db, entry: logged.append(entry)),
+        patch.object(_pg_shared, "find_for_model", return_value=None),
+        patch.object(_pg_shared, "record_usage", lambda *a, **k: None),
+        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
     ):
         frames = asyncio.run(_collect_stream(service._stream_chat(prepared, db=None)))
     assert len(logged) == 1

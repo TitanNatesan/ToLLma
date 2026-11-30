@@ -9,25 +9,12 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
-from tollms.api.analytics.service import RangeQuery, resolve_range
 from tollms.api.admin import schemas
+from tollms.api.admin import service
+from tollms.api.admin.service import AdminWindow, RangeQuery, resolve_range
 from tollms.core.deps import get_db
 from tollms.core.exceptions import ValidationError
 from tollms.core.security import platform_admin_required
-from tollms.services.admin import AdminWindow
-from tollms.services.admin import api_keys as api_keys_service
-from tollms.services.admin import cache as cache_service
-from tollms.services.admin import costs as costs_service
-from tollms.services.admin import dashboard as dashboard_service
-from tollms.services.admin import errors as errors_service
-from tollms.services.admin import health as health_service
-from tollms.services.admin import live_health as live_health_service
-from tollms.services.admin import media as media_service
-from tollms.services.admin import models as models_service
-from tollms.services.admin import providers as providers_service
-from tollms.services.admin import tokens as tokens_service
-from tollms.services.admin import usage as usage_service
-from tollms.services.admin import users as users_service
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -74,8 +61,8 @@ def dashboard(
     db: Session = Depends(get_db),
     _admin=Depends(platform_admin_required),
 ) -> schemas.AdminDashboard:
-    payload = dashboard_service.dashboard(db, window, limit=limit)
-    payload["api_keys"] = api_keys_service.api_keys(db, window, limit=limit)
+    payload = service.dashboard(db, window, limit=limit)
+    payload["api_keys"] = service.api_keys(db, window, limit=limit)
     return payload
 
 
@@ -91,7 +78,7 @@ def api_keys(
     Usage rows reflect gateway traffic (`api_request_logs`), not chat
     traffic (`messages`) — the chat-analytics totals are a separate source.
     """
-    return api_keys_service.api_keys(db, window, limit=limit)
+    return service.api_keys(db, window, limit=limit)
 
 
 @router.get("/usage", response_model=schemas.AdminUsage)
@@ -100,7 +87,7 @@ def usage(
     db: Session = Depends(get_db),
     _admin=Depends(platform_admin_required),
 ) -> schemas.AdminUsage:
-    return usage_service.usage(db, window)
+    return service.usage(db, window)
 
 
 @router.get("/models", response_model=schemas.AdminModels)
@@ -111,7 +98,7 @@ def models(
     db: Session = Depends(get_db),
     _admin=Depends(platform_admin_required),
 ) -> schemas.AdminModels:
-    return models_service.models(db, window, limit=limit, search=search)
+    return service.models(db, window, limit=limit, search=search)
 
 
 @router.get("/providers", response_model=schemas.AdminProviders)
@@ -121,7 +108,7 @@ def providers(
     db: Session = Depends(get_db),
     _admin=Depends(platform_admin_required),
 ) -> schemas.AdminProviders:
-    return providers_service.providers(db, window, limit=limit)
+    return service.providers(db, window, limit=limit)
 
 
 @router.get("/users", response_model=schemas.AdminUsers)
@@ -132,7 +119,7 @@ def users(
     db: Session = Depends(get_db),
     _admin=Depends(platform_admin_required),
 ) -> schemas.AdminUsers:
-    return users_service.users(db, window, limit=limit, search=search)
+    return service.users(db, window, limit=limit, search=search)
 
 
 @router.get("/costs", response_model=schemas.AdminCosts)
@@ -142,7 +129,7 @@ def costs(
     db: Session = Depends(get_db),
     _admin=Depends(platform_admin_required),
 ) -> schemas.AdminCosts:
-    return costs_service.costs(db, window, limit=limit)
+    return service.costs(db, window, limit=limit)
 
 
 @router.get("/tokens", response_model=schemas.AdminTokens)
@@ -152,7 +139,7 @@ def tokens(
     db: Session = Depends(get_db),
     _admin=Depends(platform_admin_required),
 ) -> schemas.AdminTokens:
-    return tokens_service.tokens(db, window, limit=limit)
+    return service.tokens(db, window, limit=limit)
 
 
 @router.get("/cache", response_model=schemas.AdminCache)
@@ -162,7 +149,7 @@ def cache(
     db: Session = Depends(get_db),
     _admin=Depends(platform_admin_required),
 ) -> schemas.AdminCache:
-    return cache_service.cache(db, window, limit=limit)
+    return service.cache(db, window, limit=limit)
 
 
 @router.get("/media", response_model=schemas.AdminMedia)
@@ -172,7 +159,7 @@ def media(
     db: Session = Depends(get_db),
     _admin=Depends(platform_admin_required),
 ) -> schemas.AdminMedia:
-    return media_service.media(db, window, limit=limit)
+    return service.media(db, window, limit=limit)
 
 
 @router.get("/errors", response_model=schemas.AdminErrors)
@@ -182,7 +169,7 @@ def errors(
     db: Session = Depends(get_db),
     _admin=Depends(platform_admin_required),
 ) -> schemas.AdminErrors:
-    return errors_service.errors(db, window, limit=limit)
+    return service.errors(db, window, limit=limit)
 
 
 @router.get("/health", response_model=schemas.AdminHealth)
@@ -190,7 +177,7 @@ def health(
     db: Session = Depends(get_db),
     _admin=Depends(platform_admin_required),
 ) -> schemas.AdminHealth:
-    return health_service.health(db)
+    return service.health(db)
 
 
 @router.get("/health/stream")
@@ -205,7 +192,7 @@ async def health_stream(
     counters as `GET /api/admin/health` (see `AdminLiveHealth`).
     """
     return StreamingResponse(
-        live_health_service.stream(request.is_disconnected),
+        service.live_stream(request.is_disconnected),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

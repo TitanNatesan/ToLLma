@@ -4,14 +4,13 @@
  * Every response is pre-aggregated server-side: counts, tokens, costs,
  * latencies, names and statuses only — never message content.
  *
- * The shared `get` helper in `@/services/api` is module-private (that file is
- * out of scope for this change), so this module owns a small GET helper with
- * the exact same contract: resolved API base, bearer + httpOnly cookie auth,
+ * Delegates transport to `withRefresh` in `@/services/api` (store-only token
+ * persistence, admin error shape, no 204 handling — same contract as the
+ * previous local helper): resolved API base, bearer + httpOnly cookie auth,
  * one silent refresh-and-retry on 401, and `ApiError` wrapping.
  */
 
-import { ApiError, apiUrl } from "@/services/api";
-import { getAccessToken, useAuthStore } from "@/store/auth";
+import { ApiError, withRefresh } from "@/services/api";
 import type {
   AdminApiKeys,
   AdminCache,
@@ -29,45 +28,11 @@ import type {
 } from "@/types/admin";
 
 async function adminGet<T>(path: string, retry = true): Promise<T> {
-  const headers = new Headers();
-  const token = getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-
-  const res = await fetch(apiUrl(path), {
-    cache: "no-store",
-    credentials: "include", // httpOnly session cookies
-    headers,
+  return withRefresh<T>(path, undefined, retry, {
+    persist: "store",
+    handle204: false,
+    formatError: (_method, p, status, body) => `GET ${p} -> ${status} ${body.slice(0, 200)}`,
   });
-
-  if (res.status === 401 && retry) {
-    // Access token may have expired mid-session: one silent refresh, then retry.
-    const refreshed = await fetch(apiUrl("/auth/refresh"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-      credentials: "include",
-    }).catch(() => null);
-    if (refreshed?.ok) {
-      const data = (await refreshed.json().catch(() => null)) as { access_token?: string } | null;
-      if (data?.access_token) {
-        useAuthStore.getState().setAccessToken(data.access_token);
-      }
-      return adminGet<T>(path, false);
-    }
-    useAuthStore.getState().reset();
-  }
-
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let data: unknown = body;
-    try {
-      data = JSON.parse(body);
-    } catch {
-      // not JSON
-    }
-    throw new ApiError(res.status, res.statusText, data, `GET ${path} -> ${res.status} ${body.slice(0, 200)}`);
-  }
-  return res.json() as Promise<T>;
 }
 
 function query(params: AdminQueryParams): string {

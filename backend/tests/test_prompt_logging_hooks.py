@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tollms.api.gateway import service as chat_service
+from tollms.api.gateway import chat_service
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.prompt_logging.settings import decrypt_body
 from tollms.api.public_gateway import service as pg_service
@@ -54,7 +54,9 @@ def _bind_chat(monkeypatch, adapter: _FakeChatAdapter) -> list:
 
 
 def _bind_public(monkeypatch, adapter: _FakeChatAdapter) -> list:
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: adapter)
+    from tollms.api.public_gateway import _shared as _pg_shared
+
+    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: adapter)
     return adapter._calls  # noqa: SLF001
 
 
@@ -413,7 +415,9 @@ def test_public_nonstreaming_blocked_withholds_ledger(
     raw, _ = _make_key(client)
     client.put(f"{PL}/settings", json={"enabled": True, "capture_input": True,
                                        "capture_output": True})
-    monkeypatch.setattr(pg_service, "_guardrail_post",
+    from tollms.api.public_gateway import _shared as _pg_shared
+
+    monkeypatch.setattr(_pg_shared, "_guardrail_post",
                         lambda *a, **k: "blocked")
 
     r = client.post("/v1/chat/completions",

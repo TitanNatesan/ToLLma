@@ -269,7 +269,7 @@ def spend_snapshot_micros(
     db: Session, *, scope_type: str, scope_id: uuid.UUID,
     since: datetime | None = None,
 ) -> tuple[int, int]:
-    """(ledger_micros, open_holds_micros) for one scope. S3 spend seam.
+    """(ledger_micros, open_holds_micros) for one scope. platform spend seam.
 
     Same dual-ledger SUM + OPEN-holds math as pool_spent_micros, exposed for
     the internal spend-snapshot endpoint. Fail-open (0, 0): a snapshot read
@@ -284,3 +284,24 @@ def spend_snapshot_micros(
         db.rollback()
         logger.warning("budgets: spend snapshot failed", exc_info=True)
         return 0, 0
+
+
+def allocated_budget(db: Session, org_id: uuid.UUID) -> Decimal:
+    """SUM(policy.max_budget_usd) over live org keys (NULL budgets count 0).
+
+    Services home of the org-cap math — moved verbatim from
+    ``tollms.api.keys.organization_service._allocated_budget`` so the
+    budgets API domain shares one predicate instead of importing a private
+    helper across API domains.
+    """
+    from tollms.models.api_key import ApiKey, ApiKeyPolicy
+
+    total = db.scalar(
+        select(func.coalesce(func.sum(ApiKeyPolicy.max_budget_usd), 0))
+        .join(ApiKey, ApiKey.id == ApiKeyPolicy.api_key_id)
+        .where(
+            ApiKey.org_id == org_id, ApiKey.is_deleted.is_(False),
+            ApiKey.enabled.is_(True),
+        )
+    )
+    return Decimal(str(total or 0))

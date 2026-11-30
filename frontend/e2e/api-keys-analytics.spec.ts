@@ -14,10 +14,11 @@ function mirror(source: string): void {
 
 test.use({ viewport: { width: 1600, height: 1000 } });
 
-const EMAIL = process.env.LIVE_EMAIL ?? "titannatesan@gmail.com";
-const PASSWORD = process.env.LIVE_PASSWORD ?? "TitanDev@123";
+const EMAIL = process.env.LIVE_EMAIL ?? "";
+const PASSWORD = process.env.LIVE_PASSWORD ?? "";
 
 test("analytics and network tabs render rich observability for the smoke key", async ({ page }) => {
+  test.skip(!EMAIL || !PASSWORD, "requires LIVE_EMAIL/LIVE_PASSWORD");
   test.setTimeout(3 * 60 * 1000);
   page.setDefaultTimeout(30_000);
 

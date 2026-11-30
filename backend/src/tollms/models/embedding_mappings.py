@@ -101,6 +101,8 @@ class KbEmbeddingMigration(TimestampedModel):
             "kb_id", "to_model_id", name="uq_kb_embedding_migrations_target"
         ),
         Index("ix_kb_embedding_migrations_kb_state", "kb_id", "state"),
+        Index("ix_kb_embedding_migrations_from_model_id", "from_model_id"),
+        Index("ix_kb_embedding_migrations_to_model_id", "to_model_id"),
     )
 
     kb_id: Mapped[uuid.UUID] = mapped_column(

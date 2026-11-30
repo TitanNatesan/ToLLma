@@ -53,7 +53,7 @@ from tollms.models.agents import (
 )
 from tollms.models.guardrail import GuardrailPolicy
 from tollms.models.kb import KnowledgeBase
-from tollms.models.organization import Membership, Team, TeamMembership
+from tollms.models.organization import Membership, MembershipState, Team, TeamMembership
 from tollms.models.secrets import Secret, SecretAccessEvent, SecretVersion
 from tollms.models.tools import McpServer, Tool, ToolCredential
 
@@ -72,7 +72,7 @@ def _member_org_ids(db: Session, user_id: uuid.UUID) -> list[uuid.UUID]:
             select(Membership.org_id).where(
                 Membership.user_id == user_id,
                 Membership.is_deleted.is_(False),
-                Membership.state == "ACTIVE",
+                Membership.state == MembershipState.ACTIVE.value,
             )
         )
     )
@@ -86,7 +86,7 @@ def _user_team_ids(db: Session, user_id: uuid.UUID) -> list[uuid.UUID]:
                   Membership.id == TeamMembership.membership_id)
             .where(Membership.user_id == user_id,
                    Membership.is_deleted.is_(False),
-                   Membership.state == "ACTIVE")
+                   Membership.state == MembershipState.ACTIVE.value)
         )
     )
 
@@ -531,10 +531,11 @@ def archive_version(db: Session, agent_id: uuid.UUID, version_no: int,
 def _validate_prompt_slots(db: Session, agent_version_id: uuid.UUID) -> None:
     """Agent pre-publish gate for prompt slot bindings (PRM-05): every
     bound slot must still resolve to a live published prompt version.
-    Lazy import: prompts owns the ledger, agents owns the gate."""
-    from tollms.api.prompts import service as prompt_service
+    Shared contract: the ledger gate lives in services.prompts.execution
+    so the agents API never imports the prompts API domain (PY-01 item 7)."""
+    from tollms.services.prompts import execution as prompt_execution
 
-    prompt_service.validate_agent_slot_bindings(db, agent_version_id)
+    prompt_execution.validate_agent_slot_bindings(db, agent_version_id)
 
 # --- grants ---------------------------------------------------------------
 
@@ -706,6 +707,7 @@ def create_secret(db: Session, data: SecretIn,
     db.flush()
     db.add(SecretVersion(secret_id=secret.id, version_no=1,
                          encrypted_blob=_encrypt_material(data.material),
+                         kek_id=crypto.current_kid(),
                          created_by=user_id))
     try:
         db.commit()
@@ -787,6 +789,7 @@ def rotate_secret(db: Session, secret_id: uuid.UUID, data: RotateIn,
         SecretVersion.secret_id == secret.id)) or 0
     db.add(SecretVersion(secret_id=secret.id, version_no=max_no + 1,
                          encrypted_blob=_encrypt_material(data.material),
+                         kek_id=crypto.current_kid(),
                          created_by=user_id))
     secret.current_version_no = max_no + 1
     secret.rotated_at = datetime.now(timezone.utc)

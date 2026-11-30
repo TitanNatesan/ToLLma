@@ -7,13 +7,14 @@ from datetime import datetime, timezone
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from tollms.api.orgs.common.audit import _audit
-from tollms.api.orgs.common.guards import _escape_like, _member_org, _require_perm
+from tollms.services.orgs.audit import audit as _audit
+from tollms.services.orgs.guards import escape_like as _escape_like
+from tollms.services.orgs.membership import list_active_org_ids, require_org_member, require_org_perm
 from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.models.registered_model import AIModel, normalize_endpoints
 from tollms.models.provider import Provider
 from tollms.api.models.schemas import CAPABILITY_FIELDS, ModelCreate, ModelUpdate
-from tollms.api.providers.service import get_provider
+from tollms.services.provider_credentials import get_provider
 from tollms.services.observability.events import emit
 
 logger = logging.getLogger(__name__)
@@ -22,15 +23,15 @@ logger = logging.getLogger(__name__)
 def _require_org_perm(db: Session, provider: Provider, user_id: uuid.UUID | None, code: str) -> None:
     """Org-provider write gate for the generic model endpoints (404 oracle).
 
-    Same gate as providers.service._require_org_provider_perm (direct
-    leaf-module import: common.guards never imports services, so no cycle).
+    Same gate as providers.service._require_org_provider_perm (via the
+    membership facade: guard leaf + models only, so no cycle).
     Personal providers (org_id NULL) and unscoped internal
     calls (user_id None) pass through unchanged.
     """
     if provider is None or provider.org_id is None or user_id is None:
         return
-    org, mem = _member_org(db, provider.org_id, user_id)
-    _require_perm(db, org, mem, user_id, code)
+    org, mem = require_org_member(db, provider.org_id, user_id)
+    require_org_perm(db, org, mem, user_id, code)
 
 
 def _audit_org_model(db: Session, provider: Provider, user_id: uuid.UUID | None,
@@ -49,17 +50,7 @@ def _visible_provider_ids(db: Session, user_id: uuid.UUID) -> set[uuid.UUID]:
     """Providers visible to `user_id`: personal owned rows (org_id NULL) plus
     org providers of the caller's ACTIVE orgs. Scope is decided by `org_id`
     alone — `user_id` on org rows is audit, never scope."""
-    from tollms.models.organization import Membership, MembershipState
-
-    org_ids = set(
-        db.scalars(
-            select(Membership.org_id).where(
-                Membership.user_id == user_id,
-                Membership.is_deleted.is_(False),
-                Membership.state == MembershipState.ACTIVE.value,
-            )
-        )
-    )
+    org_ids = list_active_org_ids(db, user_id)
     from sqlalchemy import or_
 
     personal = (Provider.org_id.is_(None)) & (Provider.user_id == user_id)

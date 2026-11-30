@@ -197,7 +197,7 @@ def create_tool(db: Session, data: ToolIn, user_id: uuid.UUID) -> dict:
 def list_tools(db: Session, user_id: uuid.UUID, *,
                owner_org_id: uuid.UUID | None = None,
                limit: int = 50, cursor: str | None = None):
-    from tollms.api.agents.service import _member_org_ids
+    from tollms.services.agents.membership import member_org_ids
 
     stmt = select(Tool).where(Tool.is_deleted.is_(False))
     if owner_org_id is not None:
@@ -206,7 +206,7 @@ def list_tools(db: Session, user_id: uuid.UUID, *,
         _member_org(db, owner_org_id, user_id)
         stmt = stmt.where(Tool.owner_org_id == owner_org_id)
     else:
-        org_ids = _member_org_ids(db, user_id)
+        org_ids = member_org_ids(db, user_id)
         if org_ids:
             stmt = stmt.where((Tool.owner_user_id == user_id)
                               | (Tool.owner_org_id.in_(org_ids)))
@@ -355,7 +355,7 @@ def create_server(db: Session, data: McpServerIn,
 def list_servers(db: Session, user_id: uuid.UUID, *,
                  owner_org_id: uuid.UUID | None = None,
                  limit: int = 50, cursor: str | None = None):
-    from tollms.api.agents.service import _member_org_ids
+    from tollms.services.agents.membership import member_org_ids
 
     stmt = select(McpServer).where(McpServer.is_deleted.is_(False))
     if owner_org_id is not None:
@@ -364,7 +364,7 @@ def list_servers(db: Session, user_id: uuid.UUID, *,
         _member_org(db, owner_org_id, user_id)
         stmt = stmt.where(McpServer.owner_org_id == owner_org_id)
     else:
-        org_ids = _member_org_ids(db, user_id)
+        org_ids = member_org_ids(db, user_id)
         if org_ids:
             stmt = stmt.where((McpServer.owner_user_id == user_id)
                               | (McpServer.owner_org_id.in_(org_ids)))

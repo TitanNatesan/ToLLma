@@ -1,18 +1,9 @@
-"""Shared org audit + notification writers (leaf module)."""
+"""Thin re-export shim (transition compat).
 
-import uuid
+Canonical home is ``tollms.services.orgs.audit``. No logic lives here.
+"""
 
-from sqlalchemy.orm import Session
-
-from tollms.models.organization import AuditLog, Notification
-
-
-def _audit(db: Session, org_id: uuid.UUID | None, actor: uuid.UUID | None, action: str, **target) -> None:
-    db.add(AuditLog(org_id=org_id, actor_user_id=actor, action=action, target=dict(target)))
-
-
-
-def _notify(db: Session, user_id: uuid.UUID, kind: str, title: str, org_id: uuid.UUID | None = None,
-            body: str | None = None, **ref) -> None:
-    db.add(Notification(user_id=user_id, kind=kind, title=title, body=body, org_id=org_id, ref=dict(ref)))
-
+from tollms.services.orgs.audit import audit as audit
+from tollms.services.orgs.audit import audit as _audit
+from tollms.services.orgs.audit import notify as notify
+from tollms.services.orgs.audit import notify as _notify

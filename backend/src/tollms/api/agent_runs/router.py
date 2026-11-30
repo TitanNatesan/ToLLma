@@ -24,10 +24,10 @@ from tollms.api.agent_runs.schemas import (
     StepOut,
     TestInvokeIn,
 )
-from tollms.api.public_gateway.service import api_key_required
 from tollms.core.deps import get_db
 from tollms.core.security import require_active_user
 from tollms.models.user import User
+from tollms.services.gateway.auth import api_key_required
 
 router = APIRouter(tags=["agent-runs"])
 

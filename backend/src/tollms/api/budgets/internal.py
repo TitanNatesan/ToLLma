@@ -1,4 +1,4 @@
-"""S3 internal seam: spend snapshot + budget holds for S1 (Stage 1, same-process).
+"""platform internal seam: spend snapshot + budget holds for gateway (same-process).
 
 Contracts: INTER_SERVICE_CONTRACTS §11 (BudgetReservation / Settlement /
 Refund via `services.budgets.holds`; spend = ledger actuals in-window + OPEN
@@ -6,9 +6,9 @@ holds only; settled rows audit-only). No new logic: every endpoint delegates
 to the existing holds/pools functions with `ctx=None` (Valkey untouched,
 TTL-heal), which is the documented seam for context-free callers.
 
-# STAGE1-SEAM: same-process callers only. Policy gating (`enforce_chat_policy`
+# SEAM: same-process callers only. Policy gating (`enforce_chat_policy`
 ordering owner->enabled/expired->IP->allow-list->spend->pools->Valkey) stays
-S1-side before POSTing reserve; the HTTP cut (S1-06+) adds
+gateway-side before POSTing reserve; the HTTP cut (S1-06+) adds
 X-Service-Name/Version caller checks per §3.
 """
 
@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from tollms.api.internal_auth import require_internal_auth
 from tollms.core.deps import get_db
 from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.models.budgets import SCOPES, BudgetHold
@@ -89,6 +90,7 @@ def _hold_out(hold: BudgetHold) -> BudgetHoldOut:
 
 @internal_router.get("/spend-snapshot", response_model=SpendSnapshotOut)
 def read_spend_snapshot(
+    _: None = Depends(require_internal_auth),
     scope_type: str = Query(),
     scope_id: uuid.UUID = Query(),
     db: Session = Depends(get_db),
@@ -111,8 +113,16 @@ def read_spend_snapshot(
 
 
 @internal_router.post("/budget-reserve", response_model=BudgetHoldOut, status_code=201)
-def reserve_budget(body: BudgetReservationIn, db: Session = Depends(get_db)) -> BudgetHoldOut:
-    """Insert a `held` reservation mirror (`create_hold`: 422 on bad scope/amount)."""
+def reserve_budget(
+    body: BudgetReservationIn,
+    _: None = Depends(require_internal_auth),
+    db: Session = Depends(get_db),
+) -> BudgetHoldOut:
+    """Insert a `held` reservation mirror (`create_hold`: 422 on bad scope/amount).
+
+    Idempotent on `request_id`: a retried reserve adopts the existing hold
+    row (same `request_id` never mints a second held row).
+    """
     hold = hold_service.create_hold(
         db,
         scope_type=body.scope_type,
@@ -121,6 +131,7 @@ def reserve_budget(body: BudgetReservationIn, db: Session = Depends(get_db)) -> 
         api_key_id=body.api_key_id,
         run_id=body.run_id,
         ttl_seconds=body.ttl_seconds,
+        request_id=body.request_id,
     )
     return _hold_out(hold)
 
@@ -149,7 +160,11 @@ def _hold_payload(hold: BudgetHold, request_id: str, extra: dict | None = None) 
 
 
 @internal_router.post("/budget-settle", response_model=BudgetHoldOut)
-def settle_budget(body: BudgetSettlementIn, db: Session = Depends(get_db)) -> BudgetHoldOut:
+def settle_budget(
+    body: BudgetSettlementIn,
+    _: None = Depends(require_internal_auth),
+    db: Session = Depends(get_db),
+) -> BudgetHoldOut:
     """held -> settled (row guard `status == 'held'`; replay returns current row)."""
     try:
         actual_cost = Decimal(body.actual_cost_usd)
@@ -170,8 +185,10 @@ def settle_budget(body: BudgetSettlementIn, db: Session = Depends(get_db)) -> Bu
     )
     if hold is None:  # pragma: no cover - locked above, cannot vanish
         raise NotFoundError(f"hold {body.hold_id} not found")
-    # Outbox follows in its own commit (settle_hold owns its commit boundary;
-    # kept per "no transaction restructuring"). Emitted only on transition.
+    # Fallback only: the `hold.settled` row already staged in the settle_hold
+    # commit above (single transaction). This adopts that row (same
+    # (request_id, type)) and emits only when the primary was skipped.
+    # Emitted only on transition.
     _outbox.append_best_effort(db, [{
         "aggregate": "hold",
         "aggregate_id": str(hold.id),
@@ -185,11 +202,15 @@ def settle_budget(body: BudgetSettlementIn, db: Session = Depends(get_db)) -> Bu
 
 
 @internal_router.post("/budget-refund", response_model=BudgetHoldOut)
-def refund_budget(body: BudgetRefundIn, db: Session = Depends(get_db)) -> BudgetHoldOut:
+def refund_budget(
+    body: BudgetRefundIn,
+    _: None = Depends(require_internal_auth),
+    db: Session = Depends(get_db),
+) -> BudgetHoldOut:
     """held -> refunded, 0/0 reservation release (row guard; replay is idempotent).
 
-    `reason` is carried for S1-side audit; the hold row has no reason column
-    (no migration in Stage 1), so it is accepted and not stored.
+    `reason` rides the `hold.refunded` outbox payload for gateway-side audit (the
+    hold row itself carries no reason column).
     """
     hold = _locked_hold(db, body.hold_id)
     if hold is None:
@@ -198,11 +219,15 @@ def refund_budget(body: BudgetRefundIn, db: Session = Depends(get_db)) -> Budget
         # Replay or cross-transition (e.g. settle-after-refund): return the
         # current row, never double-move, never emit a second event.
         return _hold_out(hold)
-    hold = hold_service.refund_hold(db, body.hold_id, request_id=body.request_id)
+    hold = hold_service.refund_hold(
+        db, body.hold_id, request_id=body.request_id, reason=body.reason,
+    )
     if hold is None:  # pragma: no cover - locked above, cannot vanish
         raise NotFoundError(f"hold {body.hold_id} not found")
-    # Outbox follows in its own commit (refund_hold owns its commit boundary;
-    # kept). Emitted only on transition.
+    # Fallback only: the `hold.refunded` row already staged in the refund_hold
+    # commit above (single transaction). This adopts that row (same
+    # (request_id, type)) and emits only when the primary was skipped.
+    # Emitted only on transition.
     _outbox.append_best_effort(db, [{
         "aggregate": "hold",
         "aggregate_id": str(hold.id),

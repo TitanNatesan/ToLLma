@@ -369,7 +369,9 @@ def test_bodies_encrypted_at_rest(client: TestClient, db: Session, user_factory)
     row = db.get(PromptLog, uuid.UUID(log_id))
     assert row is not None and row.input_cipher and row.output_cipher
     assert row.input_cipher != "secret-in-0" and row.output_cipher != "secret-out-0"
-    assert row.input_cipher.startswith("gAAAAA")  # Fernet token shape
+    envelope = json.loads(row.input_cipher)  # SEC-04 envelope {kid, ct}
+    assert envelope["kid"] == "v1"
+    assert envelope["ct"].startswith("gAAAAA")  # Fernet token shape
     assert decrypt_body(row.input_cipher) == "secret-in-0"
     assert decrypt_body(row.output_cipher) == "secret-out-0"
 

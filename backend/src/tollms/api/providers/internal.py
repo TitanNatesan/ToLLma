@@ -1,10 +1,10 @@
-"""S3 internal seam: provider metadata for S1 (Stage 1, same-process).
+"""platform internal seam: provider metadata for gateway (same-process).
 
 Minimal non-secret provider facts (id, name, type, liveness). Credentials are
-NEVER exposed here — `decrypted_credentials` stays S3-internal; S2 receives
+NEVER exposed here — `decrypted_credentials` stays platform-internal; provider-runtime receives
 only the `credential_ref` envelope per ADR-11 once approved (S1-03).
 
-# STAGE1-SEAM: same-process callers only. The HTTP cut (S1-06+) adds
+# SEAM: same-process callers only. The HTTP cut (S1-06+) adds
 X-Service-Name/Version caller checks per §3.
 """
 
@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from tollms.api.internal_auth import require_internal_auth
 from tollms.core.deps import get_db
 from tollms.core.exceptions import NotFoundError
 from tollms.models.provider import Provider
@@ -32,6 +33,7 @@ class ProviderEntryOut(BaseModel):
 
 @internal_router.get("/provider-entry", response_model=ProviderEntryOut)
 def read_provider_entry(
+    _: None = Depends(require_internal_auth),
     provider_id: uuid.UUID = Query(), db: Session = Depends(get_db)
 ) -> ProviderEntryOut:
     """One provider's non-secret facts. 404-oracle when unknown/deleted."""

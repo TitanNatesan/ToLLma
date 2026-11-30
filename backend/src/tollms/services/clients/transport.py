@@ -1,11 +1,12 @@
-"""Shared transport for the S1 -> S2/S3/S4 internal clients.
+"""Shared transport for the gateway -> provider-runtime/platform/workspace clients.
 
 RequestContext headers (``X-Request-ID`` / ``X-Deadline-Ms`` /
 ``X-Service-Name`` / ``X-Service-Version``) follow INTER_SERVICE_CONTRACTS §3.
 Base URLs come from the environment (``core.config.Settings`` is the deployed
-config surface and lives outside the S1 file set, so env is read here
-directly): S2_BASE_URL, S3_BASE_URL, S4_BASE_URL — all unset in Stage 1, which
-selects the same-process fallback in every client.
+config surface and lives outside the gateway file set, so env is read here
+directly): PROVIDER_RUNTIME_BASE_URL, PLATFORM_BASE_URL, WORKSPACE_BASE_URL
+— all unset, which selects the same-process fallback in every
+client.
 """
 
 import logging
@@ -24,10 +25,29 @@ SERVICE_NAME = "gateway"
 _INTERNAL_TIMEOUT_S = 50.0
 
 
+# Canonical service name -> env names in precedence order (canonical first).
+_BASE_URL_ENV: dict[str, tuple[str, ...]] = {
+    "provider_runtime": ("PROVIDER_RUNTIME_BASE_URL",),
+    "platform": ("PLATFORM_BASE_URL", "PLATFORM_WORKSPACE_BASE_URL"),
+    "workspace": ("WORKSPACE_BASE_URL", "PLATFORM_WORKSPACE_BASE_URL"),
+}
+
+
 def base_url(service: str) -> str | None:
-    """Internal base URL for ``s2``/``s3``/``s4``, or None when unset (Stage 1)."""
-    value = os.environ.get(f"{service.upper()}_BASE_URL", "").strip()
-    return value or None
+    """Internal base URL for ``provider_runtime``/``platform``/``workspace``.
+
+    Returns None when unset (same-process).
+    Effective mode (same-process vs http-cut) is logged once at startup by the
+    lifespan seam-visibility line; a set URL does not guarantee the HTTP path —
+    CUTOVER-only callers (platform ``check_pools``, workspace
+    ``enqueue_promptlog``) ignore it until their contract exists, and
+    provider-runtime additionally needs a broker-minted ``credential_ref``.
+    """
+    for env_name in _BASE_URL_ENV.get(service, (f"{service.upper()}_BASE_URL",)):
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            return value
+    return None
 
 
 def service_headers(
@@ -37,12 +57,22 @@ def service_headers(
     idempotency_key: str | None = None,
     session_key: str | None = None,
 ) -> dict[str, str]:
-    """§3 propagation headers. Never carries secrets or key material."""
+    """§3 propagation headers + the service identity token when configured.
+
+    Never carries user key material. When ``INTERNAL_SERVICE_TOKEN`` is set
+    (HTTP-cut), every gateway -> provider-runtime/platform/workspace
+    call authenticates as the gateway service via ``Authorization: Bearer``;
+    unset (same-process) sends no token and the platform/workspace
+    gates fail closed server-side.
+    """
     headers = {
         "X-Request-ID": request_id,
         "X-Service-Name": SERVICE_NAME,
         "X-Service-Version": SERVICE_VERSION,
     }
+    token = os.environ.get("INTERNAL_SERVICE_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     if deadline_ms is not None:
         headers["X-Deadline-Ms"] = str(max(1, int(deadline_ms)))
     if idempotency_key:
@@ -63,9 +93,11 @@ async def internal_post(
 ) -> dict:
     """POST one contract-shaped body to a sibling internal service.
 
-    Only called when ``{SERVICE}_BASE_URL`` is set. 50s SLO (§3 unary
-    reads/appends); any transport or shape error raises, and every caller
-    treats that as fail-per-§3-polarity. Never logs payload bodies.
+    Only called when the service base URL is set (``PROVIDER_RUNTIME_BASE_URL`` /
+    ``PLATFORM_BASE_URL`` / ``WORKSPACE_BASE_URL``).
+    50s SLO (§3 unary reads/appends); any transport or shape error raises,
+    and every caller treats that as fail-per-§3-polarity. Never logs payload
+    bodies.
     """
     base = base_url(service)
     assert base is not None, f"{service} base URL is not configured"
@@ -95,8 +127,8 @@ def run_blocking(coro: Any) -> Any:
     """Run a client coroutine from sync code, loop-safe.
 
     ``asyncio.run`` when no loop is running; otherwise a fresh thread with its
-    own loop (sync gateway paths execute under a running loop in Stage 2).
-    Only used by the Stage-2 HTTP branches (unreached while no base URL is set).
+    own loop (sync gateway paths execute under a running loop in HTTP-cut).
+    Only used by the HTTP-cut branches (unreached while no base URL is set).
     """
     import asyncio
 

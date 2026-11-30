@@ -1,8 +1,8 @@
 "use client";
 
-import { Cell, Legend, Pie, PieChart, ResponsiveContainer, Tooltip } from "recharts";
+import { Cell, Pie, PieChart } from "recharts";
 import { chartColor } from "@/components/charts/palette";
-import { ChartTooltip } from "./ChartTooltip";
+import { AdminChartShell, AdminChartTooltip, AdminLegend } from "./AdminChartShell";
 import { fmtNumber } from "./format";
 
 export interface DonutDatum {
@@ -36,37 +36,25 @@ export function DonutBreakdown({
     );
   }
   return (
-    <div
-      role="img"
-      aria-label={ariaLabel}
-      data-testid={testId}
-      className="w-full text-zinc-400 dark:text-zinc-500"
-    >
-      <ResponsiveContainer width="100%" height={height}>
-        <PieChart>
-          <Pie
-            data={positive}
-            dataKey="value"
-            nameKey="name"
-            innerRadius="55%"
-            outerRadius="80%"
-            paddingAngle={2}
-            stroke="none"
-            isAnimationActive={false}
-          >
-            {positive.map((entry, index) => (
-              <Cell key={entry.name} fill={chartColor(index)} />
-            ))}
-          </Pie>
-          <Tooltip content={<ChartTooltip valueFormat={valueFormat} />} />
-          <Legend
-            iconType="circle"
-            iconSize={8}
-            wrapperStyle={{ fontSize: 11 }}
-            formatter={(value) => <span className="text-[11px] text-zinc-500 dark:text-zinc-400">{value}</span>}
-          />
-        </PieChart>
-      </ResponsiveContainer>
-    </div>
+    <AdminChartShell ariaLabel={ariaLabel} testId={testId} height={height}>
+      <PieChart>
+        <Pie
+          data={positive}
+          dataKey="value"
+          nameKey="name"
+          innerRadius="55%"
+          outerRadius="80%"
+          paddingAngle={2}
+          stroke="none"
+          isAnimationActive={false}
+        >
+          {positive.map((entry, index) => (
+            <Cell key={entry.name} fill={chartColor(index)} />
+          ))}
+        </Pie>
+        <AdminChartTooltip valueFormat={valueFormat} />
+        <AdminLegend />
+      </PieChart>
+    </AdminChartShell>
   );
 }

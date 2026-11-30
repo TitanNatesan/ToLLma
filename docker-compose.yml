@@ -8,7 +8,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-    ports: [ "${POSTGRES_PORT}:5432" ]
+    ports: [ "127.0.0.1:${POSTGRES_PORT}:5432" ]
     volumes: [ postgres_data:/var/lib/postgresql/data ]
     healthcheck:
       test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}" ]
@@ -24,7 +24,7 @@ services:
     env_file: [ .env ]
     extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
-    ports: [ "${BACKEND_PORT}:8000" ]
+    ports: [ "${BACKEND_PORT}:8000" ]  # ENV-11: host-publish only (container 8000 fixed)
     # Backstop only (Stage 8): 4g / 2cpu headroom cap pending real memory
     # profiling — deliberately generous so the write path can never OOM on
     # the cap. Lower only with measured RSS/p95 data, never pre-emptively.
@@ -34,8 +34,8 @@ services:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
       qdrant: { condition: service_started }
-      embd: { condition: service_started }
-      ocr: { condition: service_started }
+      embd: { condition: service_healthy }
+      ocr: { condition: service_healthy }
     volumes: [ "./backend:/app" ]
     healthcheck:
       # Functional readiness (SELECT 1 on Postgres; 503 when degraded),
@@ -74,9 +74,9 @@ services:
     cpus: 2.0
     environment:
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
-      S2_BASE_URL: ${S2_BASE_URL:-http://provider-runtime:8000}
-      S3_BASE_URL: ${S3_BASE_URL:-http://platform-workspace:8000}
-      S4_BASE_URL: ${S4_BASE_URL:-http://platform-workspace:8000}
+      PROVIDER_RUNTIME_BASE_URL: ${PROVIDER_RUNTIME_BASE_URL:-http://provider-runtime:8000}
+      PLATFORM_BASE_URL: ${PLATFORM_BASE_URL:-http://platform-workspace:8000}
+      WORKSPACE_BASE_URL: ${WORKSPACE_BASE_URL:-http://platform-workspace:8000}
     depends_on:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
@@ -103,9 +103,9 @@ services:
     cpus: 2.0
     environment:
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
-      S2_BASE_URL: ${S2_BASE_URL:-http://provider-runtime:8000}
-      S3_BASE_URL: ${S3_BASE_URL:-http://platform-workspace:8000}
-      S4_BASE_URL: ${S4_BASE_URL:-http://platform-workspace:8000}
+      PROVIDER_RUNTIME_BASE_URL: ${PROVIDER_RUNTIME_BASE_URL:-http://provider-runtime:8000}
+      PLATFORM_BASE_URL: ${PLATFORM_BASE_URL:-http://platform-workspace:8000}
+      WORKSPACE_BASE_URL: ${WORKSPACE_BASE_URL:-http://platform-workspace:8000}
     depends_on:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
@@ -132,16 +132,17 @@ services:
     cpus: 2.0
     environment:
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
-      S2_BASE_URL: ${S2_BASE_URL:-http://provider-runtime:8000}
-      # S3/S4 intentionally UNSET here (DECOMP-SELF-001): platform-workspace hosts
-      # the S3+S4 routers in-process, so the clients use same-process
+      PROVIDER_RUNTIME_BASE_URL: ${PROVIDER_RUNTIME_BASE_URL:-http://provider-runtime:8000}
+      # PLATFORM/WORKSPACE (shared PLATFORM_WORKSPACE_BASE_URL)
+      # intentionally UNSET here (DECOMP-SELF-001): platform-workspace hosts
+      # the platform + workspace routers in-process, so the clients use same-process
       # fallbacks. Setting them to self would deadlock the single uvicorn
       # worker (HTTP call into its own server loop → 50s ReadTimeout → 502
       # on every generation). gateway-python-legacy/provider-runtime keep cross-process URLs.
     depends_on:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
-    volumes: [ "./backend:/app" ]
+    volumes: [ "./backend:/app", "./docs:/docs:ro" ]
     networks:
       default:
         aliases: [ platform-py ]
@@ -214,7 +215,7 @@ services:
     env_file: [ .env ]
     restart: unless-stopped
     # No host port: internal-only (INTERNAL_OCR_TOKEN Bearer). Backend
-    # reaches it as http://ocr:8003 (OCR_URL default).
+    # reaches it as http://ocr:8003 (OCR_BASE_URL default).
     # Local PaddleOCR (PP-OCRv5 det+rec) on CPU: 2g / 2 cpu cap from measured
     # peak (RSS ~630MB warm; per-page 6-11s). Lower only with newer data.
     mem_limit: 2g
@@ -252,7 +253,7 @@ services:
     image: valkey/valkey:8@sha256:3fbd2e3e4b6e85e046c1e7c215e8f79087bc0357789184305806664e320996f3
     container_name: tollms-valkey
     restart: unless-stopped
-    ports: [ "${VALKEY_PORT}:6379" ]
+    ports: [ "127.0.0.1:${VALKEY_PORT}:6379" ]
     volumes: [ valkey_data:/data ]
     command: [ valkey-server, --appendonly, "yes" ]
     healthcheck:
@@ -269,6 +270,7 @@ services:
     restart: unless-stopped
     env_file: [ .env ]
     environment:
+      # INF-02: in-profile pairing — compose frontend (profiles: ["monolith"]) targets monolith backend; mixed-profile with platform-workspace must use http://platform-workspace:8000.
       BACKEND_URL: http://backend:8000
     ports: [ "${FRONTEND_PORT}:3000" ]
     depends_on:

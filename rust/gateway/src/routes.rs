@@ -21,7 +21,7 @@ use crate::{
     guardrails::{self, GuardrailEval, PolicyView},
     idempotency,
     limits::{self, LimitsDecision},
-    providers::{KeyContext, LedgerSink, ModelCatalog, SpendProvider},
+    providers::{KeyContext, LedgerSink, LedgerTarget, ModelCatalog, SpendProvider},
     request_context::{request_context_middleware, ContextConfig, RequestContext},
     sse::{self, format_of, StreamFormat, StreamFormatter},
     store::Cache,
@@ -49,6 +49,13 @@ pub trait PolicySource: Clone + Send + Sync + 'static {
     async fn policies(&self, stage: &str) -> Vec<PolicyView>;
 }
 
+/// Cutover port bundle (RS-06: kept deliberately, not split per handler).
+/// Every handler runs the full authenticate → spend → catalog → broker →
+/// upstream → ledger pipeline, so per-handler narrower bounds would only split
+/// `AppState`'s single `D` into N params threaded through `app`/`run_chat`/
+/// `stream_chat`/`enforce` with no isolation gain — fakes already swap at the
+/// whole-`D` level via `TestPorts`/`StubProviders`. Revisit only if a handler
+/// ever needs a subset in production (none does today).
 #[async_trait]
 pub trait ProviderPorts:
     crate::providers::KeyContextProvider
@@ -151,14 +158,24 @@ async fn health_live<C: Cache, D: ProviderPorts>(
     Json(serde_json::json!({"status": "ok", "service": state.config.service_identity}))
 }
 
-async fn reachability(url: &str) -> (&'static str, Option<String>) {
-    let client = reqwest::Client::new();
-    match client
-        .get(url)
-        .timeout(std::time::Duration::from_secs(2))
-        .send()
-        .await
-    {
+/// Shared probe client: one connection pool for every readiness probe, with a
+/// client-level timeout so no single dependency can stall the handler. The
+/// `OnceLock` literal init is the only `get_or_init` on a request path
+/// (builder failure falls back to a default client — never panics).
+fn probe_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(2))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
+async fn reachability(client: &reqwest::Client, url: &str) -> (&'static str, Option<String>) {
+    match client.get(url).send().await {
         Ok(r) => ("reachable", Some(r.status().as_u16().to_string())),
         Err(e) => (
             "unreachable",
@@ -171,24 +188,27 @@ async fn health_ready<C: Cache, D: ProviderPorts>(
     State(state): State<Arc<AppState<C, D>>>,
 ) -> Json<serde_json::Value> {
     let valkey = state.cache.ping().await;
-    let (invoke_status, invoke_detail) = reachability(&state.config.s2_base_url).await;
-    let (broker_status, broker_detail) = reachability(&state.config.s3_base_url).await;
-    let (catalog_status, catalog_detail) = reachability(&state.config.s4_base_url).await;
+    // Join, never sequence: worst case stays one probe timeout (~2s), not 3x.
+    let client = probe_client();
+    let (
+        (invoke_status, invoke_detail),
+        (broker_status, broker_detail),
+        (catalog_status, catalog_detail),
+    ) = tokio::join!(
+        reachability(&client, &state.config.invoke_base_url),
+        reachability(&client, &state.config.broker_base_url),
+        reachability(&client, &state.config.catalog_base_url),
+    );
     // Reported, never gating: always 200 (Python /health/ready gates on PG,
     // which the gateway does not own — the gateway has no database).
     Json(serde_json::json!({
         "status": "ok",
         "service": state.config.service_identity,
         "valkey": {"status": if valkey { "reachable" } else { "unreachable" }},
-        // Canonical role-noun keys; the `s2`/`s3`/`s4` stage keys are
-        // one-release legacy (same payloads) for existing dashboards.
-        // Remove the legacy keys next release.
+        // Canonical role-noun keys only.
         "invoke": {"status": invoke_status, "detail": invoke_detail},
         "broker": {"status": broker_status, "detail": broker_detail},
         "catalog": {"status": catalog_status, "detail": catalog_detail},
-        "s2": {"status": invoke_status, "detail": invoke_detail},
-        "s3": {"status": broker_status, "detail": broker_detail},
-        "s4": {"status": catalog_status, "detail": catalog_detail},
     }))
 }
 
@@ -224,13 +244,12 @@ struct Prepared {
     history_text: String,
 }
 
-/// `_estimate_tokens` parity (`public_gateway/service.py:289-290`):
-/// `max(1, len(text) // 4)`. m9: the Rust edge previously added
-/// `max_tokens` to the token estimate and priced the sum at max(input,
-/// output); Python estimates prompt-only tokens and prices via the shared
-/// `calculate` engine. Aligned here.
+/// `_estimate_tokens` parity (`services/tokens.py:12-22` +
+/// `public_gateway/service.py:289-290`): `max(1, len(text) // 4)` where
+/// Python `len()` counts Unicode codepoints — Rust `chars().count()`, never
+/// UTF-8 byte length (CJK/emoji would otherwise inflate the estimate).
 pub fn estimate_tokens(text: &str) -> i64 {
-    std::cmp::max(1, text.len() as i64 / 4)
+    std::cmp::max(1, text.chars().count() as i64 / 4)
 }
 
 /// `_idem_fingerprint` parity: the exact request shape the idempotency key
@@ -307,16 +326,17 @@ struct Gate<'a> {
     request_id: &'a str,
     client_ip: Option<&'a str>,
     invoke: &'a InvokeRequest,
+    /// System + message text, stored on `Prepared` by `enforce` (never
+    /// caller-mutated after).
+    history_text: &'a str,
 }
-
-/// Boxed denial triple (clippy::result_large_err): status + headers + payload.
-type Denied = Box<(StatusCode, HeaderMap, Json<WireError>)>;
 
 async fn enforce<C: Cache, D: ProviderPorts>(
     state: &AppState<C, D>,
     key_ctx: &KeyContext,
     gate: Gate<'_>,
-) -> Result<Prepared, Denied> {
+    // Boxed denial triple (clippy::result_large_err): status + headers + payload.
+) -> Result<Prepared, Box<(StatusCode, HeaderMap, Json<WireError>)>> {
     if key_ctx.owner_is_deleted || !key_ctx.owner_is_active {
         let e = AppError::forbidden("API key owner account is disabled");
         return Err(Box::new((
@@ -373,14 +393,10 @@ async fn enforce<C: Cache, D: ProviderPorts>(
             Json(e.wire()),
         )));
     }
-    // Postgres spend fallback (fail-closed when unreadable).
+    // Spend gate (fail-closed when unreadable): one lifetime-spend call
+    // reused across caps (over-denying windowed caps, never under).
     let org_cap = state.deps.org_cap_usd(key_ctx).await.unwrap_or(None);
-    let since = chrono::Utc::now().to_rfc3339();
-    match state
-        .deps
-        .spend_since(key_ctx, &since, gate.request_id)
-        .await
-    {
+    match state.deps.spend_since(key_ctx, gate.request_id).await {
         Ok(spent) => {
             // Verbatim `_deny_over_postgres` order + reasons: budget,
             // daily_spend, monthly_spend. Daily/monthly carry their
@@ -424,11 +440,13 @@ async fn enforce<C: Cache, D: ProviderPorts>(
     // Model resolution (catalog): miss ⇒ registered-model prices, never blocks.
     // BUG-4: the catalog takes the FULL model identifier (`model: model_label`,
     // workspace.py:42) — never the split tail.
-    let entry = state
-        .deps
-        .model_entry(gate.provider_id, gate.model_identifier)
-        .await
-        .unwrap_or_default_entry(gate.model_identifier);
+    let entry = default_entry(
+        state
+            .deps
+            .model_entry(gate.provider_id, gate.model_identifier)
+            .await,
+        gate.model_identifier,
+    );
     let entry_prices = entry.price_set();
     let priced = entry.priced || crate::costing::is_priced(&entry_prices);
     // BUG-1: mint one single-use credential ref per request (platform-workspace broker,
@@ -508,27 +526,23 @@ async fn enforce<C: Cache, D: ProviderPorts>(
         org_cap,
         invoke,
         fingerprint,
-        history_text: String::new(), // filled by the caller (system + messages)
+        history_text: gate.history_text.into(),
         ctx: key_ctx.clone(),
     })
 }
 
-#[async_trait]
-trait DefaultEntry {
-    fn unwrap_or_default_entry(self, model_id: &str) -> crate::providers::ModelEntry;
-}
-#[async_trait]
-impl DefaultEntry for Result<crate::providers::ModelEntry, AppError> {
-    fn unwrap_or_default_entry(self, model_id: &str) -> crate::providers::ModelEntry {
-        // m11: miss ⇒ pin `registered-model` (contract §9), never blocks.
-        self.unwrap_or(crate::providers::ModelEntry {
-            model_id: model_id.into(),
-            name: model_id.into(),
-            priced: false,
-            pricing_pin: Some("registered-model".into()),
-            ..Default::default()
-        })
-    }
+/// m11: catalog miss ⇒ pin `registered-model` (contract §9), never blocks.
+fn default_entry(
+    result: Result<crate::providers::ModelEntry, AppError>,
+    model_id: &str,
+) -> crate::providers::ModelEntry {
+    result.unwrap_or(crate::providers::ModelEntry {
+        model_id: model_id.into(),
+        name: model_id.into(),
+        priced: false,
+        pricing_pin: Some("registered-model".into()),
+        ..Default::default()
+    })
 }
 
 /// Deterministic pre-guardrail gate. Worst verdict wins; blocks raise 403
@@ -536,11 +550,7 @@ impl DefaultEntry for Result<crate::providers::ModelEntry, AppError> {
 /// text never reaches the message). Remote evaluators run only when the
 /// policy configures them; their failure degrades per `failure_action`.
 /// Bridge death fail-closes only when a blocking pre policy demands it.
-async fn guardrail_pre<C: Cache, D: ProviderPorts>(
-    state: &AppState<C, D>,
-    policies: &[PolicyView],
-    text: &str,
-) -> Result<Option<String>, AppError> {
+async fn guardrail_pre(policies: &[PolicyView], text: &str) -> Result<Option<String>, AppError> {
     let mut notices = vec![];
     let mut blocked: Vec<(&PolicyView, GuardrailEval)> = vec![];
     for policy in policies.iter().filter(|p| guardrails::policy_allows_pre(p)) {
@@ -548,7 +558,7 @@ async fn guardrail_pre<C: Cache, D: ProviderPorts>(
         let mut failure = None;
         if !policy_remote_kinds(policy).is_empty() {
             // Remote evaluators stay remote; the stub degrades per failure_action.
-            match RemoteEval::remote_eval(state, text, policy).await {
+            match remote_eval_unavailable().await {
                 Ok(r) => remote.push(r),
                 Err(kind) => failure = Some(kind),
             }
@@ -606,20 +616,9 @@ fn policy_remote_kinds(policy: &PolicyView) -> Vec<String> {
         .collect()
 }
 
-#[async_trait]
-trait RemoteEval {
-    async fn remote_eval(&self, text: &str, policy: &PolicyView) -> Result<GuardrailEval, String>;
-}
-#[async_trait]
-impl<C: Cache, D: ProviderPorts> RemoteEval for AppState<C, D> {
-    async fn remote_eval(
-        &self,
-        _text: &str,
-        _policy: &PolicyView,
-    ) -> Result<GuardrailEval, String> {
-        // No remote evaluators wired in-process: degrade per failure_action.
-        Err("remote evaluator unavailable".into())
-    }
+/// No remote evaluators wired in-process: degrade per failure_action.
+async fn remote_eval_unavailable() -> Result<GuardrailEval, String> {
+    Err("remote evaluator unavailable".into())
 }
 
 /// Post-guardrail audit: never raises, never touches usage counters.
@@ -642,7 +641,7 @@ pub fn guardrail_post(policies: &[PolicyView], text: &str) -> &'static str {
 
 async fn ledger_or_fail<C: Cache, D: ProviderPorts>(
     state: &AppState<C, D>,
-    target: &str,
+    target: LedgerTarget,
     request_id: &str,
     row: &serde_json::Value,
 ) -> Result<(), AppError> {
@@ -652,6 +651,8 @@ async fn ledger_or_fail<C: Cache, D: ProviderPorts>(
 
 // --- handlers ------------------------------------------------------------------
 
+/// Ingress shape decoder (kept as an alias: 4 use sites — `run_chat` plus the
+/// three shape handlers — inlining would repeat the fn type each time).
 type Translator = fn(&serde_json::Value) -> Result<TranslatedRequest, AppError>;
 
 async fn openai_chat<C: Cache, D: ProviderPorts>(
@@ -730,11 +731,13 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
     let history_text = history_parts.join("\n");
     // m9: prompt-only token estimate priced through the shared engine.
     let estimated_tokens = estimate_tokens(&history_text);
-    let entry_hint = state
-        .deps
-        .model_entry(&provider_id, &t.model_identifier)
-        .await
-        .unwrap_or_default_entry(&t.model_identifier);
+    let entry_hint = default_entry(
+        state
+            .deps
+            .model_entry(&provider_id, &t.model_identifier)
+            .await,
+        &t.model_identifier,
+    );
     let hint_prices = entry_hint.price_set();
     let estimated_cost = calculate(
         &crate::costing::UsageTokens {
@@ -781,6 +784,7 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
             request_id: &request_id,
             client_ip: ip.as_deref(),
             invoke: &invoke,
+            history_text: &history_text,
         },
     )
     .await
@@ -792,7 +796,6 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
         }
     };
     prep.invoke.deadline_ms = rctx.outgoing_deadline_ms();
-    prep.history_text = history_text.clone();
     // 7. idempotency (B4: shape-exact fingerprint; mismatch under same key → 422)
     let idempotency_key = match idempotency::normalize_key(rctx.idempotency_key.as_deref()) {
         Ok(k) => k,
@@ -860,7 +863,7 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
     }
     // 8. guardrail pre
     let policies = state.deps.policies("pre").await;
-    if let Err(e) = guardrail_pre(&state, &policies, &history_text).await {
+    if let Err(e) = guardrail_pre(&policies, &history_text).await {
         if let Some(claim) = &claim {
             idempotency::fail(&state.cache, &claim.redis_key).await;
         }
@@ -957,7 +960,7 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
             );
             let _ = state
                 .deps
-                .ledger_append("api_request_logs", &request_id, &failed_row)
+                .ledger_append(LedgerTarget::ApiRequestLogs, &request_id, &failed_row)
                 .await;
             // Proxy provider signal unchanged; edge mapping stays byte-identical.
             return provider_error_response(e);
@@ -988,7 +991,7 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
         latency_ms,
         false,
     );
-    if let Err(e) = ledger_or_fail(&state, "api_request_logs", &request_id, &row).await {
+    if let Err(e) = ledger_or_fail(&state, LedgerTarget::ApiRequestLogs, &request_id, &row).await {
         if let Some(claim) = &claim {
             idempotency::fail(&state.cache, &claim.redis_key).await;
         }
@@ -1135,7 +1138,7 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
             );
             let _ = state
                 .deps
-                .ledger_append("api_request_logs", &request_id, &failed_row)
+                .ledger_append(LedgerTarget::ApiRequestLogs, &request_id, &failed_row)
                 .await;
             for f in formatter.error_frames("MODEL_UNAVAILABLE",
                 &format!("provider {provider_key} temporarily unavailable (circuit open)")) {
@@ -1176,7 +1179,7 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                 );
                 let _ = state
                     .deps
-                    .ledger_append("api_request_logs", &request_id, &failed_row)
+                    .ledger_append(LedgerTarget::ApiRequestLogs, &request_id, &failed_row)
                     .await;
                 for f in formatter.error_frames(&e.code_str(), &e.message) {
                     yield Ok(axum::body::Bytes::from(f));
@@ -1245,7 +1248,7 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                     );
                     let _ = state
                         .deps
-                        .ledger_append("api_request_logs", &request_id, &failed_row)
+                        .ledger_append(LedgerTarget::ApiRequestLogs, &request_id, &failed_row)
                         .await;
                     if !acc.text.is_empty() {
                         yield Ok(axum::body::Bytes::from(sse::interrupted_frame(Some(&request_id))));
@@ -1281,7 +1284,7 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
             latency_ms,
             true,
         );
-        if state.deps.ledger_append("api_request_logs", &request_id, &row).await.is_ok() {
+        if state.deps.ledger_append(LedgerTarget::ApiRequestLogs, &request_id, &row).await.is_ok() {
             limits::record_usage(&state.cache, &prep.ctx, total,
                 if prep.priced { &breakdown.total_cost } else { &Decimal::ZERO },
                 &prep.provider_id, &prep.model_id, Some(&request_id), prep.org_cap.as_ref(),
@@ -1530,7 +1533,7 @@ async fn internal_chat<C: Cache, D: ProviderPorts>(
 
 async fn not_implemented() -> Response {
     // INTENDED DELTA: images/video stay on the Python edge until gateway-Rust
-    // covers media endpoints (chat first per S2-01 scope).
+    // covers media endpoints (chat first per invoke scope).
     AppError::validation("endpoint not yet implemented in the Rust gateway").into_response()
 }
 
@@ -1559,6 +1562,19 @@ pub fn app<C: Cache, D: ProviderPorts>(state: Arc<AppState<C, D>>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn estimate_counts_codepoints_not_bytes() {
+        // Python `len()` counts codepoints (`services/tokens.py:12-22`): CJK
+        // and emoji each count 1, never their UTF-8 byte length.
+        assert_eq!(estimate_tokens(""), 1);
+        assert_eq!(estimate_tokens("hi"), 1);
+        assert_eq!(estimate_tokens("abcdefgh"), 2);
+        let cjk = "日本語テスト日本語テスト"; // 12 chars, 36 bytes
+        assert_eq!(cjk.chars().count(), 12);
+        assert_eq!(estimate_tokens(cjk), 3); // bytes would give 9
+        let emoji = "😀😀😀😀"; // 4 chars, 16 bytes
+        assert_eq!(estimate_tokens(emoji), 1); // bytes would give 4
+    }
     #[test]
     fn ip_rules_deny_wins_and_fail_closed() {
         assert!(ip_allowed(&[], &[], None));

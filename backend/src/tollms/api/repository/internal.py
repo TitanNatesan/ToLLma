@@ -1,4 +1,4 @@
-"""S4 internal model-entry (Stage 1 single-process seam).
+"""workspace internal model-entry (same-process seam).
 
 Contract: INTER_SERVICE_CONTRACTS.md §9 (ModelEntry) + §10 (PricingSnapshot),
 schemas model_entry.schema.json / pricing_snapshot.schema.json.
@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from tollms.api.internal_auth import require_internal_auth
 from tollms.core.deps import get_db
 from tollms.core.exceptions import ValidationError
 
@@ -224,6 +225,7 @@ def pricing_snapshot(db: Session, *, model_id: str, provider_type: str | None = 
 
 @internal_router.get("/model-entry", response_model=ModelEntryResponse)
 def get_model_entry(
+    _: None = Depends(require_internal_auth),
     model_id: str = Query(min_length=1),
     provider_type: str | None = Query(default=None),
     db: Session = Depends(get_db),
@@ -235,7 +237,7 @@ def get_model_entry(
 
 
 class ModelEntryPostRequest(BaseModel):
-    """Stage-2 transport shape spoken by services/clients/workspace.py
+    """HTTP-cut transport shape spoken by services/clients/workspace.py
     (payload {"provider_type", "model"}). Same lookup, client-nested reply."""
 
     provider_type: str | None = None
@@ -246,6 +248,7 @@ class ModelEntryPostRequest(BaseModel):
 @internal_router.post("/model-entry")
 def post_model_entry(
     data: ModelEntryPostRequest,
+    _: None = Depends(require_internal_auth),
     db: Session = Depends(get_db),
     x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> dict[str, Any]:
@@ -256,7 +259,7 @@ def post_model_entry(
         raise ValidationError("model (or model_id) is required")
     entry = model_entry(db, model_id=label.strip(), provider_type=data.provider_type)
     snap = pricing_snapshot(db, model_id=label.strip(), provider_type=data.provider_type)
-    # Flat contract fields + the nested envelope the S1 client reads
+    # Flat contract fields + the nested envelope the gateway client reads
     # (.get("pricing"), .get("pricing_pin")). Additive on this POST route
     # only; the GET route stays byte-exact to model_entry.schema.json.
     return {
@@ -274,6 +277,7 @@ def post_model_entry(
 
 @internal_router.get("/pricing-snapshot", response_model=PricingSnapshotResponse)
 def get_pricing_snapshot(
+    _: None = Depends(require_internal_auth),
     model_id: str = Query(min_length=1),
     provider_type: str | None = Query(default=None),
     db: Session = Depends(get_db),

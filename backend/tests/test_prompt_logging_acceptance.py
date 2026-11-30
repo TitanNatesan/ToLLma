@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from tollms.api.public_gateway import service as pg_service
+from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
 from tollms.models.api_key import ApiKey, ApiRequestLog
 from tollms.models.message import MessageStatus
 from tollms.models.organization import (
@@ -108,7 +109,7 @@ class _FakeChatAdapter:
 
 
 def _bind_public(monkeypatch, adapter) -> list:
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: adapter)
     return adapter._calls
 
 

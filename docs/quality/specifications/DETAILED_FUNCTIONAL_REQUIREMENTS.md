@@ -8,7 +8,7 @@
 - Status: every requirement starts `SPECIFIED` (none `VERIFIED`; verification belongs to Part 8).
 - Evidence: `file:line` observed in discovery, or explicit `UNVERIFIED-EVIDENCE` flag. No placeholders otherwise.
 - Path convention: backend paths relative to `backend/` (e.g. `src/tollms/...`, `tests/...`);
-  frontend paths relative to `frontend/src/`; rust relative to `rust/s1-gateway/`.
+  frontend paths relative to `frontend/src/`; rust relative to `rust/gateway/`.
 
 ## SEC-AUTH — authentication & sessions (F-28, F-33, F-36; B1–B8, B130–B131)
 
@@ -176,7 +176,7 @@
 - Parent: `src/tollms/services/gateway/dispatch.py` | Feature: F-01 | Desc: breaker-guarded provider call; retries pre-bytes ×3 backoff; NEVER post-bytes (BUG-6). | Expected: `run_with_retry` pre-bytes; mid-stream failure → partial persist, no retry; breaker open → 503 fast-fail; half-open probe after 30s.
 - Pre: breaker closed (`allow:185`). | Inputs: canonical messages+tools. | States: breaker counters; `ChatResult` returned.
 - Outputs: `ChatResult` (text+tokens+tool_calls). | Errors: ProviderError → 502/timeout per-type (`provider_timeout:114`). | Deps: adapters, `core.egress` proxy.
-- Accept: streaming failure never retried; cancel unwraps without error event. | Tests: `tests/test_reliability_p2b.py`, `tests/test_gateway.py`. | Evidence: `src/tollms/services/gateway/dispatch.py:19`, `src/tollms/services/reliability/breaker.py:135`, `:185`, `rust/s1-gateway/src/routes.rs:1022`. | Status: SPECIFIED.
+- Accept: streaming failure never retried; cancel unwraps without error event. | Tests: `tests/test_reliability_p2b.py`, `tests/test_gateway.py`. | Evidence: `src/tollms/services/gateway/dispatch.py:19`, `src/tollms/services/reliability/breaker.py:135`, `:185`, `rust/gateway/src/routes.rs:1022`. | Status: SPECIFIED.
 
 ### FUN-GTW-008 — usage finalize + Decimal costing
 - Parent: `src/tollms/services/gateway/costing.py` | Feature: F-10 | Desc: provider tokens → USD via repo-pinned prices; missing usage estimated heuristically; unpriced → NULL never 0. | Expected: `CostBreakdown`; cache_read/write + reasoning priced separately; repo wins per-field.
@@ -330,7 +330,7 @@
 - Parent: `src/tollms/apps/runtime_app/routers/probe.py` (Stage-1) / monolith probe path | Feature: F-06 | Desc: validate+discover results cached incl. failures; secrets never land in Valkey (sha-fingerprint keys). | Expected: cache hit skips vendor call; failure cached to avoid hammering.
 - Pre: probe executed. | Inputs: credential fingerprint. | States: Valkey `probe_cache_key` (wiring.py:182).
 - Outputs: cached verdict. | Errors: none (tolerant: uncached on Valkey down, never 500). | Deps: Valkey.
-- Accept: no secret bytes in cache keys/values. | Tests: TEST-GAP (dedicated probe-cache unit) — indirect via `tests/s2_contract/test_probe_contract.py`. | Evidence: `src/tollms/apps/runtime_app/wiring.py:182`. | Status: SPECIFIED.
+- Accept: no secret bytes in cache keys/values. | Tests: TEST-GAP (dedicated probe-cache unit) — indirect via `tests/runtime_contract/test_probe_contract.py`. | Evidence: `src/tollms/apps/runtime_app/wiring.py:182`. | Status: SPECIFIED.
 
 ## FUN-MDL — models / catalog / repository (F-08, F-09, F-21, F-27)
 
@@ -484,7 +484,7 @@
 - Parent: `src/tollms/services/guardrails/deterministic.py` + `rust/.../guardrails.rs` | Feature: F-16 | Desc: zero-cost regex/structural scans (secrets/PII/injection/tool-action/unsafe) that never raise; Rust port kept identical via differential oracle. | Expected: findings[] (category,severity,confidence); pure function.
 - Pre: text present. | Inputs: prompt/output text. | States: none (pure).
 - Outputs: findings. | Errors: none (never raises). | Deps: none.
-- Accept: differential suite locks parity. | Tests: `tests/test_guardrails_engines.py`, `tests/test_guardrail_tool_actions.py`, `rust tests/differential.rs:268`. | Evidence: `src/tollms/services/guardrails/deterministic.py:53`, `:58`, `:71`, `:85`, `:98`, `:111`, `rust/s1-gateway/src/guardrails.rs:76`. | Status: SPECIFIED.
+- Accept: differential suite locks parity. | Tests: `tests/test_guardrails_engines.py`, `tests/test_guardrail_tool_actions.py`, `rust tests/differential.rs:268`. | Evidence: `src/tollms/services/guardrails/deterministic.py:53`, `:58`, `:71`, `:85`, `:98`, `:111`, `rust/gateway/src/guardrails.rs:76`. | Status: SPECIFIED.
 
 ### FUN-GRD-003 — evaluator chain (ordered, severity-ranked, scope-gated)
 - Parent: `src/tollms/services/guardrails/evaluation.py` | Feature: F-16 | Desc: ordered evaluators → verdict; worst severity/action wins; stage allowed by policy. | Expected: action allow/redact/block + confidence; match → trigger row; timeout → fail-closed (12s isolate `:333`).
@@ -638,7 +638,7 @@
 - Parent: `src/tollms/api/agents/router.py` (secrets_router) + `src/tollms/models/secrets.py` | Feature: F-24 | Desc: org-scoped credentials for agents/tools with versioning; every resolve writes access event; reads masked. | Expected: CRUD + rotate; version rows; access events on resolve.
 - Pre: org scope; owner. | Inputs: value (encrypted). | States: secrets+versions+access_events (`models/secrets.py:36`).
 - Outputs: masked reads. | Errors: 404. | Deps: `core.crypto`, S2 credential broker (cutover).
-- Accept: resolve without access-event write is a bug. | Tests: TEST-GAP (dedicated secrets unit) — indirect via `tests/test_agents_phase5.py`, `tests/s2_contract/test_credential_broker.py`. | Evidence: `src/tollms/models/secrets.py:36`. | Status: SPECIFIED.
+- Accept: resolve without access-event write is a bug. | Tests: TEST-GAP (dedicated secrets unit) — indirect via `tests/test_agents_phase5.py`, `tests/runtime_contract/test_credential_broker.py`. | Evidence: `src/tollms/models/secrets.py:36`. | Status: SPECIFIED.
 
 ## INT-MCP — MCP + egress (F-24; B60)
 
@@ -916,19 +916,19 @@
 - Parent: `src/tollms/api/keys/internal.py` | Feature: F-01 | Desc: S1→S3 auth seam plus short-lived S2 credential mint. | Expected: `GET|POST /internal/v1/key-context` returns context; `POST /credential-mint:290` mints scoped credential; SVC-only.
 - Pre: `INTERNAL_SERVICE_TOKEN` + service identity. | Inputs: key material. | States: none (auth check).
 - Outputs: context/credential. | Errors: 401/403. | Deps: S3 platform.
-- Accept: S3 internal suites pass. | Tests: `tests/s1_boundary/test_s3_internal.py`, `tests/s1_boundary/test_s3_ownership.py`. | Evidence: `src/tollms/api/keys/internal.py:45` (`:127`, `:150`, `:290`). | Status: SPECIFIED.
+- Accept: S3 internal suites pass. | Tests: `tests/boundary/test_s3_internal.py`, `tests/boundary/test_s3_ownership.py`. | Evidence: `src/tollms/api/keys/internal.py:45` (`:127`, `:150`, `:290`). | Status: SPECIFIED.
 
 ### INT-SVC-002 — money seams (snapshot/reserve/settle/refund, 50ms SLO)
 - Parent: `src/tollms/api/budgets/internal.py` | Feature: F-15 | Desc: S1→S3 budget ops with fail-closed caller semantics. | Expected: `GET /spend-snapshot:90` + `POST /budget-reserve:113|/budget-settle:151|/budget-refund:187`; SLO breach → caller 503/502, never silent.
 - Pre: SVC identity. | Inputs: amounts. | States: S3-side holds/events.
 - Outputs: reserve/settle/refund acks. | Errors: 401/403/503. | Deps: S3 budgets, 50ms SLO (`live.rs:46` Rust side).
-- Accept: boundary suites pass. | Tests: `tests/s1_boundary/test_s3_internal.py`. | Evidence: `src/tollms/api/budgets/internal.py:33` (`:90`, `:113`, `:151`, `:187`). | Status: SPECIFIED.
+- Accept: boundary suites pass. | Tests: `tests/boundary/test_s3_internal.py`. | Evidence: `src/tollms/api/budgets/internal.py:33` (`:90`, `:113`, `:151`, `:187`). | Status: SPECIFIED.
 
 ### INT-SVC-003 — resolution seams (provider/model/pricing entry)
 - Parent: `src/tollms/api/providers/internal.py` + `repository/internal.py` | Feature: F-09 | Desc: S3 provider row for S2; S4 model-entry + pricing snapshot for gateway/Rust. | Expected: `GET /provider-entry:33`; `GET|POST /model-entry:211,232`; `GET /pricing-snapshot:261`.
 - Pre: SVC identity. | Inputs: ids/labels. | States: read-only (+S4 resolve).
 - Outputs: entries + snapshot. | Errors: 401/403/404. | Deps: S3/S4 stores.
-- Accept: S2 invoke resolves via seam, not direct DB (cutover target). | Tests: `tests/s2_contract/test_invoke_contract.py`. | Evidence: `src/tollms/api/providers/internal.py:23`, `src/tollms/api/repository/internal.py:36`. | Status: SPECIFIED.
+- Accept: S2 invoke resolves via seam, not direct DB (cutover target). | Tests: `tests/runtime_contract/test_invoke_contract.py`. | Evidence: `src/tollms/api/providers/internal.py:23`, `src/tollms/api/repository/internal.py:36`. | Status: SPECIFIED.
 
 ### INT-SVC-004 — ledger-append seam + outbox relay (poison-park)
 - Parent: `src/tollms/api/request_logs/internal.py` + `src/tollms/services/outbox/*` | Feature: F-14 | Desc: S4 ledger truth via direct append or async outbox relay with infinite backoff and poison parking. | Expected: `POST /ledger-append:360`; `append_best_effort:75` swallows; `relay_batch:46`/`relay_forever:90` deliver; poison → parked + alerted; relay never loses rows silently.
@@ -940,7 +940,7 @@
 - Parent: `src/tollms/api/evals/internal.py` | Feature: F-16 | Desc: S4 eval for Rust pre/post hooks; blocked-post recorded, never downgraded. | Expected: `POST /guardrail-eval:154`; Rust `:901` pre + `:1113` post; `:598` comment pins no-downgrade.
 - Pre: SVC identity. | Inputs: text + policy view. | States: trigger rows (S4).
 - Outputs: action. | Errors: fail-closed. | Deps: S4 guardrails.
-- Accept: differential suite covers parity. | Tests: `rust tests/differential.rs`, `tests/test_external_gateway_guardrails.py`. | Evidence: `src/tollms/api/evals/internal.py:39`, `rust/s1-gateway/src/routes.rs:901`, `:1113`. | Status: SPECIFIED.
+- Accept: differential suite covers parity. | Tests: `rust tests/differential.rs`, `tests/test_external_gateway_guardrails.py`. | Evidence: `src/tollms/api/evals/internal.py:39`, `rust/gateway/src/routes.rs:901`, `:1113`. | Status: SPECIFIED.
 
 ### INT-SVC-006 — summarize seam (compaction)
 - Parent: `src/tollms/api/conversations/internal.py` | Feature: F-18 | Desc: S4 summarization for gateway compaction. | Expected: `POST /summarize:83`; failure → 502 + single retry.
@@ -952,19 +952,19 @@
 - Parent: `src/tollms/apps/runtime_app/routers/invoke.py` + `wiring.py` | Feature: F-01 | Desc: S1→S2 execution: non-stream verbatim `dispatch.call_endpoint`; stream forwards `StreamChunk` SSE verbatim; mid-stream → canonical `interrupted` envelope; `stream=true` rejected on non-chat endpoints (`:52-54`); `X-Request-ID` echoed. | Expected: classified envelope (`provider_error_payload:145`); raw tracebacks never cross SVC boundary.
 - Pre: `require_internal_auth` + identity. | Inputs: `UnifiedProviderRequest`. | States: breaker allow/on_success/on_failure.
 - Outputs: `ProviderResponseBody` / SSE. | Errors: 422/502 classified. | Deps: adapters, breaker.
-- Accept: invoke + no-tables + boundary suites pass. | Tests: `tests/s2_contract/test_invoke_contract.py`, `tests/s2_contract/test_no_tables.py`, `tests/test_services_boundary.py`. | Evidence: `src/tollms/apps/runtime_app/routers/invoke.py:44`, `:52`, `src/tollms/apps/runtime_app/wiring.py:145`. | Status: SPECIFIED.
+- Accept: invoke + no-tables + boundary suites pass. | Tests: `tests/runtime_contract/test_invoke_contract.py`, `tests/runtime_contract/test_no_tables.py`, `tests/test_services_boundary.py`. | Evidence: `src/tollms/apps/runtime_app/routers/invoke.py:44`, `:52`, `src/tollms/apps/runtime_app/wiring.py:145`. | Status: SPECIFIED.
 
 ### INT-SVC-008 — S2 probe contract (cached incl. failures, secret-free)
 - Parent: `src/tollms/apps/runtime_app/routers/probe.py` | Feature: F-06 | Desc: credential validation + discovery via canonical path; results Valkey-cached; secrets never in Valkey. | Expected: invalid → 502 JSON (not throw); Valkey down → uncached, never 500; 422 on bad shape.
 - Pre: SVC identity. | Inputs: `ProbeRequest` (inline creds or `credential_ref`). | States: probe cache (fingerprint keys).
 - Outputs: `ProbeResponse`. | Errors: 422/502. | Deps: `providers.service.draft_validate`, `provider_health.sanitize`.
-- Accept: probe contract suite passes. | Tests: `tests/s2_contract/test_probe_contract.py`, `tests/s2_contract/test_credential_broker.py`. | Evidence: `src/tollms/apps/runtime_app/routers/probe.py:61`, `:80`. | Status: SPECIFIED.
+- Accept: probe contract suite passes. | Tests: `tests/runtime_contract/test_probe_contract.py`, `tests/runtime_contract/test_credential_broker.py`. | Evidence: `src/tollms/apps/runtime_app/routers/probe.py:61`, `:80`. | Status: SPECIFIED.
 
 ### INT-SVC-009 — service identity JWT (S2↔S3 zero-trust)
 - Parent: `src/tollms/apps/runtime_app/auth.py` + `rust/.../service_auth.rs` | Feature: F-01 | Desc: mesh auth via `INTERNAL_SERVICE_TOKEN` + service-identity allow-list + S2↔S3 JWT. | Expected: mismatch → 401; split identity (`split_service_identity:320`); `StubS2:263` vs `ReqwestS2:312` in tests.
 - Pre: env secrets set. | Inputs: Bearer/claims. | States: none.
 - Outputs: pass / 401/403. | Errors: 401/403. | Deps: `core.config` token, HMAC secret (Rust).
-- Accept: boundary + api suites assert rejects. | Tests: `tests/s1_boundary/test_s3_ownership.py`, `rust tests/api.rs`. | Evidence: `src/tollms/apps/runtime_app/auth.py:26`, `:38`, `rust/s1-gateway/src/service_auth.rs:15`, `:30`. | Status: SPECIFIED.
+- Accept: boundary + api suites assert rejects. | Tests: `tests/boundary/test_s3_ownership.py`, `rust tests/api.rs`. | Evidence: `src/tollms/apps/runtime_app/auth.py:26`, `:38`, `rust/gateway/src/service_auth.rs:15`, `:30`. | Status: SPECIFIED.
 
 ### INT-SVC-010 — schedulers + boot sweep + shutdown drain
 - Parent: `src/tollms/services/jobs/scheduler.py` + `src/tollms/main.py` | Feature: F-34 | Desc: retention/hold-reconcile/repo/promptlog ticks; boot sweeps RUNNING→FAILED; 10s shutdown drain persists partial as FAILED. | Expected: holds 5m, eval 5m, health 24h, rollup 1h, 5 daily; scheduler failure isolated (never breaks boot); `sweep_stale_running:1030` ×3 apps with reason strings.
@@ -975,40 +975,40 @@
 ## INT-RST — Rust gateway parity (F-01 Rust mirror; B107–B118)
 
 ### INT-RST-001 — openai/responses/anthropic handlers + SSE byte-exactness
-- Parent: `rust/s1-gateway/src/routes.rs` + `sse.rs` + `translate.rs` | Feature: F-01 | Desc: Rust fast path mirrors Python pipeline (limits→idempotency→guardrail-pre→S2→costing→ledger). | Expected: `openai_chat`/`responses_chat`/`anthropic_chat`; reasoning preserved (B108); byte-exact framing (`sse.rs:872`, 45+110L tests).
+- Parent: `rust/gateway/src/routes.rs` + `sse.rs` + `translate.rs` | Feature: F-01 | Desc: Rust fast path mirrors Python pipeline (limits→idempotency→guardrail-pre→S2→costing→ledger). | Expected: `openai_chat`/`responses_chat`/`anthropic_chat`; reasoning preserved (B108); byte-exact framing (`sse.rs:872`, 45+110L tests).
 - Pre: limits pass. | Inputs: OpenAI/Responses/Anthropic bodies (bad → 422). | States: spend + ledger via S4 (`:629`, `:642`).
 - Outputs: provider payload or SSE. | Errors: mapped AppError; mid-stream → `interrupted_envelope:240`, no retry. | Deps: S2/S3/S4 HTTP, Valkey `Cache`.
-- Accept: api (891L) + sse_bytes + sse_formats suites pass (85/85). | Tests: `rust/tests/api.rs`, `rust/tests/sse_bytes.rs`, `rust/tests/sse_formats.rs`, `rust/tests/differential.rs`. | Evidence: `rust/s1-gateway/src/routes.rs:1200`, `:1201`, `:1202`, `src/translate.rs:268`, `:363`, `:541`. | Status: SPECIFIED.
+- Accept: api (891L) + sse_bytes + sse_formats suites pass (85/85). | Tests: `rust/tests/api.rs`, `rust/tests/sse_bytes.rs`, `rust/tests/sse_formats.rs`, `rust/tests/differential.rs`. | Evidence: `rust/gateway/src/routes.rs:1200`, `:1201`, `:1202`, `src/translate.rs:268`, `:363`, `:541`. | Status: SPECIFIED.
 
 ### INT-RST-002 — internal_chat (trusted in-cluster entry)
-- Parent: `rust/s1-gateway/src/routes.rs` | Feature: F-02 | Desc: service-JWT entry for frontend path running same pipeline minus key-auth. | Expected: `POST /api/v1/gateway/chat`; service identity required; no images/videos.
+- Parent: `rust/gateway/src/routes.rs` | Feature: F-02 | Desc: service-JWT entry for frontend path running same pipeline minus key-auth. | Expected: `POST /api/v1/gateway/chat`; service identity required; no images/videos.
 - Pre: service JWT (`service_auth.rs:30`). | Inputs: chat body. | States: same as 001 minus key ctx.
 - Outputs: same as 001. | Errors: 401/403. | Deps: same as 001.
-- Accept: api suite covers handler. | Tests: `rust/tests/api.rs`. | Evidence: `rust/s1-gateway/src/routes.rs:1203`. | Status: SPECIFIED.
+- Accept: api suite covers handler. | Tests: `rust/tests/api.rs`. | Evidence: `rust/gateway/src/routes.rs:1203`. | Status: SPECIFIED.
 
 ### INT-RST-003 — media refusal is 422, not 501 (corrected D3)
-- Parent: `rust/s1-gateway/src/routes.rs` + `error.rs` | Feature: F-37 | Desc: unported images/videos hit `not_implemented` which maps via `AppError::validation` → **422** (`error.rs:109-110`; unit `:253` asserts 422). Function name says unimplemented; wire status is 422, never 501. Py remains the media path. | Expected: media routes → 422 envelope.
+- Parent: `rust/gateway/src/routes.rs` + `error.rs` | Feature: F-37 | Desc: unported images/videos hit `not_implemented` which maps via `AppError::validation` → **422** (`error.rs:109-110`; unit `:253` asserts 422). Function name says unimplemented; wire status is 422, never 501. Py remains the media path. | Expected: media routes → 422 envelope.
 - Pre: media request on Rust. | Inputs: image/video body. | States: none.
 - Outputs: 422. | Errors: 422 (corrected; auditor 501 struck). | Deps: none.
-- Accept: status assertion pinned; spec text uses 422. | Tests: `rust/tests/api.rs` (media refusal), `src/error.rs:253` unit. | Evidence: `rust/s1-gateway/src/routes.rs:1186`, `:1204`, `src/error.rs:109`. | Status: SPECIFIED.
+- Accept: status assertion pinned; spec text uses 422. | Tests: `rust/tests/api.rs` (media refusal), `src/error.rs:253` unit. | Evidence: `rust/gateway/src/routes.rs:1186`, `:1204`, `src/error.rs:109`. | Status: SPECIFIED.
 
 ### INT-RST-004 — idempotency fingerprint Py-compat
-- Parent: `rust/s1-gateway/src/idempotency.rs` | Feature: F-13 | Desc: identical claim semantics (600s/24h/30s/128) and Python-identical fingerprint (`python_canonical:72`) for mixed-fleet safety. | Expected: same hashes; 409 conflict; replay identical.
+- Parent: `rust/gateway/src/idempotency.rs` | Feature: F-13 | Desc: identical claim semantics (600s/24h/30s/128) and Python-identical fingerprint (`python_canonical:72`) for mixed-fleet safety. | Expected: same hashes; 409 conflict; replay identical.
 - Pre: none. | Inputs: key + body. | States: shared Valkey keys.
 - Outputs: same as API-PUB-008. | Errors: 409. | Deps: Valkey `Cache`/`store.rs`.
-- Accept: differential cross-checks pass. | Tests: `rust/tests/differential.rs`. | Evidence: `rust/s1-gateway/src/idempotency.rs:15`, `:16`, `:17`, `:19`, `:72`, `:153`. | Status: SPECIFIED.
+- Accept: differential cross-checks pass. | Tests: `rust/tests/differential.rs`. | Evidence: `rust/gateway/src/idempotency.rs:15`, `:16`, `:17`, `:19`, `:72`, `:153`. | Status: SPECIFIED.
 
 ### INT-RST-005 — costing oracle parity (Decimal formatting)
-- Parent: `rust/s1-gateway/src/costing.rs` | Feature: F-10 | Desc: property parity vs Python `calculate`, incl. Decimal formatting compat (`py_money_str:121`), pricing pin (`:203,210`), unpriced → NULL cost. | Expected: equal breakdowns on oracle corpus.
+- Parent: `rust/gateway/src/costing.rs` | Feature: F-10 | Desc: property parity vs Python `calculate`, incl. Decimal formatting compat (`py_money_str:121`), pricing pin (`:203,210`), unpriced → NULL cost. | Expected: equal breakdowns on oracle corpus.
 - Pre: none. | Inputs: usage + prices. | States: none.
 - Outputs: CostBreakdown. | Errors: n/a. | Deps: none.
-- Accept: oracle suite passes. | Tests: `rust/tests/costing_oracle.rs:74`. | Evidence: `rust/s1-gateway/src/costing.rs:51`, `:121`, `:182`. | Status: SPECIFIED.
+- Accept: oracle suite passes. | Tests: `rust/tests/costing_oracle.rs:74`. | Evidence: `rust/gateway/src/costing.rs:51`, `:121`, `:182`. | Status: SPECIFIED.
 
 ### INT-RST-006 — deadline middleware + 50ms internal SLO
-- Parent: `rust/s1-gateway/src/ctx.rs` + `live.rs` | Feature: F-01 | Desc: `x-deadline-ms` budget enforced; breach → 504; internal SLO 50ms (`INTERNAL_SLO_MS:46`); request-context middleware carries `x-request-id`. | Expected: 504 on breach; context propagated S2/S3/S4.
+- Parent: `rust/gateway/src/request_context.rs` + `live.rs` | Feature: F-01 | Desc: `x-deadline-ms` budget enforced; breach → 504; internal SLO 50ms (`INTERNAL_SLO_MS:46`); request-context middleware carries `x-request-id`. | Expected: 504 on breach; context propagated S2/S3/S4.
 - Pre: header present (else default). | Inputs: deadline ms. | States: none.
 - Outputs: pass / 504. | Errors: 504. | Deps: middleware chain.
-- Accept: SLO breach degrades, never hangs. | Tests: `rust/tests/api.rs`. | Evidence: `rust/s1-gateway/src/ctx.rs:104`, `src/live.rs:46`, `:55`. | Status: SPECIFIED.
+- Accept: SLO breach degrades, never hangs. | Tests: `rust/tests/api.rs`. | Evidence: `rust/gateway/src/request_context.rs:104`, `src/live.rs:46`, `:55`. | Status: SPECIFIED.
 
 ## UI — frontend (maps to frontend feature inventory + UI/UX inventory + API usage)
 
@@ -1293,16 +1293,16 @@
 ## PERF — SLOs, cadences, ops hazards
 
 ### PERF-SLO-001 — gateway/internal latency budgets (50ms internal, deadline 504)
-- Parent: `rust/s1-gateway/src/live.rs` + `ctx.rs` | Feature: F-01 | Desc: internal seam SLO 50ms; caller-facing deadline via `x-deadline-ms`. | Expected: breach → degraded/504, never hang; context propagated.
+- Parent: `rust/gateway/src/live.rs` + `request_context.rs` | Feature: F-01 | Desc: internal seam SLO 50ms; caller-facing deadline via `x-deadline-ms`. | Expected: breach → degraded/504, never hang; context propagated.
 - Pre: header/seam call. | Inputs: deadline ms. | States: none.
 - Outputs: pass / 504. | Errors: 504. | Deps: middleware.
-- Accept: no seam blocks caller past budget. | Tests: `rust/tests/api.rs`. | Evidence: `rust/s1-gateway/src/live.rs:46`, `src/ctx.rs:104`. | Status: SPECIFIED.
+- Accept: no seam blocks caller past budget. | Tests: `rust/tests/api.rs`. | Evidence: `rust/gateway/src/live.rs:46`, `src/request_context.rs:104`. | Status: SPECIFIED.
 
 ### PERF-SLO-002 — retry/timeout constants (breaker/guardrail/idempotency)
 - Parent: `reliability/breaker.py` + `guardrails/enforcement.py` + `idempotency.py` (+ Rust mirrors) | Feature: F-13/F-16 | Desc: breaker 5 fails → open 30s; attempts 3; backoff 0.2→2.0s; guardrail isolate 12s; idempotency waiter 30s; claim TTLs 600s/24h. | Expected: constants identical Py/Rust (`breaker.rs:14-18`; `idempotency.rs:15-17`).
 - Pre: none. | Inputs: none. | States: breaker counters.
 - Outputs: allow/deny/wait. | Errors: mapped. | Deps: none.
-- Accept: differential + reliability suites pin values. | Tests: `tests/test_reliability_p2b.py`, `rust/tests/differential.rs`. | Evidence: `src/tollms/services/reliability/breaker.py:114`, `rust/s1-gateway/src/breaker.rs:14`. | Status: SPECIFIED.
+- Accept: differential + reliability suites pin values. | Tests: `tests/test_reliability_p2b.py`, `rust/tests/differential.rs`. | Evidence: `src/tollms/services/reliability/breaker.py:114`, `rust/gateway/src/breaker.rs:14`. | Status: SPECIFIED.
 
 ### PERF-SLO-003 — scheduler cadences + queue bounds (never block)
 - Parent: `src/tollms/services/jobs/scheduler.py` + `prompt_logging/queue.py` | Feature: F-34/F-25 | Desc: holds 5m, eval 5m, health 24h, rollup 1h, 5 daily; promptlog queue drops+metrics when full. | Expected: ticks isolated; queue-full never blocks request path.
@@ -1311,7 +1311,7 @@
 - Accept: queue + sweeps + worker suites pass. | Tests: `tests/test_prompt_logging_queue.py`, `tests/test_retention_sweeps_p1.py`, `tests/test_evals_worker_p1.py`. | Evidence: `src/tollms/main.py:91` (lifespan starts schedulers). | Status: SPECIFIED.
 
 ### PERF-SLO-004 — compose resources + port-collision trap (ops hazard, no test)
-- Parent: `docker-compose.yml` | Feature: FE-deploy | Desc: service resources pinned (backend 4g/2cpu backstop; embd/ocr 2g/2cpu; laya loopback-only); `backend` ↔ `platform-py` share `${BACKEND_PORT}:8000` by design — orchestrator must stop monolith first (B132, CONFIRMED genuine hazard). | Expected: documented cutover order; no test pins it (accepted gap, ops-runbook item).
+- Parent: `docker-compose.yml` | Feature: FE-deploy | Desc: service resources pinned (backend 4g/2cpu backstop; embd/ocr 2g/2cpu; laya loopback-only); `backend` ↔ `platform-workspace` share `${BACKEND_PORT}:8000` by design — orchestrator must stop monolith first (B132, CONFIRMED genuine hazard). | Expected: documented cutover order; no test pins it (accepted gap, ops-runbook item).
 - Pre: compose deploy. | Inputs: env ports. | States: none.
 - Outputs: running stack. | Errors: bind error if both started. | Deps: compose.
 - Accept: hazard carried verbatim into migration runbook; no code change in this part. | Tests: TEST-GAP (no test; must not be "fixed" here — read-only). | Evidence: `docker-compose.yml:25`, `:51`, `:54`, `:110`. | Status: SPECIFIED.
@@ -1322,19 +1322,19 @@
 - Parent: `src/tollms/core/exceptions.py` + `runtime_app/wiring.py` + `rust/.../error.rs` | Feature: cross-cutting | Desc: `ErrorCode` 24 assignments (`:22-62`, corrected from ~20) → `ApplicationException:64` + 15 subclasses (`:99-204`, incl. `ModelNotCapable:199`, `FileNotSupported:203`, `StreamInterrupted:190`) → `to_payload:64-76` → `register_handlers:238` (`{code,message,details,request_id}`; ≥500 logged warning, <500 info); S2 `provider_error_payload:145` classifies (never raw); Rust `AppError:62` mirrors + `is_retryable_code:24`.
 - Pre: any error. | Inputs: exception. | States: none.
 - Outputs: envelope + status. | Errors: the taxonomy itself. | Deps: all routers.
-- Accept: errors suite passes; S2 never leaks tracebacks. | Tests: `tests/test_errors.py`, `tests/test_services_boundary.py`, `rust/tests/api.rs`. | Evidence: `src/tollms/core/exceptions.py:22`, `:64`, `:238`, `rust/s1-gateway/src/error.rs:18`, `:62`. | Status: SPECIFIED.
+- Accept: errors suite passes; S2 never leaks tracebacks. | Tests: `tests/test_errors.py`, `tests/test_services_boundary.py`, `rust/tests/api.rs`. | Evidence: `src/tollms/core/exceptions.py:22`, `:64`, `:238`, `rust/gateway/src/error.rs:18`, `:62`. | Status: SPECIFIED.
 
 ### ERR-DEP-001 — provider outage (breaker 5→open 30s, half-open probe)
 - Parent: `reliability/breaker.py` + `rust/.../breaker.rs` | Feature: F-13 | Desc: 5xx/timeout counted; open → 503 fast-fail; single half-open probe; validation cache keeps UX. | Expected: 502/503 retryable; `describe:247` surfaces state; no charge (settle on actual).
 - Pre: provider failing. | Inputs: failures. | States: circuit OPEN/HALF/CLOSED.
 - Outputs: 502/503. | Errors: mapped. | Deps: adapters.
-- Accept: reliability + live suites pass. | Tests: `tests/test_reliability_p2b.py`, `tests/test_live_sec_reliability_org.py`. | Evidence: `src/tollms/services/reliability/breaker.py:167`, `:247`, `rust/s1-gateway/src/breaker.rs:14`. | Status: SPECIFIED.
+- Accept: reliability + live suites pass. | Tests: `tests/test_reliability_p2b.py`, `tests/test_live_sec_reliability_org.py`. | Evidence: `src/tollms/services/reliability/breaker.py:167`, `:247`, `rust/gateway/src/breaker.rs:14`. | Status: SPECIFIED.
 
 ### ERR-DEP-002 — Valkey down (degraded, Postgres/S4 snapshot fallback)
 - Parent: `services/cache/*` + `key_policy.py` + `rust/.../live.rs` | Feature: cross-cutting | Desc: cache loss degrades to correct-but-slower; spend enforcement falls back to Postgres (`postgres_spend:139`, Rust `SpendSource`); S2 probe explicit-tolerant; gateway spend never 500 for cache (`call_sync default:274`). | Expected: slower correct responses; `/health/ready` reflects.
 - Pre: Valkey unreachable. | Inputs: none. | States: bypass.
 - Outputs: degraded ok. | Errors: never 500 for cache. | Deps: Postgres truth.
-- Accept: tolerant paths asserted. | Tests: `tests/test_cache.py`, `tests/test_caching.py`. | Evidence: `src/tollms/services/gateway/key_policy.py:139`, `rust/s1-gateway/src/live.rs:55`. | Status: SPECIFIED.
+- Accept: tolerant paths asserted. | Tests: `tests/test_cache.py`, `tests/test_caching.py`. | Evidence: `src/tollms/services/gateway/key_policy.py:139`, `rust/gateway/src/live.rs:55`. | Status: SPECIFIED.
 
 ### ERR-DEP-003 — Postgres down (ready 503, no writes accepted)
 - Parent: `src/tollms/api/health/router.py` + `db/session.py` | Feature: cross-cutting | Desc: functional `SELECT 1` readiness; writes fail 503 `ServiceUnavailable`; some Valkey-served reads survive. | Expected: `/health/ready` 503; no writes accepted (no data risk); outbox replays on return.

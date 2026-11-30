@@ -10,6 +10,8 @@ from tollms.services.attachments import (
     read_content,
     upload_attachment,
 )
+from tollms.services.gateway.attachments import max_bytes as max_bytes
+from tollms.services.gateway.attachments import storage_root as storage_root
 
 __all__ = [
     "attachments_for_messages",
@@ -20,4 +22,6 @@ __all__ = [
     "persist_inline_images",
     "read_content",
     "upload_attachment",
+    "max_bytes",
+    "storage_root",
 ]

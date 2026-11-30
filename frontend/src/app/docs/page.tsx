@@ -1,5 +1,3 @@
-"use client";
-
 import { PageHeader } from "@/components/ui";
 import { DocCode, DocPage, DocSection } from "./components/DocBlock";
 

@@ -116,15 +116,45 @@ impl KeyContext {
         })
     }
     pub fn is_expired(&self, now_rfc3339: Option<&str>) -> bool {
-        // String compare works for RFC3339 UTC timestamps; unparsable → expired-safe false.
+        // Datetime compare (Python `keys.py:140-145` parity: aware `moment <= now`).
+        // String comparison is wrong across mixed offsets (`+05:00` vs `Z`).
         let now = now_rfc3339
-            .map(str::to_string)
-            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+            .and_then(parse_expiry_moment)
+            .unwrap_or_else(chrono::Utc::now);
         [&self.expires_at, &self.policy.expires_at]
             .iter()
             .copied()
             .flatten()
-            .any(|m| m <= &now)
+            .any(|m| is_moment_expired(m, &now))
+    }
+}
+
+/// Parse one expiry timestamp. Accepts RFC3339 with any offset (covers Python
+/// `datetime.isoformat()` output incl. `Z`) plus naive `YYYY-MM-DDTHH:MM:SS`
+/// (assumed UTC, matching platform-workspace's tz-aware UTC storage).
+fn parse_expiry_moment(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let s = s.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(naive.and_utc());
+        }
+    }
+    None
+}
+
+/// One expiry claim: empty means absent (Python `_dt` maps falsy to `None`);
+/// a non-empty unparsable value fails CLOSED (Python raises at context build,
+/// so the request is denied there too — never treated as "no expiry").
+fn is_moment_expired(raw: &str, now: &chrono::DateTime<chrono::Utc>) -> bool {
+    if raw.trim().is_empty() {
+        return false;
+    }
+    match parse_expiry_moment(raw) {
+        Some(m) => m <= *now,
+        None => true,
     }
 }
 
@@ -183,12 +213,11 @@ pub trait KeyContextProvider: Clone + Send + Sync + 'static {
 /// Stubbed: platform-workspace owns the ledger; the gateway fails closed when unreadable.
 #[async_trait]
 pub trait SpendProvider: Clone + Send + Sync + 'static {
-    async fn spend_since(
-        &self,
-        ctx: &KeyContext,
-        since_rfc3339: &str,
-        request_id: &str,
-    ) -> Result<Decimal, AppError>;
+    /// Lifetime spend for one key (RS-08: no window param — the
+    /// platform-workspace snapshot endpoint takes only scope_type/scope_id
+    /// and the Valkey fallback reads a lifetime period counter; callers
+    /// reuse the figure across caps, over-denying windowed caps fail-closed).
+    async fn spend_since(&self, ctx: &KeyContext, request_id: &str) -> Result<Decimal, AppError>;
     async fn org_cap_usd(&self, ctx: &KeyContext) -> Result<Option<Decimal>, AppError>;
 }
 
@@ -216,13 +245,28 @@ pub trait CredentialBroker: Clone + Send + Sync + 'static {
     ) -> Result<crate::upstream::CredentialRef, AppError>;
 }
 
-/// Ledger fan-out: the broker owns `api_request_logs`, the catalog owns `request_logs` +
-/// `messages`. The gateway never opens PG to owner tables.
+/// Routing rule for ledger fan-out (RS-10): the broker owns `api_request_logs`,
+/// the catalog owns `request_logs` + `messages` (relay-staged — no writer yet).
+/// The enum (not `&str`) keeps routing compiler-checked at every call site.
+/// The gateway never opens PG to owner tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerTarget {
+    ApiRequestLogs,
+}
+
+impl LedgerTarget {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ApiRequestLogs => "api_request_logs",
+        }
+    }
+}
+
 #[async_trait]
 pub trait LedgerSink: Clone + Send + Sync + 'static {
     async fn ledger_append(
         &self,
-        target: &str,
+        target: LedgerTarget,
         request_id: &str,
         row: &serde_json::Value,
     ) -> Result<(), AppError>;
@@ -263,12 +307,7 @@ impl KeyContextProvider for StubProviders {
 }
 #[async_trait]
 impl SpendProvider for StubProviders {
-    async fn spend_since(
-        &self,
-        _ctx: &KeyContext,
-        _since: &str,
-        _request_id: &str,
-    ) -> Result<Decimal, AppError> {
+    async fn spend_since(&self, _ctx: &KeyContext, _request_id: &str) -> Result<Decimal, AppError> {
         Ok(self.spend)
     }
     async fn org_cap_usd(&self, _ctx: &KeyContext) -> Result<Option<Decimal>, AppError> {
@@ -296,7 +335,7 @@ impl ModelCatalog for StubProviders {
 impl LedgerSink for StubProviders {
     async fn ledger_append(
         &self,
-        target: &str,
+        target: LedgerTarget,
         request_id: &str,
         row: &serde_json::Value,
     ) -> Result<(), AppError> {
@@ -308,10 +347,11 @@ impl LedgerSink for StubProviders {
                 "ledger unreachable",
             ));
         }
-        self.ledger
-            .lock()
-            .await
-            .push((target.into(), request_id.into(), row.clone()));
+        self.ledger.lock().await.push((
+            target.as_str().to_string(),
+            request_id.into(),
+            row.clone(),
+        ));
         Ok(())
     }
 }
@@ -344,7 +384,7 @@ impl crate::routes::PolicySource for StubProviders {
 #[derive(Debug, Clone, Default)]
 pub struct TestPorts {
     pub base: StubProviders,
-    pub s2: crate::upstream::StubUpstream,
+    pub invoke: crate::upstream::StubUpstream,
 }
 
 #[async_trait]
@@ -355,13 +395,8 @@ impl crate::providers::KeyContextProvider for TestPorts {
 }
 #[async_trait]
 impl SpendProvider for TestPorts {
-    async fn spend_since(
-        &self,
-        ctx: &KeyContext,
-        since: &str,
-        request_id: &str,
-    ) -> Result<Decimal, AppError> {
-        self.base.spend_since(ctx, since, request_id).await
+    async fn spend_since(&self, ctx: &KeyContext, request_id: &str) -> Result<Decimal, AppError> {
+        self.base.spend_since(ctx, request_id).await
     }
     async fn org_cap_usd(&self, ctx: &KeyContext) -> Result<Option<Decimal>, AppError> {
         self.base.org_cap_usd(ctx).await
@@ -387,7 +422,7 @@ impl CredentialBroker for TestPorts {
 impl LedgerSink for TestPorts {
     async fn ledger_append(
         &self,
-        t: &str,
+        t: LedgerTarget,
         r: &str,
         row: &serde_json::Value,
     ) -> Result<(), AppError> {
@@ -407,14 +442,14 @@ impl crate::upstream::StreamUpstream for TestPorts {
         req: &crate::upstream::InvokeRequest,
         t: f64,
     ) -> Result<crate::upstream::ChunkStream, AppError> {
-        self.s2.invoke_stream(req, t).await
+        self.invoke.invoke_stream(req, t).await
     }
     async fn invoke_once(
         &self,
         req: &crate::upstream::InvokeRequest,
         t: f64,
     ) -> Result<crate::upstream::ChatResultData, AppError> {
-        self.s2.invoke_once(req, t).await
+        self.invoke.invoke_once(req, t).await
     }
 }
 
@@ -450,6 +485,46 @@ mod tests {
         assert!(!ctx.model_allowed("other", "m"));
         ctx.model_permissions[0].enabled = false;
         assert!(!ctx.model_allowed("p", "m"));
+    }
+    #[test]
+    fn expiry_parses_datetimes_across_offsets() {
+        // Same instant, different spellings: `2030-01-01T05:00:00+05:00` IS
+        // `2030-01-01T00:00:00Z`. String comparison ranks the `+05:00` spelling
+        // greater (never expired); datetime comparison expires it.
+        let ctx = KeyContext {
+            expires_at: Some("2030-01-01T05:00:00+05:00".into()),
+            ..Default::default()
+        };
+        assert!(ctx.is_expired(Some("2030-01-01T00:00:01Z")));
+        assert!(!ctx.is_expired(Some("2029-12-31T23:59:59Z")));
+        // Naive timestamps assume UTC (platform-workspace stores tz-aware UTC).
+        let naive = KeyContext {
+            expires_at: Some("2030-01-01T00:00:00".into()),
+            ..Default::default()
+        };
+        assert!(naive.is_expired(Some("2030-01-01T00:00:01Z")));
+        // Policy-level expiry also denies.
+        let policy = KeyContext {
+            policy: KeyPolicy {
+                expires_at: Some("2000-01-01T00:00:00Z".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(policy.is_expired(None));
+        // Empty means absent (Python `_dt` falsy-to-None); unparsable fails closed.
+        let empty = KeyContext {
+            expires_at: Some("   ".into()),
+            ..Default::default()
+        };
+        assert!(!empty.is_expired(Some("2030-01-01T00:00:00Z")));
+        let garbage = KeyContext {
+            expires_at: Some("not-a-date".into()),
+            ..Default::default()
+        };
+        assert!(garbage.is_expired(Some("2020-01-01T00:00:00Z")));
+        // No expiry anywhere never expires.
+        assert!(!KeyContext::default().is_expired(None));
     }
     #[test]
     fn unknown_fields_ignored_forward_compat() {

@@ -1,4 +1,4 @@
-"""S2 request wiring. No adapter logic lives here — only assembly.
+"""provider-runtime request wiring. No adapter logic lives here — only assembly.
 
 Canonical modules used VERBATIM (never edited, never forked):
 - ``services.gateway.factory.build_adapter`` (routing + family timeouts)
@@ -12,7 +12,7 @@ Canonical modules used VERBATIM (never edited, never forked):
 
 CUTOVER (file move, zero logic change): copy verbatim
 ``services/gateway/adapters/**`` + ``factory.py`` + ``dispatch.py`` +
-``translators.py`` and the S2-needed half of ``services/provider_health.py``
+``translators.py`` and the provider-runtime-needed half of ``services/provider_health.py``
 (``decrypted_credentials``, ``sanitize_validation_message``) into this
 package, then rewrite the ``tollms.*`` imports below to relative ones.
 """

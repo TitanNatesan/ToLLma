@@ -19,8 +19,6 @@ from tollms.api.gateway.schemas import (
     GenerationCancelRead,
     GenerationStarted,
 )
-from tollms.services.reliability.idempotency import normalize_key
-from tollms.api.models.schemas import ModelRead
 
 router = APIRouter(prefix="/api/v1/gateway", tags=["gateway"])
 
@@ -37,10 +35,10 @@ def chat_keys(
     return service.chat_keys(db, user.id)
 
 
-@chat_router.get("/models", response_model=list[ModelRead])
+@chat_router.get("/models", response_model=list[service.ModelRead])
 def chat_models(
     key_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(require_active_user)
-) -> list[ModelRead]:
+) -> list[service.ModelRead]:
     """Models eligible for one key (wrong-owner keys 404, same as gateway)."""
     return service.chat_models_for_key(db, key_id, user.id)
 
@@ -59,7 +57,7 @@ def _with_idempotency(data: ChatRequest, idempotency_key: str | None) -> ChatReq
     """
     from tollms.core.exceptions import ValidationError
 
-    key = normalize_key(idempotency_key)
+    key = service.normalize_key(idempotency_key)
     if key and data.client_key and key != data.client_key:
         raise ValidationError("Idempotency-Key conflicts with the body client_key")
     if key and not data.client_key:

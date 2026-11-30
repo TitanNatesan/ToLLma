@@ -15,6 +15,7 @@ from tollms.services.cache import constants as cache_ttl
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.locks import locked_sync
 from tollms.services.model_repository.lookup import find_for_model, lookup, stats, suggest_payload
+from tollms.services.model_repository.mapping import map_models as map_models
 from tollms.services.model_repository.sync import CAPABILITY_FIELDS
 from tollms.services.model_repository.sync import run_sync as _engine_run_sync
 
@@ -23,6 +24,7 @@ __all__ = [
     "lookup",
     "stats",
     "suggest_payload",
+    "map_models",
     "run_sync",
     "get_entry",
     "list_entries",

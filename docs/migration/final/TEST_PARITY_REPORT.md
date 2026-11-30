@@ -34,5 +34,5 @@ The 5 final failures: the same 2 env reds (same cause) + 1 stale head-pin (fixed
 - `git diff --name-status org rust-dev -- backend/tests/` → 11 `A`, 1 `M`, 0 `D`.
 - `git diff org rust-dev -- backend/tests/test_guardrails_engines.py` → single-line head-pin change (above).
 - `git diff org rust-dev -- backend/pyproject.toml backend/uv.lock` → empty (no test-dep changes).
-- `grep -c "def test" backend/tests/s1_outbox/test_outbox.py backend/tests/s1_boundary/*.py backend/tests/s2_contract/test_*.py` → 8/8/3/13/16/3/7.
+- `grep -c "def test" backend/tests/s1_outbox/test_outbox.py backend/tests/boundary/*.py backend/tests/runtime_contract/test_*.py` → 8/8/3/13/16/3/7.
 - OpenAPI parity: monolith `main.py` vs `apps/*` — `include_router` count unchanged on monolith (45/45); gateway_app 19 paths, platform_app 347 paths incl. 11 internal (completion report, independently verified at S1-07).

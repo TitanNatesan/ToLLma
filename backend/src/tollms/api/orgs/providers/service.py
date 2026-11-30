@@ -7,6 +7,9 @@ unchanged. New code must import from the canonical
 module directly.
 """
 
+from tollms.api.models.schemas import ModelRead as ModelRead
+from tollms.api.models.schemas import ModelUpdate as ModelUpdate
+from tollms.api.models.schemas import read_model as read_model
 from tollms.api.providers.organization_service import (
     create_org_provider,
     register_org_provider,

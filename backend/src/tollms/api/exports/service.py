@@ -6,7 +6,7 @@ import uuid
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.api.conversations.service import list_messages
+from tollms.services.conversation_reads import list_messages_batched
 from tollms.api.exports.schemas import ExportEventRead
 from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.models.conversation import Conversation
@@ -73,8 +73,9 @@ def render_conversations(
 
     conversations, total_count, truncated = load_conversations(db, user_id, conversation_ids, export_all)
     names = _names(db, conversations)
+    messages_by_conv = list_messages_batched(db, [c.id for c in conversations])
     bundles = [
-        (conversation, list_messages(db, conversation.id, user_id), *names[conversation.id])
+        (conversation, messages_by_conv.get(conversation.id, []), *names[conversation.id])
         for conversation in conversations
     ]
 

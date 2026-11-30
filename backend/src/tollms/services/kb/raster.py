@@ -12,19 +12,21 @@ slow page (fail-closed ``PageRender``) while the worker still closes its
 page/bitmap and the shared doc closes last on the same worker — no
 handle leaks, no use-after-close from the caller thread.
 
-Config (env, overridable per call): ``PDF_RASTER_DPI`` (default 150),
-``PDF_RASTER_MAX_PAGES`` (default 50, mirrors the OCR service cap),
-``PDF_RASTER_TIMEOUT_S`` (default 30, per page, clamped > 0).
+Config (boot-validated Settings, overridable per call):
+``pdf_raster_dpi`` (150, range 72-300), ``pdf_raster_max_pages`` (50,
+mirrors the OCR service cap, >= 1), ``pdf_raster_timeout_s`` (30.0,
+per page, > 0). Invalid values fail boot with ConfigurationError.
 """
 
 from __future__ import annotations
 
 import io
 import logging
-import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+
+from tollms.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -39,20 +41,13 @@ TOTAL_DEADLINE_CAP_S = 120.0
 
 
 def raster_dpi() -> int:
-    """Operator DPI for page renders (clamped to ``[MIN_DPI, MAX_DPI]``)."""
-    try:
-        return _clamp_dpi(int(os.environ.get("PDF_RASTER_DPI", str(DEFAULT_DPI))))
-    except ValueError:
-        return DEFAULT_DPI
+    """Operator DPI for page renders (boot-validated 72-300 in Settings)."""
+    return get_settings().pdf_raster_dpi
 
 
 def raster_max_pages() -> int:
     """Max pages rendered for one document (fail-closed cap)."""
-    try:
-        return max(1, int(os.environ.get("PDF_RASTER_MAX_PAGES",
-                                        str(DEFAULT_MAX_PAGES))))
-    except ValueError:
-        return DEFAULT_MAX_PAGES
+    return get_settings().pdf_raster_max_pages
 
 
 def _clamp_timeout(value: float | None) -> float:
@@ -69,12 +64,8 @@ def _clamp_timeout(value: float | None) -> float:
 
 
 def raster_timeout_s() -> float:
-    """Per-page render timeout in seconds (clamped > 0)."""
-    try:
-        return _clamp_timeout(float(os.environ.get("PDF_RASTER_TIMEOUT_S",
-                                                   str(DEFAULT_TIMEOUT_S))))
-    except ValueError:
-        return DEFAULT_TIMEOUT_S
+    """Per-page render timeout in seconds (boot-validated > 0 in Settings)."""
+    return get_settings().pdf_raster_timeout_s
 
 
 def _clamp_dpi(dpi: int) -> int:

@@ -1,4 +1,4 @@
-"""S4 internal guardrail-eval (Stage 1 single-process seam).
+"""workspace internal guardrail-eval (same-process seam).
 
 Contract: INTER_SERVICE_CONTRACTS.md §12 + guardrail_verdict.schema.json.
 
@@ -31,6 +31,7 @@ from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from tollms.api.internal_auth import require_internal_auth
 from tollms.core.deps import get_db
 from tollms.core.exceptions import NotFoundError, ValidationError
 
@@ -40,11 +41,11 @@ internal_router = APIRouter(prefix="/internal/v1", tags=["internal-guardrail"])
 
 
 class GuardrailEvalRequest(BaseModel):
-    """Enforcement-level eval: S1 resolves nothing, S4 resolves applicable
+    """Enforcement-level eval: gateway resolves nothing, workspace resolves applicable
     policies (resolution engine), evaluates, records triggers/notifies via
     the existing aftermath path, and returns the worst action.
 
-    Payload keys match services/clients/workspace.py::_http_guardrail (Stage-2
+    Payload keys match services/clients/workspace.py::_http_guardrail (HTTP-cut
     transport, currently same-process fallback). ``policy_id`` narrows to one
     policy for audit/debug; absent means all applicable policies.
     """
@@ -154,17 +155,18 @@ async def guardrail_eval(
 @internal_router.post("/guardrail-eval", response_model=GuardrailEvalResponse)
 async def post_guardrail_eval(
     data: GuardrailEvalRequest,
+    _: None = Depends(require_internal_auth),
     db: Session = Depends(get_db),
     x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> GuardrailEvalResponse:
     """Enforcement-level eval: resolve applicable policies, evaluate each,
     record triggers/notifies via the existing aftermath path, return the
-    worst action (what the S1 client reads as ``body.action``).
+    worst action (what the gateway client reads as ``body.action``).
 
     No logic change: pre delegates to ``enforcement.check_pre`` (raises on
     block -> mapped to ``blocked``; notice -> ``warned``), post to
     ``enforcement.record_post`` (returns the worst action). Delivery,
-    403 mapping, and Valkey accounting stay S1-side.
+    403 mapping, and Valkey accounting stay gateway-side.
     """
     from tollms.core.exceptions import ForbiddenError
     from tollms.services.guardrails import enforcement as _enforcement

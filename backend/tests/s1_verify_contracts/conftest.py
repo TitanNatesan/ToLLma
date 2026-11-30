@@ -24,9 +24,15 @@ from tollms.api.request_logs.internal import internal_router as ledger_router
 from tollms.core.deps import get_db
 from tollms.core.exceptions import register_handlers
 
+TEST_TOKEN = "contracts-pytest-token"
+
 
 @pytest.fixture()
-def iclient(db: Session) -> TestClient:
+def iclient(db: Session, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    # Contract suite proves open-oracle behavior behind a valid token; the
+    # no/wrong/unset-token 401/503 polarity lives in
+    # tests/test_internal_auth_gates.py. Test-only token, never a secret.
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TEST_TOKEN)
     app = FastAPI()
     register_handlers(app)
     for r in (keys_router, budgets_router, providers_router, repository_router,

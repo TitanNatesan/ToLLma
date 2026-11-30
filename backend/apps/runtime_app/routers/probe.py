@@ -3,7 +3,7 @@
 Canonical path: ``api.providers.service.draft_validate`` (validate via the
 adapter, discover on success, zero persistence) + canonical
 ``sanitize_validation_message`` (probe errors never carry secret material).
-Results are cached in Valkey (probe caching is S2's only cache use);
+Results are cached in Valkey (probe caching is provider-runtime's only cache use);
 failures and successes both cache — mirroring ``check_provider``.
 
 Secrets never land in Valkey: the key is a sha256 fingerprint and the value

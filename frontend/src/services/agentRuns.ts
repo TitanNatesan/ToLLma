@@ -151,9 +151,10 @@ export async function subscribeRunEvents(
   runId: string,
   signal: AbortSignal,
   onEvent: (event: RunStreamEvent) => void,
+  opts?: { token?: string | null },
 ): Promise<void> {
   const headers = new Headers({ Accept: "text/event-stream" });
-  const token = getAccessToken();
+  const token = opts?.token ?? getAccessToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
   const res = await fetch(apiUrl(`${AGENT_RUNS_BASE}/${encodeURIComponent(runId)}/events`), {
     headers,

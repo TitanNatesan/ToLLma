@@ -2,12 +2,10 @@
 
 import logging
 import sys
-import time
-import uuid
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from tollms.api.analytics.router import router as analytics_router
 from tollms.api.analytics_api.router import router as analytics_api_router
@@ -23,7 +21,6 @@ from tollms.api.admin.router import router as admin_router
 from tollms.api.budgets.router import router as budgets_router
 from tollms.api.keys.router import router as keys_router
 from tollms.api.public_gateway.router import router as public_gateway_router
-from tollms.services.admin import activity as admin_activity
 from tollms.api.health.router import router as health_router
 from tollms.api.models.router import router as models_router
 from tollms.api.notifications.router import router as notifications_router
@@ -57,81 +54,44 @@ from tollms.api.search.router import router as search_router
 from tollms.api.shares.router import router as shares_router
 from tollms.core.config import get_settings
 from tollms.core.exceptions import register_handlers
-from tollms.core.security import ACCESS_COOKIE, decode_token
+from tollms.api.lifespan import (
+    configure_core_ports,
+    log_scheduler_ownership,
+    log_seam_visibility,
+    register_kb_purge_backends,
+    shutdown_generations,
+    start_schedulers,
+    stop_schedulers,
+    sweep_stale_generations,
+)
+from tollms.api.middleware import add_access_log, add_security_headers
 from tollms.services import cache as cache_service
 from tollms.services import generation as generation_engine
-from tollms.services.jobs import scheduler as jobs_scheduler
 from tollms.services.prompt_logging import queue as promptlog_queue
-from tollms.services.model_repository import scheduler as repository_scheduler
-from tollms.services.observability.events import emit as emit_event
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    configure_core_ports()
     await cache_service.connect()
-    _sweep_stale_generations("backend restarted")
+    sweep_stale_generations("backend restarted")
     await generation_engine.manager.clear_all_cached_state()
-    repository_scheduler.start()
-    jobs_scheduler.start()
+    start_schedulers()
+    log_scheduler_ownership()
+    log_seam_visibility()
     promptlog_queue.start()
-    from tollms.api.kb import purge as kb_purge
-
-    kb_purge.register_default_backends()
+    register_kb_purge_backends()
     yield
     promptlog_queue.stop()
-    await _shutdown_generations()
-    jobs_scheduler.shutdown()
-    repository_scheduler.shutdown()
+    await shutdown_generations("backend shutting down")
+    stop_schedulers()
     await cache_service.disconnect()
 
 
-def _sweep_stale_generations(reason: str) -> None:
-    """Startup: tasks are gone, so any RUNNING row is dead — mark FAILED."""
-    from tollms.db.session import SessionLocal
-    from tollms.services.generation import sweep_stale_running
-
-    db = SessionLocal()
-    try:
-        sweep_stale_running(db, reason=reason)
-    finally:
-        db.close()
-
-
-async def _shutdown_generations() -> None:
-    """Shutdown: stop drivers, persist partial text as FAILED."""
-    import asyncio
-
-    from tollms.db.session import SessionLocal
-    from tollms.services.generation import sweep_stale_running
-
-    tasks = generation_engine.manager.shutdown_tasks("backend shutting down")
-    if tasks:
-        await asyncio.wait(tasks, timeout=10.0)
-    db = SessionLocal()
-    try:
-        sweep_stale_running(db, reason="backend shutting down")
-    finally:
-        db.close()
-
-
-def _admin_actor(request: Request) -> str:
-    """User id behind an admin read, best-effort. Never raises (audit only)."""
-    try:
-        token: str | None = None
-        auth = request.headers.get("authorization", "")
-        if auth.lower().startswith("bearer "):
-            token = auth[7:].strip() or None
-        if token is None:
-            token = request.cookies.get(ACCESS_COOKIE)
-        payload = decode_token(token) if token else None
-        if payload is not None and payload.get("type") == "access":
-            return str(payload.get("sub") or "anonymous")
-    except Exception:
-        logging.getLogger(__name__).warning("admin actor decode failed", exc_info=True)
-    return "anonymous"
-
-
 def create_app() -> FastAPI:
+    # Wire services impls into core ports (import-time so non-lifespan
+    # entry points — scheduler jobs, tests — get the same wiring).
+    configure_core_ports()
     settings = get_settings()
     logging.basicConfig(
         level=settings.log_level,
@@ -164,46 +124,8 @@ def create_app() -> FastAPI:
     )
     register_handlers(app)
 
-    @app.middleware("http")
-    async def security_headers(request: Request, call_next):
-        response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-        if get_settings().environment == "prod":
-            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-        if request.url.path.startswith("/api/") or request.url.path.startswith("/v1/"):
-            response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
-        return response
-
-    @app.middleware("http")
-    async def access_log(request: Request, call_next):
-        request_id = uuid.uuid4().hex[:8]
-        start = time.monotonic()
-        admin_activity.request_started()
-        try:
-            response = await call_next(request)
-            logger.info(
-                "%s %s %s -> %s %.0fms ua=%s",
-                request_id, request.method, request.url.path,
-                response.status_code, (time.monotonic() - start) * 1000,
-                request.headers.get("user-agent", "?")[:80],
-            )
-            if request.url.path.startswith("/api/admin"):
-                emit_event(
-                    "admin.read",
-                    user_id=_admin_actor(request),
-                    method=request.method,
-                    path=request.url.path,
-                    status=response.status_code,
-                )
-            return response
-        except Exception:
-            logger.exception("%s %s %s failed", request_id, request.method, request.url.path)
-            raise
-        finally:
-            admin_activity.request_finished()
+    add_security_headers(app)
+    add_access_log(app, logger=logger)
 
     app.include_router(health_router)
     app.include_router(auth_router)

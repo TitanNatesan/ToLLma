@@ -23,6 +23,8 @@ from tollms.api.conversations.service import (
     create_conversation,
 )
 from tollms.api.gateway import service as gateway_service
+from tollms.api.gateway import stream_service as _stream_service
+from tollms.api.gateway import tree_service as _tree_service
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.keys.service import ensure_primary_key
 from tollms.core.exceptions import ConflictError, NotFoundError
@@ -195,7 +197,7 @@ def test_failed_sibling_persists_and_retry_creates_another(db: Session, client, 
     failed.error = "provider blew up"
     db.commit()
 
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _FakeAdapter("second answer"))
+    monkeypatch.setattr(_tree_service, "build_adapter", lambda *a, **k: _FakeAdapter("second answer"))
 
     async def _retry():
         result = await gateway_service.start_regeneration(
@@ -234,7 +236,7 @@ def test_concurrent_duplicate_submissions_do_not_corrupt_tree(db: Session, clien
     user_factory()
     provider = provider_factory()
     model = model_factory(provider["id"])
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _SlowAdapter(delay=0.02))
+    monkeypatch.setattr(_stream_service, "build_adapter", lambda *a, **k: _SlowAdapter(delay=0.02))
 
     ckey = f"key-{uuid.uuid4().hex}"
 

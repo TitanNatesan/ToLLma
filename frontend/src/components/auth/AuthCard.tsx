@@ -3,9 +3,8 @@
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { motion } from "framer-motion";
 import { Eye, EyeOff, KeyRound, Loader2, Lock, Mail, ShieldCheck, User as UserIcon } from "lucide-react";
-import { Button } from "@/components/ui/primitives";
+import { Button, Card, CardContent } from "@/components/ui/primitives";
 import { Logo } from "@/components/ui/Logo";
 import { ApiError, googleLoginUrl, login } from "@/services/api";
 import { signupWithAge } from "@/services/trust";
@@ -46,13 +45,53 @@ function AuthLegalFooter() {
   );
 }
 
+/**
+ * Brand side of the login-04 split card (md+ only; the form side carries its
+ * own logo below md). Purely presentational: no buttons, no placeholder
+ * imagery and no placeholder marketing copy — every auth action stays on
+ * the form side and is wired to the real email/Google flows.
+ */
+function AuthBrandPanel() {
+  return (
+    <div className="relative hidden flex-col justify-between overflow-hidden bg-zinc-950 p-8 md:flex">
+      <div className="pointer-events-none absolute -top-24 -right-24 size-72 rounded-full bg-tollma-600/25 blur-3xl" aria-hidden />
+      <div className="pointer-events-none absolute -bottom-24 -left-24 size-72 rounded-full bg-sky-500/15 blur-3xl" aria-hidden />
+      <Logo size="lg" />
+      <div className="relative">
+        <h2 className="text-xl font-bold tracking-tight text-white">
+          One workspace for every model.
+        </h2>
+        <p className="mt-2 text-sm leading-relaxed text-zinc-400">
+          Route across providers, enforce guardrails, and audit every run — from a single secure session.
+        </p>
+        <ul className="mt-5 flex flex-col gap-2.5 text-xs text-zinc-300">
+          <li className="flex items-center gap-2">
+            <ShieldCheck className="size-3.5 shrink-0 text-tollma-500" aria-hidden />
+            Guardrails and approvals before spend happens
+          </li>
+          <li className="flex items-center gap-2">
+            <KeyRound className="size-3.5 shrink-0 text-tollma-500" aria-hidden />
+            Google SSO or email and password — your choice
+          </li>
+          <li className="flex items-center gap-2">
+            <Lock className="size-3.5 shrink-0 text-tollma-500" aria-hidden />
+            httpOnly session cookies, refreshed silently
+          </li>
+        </ul>
+      </div>
+      <p className="relative text-[11px] leading-relaxed text-zinc-500">
+        Protected by rate-limited auth and single-use verification links.
+      </p>
+    </div>
+  );
+}
+
 export function AuthCard({ initialMode = "login" }: AuthCardProps) {
   const router = useRouter();
   const setUser = useAuthStore((s) => s.setUser);
   const setAccessToken = useAuthStore((s) => s.setAccessToken);
 
   const [mode, setMode] = useState<"login" | "signup">(initialMode);
-  const isFlipped = mode === "signup";
 
   // Login form state
   const [loginEmail, setLoginEmail] = useState("");
@@ -253,10 +292,7 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
       // Email verification gate: 2xx with verification_sent !== false
       // (absent on old backends, whose signup always initiates) means a
       // verification mail went out — toast and land on the login form,
-      // preserving invite context. Flip the card explicitly as well: the
-      // post-signup URL change may not remount this component (in-app mode
-      // switches use history.pushState), which would leave the signup face
-      // visible. Explicit false keeps legacy auto-login.
+      // preserving invite context. Explicit false keeps legacy auto-login.
       if (
         (res as { verification_sent?: boolean }).verification_sent !== false
       ) {
@@ -291,413 +327,405 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
       <div className="pointer-events-none absolute -bottom-40 -left-40 size-96 rounded-full bg-sky-500/15 blur-3xl" />
       <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(#27272a_1px,transparent_1px)] [background-size:24px_24px] opacity-30" />
 
-      {/* 3D Flip Container — grid stacks both faces so the shell sizes to
-          the taller card. Content hugs its height; only viewports shorter
-          than the card scroll internally (never shrink text for zoom users). */}
-      <div className="relative max-h-[92dvh] w-full max-w-md overflow-y-auto [perspective:1200px]">
-        <motion.div
-          className="relative grid w-full [transform-style:preserve-3d]"
-          animate={{ rotateY: isFlipped ? 180 : 0 }}
-          transition={{ duration: 0.55, ease: [0.16, 1, 0.3, 1] }}
-        >
-          {/* ==================== FRONT: LOGIN CARD ==================== */}
-          <div
-            className="relative col-start-1 row-start-1 w-full overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/90 p-6 pt-7 shadow-2xl backdrop-blur-[var(--glass-blur)] [backface-visibility:hidden] sm:p-7"
-            style={{
-              pointerEvents: isFlipped ? "none" : "auto",
-            }}
-          >
-            <div aria-hidden className="absolute inset-x-8 top-0 h-px bg-gradient-to-r from-transparent via-tollma-500/70 to-transparent" />
-            {/* Header */}
-            <div className="mb-4 flex flex-col items-center text-center">
-              <Logo size="lg" className="mb-2" />
-              <h1 className="text-xl font-bold tracking-tight text-white">
-                Welcome back
-              </h1>
-              <p className="mt-1 text-xs text-zinc-400">
-                Log in to access your models, gateways, and workspaces
-              </p>
-            </div>
-
-            {/* Login Form */}
-            {oauthNotice && (
-              <div
-                className="mb-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-300"
-                data-testid="oauth-cancelled-notice"
-                role="status"
-              >
-                {oauthNotice}
-              </div>
-            )}
-            <form onSubmit={handleLogin} className="space-y-3">
-              <div className="space-y-1">
-                <label htmlFor="login-email" className="text-xs font-medium text-zinc-300">Email</label>
-                <div className="relative flex items-center">
-                  <Mail className="pointer-events-none absolute left-3 size-4 text-zinc-500" />
-                  <input
-                    type="email"
-                    required
-                    autoComplete="email"
-                    placeholder="name@company.com"
-                    value={loginEmail}
-                    onChange={(e) => setLoginEmail(e.target.value)}
-                    readOnly={inviteEmail !== null}
-                    title={inviteEmail ? "Email is locked to your invitation" : undefined}
-                    id="login-email"
-                    data-testid="login-email"
-                    className="h-10 w-full rounded-[var(--radius-sm,8px)] border border-zinc-700 bg-zinc-800/80 pl-9 pr-3 text-sm text-white placeholder-zinc-500 transition-colors focus:border-tollma-500 focus:outline-none focus:ring-1 focus:ring-tollma-500/50"
-                  />
-                </div>
-                {inviteEmail && (
-                  <p className="text-[11px] text-zinc-500" data-testid="login-invite-note">
-                    Locked to your invitation email. After login you&apos;ll land on the invitation.
-                  </p>
-                )}
-              </div>
-
-              <div className="space-y-1">
-                <label htmlFor="login-password" className="text-xs font-medium text-zinc-300">Password</label>
-                <div className="relative flex items-center">
-                  <Lock className="pointer-events-none absolute left-3 size-4 text-zinc-500" />
-                  <input
-                    type={showLoginPassword ? "text" : "password"}
-                    required
-                    autoComplete="current-password"
-                    placeholder="••••••••"
-                    value={loginPassword}
-                    onChange={(e) => setLoginPassword(e.target.value)}
-                    onKeyUp={onCapsKey}
-                    id="login-password"
-                    data-testid="login-password"
-                    className="h-10 w-full rounded-[var(--radius-sm,8px)] border border-zinc-700 bg-zinc-800/80 pl-9 pr-10 text-sm text-white placeholder-zinc-500 transition-colors focus:border-tollma-500 focus:outline-none focus:ring-1 focus:ring-tollma-500/50"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowLoginPassword(!showLoginPassword)}
-                    aria-label={ showLoginPassword ? "Hide password" : "Show password" }
-                    aria-pressed={showLoginPassword}
-                    className="absolute right-3 text-zinc-500 hover:text-zinc-300 transition-colors"
-                  >
-                    {showLoginPassword ? (
-                      <EyeOff className="size-4" />
-                    ) : (
-                      <Eye className="size-4" />
-                    )}
-                  </button>
-                </div>
-                {capsOn && (
-                  <p className="text-[11px] text-amber-400" role="status">Caps lock is on.</p>
-                )}
-                <div className="flex justify-end pt-1">
-                  <Link
-                    href="/auth/forgot-password"
-                    data-testid="forgot-password-link"
-                    className="text-[11px] text-zinc-400 transition-colors hover:text-zinc-200"
-                  >
-                    Forgot Password?
-                  </Link>
-                </div>
-              </div>
-
-              {loginError && (
-                <div
-                  className="rounded-lg border border-red-500/30 bg-red-500/10 p-2.5 text-xs text-red-400"
-                  role="alert"
-                    data-testid="login-error"
-                >
-                  {loginError}
-                </div>
-              )}
-
-              <Button
-                type="submit"
-                disabled={loginBusy}
-                size="lg"
-                className="w-full"
-                data-testid="login-submit"
-              >
-                {loginBusy ? (
-                  <span className="flex items-center justify-center gap-2">
-                    <Loader2 className="size-4 animate-spin" />
-                    Logging in…
-                  </span>
-                ) : (
-                  "Log In"
-                )}
-              </Button>
-
-              <div className="relative my-3 flex items-center justify-center">
-                <div className="w-full border-t border-zinc-800" />
-                <span className="absolute bg-zinc-900 px-2 text-[11px] text-zinc-500 uppercase">
-                  or
-                </span>
-              </div>
-
-              <Button
-                type="button"
-                variant="outline"
-                className="h-10 w-full rounded-lg border-zinc-700 bg-zinc-800/60 text-xs text-zinc-200 hover:bg-zinc-800 hover:text-white"
-                onClick={() => {
-                  window.location.href = googleLoginUrl();
-                }}
-                data-testid="login-google"
-              >
-                <svg className="mr-2 size-4" viewBox="0 0 24 24">
-                  <path
-                    fill="#4285F4"
-                    d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
-                  />
-                  <path
-                    fill="#EA4335"
-                    d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
-                  />
-                </svg>
-                Sign in with Google
-              </Button>
-            </form>
-
-            <div className="mt-4 flex items-center justify-center gap-3 text-[11px] text-zinc-500">
-              <span className="inline-flex items-center gap-1"><ShieldCheck className="size-3 text-tollma-500" aria-hidden /> Encrypted credentials</span>
-              <span aria-hidden>·</span>
-              <span className="inline-flex items-center gap-1"><KeyRound className="size-3 text-tollma-500" aria-hidden /> SSO via Google</span>
-            </div>
-
-            <div className="mt-2.5 text-center text-xs text-zinc-400">
-              No account?{" "}
-              <button
-                type="button"
-                onClick={switchToSignup}
-                className="font-medium text-white underline underline-offset-4 hover:text-tollma-300 transition-colors cursor-pointer"
-              >
-                Sign up
-              </button>
-            </div>
-          </div>
-
-          {/* ==================== BACK: SIGNUP CARD ==================== */}
-          <div
-            className="relative col-start-1 row-start-1 w-full overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/90 p-6 pt-7 shadow-2xl backdrop-blur-xl [backface-visibility:hidden] [transform:rotateY(180deg)] sm:p-7"
-            style={{
-              pointerEvents: isFlipped ? "auto" : "none",
-            }}
-          >
-            <div aria-hidden className="absolute inset-x-8 top-0 h-px bg-gradient-to-r from-transparent via-tollma-500/70 to-transparent" />
-            {/* Header */}
-            <div className="mb-4 flex flex-col items-center text-center">
-              <Logo size="lg" className="mb-2" />
-              <h1 className="text-xl font-bold tracking-tight text-white">
-                Create an account
-              </h1>
-              <p className="mt-1 text-xs text-zinc-400">
-                Join ToLLma and start orchestrating your models & agents
-              </p>
-            </div>
-
-            {/* Signup Form */}
-            <form onSubmit={handleSignup} className="space-y-3">
-              <div className="space-y-1">
-                <label htmlFor="signup-name" className="text-xs font-medium text-zinc-300">
-                  Full name <span className="text-zinc-500">(optional)</span>
-                </label>
-                <div className="relative flex items-center">
-                  <UserIcon className="pointer-events-none absolute left-3 size-4 text-zinc-500" />
-                  <input
-                    placeholder="Alex Rivera"
-                    autoComplete="name"
-                    value={signupFullName}
-                    onChange={(e) => setSignupFullName(e.target.value)}
-                    id="signup-name"
-                    data-testid="signup-name"
-                    className="h-10 w-full rounded-[var(--radius-sm,8px)] border border-zinc-700 bg-zinc-800/80 pl-9 pr-3 text-sm text-white placeholder-zinc-500 transition-colors focus:border-tollma-500 focus:outline-none focus:ring-1 focus:ring-tollma-500/50"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <label htmlFor="signup-email" className="text-xs font-medium text-zinc-300">Email</label>
-                <div className="relative flex items-center">
-                  <Mail className="pointer-events-none absolute left-3 size-4 text-zinc-500" />
-                  <input
-                    type="email"
-                    required
-                    autoComplete="email"
-                    placeholder="name@company.com"
-                    value={signupEmail}
-                    onChange={(e) => setSignupEmail(e.target.value)}
-                    readOnly={inviteEmail !== null}
-                    title={inviteEmail ? "Email is locked to your invitation" : undefined}
-                    id="signup-email"
-                    data-testid="signup-email"
-                    className="h-10 w-full rounded-[var(--radius-sm,8px)] border border-zinc-700 bg-zinc-800/80 pl-9 pr-3 text-sm text-white placeholder-zinc-500 transition-colors focus:border-tollma-500 focus:outline-none focus:ring-1 focus:ring-tollma-500/50"
-                  />
-                </div>
-                {inviteEmail && (
-                  <p className="text-[11px] text-zinc-500" data-testid="signup-invite-note">
-                    Locked to your invitation email. After signup you&apos;ll land on the invitation.
-                  </p>
-                )}
-              </div>
-
-              <div className="space-y-1">
-                <label htmlFor="signup-password" className="text-xs font-medium text-zinc-300">Password</label>
-                <div className="relative flex items-center">
-                  <Lock className="pointer-events-none absolute left-3 size-4 text-zinc-500" />
-                  <input
-                    type={showSignupPassword ? "text" : "password"}
-                    required
-                    autoComplete="new-password"
-                    placeholder="8+ characters"
-                    minLength={8}
-                    value={signupPassword}
-                    onChange={(e) => setSignupPassword(e.target.value)}
-                    onKeyUp={onCapsKey}
-                    id="signup-password"
-                    data-testid="signup-password"
-                    aria-describedby="signup-strength"
-                    className="h-10 w-full rounded-[var(--radius-sm,8px)] border border-zinc-700 bg-zinc-800/80 pl-9 pr-10 text-sm text-white placeholder-zinc-500 transition-colors focus:border-tollma-500 focus:outline-none focus:ring-1 focus:ring-tollma-500/50"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowSignupPassword(!showSignupPassword)}
-                    aria-label={ showSignupPassword ? "Hide password" : "Show password" }
-                    aria-pressed={showSignupPassword}
-                    className="absolute right-3 text-zinc-500 hover:text-zinc-300 transition-colors"
-                  >
-                    {showSignupPassword ? (
-                      <EyeOff className="size-4" />
-                    ) : (
-                      <Eye className="size-4" />
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              {signupPassword.length > 0 && (
-                <div className="flex items-center gap-1.5" id="signup-strength" aria-live="polite">
-                  <div className="flex flex-1 gap-1" aria-hidden>
-                    {[1, 2, 3, 4].map((i) => (
-                      <span
-                        key={i}
-                        className={`h-1 flex-1 rounded-full ${i <= signupStrength ? (signupStrength <= 1 ? "bg-red-500" : signupStrength === 2 ? "bg-amber-400" : "bg-tollma-500") : "bg-zinc-700"}`}
-                      />
-                    ))}
+      {/* login-04 split card: form side + brand panel. Single Card (not a 3D
+          flip pair) so only the active mode mounts — one landmark, one set of
+          testids. Content hugs its height; only viewports shorter than the
+          card scroll internally (never shrink text for zoom users). */}
+      <div className="relative max-h-[92dvh] w-full max-w-4xl overflow-y-auto">
+        <Card className="w-full overflow-hidden p-0 shadow-2xl">
+          <CardContent className="grid gap-0 p-0 md:grid-cols-2">
+            {/* ==================== FORM SIDE ==================== */}
+            <div className="flex min-w-0 flex-col justify-center p-6 sm:p-8">
+              {mode === "login" ? (
+                <>
+                  {/* Header */}
+                  <div className="mb-4 flex flex-col items-center text-center">
+                    <Logo size="lg" className="mb-2 md:hidden" />
+                    <h1 className="text-xl font-bold tracking-tight text-white">
+                      Welcome back
+                    </h1>
+                    <p className="mt-1 text-xs text-zinc-400">
+                      Log in to access your models, gateways, and workspaces
+                    </p>
                   </div>
-                  <span className="text-[10px] text-zinc-500">
-                    {signupStrengthLabels[signupStrength]}
-                  </span>
-                </div>
+
+                  {/* Login Form */}
+                  {oauthNotice && (
+                    <div
+                      className="mb-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-300"
+                      data-testid="oauth-cancelled-notice"
+                      role="status"
+                    >
+                      {oauthNotice}
+                    </div>
+                  )}
+                  <form onSubmit={handleLogin} className="space-y-3">
+                    <div className="space-y-1">
+                      <label htmlFor="login-email" className="text-xs font-medium text-zinc-300">Email</label>
+                      <div className="relative flex items-center">
+                        <Mail className="pointer-events-none absolute left-3 size-4 text-zinc-500" />
+                        <input
+                          type="email"
+                          required
+                          autoComplete="email"
+                          placeholder="name@company.com"
+                          value={loginEmail}
+                          onChange={(e) => setLoginEmail(e.target.value)}
+                          readOnly={inviteEmail !== null}
+                          title={inviteEmail ? "Email is locked to your invitation" : undefined}
+                          id="login-email"
+                          data-testid="login-email"
+                          className="h-10 w-full rounded-[var(--radius-sm,8px)] border border-zinc-700 bg-zinc-800/80 pl-9 pr-3 text-sm text-white placeholder-zinc-500 transition-colors focus:border-tollma-500 focus:outline-none focus:ring-1 focus:ring-tollma-500/50"
+                        />
+                      </div>
+                      {inviteEmail && (
+                        <p className="text-[11px] text-zinc-500" data-testid="login-invite-note">
+                          Locked to your invitation email. After login you&apos;ll land on the invitation.
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="space-y-1">
+                      <label htmlFor="login-password" className="text-xs font-medium text-zinc-300">Password</label>
+                      <div className="relative flex items-center">
+                        <Lock className="pointer-events-none absolute left-3 size-4 text-zinc-500" />
+                        <input
+                          type={showLoginPassword ? "text" : "password"}
+                          required
+                          autoComplete="current-password"
+                          placeholder="••••••••"
+                          value={loginPassword}
+                          onChange={(e) => setLoginPassword(e.target.value)}
+                          onKeyUp={onCapsKey}
+                          id="login-password"
+                          data-testid="login-password"
+                          className="h-10 w-full rounded-[var(--radius-sm,8px)] border border-zinc-700 bg-zinc-800/80 pl-9 pr-10 text-sm text-white placeholder-zinc-500 transition-colors focus:border-tollma-500 focus:outline-none focus:ring-1 focus:ring-tollma-500/50"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowLoginPassword(!showLoginPassword)}
+                          aria-label={ showLoginPassword ? "Hide password" : "Show password" }
+                          aria-pressed={showLoginPassword}
+                          className="absolute right-3 text-zinc-500 hover:text-zinc-300 transition-colors"
+                        >
+                          {showLoginPassword ? (
+                            <EyeOff className="size-4" />
+                          ) : (
+                            <Eye className="size-4" />
+                          )}
+                        </button>
+                      </div>
+                      {capsOn && (
+                        <p className="text-[11px] text-amber-400" role="status">Caps lock is on.</p>
+                      )}
+                      <div className="flex justify-end pt-1">
+                        <Link
+                          href="/auth/forgot-password"
+                          data-testid="forgot-password-link"
+                          className="text-[11px] text-zinc-400 transition-colors hover:text-zinc-200"
+                        >
+                          Forgot Password?
+                        </Link>
+                      </div>
+                    </div>
+
+                    {loginError && (
+                      <div
+                        className="rounded-lg border border-red-500/30 bg-red-500/10 p-2.5 text-xs text-red-400"
+                        role="alert"
+                          data-testid="login-error"
+                      >
+                        {loginError}
+                      </div>
+                    )}
+
+                    <Button
+                      type="submit"
+                      disabled={loginBusy}
+                      size="lg"
+                      className="w-full"
+                      data-testid="login-submit"
+                    >
+                      {loginBusy ? (
+                        <span className="flex items-center justify-center gap-2">
+                          <Loader2 className="size-4 animate-spin" />
+                          Logging in…
+                        </span>
+                      ) : (
+                        "Log In"
+                      )}
+                    </Button>
+
+                    <div className="relative my-3 flex items-center justify-center">
+                      <div className="w-full border-t border-zinc-800" />
+                      <span className="absolute bg-zinc-900 px-2 text-[11px] text-zinc-500 uppercase">
+                        or
+                      </span>
+                    </div>
+
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-10 w-full rounded-lg border-zinc-700 bg-zinc-800/60 text-xs text-zinc-200 hover:bg-zinc-800 hover:text-white"
+                      onClick={() => {
+                        window.location.href = googleLoginUrl();
+                      }}
+                      data-testid="login-google"
+                    >
+                      <svg className="mr-2 size-4" viewBox="0 0 24 24">
+                        <path
+                          fill="#4285F4"
+                          d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+                        />
+                        <path
+                          fill="#34A853"
+                          d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                        />
+                        <path
+                          fill="#FBBC05"
+                          d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
+                        />
+                        <path
+                          fill="#EA4335"
+                          d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
+                        />
+                      </svg>
+                      Sign in with Google
+                    </Button>
+                  </form>
+
+                  <div className="mt-4 flex items-center justify-center gap-3 text-[11px] text-zinc-500">
+                    <span className="inline-flex items-center gap-1"><ShieldCheck className="size-3 text-tollma-500" aria-hidden /> Encrypted credentials</span>
+                    <span aria-hidden>·</span>
+                    <span className="inline-flex items-center gap-1"><KeyRound className="size-3 text-tollma-500" aria-hidden /> SSO via Google</span>
+                  </div>
+
+                  <div className="mt-2.5 text-center text-xs text-zinc-400">
+                    No account?{" "}
+                    <button
+                      type="button"
+                      onClick={switchToSignup}
+                      className="font-medium text-white underline underline-offset-4 hover:text-tollma-300 transition-colors cursor-pointer"
+                    >
+                      Sign up
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  {/* Header */}
+                  <div className="mb-4 flex flex-col items-center text-center">
+                    <Logo size="lg" className="mb-2 md:hidden" />
+                    <h1 className="text-xl font-bold tracking-tight text-white">
+                      Create an account
+                    </h1>
+                    <p className="mt-1 text-xs text-zinc-400">
+                      Join ToLLma and start orchestrating your models & agents
+                    </p>
+                  </div>
+
+                  {/* Signup Form */}
+                  <form onSubmit={handleSignup} className="space-y-3">
+                    <div className="space-y-1">
+                      <label htmlFor="signup-name" className="text-xs font-medium text-zinc-300">
+                        Full name <span className="text-zinc-500">(optional)</span>
+                      </label>
+                      <div className="relative flex items-center">
+                        <UserIcon className="pointer-events-none absolute left-3 size-4 text-zinc-500" />
+                        <input
+                          placeholder="Alex Rivera"
+                          autoComplete="name"
+                          value={signupFullName}
+                          onChange={(e) => setSignupFullName(e.target.value)}
+                          id="signup-name"
+                          data-testid="signup-name"
+                          className="h-10 w-full rounded-[var(--radius-sm,8px)] border border-zinc-700 bg-zinc-800/80 pl-9 pr-3 text-sm text-white placeholder-zinc-500 transition-colors focus:border-tollma-500 focus:outline-none focus:ring-1 focus:ring-tollma-500/50"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label htmlFor="signup-email" className="text-xs font-medium text-zinc-300">Email</label>
+                      <div className="relative flex items-center">
+                        <Mail className="pointer-events-none absolute left-3 size-4 text-zinc-500" />
+                        <input
+                          type="email"
+                          required
+                          autoComplete="email"
+                          placeholder="name@company.com"
+                          value={signupEmail}
+                          onChange={(e) => setSignupEmail(e.target.value)}
+                          readOnly={inviteEmail !== null}
+                          title={inviteEmail ? "Email is locked to your invitation" : undefined}
+                          id="signup-email"
+                          data-testid="signup-email"
+                          className="h-10 w-full rounded-[var(--radius-sm,8px)] border border-zinc-700 bg-zinc-800/80 pl-9 pr-3 text-sm text-white placeholder-zinc-500 transition-colors focus:border-tollma-500 focus:outline-none focus:ring-1 focus:ring-tollma-500/50"
+                        />
+                      </div>
+                      {inviteEmail && (
+                        <p className="text-[11px] text-zinc-500" data-testid="signup-invite-note">
+                          Locked to your invitation email. After signup you&apos;ll land on the invitation.
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="space-y-1">
+                      <label htmlFor="signup-password" className="text-xs font-medium text-zinc-300">Password</label>
+                      <div className="relative flex items-center">
+                        <Lock className="pointer-events-none absolute left-3 size-4 text-zinc-500" />
+                        <input
+                          type={showSignupPassword ? "text" : "password"}
+                          required
+                          autoComplete="new-password"
+                          placeholder="8+ characters"
+                          minLength={8}
+                          value={signupPassword}
+                          onChange={(e) => setSignupPassword(e.target.value)}
+                          onKeyUp={onCapsKey}
+                          id="signup-password"
+                          data-testid="signup-password"
+                          aria-describedby="signup-strength"
+                          className="h-10 w-full rounded-[var(--radius-sm,8px)] border border-zinc-700 bg-zinc-800/80 pl-9 pr-10 text-sm text-white placeholder-zinc-500 transition-colors focus:border-tollma-500 focus:outline-none focus:ring-1 focus:ring-tollma-500/50"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowSignupPassword(!showSignupPassword)}
+                          aria-label={ showSignupPassword ? "Hide password" : "Show password" }
+                          aria-pressed={showSignupPassword}
+                          className="absolute right-3 text-zinc-500 hover:text-zinc-300 transition-colors"
+                        >
+                          {showSignupPassword ? (
+                            <EyeOff className="size-4" />
+                          ) : (
+                            <Eye className="size-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    {signupPassword.length > 0 && (
+                      <div className="flex items-center gap-1.5" id="signup-strength" aria-live="polite">
+                        <div className="flex flex-1 gap-1" aria-hidden>
+                          {[1, 2, 3, 4].map((i) => (
+                            <span
+                              key={i}
+                              className={`h-1 flex-1 rounded-full ${i <= signupStrength ? (signupStrength <= 1 ? "bg-red-500" : signupStrength === 2 ? "bg-amber-400" : "bg-tollma-500") : "bg-zinc-700"}`}
+                            />
+                          ))}
+                        </div>
+                        <span className="text-[10px] text-zinc-500">
+                          {signupStrengthLabels[signupStrength]}
+                        </span>
+                      </div>
+                    )}
+                    {capsOn && (
+                      <p className="text-[11px] text-amber-400" role="status">Caps lock is on.</p>
+                    )}
+                    {signupError && (
+                      <div
+                        className="rounded-lg border border-red-500/30 bg-red-500/10 p-2 text-xs text-red-400"
+                        role="alert"
+                          data-testid="signup-error"
+                      >
+                        {signupError}
+                      </div>
+                    )}
+
+                    <label className="flex cursor-pointer items-start gap-2 text-xs text-zinc-300 select-none">
+                      <input
+                        type="checkbox"
+                        checked={signupAgeConfirmed}
+                        onChange={(e) => {
+                          setSignupAgeConfirmed(e.target.checked);
+                          setSignupError(null);
+                        }}
+                        data-testid="signup-age-confirm"
+                        className="mt-0.5 size-4 shrink-0 cursor-pointer rounded accent-tollma-500"
+                      />
+                      <span>I confirm I am 18 years or older.</span>
+                    </label>
+
+                    <Button
+                      type="submit"
+                      disabled={signupBusy}
+                      size="lg"
+                      className="w-full"
+                      data-testid="signup-submit"
+                    >
+                      {signupBusy ? (
+                        <span className="flex items-center justify-center gap-2">
+                          <Loader2 className="size-4 animate-spin" />
+                          Creating account…
+                        </span>
+                      ) : (
+                        "Create Account"
+                      )}
+                    </Button>
+
+                    <div className="relative my-3 flex items-center justify-center">
+                      <div className="w-full border-t border-zinc-800" />
+                      <span className="absolute bg-zinc-900 px-2 text-[11px] text-zinc-500 uppercase">
+                        or
+                      </span>
+                    </div>
+
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-10 w-full rounded-lg border-zinc-700 bg-zinc-800/60 text-xs text-zinc-200 hover:bg-zinc-800 hover:text-white"
+                      onClick={() => {
+                        window.location.href = googleLoginUrl();
+                      }}
+                      data-testid="signup-google"
+                    >
+                      <svg className="mr-2 size-4" viewBox="0 0 24 24">
+                        <path
+                          fill="#4285F4"
+                          d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+                        />
+                        <path
+                          fill="#34A853"
+                          d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                        />
+                        <path
+                          fill="#FBBC05"
+                          d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
+                        />
+                        <path
+                          fill="#EA4335"
+                          d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
+                        />
+                      </svg>
+                      Sign up with Google
+                    </Button>
+                  </form>
+
+                  <div className="mt-4 flex items-center justify-center gap-3 text-[11px] text-zinc-500">
+                    <span className="inline-flex items-center gap-1"><ShieldCheck className="size-3 text-tollma-500" aria-hidden /> Encrypted credentials</span>
+                    <span aria-hidden>·</span>
+                    <span className="inline-flex items-center gap-1"><KeyRound className="size-3 text-tollma-500" aria-hidden /> SSO via Google</span>
+                  </div>
+
+                  <div className="mt-2.5 text-center text-xs text-zinc-400">
+                    Have an account?{" "}
+                    <button
+                      type="button"
+                      onClick={switchToLogin}
+                      className="font-medium text-white underline underline-offset-4 hover:text-tollma-300 transition-colors cursor-pointer"
+                    >
+                      Log in
+                    </button>
+                  </div>
+                </>
               )}
-              {capsOn && (
-                <p className="text-[11px] text-amber-400" role="status">Caps lock is on.</p>
-              )}
-              {signupError && (
-                <div
-                  className="rounded-lg border border-red-500/30 bg-red-500/10 p-2 text-xs text-red-400"
-                  role="alert"
-                    data-testid="signup-error"
-                >
-                  {signupError}
-                </div>
-              )}
-
-              <label className="flex cursor-pointer items-start gap-2 text-xs text-zinc-300 select-none">
-                <input
-                  type="checkbox"
-                  checked={signupAgeConfirmed}
-                  onChange={(e) => {
-                    setSignupAgeConfirmed(e.target.checked);
-                    setSignupError(null);
-                  }}
-                  data-testid="signup-age-confirm"
-                  className="mt-0.5 size-4 shrink-0 cursor-pointer rounded accent-tollma-500"
-                />
-                <span>I confirm I am 18 years or older.</span>
-              </label>
-
-              <Button
-                type="submit"
-                disabled={signupBusy}
-                size="lg"
-                className="w-full"
-                data-testid="signup-submit"
-              >
-                {signupBusy ? (
-                  <span className="flex items-center justify-center gap-2">
-                    <Loader2 className="size-4 animate-spin" />
-                    Creating account…
-                  </span>
-                ) : (
-                  "Create Account"
-                )}
-              </Button>
-
-              <div className="relative my-3 flex items-center justify-center">
-                <div className="w-full border-t border-zinc-800" />
-                <span className="absolute bg-zinc-900 px-2 text-[11px] text-zinc-500 uppercase">
-                  or
-                </span>
-              </div>
-
-              <Button
-                type="button"
-                variant="outline"
-                className="h-10 w-full rounded-lg border-zinc-700 bg-zinc-800/60 text-xs text-zinc-200 hover:bg-zinc-800 hover:text-white"
-                onClick={() => {
-                  window.location.href = googleLoginUrl();
-                }}
-                data-testid="signup-google"
-              >
-                <svg className="mr-2 size-4" viewBox="0 0 24 24">
-                  <path
-                    fill="#4285F4"
-                    d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
-                  />
-                  <path
-                    fill="#EA4335"
-                    d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
-                  />
-                </svg>
-                Sign up with Google
-              </Button>
-            </form>
-
-            <div className="mt-4 flex items-center justify-center gap-3 text-[11px] text-zinc-500">
-              <span className="inline-flex items-center gap-1"><ShieldCheck className="size-3 text-tollma-500" aria-hidden /> Encrypted credentials</span>
-              <span aria-hidden>·</span>
-              <span className="inline-flex items-center gap-1"><KeyRound className="size-3 text-tollma-500" aria-hidden /> SSO via Google</span>
             </div>
 
-            <div className="mt-2.5 text-center text-xs text-zinc-400">
-              Have an account?{" "}
-              <button
-                type="button"
-                onClick={switchToLogin}
-                className="font-medium text-white underline underline-offset-4 hover:text-tollma-300 transition-colors cursor-pointer"
-              >
-                Log in
-              </button>
-            </div>
-          </div>
-        </motion.div>
-        {/* Single legal footer below the flip faces: both faces stay mounted
-            in the DOM (backface-visibility only hides visually), so a footer
-            inside each face would duplicate testids and landmarks. */}
+            {/* ==================== BRAND SIDE ==================== */}
+            <AuthBrandPanel />
+          </CardContent>
+        </Card>
+        {/* Single legal footer below the card: both modes share one Card, so
+            testids and landmarks stay unique. */}
         <div className="mt-3">
           <AuthLegalFooter />
         </div>

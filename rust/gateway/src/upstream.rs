@@ -7,12 +7,12 @@
 
 use crate::{
     costing::UsageTokens,
-    error::{classify_provider_failure, AppError},
+    error::{classify_provider_failure, AppError, ErrorCode},
 };
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
-use std::pin::Pin;
+use std::{pin::Pin, sync::Arc};
 
 /// Subset of `UnifiedProviderRequest` the edge forwards (§4).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -308,11 +308,34 @@ impl StreamUpstream for StubUpstream {
 /// (provider-runtime `require_internal_auth`: 401 without it, 503 when unset server-side)
 /// plus the split §3 service headers. An empty token fails closed with 503
 /// locally — provider-runtime is never sent an unauthenticated request.
-#[derive(Debug, Clone)]
+/// Cap on concurrent provider-runtime calls (RS-04): streaming holds a permit
+/// for the whole stream, not just response headers.
+pub const MAX_INFLIGHT_UPSTREAM: usize = 64;
+
+/// SSE frame bounds (RS-04, bytes): a delimiter-free tail past
+/// `MAX_SSE_FRAME_BYTES` is rejected; `MAX_SSE_BUFFERED_BYTES` backstops the
+/// total unparsed tail. Generous next to real `ProviderStreamChunk` JSON.
+const MAX_SSE_FRAME_BYTES: usize = 256 * 1024;
+const MAX_SSE_BUFFERED_BYTES: usize = 4 * 1024 * 1024;
+/// Compact the consumed prefix once it passes this size, keeping rechunk
+/// amortized-linear (no per-frame reallocation of the tail).
+const SSE_COMPACT_AFTER: usize = 64 * 1024;
+
+#[derive(Clone)]
 pub struct ReqwestUpstream {
     pub base_url: String,
     pub internal_token: String,
     client: reqwest::Client,
+    inflight: Arc<tokio::sync::Semaphore>,
+}
+
+impl std::fmt::Debug for ReqwestUpstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReqwestUpstream")
+            .field("base_url", &self.base_url)
+            .field("internal_token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Split `gateway/0.1.0` into (`gateway`, `0.1.0`) for the separate
@@ -326,11 +349,29 @@ pub fn split_service_identity(identity: &str) -> (String, String) {
 
 impl ReqwestUpstream {
     pub fn new(base_url: &str, internal_token: &str) -> Self {
+        Self::with_max_inflight(base_url, internal_token, MAX_INFLIGHT_UPSTREAM)
+    }
+
+    pub fn with_max_inflight(base_url: &str, internal_token: &str, max_inflight: usize) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').into(),
             internal_token: internal_token.to_string(),
             client: reqwest::Client::new(),
+            inflight: Arc::new(tokio::sync::Semaphore::new(max_inflight.max(1))),
         }
+    }
+
+    /// Fail fast (429 + `Retry-After`) when every permit is in flight —
+    /// queueing unbounded streams would just move the pile-up in-process.
+    fn acquire_upstream_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, AppError> {
+        self.inflight.clone().try_acquire_owned().map_err(|_| {
+            AppError::new(
+                ErrorCode::RateLimited,
+                429,
+                "provider-runtime saturated, retry shortly",
+            )
+            .with_retry_after(1)
+        })
     }
 
     async fn post(
@@ -434,6 +475,12 @@ pub fn classify_upstream_error(status: i64, text: &str) -> AppError {
     classify_provider_failure(text, Some(status)).with_provider(Some(status), None)
 }
 
+/// Byte-level `\n\n` scan (Python parity: provider-runtime delimits SSE frames
+/// with `\n\n`).
+fn find_frame_end(haystack: &[u8]) -> Option<usize> {
+    haystack.windows(2).position(|w| w == b"\n\n")
+}
+
 #[async_trait]
 impl StreamUpstream for ReqwestUpstream {
     async fn invoke_stream(
@@ -441,20 +488,38 @@ impl StreamUpstream for ReqwestUpstream {
         req: &InvokeRequest,
         timeout_secs: f64,
     ) -> Result<ChunkStream, AppError> {
+        let permit = self.acquire_upstream_permit()?;
         let resp = self.post(req, timeout_secs).await?;
         let byte_stream = resp
             .bytes_stream()
             .map_err(|e| classify_provider_failure(&e.to_string(), None));
-        // SSE `data:` frame splitter with backpressure; cancel = drop.
+        // SSE `data:` frame splitter with backpressure; cancel = drop the
+        // stream (no spawned tasks — dropping ends the connection).
+        // Byte buffer + consumed offset: bytes accumulate until a blank line,
+        // frames decode once (split multi-byte chars are safe), and the
+        // consumed prefix is compacted in bulk — amortized-linear, no per-frame
+        // tail copy. Both caps bound a delimiter-free sender.
+        let budget_secs = if req.deadline_ms > 0 {
+            req.deadline_ms as f64 / 1000.0
+        } else {
+            timeout_secs
+        }
+        .max(0.001);
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs_f64(budget_secs);
         let chunk_stream = async_stream::stream! {
-            let mut buf = String::new();
+            let _permit = permit;
+            let mut buf: Vec<u8> = Vec::new();
+            let mut start = 0usize;
             futures::pin_mut!(byte_stream);
-            while let Some(item) = byte_stream.next().await {
-                let bytes = item?;
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(idx) = buf.find("\n\n") {
-                    let frame = buf[..idx].to_string();
-                    buf = buf[idx + 2..].to_string();
+            loop {
+                while let Some(rel) = find_frame_end(&buf[start..]) {
+                    let frame = String::from_utf8_lossy(&buf[start..start + rel]).into_owned();
+                    start += rel + 2;
+                    if start >= SSE_COMPACT_AFTER {
+                        buf.drain(..start);
+                        start = 0;
+                    }
                     for line in frame.lines() {
                         let data = line.strip_prefix("data:").map(|s| s.trim()).unwrap_or("");
                         if data.is_empty() || data == "[DONE]" { continue; }
@@ -463,6 +528,42 @@ impl StreamUpstream for ReqwestUpstream {
                             Err(e) => yield Err(classify_provider_failure(&e.to_string(), None)),
                         }
                     }
+                }
+                let item = match tokio::time::timeout_at(deadline, byte_stream.next()).await {
+                    Ok(item) => item,
+                    Err(_) => {
+                        yield Err(classify_provider_failure(
+                            "provider-runtime stream deadline exceeded (timeout)",
+                            None,
+                        ));
+                        return;
+                    }
+                };
+                match item {
+                    Some(Ok(bytes)) => {
+                        buf.extend_from_slice(bytes.as_ref());
+                        if buf.len() - start > MAX_SSE_BUFFERED_BYTES {
+                            yield Err(classify_provider_failure(
+                                "provider-runtime SSE buffer exceeded limit",
+                                None,
+                            ));
+                            return;
+                        }
+                        if buf.len() - start > MAX_SSE_FRAME_BYTES
+                            && find_frame_end(&buf[start..]).is_none()
+                        {
+                            yield Err(classify_provider_failure(
+                                "provider-runtime SSE frame exceeded limit",
+                                None,
+                            ));
+                            return;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        yield Err(e);
+                        return;
+                    }
+                    None => break,
                 }
             }
         };
@@ -473,6 +574,7 @@ impl StreamUpstream for ReqwestUpstream {
         req: &InvokeRequest,
         timeout_secs: f64,
     ) -> Result<ChatResultData, AppError> {
+        let _permit = self.acquire_upstream_permit()?;
         let resp = self
             .post(
                 &InvokeRequest {
@@ -482,9 +584,13 @@ impl StreamUpstream for ReqwestUpstream {
                 timeout_secs,
             )
             .await?;
-        resp.json::<ChatResultData>()
-            .await
-            .map_err(|e| classify_provider_failure(&e.to_string(), None))
+        resp.json::<ChatResultData>().await.map_err(|e| {
+            tracing::warn!(
+                error = %e,
+                "provider-runtime non-stream body undecodable (empty or malformed); classifying as provider failure"
+            );
+            classify_provider_failure(&e.to_string(), None)
+        })
     }
 }
 
@@ -492,7 +598,7 @@ impl StreamUpstream for ReqwestUpstream {
 mod tests {
     use super::*;
     #[test]
-    fn s2_envelope_propagates_provider_taxonomy() {
+    fn invoke_envelope_propagates_provider_taxonomy() {
         // Live provider-runtime 502 envelope (stub 500 through runtime_app): the edge
         // surfaces provider-runtime's code/message, not a transport re-classification.
         let body = r#"{"success":false,"error":{"code":"PROVIDER_ERROR","message":"provider error 500: boom","retryable":true,"timestamp":"2026-11-27T00:00:00Z"},"provider_status":500,"provider_code":null,"request_id":"r"}"#;
@@ -620,8 +726,8 @@ mod live_shape_tests {
     #[tokio::test]
     async fn invoke_sends_auth_headers_and_credential_ref_dict() {
         let (base, hits) = mock_upstream().await;
-        let s2 = ReqwestUpstream::new(&base, "internal-test-token");
-        let out = s2.invoke_once(&invoke(), 5.0).await.unwrap();
+        let upstream = ReqwestUpstream::new(&base, "internal-test-token");
+        let out = upstream.invoke_once(&invoke(), 5.0).await.unwrap();
         assert_eq!(out.text, "ok");
         let (headers, body) = &hits.lock().unwrap()[0];
         // BUG-1: internal bearer present (provider-runtime 401s without it).
@@ -656,17 +762,145 @@ mod live_shape_tests {
         assert!(cref.get("expires_at").and_then(|v| v.as_str()).is_some());
     }
 
+    async fn mock_sse_server(body: Vec<u8>) -> String {
+        let app = axum::Router::new().route(
+            "/internal/v1/invoke",
+            axum::routing::post(move || {
+                let body = body.clone();
+                async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        axum::body::Body::from(body),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn sse_frames_parse_from_byte_stream() {
+        // Two frames + [DONE]: the byte splitter must surface both chunks.
+        let body = b"data: {\"delta\":\"Hello\"}\n\ndata: {\"delta\":\" world\",\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"finish_reason\":\"stop\"}\n\ndata: [DONE]\n\n".to_vec();
+        let base = mock_sse_server(body).await;
+        let upstream = ReqwestUpstream::new(&base, "tok");
+        let mut stream = upstream.invoke_stream(&invoke(), 5.0).await.unwrap();
+        let mut got = vec![];
+        while let Some(c) = stream.next().await {
+            got.push(c.unwrap());
+        }
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].delta, "Hello");
+        assert_eq!(got[1].delta, " world");
+        assert_eq!(got[1].total_tokens, Some(15));
+        assert_eq!(got[1].finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn sse_oversized_frame_without_delimiter_errors() {
+        // 300KB with no blank line: past the frame cap, must error, not buffer forever.
+        let mut body = b"data: ".to_vec();
+        body.extend_from_slice(&vec![b'x'; 300 * 1024]);
+        let base = mock_sse_server(body).await;
+        let upstream = ReqwestUpstream::new(&base, "tok");
+        let mut stream = upstream.invoke_stream(&invoke(), 5.0).await.unwrap();
+        let mut saw_err = false;
+        while let Some(c) = stream.next().await {
+            if c.is_err() {
+                saw_err = true;
+                break;
+            }
+        }
+        assert!(saw_err, "delimiter-free tail past the frame cap must error");
+    }
+
+    #[tokio::test]
+    async fn sse_stream_enforces_deadline() {
+        // One frame, then hang: the edge deadline must end the stream.
+        let app = axum::Router::new().route(
+            "/internal/v1/invoke",
+            axum::routing::post(move || async move {
+                let s = async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(axum::body::Bytes::from(
+                        "data: {\"delta\":\"hi\"}\n\n",
+                    ));
+                    futures::future::pending::<()>().await;
+                };
+                axum::body::Body::from_stream(s)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let upstream = ReqwestUpstream::new(&format!("http://{addr}"), "tok");
+        let mut req = invoke();
+        req.deadline_ms = 200;
+        let mut stream = upstream.invoke_stream(&req, 5.0).await.unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap().delta, "hi");
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::Timeout);
+    }
+
+    #[tokio::test]
+    async fn upstream_concurrency_bound_fails_fast_with_429() {
+        // max_inflight=1 with a hung first call: the second call 429s with
+        // Retry-After instead of queueing.
+        use tokio::sync::Notify;
+        let entered = std::sync::Arc::new(Notify::new());
+        let release = std::sync::Arc::new(Notify::new());
+        let e2 = entered.clone();
+        let r2 = release.clone();
+        let app = axum::Router::new().route(
+            "/internal/v1/invoke",
+            axum::routing::post(move |_: axum::Json<serde_json::Value>| {
+                let e2 = e2.clone();
+                let r2 = r2.clone();
+                async move {
+                    e2.notify_one();
+                    r2.notified().await;
+                    axum::Json(serde_json::json!({"text": "ok"}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let upstream = ReqwestUpstream::with_max_inflight(&format!("http://{addr}"), "tok", 1);
+        let upstream_b = upstream.clone();
+        let req = || InvokeRequest {
+            endpoint: "chat_completions".into(),
+            model_identifier: "openai/m".into(),
+            request_id: "req-sat".into(),
+            deadline_ms: 5000,
+            service_identity: "gateway/0.1.0".into(),
+            response_format: "openai".into(),
+            ..Default::default()
+        };
+        let first = tokio::spawn(async move { upstream.invoke_once(&req(), 5.0).await });
+        entered.notified().await; // server entered ⇒ permit held inside post()
+        let err = upstream_b.invoke_once(&req(), 5.0).await.unwrap_err();
+        assert_eq!(err.status, 429);
+        assert_eq!(err.code, crate::error::ErrorCode::RateLimited);
+        assert_eq!(err.retry_after, Some(1));
+        release.notify_one();
+        let ok = first.await.unwrap().unwrap();
+        assert_eq!(ok.text, "ok");
+    }
+
     #[tokio::test]
     async fn empty_token_fails_closed_without_sending() {
         let (base, hits) = mock_upstream().await;
-        let s2 = ReqwestUpstream::new(&base, "   ");
-        let err = s2.invoke_once(&invoke(), 5.0).await.unwrap_err();
+        let upstream = ReqwestUpstream::new(&base, "   ");
+        let err = upstream.invoke_once(&invoke(), 5.0).await.unwrap_err();
         assert_eq!(err.status, 503);
         assert!(
             hits.lock().unwrap().is_empty(),
             "nothing sent unauthenticated"
         );
-        let err = s2
+        let err = upstream
             .invoke_stream(&invoke(), 5.0)
             .await
             .map(|_| ())

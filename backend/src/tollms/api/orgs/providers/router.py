@@ -5,17 +5,40 @@ import uuid
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
-from tollms.api.models.schemas import ModelRead, ModelUpdate, read_model
 from tollms.api.orgs.providers import service
+from tollms.api.orgs.providers.service import ModelRead, ModelUpdate, read_model
 from tollms.api.orgs.providers.schemas import OrgModelCreate
 from tollms.api.orgs.schemas import OrgProviderRegister
-from tollms.api.providers.router import _read as _read_provider
+from tollms.api.providers import service as provider_service
 from tollms.api.providers.schemas import ProviderCreate, ProviderRead, ProviderUpdate
 from tollms.core.deps import get_db
 from tollms.core.security import require_active_user
+from tollms.models.provider import Provider
 from tollms.models.user import User
 
 router = APIRouter()
+
+
+def _read_provider(p: Provider) -> ProviderRead:
+    """Org provider row to ProviderRead (same shape as the personal registry).
+
+    Masking comes straight from ``tollms.api.providers.service`` — the same
+    service call the personal router wraps — so no router imports a private
+    helper from another router.
+    """
+    return ProviderRead(
+        id=p.id,
+        name=p.name,
+        provider_type=p.provider_type,
+        credentials_masked=provider_service.masked_credentials(p),
+        metadata_=p.metadata_,
+        is_active=p.is_active,
+        validation_status=p.validation_status,
+        validation_message=p.validation_message,
+        last_validated_at=p.last_validated_at,
+        created_at=p.created_at,
+        updated_at=p.updated_at,
+    )
 
 
 @router.post("/{org_id}/providers", response_model=ProviderRead, status_code=201)

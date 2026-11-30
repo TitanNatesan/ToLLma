@@ -6,14 +6,14 @@ from decimal import Decimal
 
 from sqlalchemy.orm import Session
 
-from tollms.api.orgs.common.audit import _audit
-from tollms.api.orgs.common.guards import (
-    _ORG_NOT_FOUND,
-    _member_org,
-    _require_perm,
+from tollms.services.orgs.audit import audit as _audit
+from tollms.services.orgs.guards import (
+    ORG_NOT_FOUND as _ORG_NOT_FOUND,
+    member_org as _member_org,
+    require_perm as _require_perm,
     effective_permissions,
 )
-from tollms.api.orgs.keys.service import _allocated_budget
+from tollms.services.budgets.pools import allocated_budget
 from tollms.api.orgs.schemas import BudgetRead
 from tollms.core.exceptions import NotFoundError, ValidationError
 
@@ -27,7 +27,7 @@ def get_budget(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID) -> BudgetRe
     perms = effective_permissions(db, org_id, caller_id)
     if not (mem.is_root or perms & {"Budgets.Read", "Budgets.Update", "Analytics.ViewUsage"}):
         raise NotFoundError(_ORG_NOT_FOUND)
-    allocated = _allocated_budget(db, org_id)
+    allocated = allocated_budget(db, org_id)
     cap = Decimal(str(org.max_spend)) if org.max_spend is not None else None
     return BudgetRead(
         max_spend=cap, allocated=allocated,
@@ -45,7 +45,7 @@ def set_budget_cap(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID,
     _require_perm(db, org, mem, caller_id, "Budgets.Update")
     if max_spend is not None and max_spend < 0:
         raise ValidationError("max_spend must be >= 0")
-    allocated = _allocated_budget(db, org_id)
+    allocated = allocated_budget(db, org_id)
     if max_spend is not None and Decimal(str(max_spend)) < allocated:
         raise ValidationError(
             f"cap {max_spend} is below allocated {allocated}: revoke keys first"

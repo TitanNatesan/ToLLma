@@ -2,6 +2,7 @@
 
 import { useState, type ComponentType, type ReactNode } from "react";
 import type { TooltipContentProps } from "recharts";
+import { fmtDateTime as fmtDateTimeCanonical, fmtRelative as fmtRelativeCanonical } from "@/lib/format";
 import { cn, fmtCost, fmtTokens } from "@/lib/utils";
 import type { AnalyticsPreset } from "@/types/apiKeys";
 
@@ -97,30 +98,23 @@ export function truncate(value: string, max = 24): string {
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 }
 
+/**
+ * UTC canonicals — pass-throughs over `@/lib/format`. Naive bucket stamps
+ * are normalized to UTC via `parseBucket` first so local-time parsing can
+ * never shift a bucket edge; rendering itself is the shared canonical.
+ */
 export function fmtDateTime(iso: string | null | undefined): string {
   if (!iso) return "—";
   const date = parseBucket(iso);
   if (isNaN(date.getTime())) return "—";
-  return date.toLocaleString("en-US", {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-    timeZone: "UTC",
-  });
+  return fmtDateTimeCanonical(date.toISOString());
 }
 
 export function fmtRelative(iso: string | null | undefined): string {
   if (!iso) return "—";
   const date = parseBucket(iso);
   if (isNaN(date.getTime())) return "—";
-  const seconds = Math.round((Date.now() - date.getTime()) / 1000);
-  if (seconds < 60) return "just now";
-  if (seconds < 3_600) return `${Math.floor(seconds / 60)}m ago`;
-  if (seconds < 86_400) return `${Math.floor(seconds / 3_600)}h ago`;
-  if (seconds < 7 * 86_400) return `${Math.floor(seconds / 86_400)}d ago`;
-  return fmtDateTime(iso);
+  return fmtRelativeCanonical(date.toISOString());
 }
 
 /** In-app chat-page traffic surfaces under this endpoint label (`RequestLog` has no endpoint column). */

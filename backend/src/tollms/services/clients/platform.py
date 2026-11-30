@@ -1,9 +1,9 @@
-"""S1 -> S3 client: key-context, spend/budget gates, api-log ledger rows.
+"""gateway -> platform client: key-context, spend/budget gates, api-log ledger rows.
 
-Ownership (§13, §8, §11): S3 owns ``api_request_logs``, key validation, and
-budget holds/pools. Stage 1 runs the same engines in-process (identical
+Ownership (§13, §8, §11): platform owns ``api_request_logs``, key validation, and
+budget holds/pools. same-process runs the same engines in-process (identical
 semantics); each function is marked with its target ``/internal/v1`` endpoint
-for the Stage-2 cutover.
+for the HTTP-cut cutover.
 """
 
 import logging
@@ -21,25 +21,25 @@ LEDGER_APPEND_PATH = "/internal/v1/ledger-append"
 def authenticate_key(db: Any, raw_key: str) -> Any | None:
     """Resolve a raw bearer key to its ``KeyContext`` (401 oracle stays None).
 
-    STAGE1-SEAM: ``GET /internal/v1/key-context`` (bulk, cached
-    ``CONTEXT_TTL_SECONDS``; tombstones outlive cache at +60s — §8). Until S3
+    SEAM: ``GET /internal/v1/key-context`` (bulk, cached
+    ``CONTEXT_TTL_SECONDS``; tombstones outlive cache at +60s — §8). Until platform
     deploys, the same-process engine below is authoritative.
     """
     from tollms.services.api_keys import keys as key_engine
 
-    if base_url("s3") is not None:
+    if base_url("platform") is not None:
         return _http_authenticate(raw_key)
     return key_engine.authenticate(db, raw_key)
 
 
 def _http_authenticate(raw_key: str) -> Any | None:
-    """Stage-2 transport. Unreached until S3 deploys (no base URL in Stage 1)."""
+    """HTTP-cut transport. Unreached until platform deploys (no base URL in same-process)."""
     from tollms.services.api_keys import keys as key_engine
     from tollms.services.clients.transport import run_blocking
 
     body = run_blocking(
         internal_post(
-            "s3", KEY_CONTEXT_PATH, request_id="key-context",
+            "platform", KEY_CONTEXT_PATH, request_id="key-context",
             payload={"key_hash": key_engine.hash_key(raw_key)},
         )
     )
@@ -112,9 +112,11 @@ def _context_from_wire(body: dict) -> Any:
 def check_pools(db: Any, ctx: Any, estimated_cost: Decimal) -> Any | None:
     """``(reason, pool_id)`` when a covering budget pool is breached, else None.
 
-    STAGE1-SEAM: S3 budget-pool check (no contract path yet — the holds API in
-    §11 covers reserve/settle/refund; the read gate path is TBD by the S3
-    owner, CUTOVER). Same-process fallback below is today's ``check_pools``
+    SEAM: platform budget-pool check (no contract path yet — the holds API in
+    §11 covers reserve/settle/refund; the read gate path is TBD by the platform
+    owner, CUTOVER). CUTOVER-only: ignores PLATFORM_BASE_URL even when set — a
+    startup warning is logged when the URL is set so the silent-ignore is
+    visible. Same-process fallback below is today's ``check_pools``
     verbatim, including its fail-open-on-DB-error gate polarity.
     """
     from tollms.services.budgets import pools as budget_pools
@@ -125,20 +127,20 @@ def check_pools(db: Any, ctx: Any, estimated_cost: Decimal) -> Any | None:
 def append_api_log(db: Any, entry: Any) -> None:
     """One ``api_request_logs`` row: metadata only, never payloads (§13).
 
-    STAGE1-SEAM: ``POST /internal/v1/ledger-append`` with
+    SEAM: ``POST /internal/v1/ledger-append`` with
     ``target=api_request_logs``. Same-process fallback below is today's
     ``log_request`` verbatim (savepoint-isolated, caller-owned commit).
     """
     from tollms.services.gateway import api_logs as api_logs_engine
 
-    if base_url("s3") is not None:
+    if base_url("platform") is not None:
         _http_append_api_log(entry)
         return
     api_logs_engine.log_request(db, entry)
 
 
 def _http_append_api_log(entry: Any) -> None:
-    """Stage-2 transport. Unreached until S3 deploys (no base URL in Stage 1)."""
+    """HTTP-cut transport. Unreached until platform deploys (no base URL in same-process)."""
     from tollms.services.gateway.api_logs import ApiLogEntry
 
     row: dict[str, Any] = dict(entry.__dict__) if not isinstance(entry, dict) else dict(entry)
@@ -167,7 +169,7 @@ def _http_append_api_log(entry: Any) -> None:
             "usage_estimated": entry.usage_estimated,
         }
     awaitable = internal_post(
-        "s3", LEDGER_APPEND_PATH, request_id=row.get("request_id") or "",
+        "platform", LEDGER_APPEND_PATH, request_id=row.get("request_id") or "",
         payload={"target": "api_request_logs", "request_id": row.get("request_id"), "row": row},
     )
     from tollms.services.clients.transport import run_blocking

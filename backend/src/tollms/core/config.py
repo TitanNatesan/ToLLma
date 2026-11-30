@@ -1,5 +1,7 @@
 """Application configuration. All values come from the environment / .env."""
 
+import logging
+import re
 from functools import lru_cache
 from typing import Any
 
@@ -123,6 +125,30 @@ class Settings(BaseSettings):
     # comma-separated). Unlisted public peers fall back to the direct peer IP.
     trusted_proxies: str = ""
 
+    # Internal service auth (shared Bearer token for gateway->provider-runtime/platform/workspace calls).
+    # Empty default keeps same-process / local dev bootable (per-request 503 when
+    # unset); boot refuses when the token is required but missing (see
+    # ensure_internal_service_token below).
+    internal_service_token: str = ""
+
+    # Split-service wiring (canonical base URLs). Declared as Settings fields so .env values merge
+    # here — the boot gate reads these (not os.environ alone) so a .env-only
+    # wired URL still trips the gate.
+    provider_runtime_base_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("PROVIDER_RUNTIME_BASE_URL"),
+    )
+    platform_base_url: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "PLATFORM_BASE_URL", "PLATFORM_WORKSPACE_BASE_URL"),
+    )
+    workspace_base_url: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "WORKSPACE_BASE_URL", "PLATFORM_WORKSPACE_BASE_URL"),
+    )
+
     # CORS
     backend_cors_origins: str = "http://localhost:3000"
 
@@ -141,12 +167,33 @@ class Settings(BaseSettings):
     cache_enabled: bool = True
 
     # Attachment storage (local filesystem; served only through owned endpoints)
-    storage_dir: str = "storage/uploads"
+    storage_dir: str = Field(
+        default="storage/uploads",
+        validation_alias=AliasChoices(
+            "STORAGE_DIR", "LOCAL_STORAGE_PATH"),
+    )
     max_upload_mb: int = 25
 
     # Laya guardrail evaluator (separately deployable FastAPI service, no creds).
     laya_url: str = "http://laya:8001"
     laya_timeout_ms: int = 5000
+
+    @field_validator("laya_url")
+    @classmethod
+    def _laya_url(cls, v: str) -> str:
+        text = v.strip()
+        if not text:
+            raise ValueError("laya_url must not be empty (e.g. http://laya:8001)")
+        if not (text.startswith("http://") or text.startswith("https://")):
+            raise ValueError("laya_url must be an http(s) URL (e.g. http://laya:8001)")
+        return text
+
+    @field_validator("laya_timeout_ms")
+    @classmethod
+    def _laya_timeout_ms(cls, v: int) -> int:
+        if not 100 <= v <= 30000:
+            raise ValueError(f"laya_timeout_ms must be between 100 and 30000 (got {v})")
+        return v
 
     # Embedding registry (V2 Phase 3, 3.6): platform default model key.
     # Resolved by name against the embedding_models table; never a seed row.
@@ -163,12 +210,15 @@ class Settings(BaseSettings):
     # RAG wiring (internal services; fail closed when unreachable, never a
     # silent switch to a third-party adapter — those stay explicit configs).
     embedding_provider: str = "internal"
-    embedding_base_url: str = "http://embd:8002"
+    embedding_base_url: str = Field(
+        default="http://embd:8002",
+        validation_alias=AliasChoices("EMBEDDING_BASE_URL", "EMBD_URL"),
+    )
     ocr_provider: str = "internal"
-    ocr_base_url: str = "http://ocr:8003"
-    # Pinned local OCR bundle id (PP-OCRv5 mobile det+rec, served by the
-    # separate ocr service; provenance rows record the service response).
-    ocr_model: str = "pp-ocrv5-mobile"
+    ocr_base_url: str = Field(
+        default="http://ocr:8003",
+        validation_alias=AliasChoices("OCR_BASE_URL", "OCR_URL"),
+    )
 
     @field_validator("embedding_base_url", "ocr_base_url", mode="before")
     @classmethod
@@ -178,6 +228,64 @@ class Settings(BaseSettings):
         # internal default — empty still means "local default".
         if isinstance(v, str) and not v.strip():
             return cls.model_fields[info.field_name].default
+        return v
+
+    # KB ingestion / PDF raster tunables (ENV-13: boot-validated; invalid
+    # values raise ConfigurationError at boot instead of silently
+    # defaulting at import/request time).
+    kb_max_doc_chars: int = Field(
+        default=500000,
+        validation_alias="KB_MAX_DOC_CHARS",
+    )
+    kb_max_doc_bytes: int = Field(
+        default=104857600,
+        validation_alias="KB_MAX_DOC_BYTES",
+    )
+    kb_max_chunk_chars: int = Field(
+        default=8000,
+        validation_alias="KB_MAX_CHUNK_CHARS",
+    )
+    pdf_raster_dpi: int = Field(
+        default=150,
+        validation_alias="PDF_RASTER_DPI",
+    )
+    pdf_raster_max_pages: int = Field(
+        default=50,
+        validation_alias="PDF_RASTER_MAX_PAGES",
+    )
+    pdf_raster_timeout_s: float = Field(
+        default=30.0,
+        validation_alias="PDF_RASTER_TIMEOUT_S",
+    )
+
+    @field_validator(
+        "kb_max_doc_chars", "kb_max_doc_bytes", "kb_max_chunk_chars")
+    @classmethod
+    def _kb_positive(cls, v: int, info) -> int:
+        if v <= 0:
+            raise ValueError(f"{info.field_name} must be > 0 (got {v})")
+        return v
+
+    @field_validator("pdf_raster_dpi")
+    @classmethod
+    def _pdf_raster_dpi(cls, v: int) -> int:
+        if not 72 <= v <= 300:
+            raise ValueError(
+                f"pdf_raster_dpi must be between 72 and 300 (got {v})")
+        return v
+
+    @field_validator("pdf_raster_max_pages")
+    @classmethod
+    def _pdf_raster_max_pages(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError(f"pdf_raster_max_pages must be >= 1 (got {v})")
+        return v
+
+    @field_validator("pdf_raster_timeout_s")
+    @classmethod
+    def _pdf_raster_timeout_s(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError(f"pdf_raster_timeout_s must be > 0 (got {v})")
         return v
 
     # Logging
@@ -193,6 +301,57 @@ class Settings(BaseSettings):
     @property
     def cors_origins(self) -> list[str]:
         return [o.strip() for o in self.backend_cors_origins.split(",") if o.strip()]
+
+
+logger = logging.getLogger(__name__)
+
+_INTERNAL_BASE_URL_FIELDS: tuple[tuple[str, str], ...] = (
+    ("provider_runtime_base_url", "PROVIDER_RUNTIME_BASE_URL"),
+    ("platform_base_url", "PLATFORM_BASE_URL"),
+    ("workspace_base_url", "WORKSPACE_BASE_URL"),
+)
+_INTERNAL_SERVICE_TOKEN_FORMAT_HINT = "32-byte hex (64 hex characters)"
+
+
+def ensure_internal_service_token(settings: Settings) -> None:
+    """
+    Fail closed at boot when split-service auth is required but unset.
+
+    :param settings: Effective application settings.
+    :return:
+    """
+    token = settings.internal_service_token.strip()
+    if token:
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", token):
+            raise ConfigurationError(
+                "INTERNAL_SERVICE_TOKEN is invalid: expected "
+                f"{_INTERNAL_SERVICE_TOKEN_FORMAT_HINT}. "
+                "Set INTERNAL_SERVICE_TOKEN in the environment or .env file. "
+                "Refusing to boot (fail-closed)."
+            )
+        return
+    environment = settings.environment.strip().lower()
+    wired = [
+        env_name
+        for field_name, env_name in _INTERNAL_BASE_URL_FIELDS
+        if getattr(settings, field_name, "").strip()
+    ]
+    if environment.startswith("prod"):
+        reason = f"environment={settings.environment!r} requires it"
+    elif wired:
+        reason = f"{' + '.join(wired)} is set without it"
+    else:
+        logger.warning(
+            "INTERNAL_SERVICE_TOKEN is not set; internal /internal/v1 routes "
+            "will return 503 until it is configured (local dev only)"
+        )
+        return
+
+    raise ConfigurationError(
+        "INTERNAL_SERVICE_TOKEN is required but not set "
+        f"({reason}). Set INTERNAL_SERVICE_TOKEN in the environment or .env "
+        "file. Refusing to boot (fail-closed)."
+    )
 
 
 @lru_cache

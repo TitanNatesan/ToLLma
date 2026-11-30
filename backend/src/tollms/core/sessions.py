@@ -10,16 +10,95 @@ unknown session) revokes the whole family.
 import ipaddress
 import logging
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
+from typing import Any, Protocol
 
 from fastapi import Request
 
 from tollms.core.config import get_settings
-from tollms.services.cache import keys as cache_keys
-from tollms.services.cache.manager import get_manager
-from tollms.services.observability.events import emit
 
 logger = logging.getLogger(__name__)
+
+
+# --- ports (PY-04): core never imports tollms.services -----------------------
+# The Valkey store and the observability emitter are injected by the api layer
+# (tollms.api.lifespan.configure_core_ports). The allowed direction is
+# services->core, never core->services.
+class SessionStore(Protocol):
+    """Structural subset of the services.cache CacheManager used by sessions."""
+
+    async def get(self, key: str) -> Any: ...
+    async def set(self, key: str, value: Any, ttl: int | None = None) -> bool: ...
+    async def delete(self, *keys: str) -> int: ...
+    async def sadd(self, key: str, *members: str) -> int: ...
+    async def smembers(self, key: str) -> "set[str]": ...
+    async def mget(self, keys: list[str]) -> list[Any]: ...
+    async def srem(self, key: str, *members: str) -> int: ...
+    async def expire(self, key: str, ttl: int) -> bool: ...
+
+
+_store: SessionStore | None = None
+_emitter: Callable[..., None] | None = None
+
+
+def configure_session_store(store: SessionStore) -> None:
+    """Inject the Valkey session store (services.cache manager)."""
+    global _store
+    _store = store
+
+
+def reset_session_store() -> None:
+    """Drop the injected store (tests)."""
+    global _store
+    _store = None
+
+
+def configure_session_emitter(emitter: Callable[..., None] | None) -> None:
+    """Inject the observability emitter (services.observability emit)."""
+    global _emitter
+    _emitter = emitter
+
+
+def _store_or_raise() -> SessionStore:
+    """Injected store or fail-closed 503 (sessions require Valkey)."""
+    from tollms.core.exceptions import ServiceUnavailableError
+
+    if _store is None:
+        logger.error("session store unwired, denying session path")
+        raise ServiceUnavailableError("authentication temporarily unavailable")
+    return _store
+
+
+def _store_or_none() -> SessionStore | None:
+    """Injected store, or None for fail-open read paths (same as Valkey-down)."""
+    return _store
+
+
+def _emit_event(event: str, **fields: Any) -> None:
+    """Fail-open observability hook; no-op until the api layer injects emit."""
+    emitter = _emitter
+    if emitter is None:
+        return
+    try:
+        emitter(event, **fields)
+    except Exception:
+        logger.warning("session event hook failed: event=%s", event, exc_info=True)
+
+
+def _key(section: str, identifier: str) -> str:
+    # Mirrors the services.cache.keys layout (`tollma:<section>:...`);
+    # duplicated here so core stays import-free. The canonical registry lives
+    # in services/cache/keys.py; the wire format must not drift.
+    return f"tollma:{section}:{identifier}"
+
+
+def _session_key(session_id: str) -> str:
+    return _key("session", session_id)
+
+
+def _user_sessions_key(user_id: object) -> str:
+    return _key("sessions", str(user_id))
 
 _ACTIVITY_TOUCH_INTERVAL = 60  # seconds; keeps last_seen fresh without a Valkey write per request
 
@@ -200,18 +279,18 @@ async def create_session(
         "last_active": now,
         "refresh_jti": jti,
     }
-    manager = get_manager()
-    stored = await manager.set(cache_keys.session(session_id), record, ttl=_session_ttl_seconds())
+    store = _store_or_raise()
+    stored = await store.set(_session_key(session_id), record, ttl=_session_ttl_seconds())
     if not stored:
         logger.error("session store unavailable, denying login: user_id=%s", user_id)
         raise ServiceUnavailableError("authentication temporarily unavailable")
-    added = await manager.sadd(cache_keys.user_sessions(user_id), session_id)
+    added = await store.sadd(_user_sessions_key(user_id), session_id)
     if not added:
         # Fresh sid cannot already be a member: 0 means the index write failed.
-        await manager.delete(cache_keys.session(session_id))
+        await store.delete(_session_key(session_id))
         logger.error("session index unavailable, denying login: user_id=%s", user_id)
         raise ServiceUnavailableError("authentication temporarily unavailable")
-    await manager.expire(cache_keys.user_sessions(user_id), _session_ttl_seconds() + 60)
+    await store.expire(_user_sessions_key(user_id), _session_ttl_seconds() + 60)
     await enforce_session_cap(user_id, keep_session_id=session_id)
     logger.info(
         "new session: user_id=%s method=%s email=%s ip=%s",
@@ -221,7 +300,10 @@ async def create_session(
 
 
 async def get_session(session_id: str) -> dict | None:
-    value = await get_manager().get(cache_keys.session(session_id))
+    store = _store_or_none()
+    if store is None:
+        return None
+    value = await store.get(_session_key(session_id))
     return value if isinstance(value, dict) else None
 
 
@@ -230,13 +312,15 @@ async def list_session_records(user_id: uuid.UUID, current_session_id: str | Non
 
     `current_session_id` is computed by callers; not part of the cached value.
     """
-    manager = get_manager()
-    index = cache_keys.user_sessions(user_id)
-    session_ids = await manager.smembers(index)
+    store = _store_or_none()
+    if store is None:
+        return []
+    index = _user_sessions_key(user_id)
+    session_ids = await store.smembers(index)
     if not session_ids:
         return []
     records: list[dict] = []
-    values = await manager.mget([cache_keys.session(sid) for sid in sorted(session_ids)])
+    values = await store.mget([_session_key(sid) for sid in sorted(session_ids)])
     stale: list[str] = []
     for sid, value in zip(sorted(session_ids), values):
         if not isinstance(value, dict):
@@ -244,7 +328,7 @@ async def list_session_records(user_id: uuid.UUID, current_session_id: str | Non
             continue
         records.append({"session_id": sid, "current": sid == current_session_id, **value})
     if stale:
-        await manager.srem(index, *stale)
+        await store.srem(index, *stale)
     records.sort(
         key=lambda r: str(r.get("last_active", r.get("last_seen", ""))), reverse=True
     )
@@ -253,16 +337,18 @@ async def list_session_records(user_id: uuid.UUID, current_session_id: str | Non
 
 async def revoke_all_user_sessions(user_id: uuid.UUID) -> int:
     """Destroy every live session for one user (reuse detection)."""
-    manager = get_manager()
-    index = cache_keys.user_sessions(user_id)
-    session_ids = await manager.smembers(index)
+    store = _store_or_none()
+    if store is None:
+        return 0
+    index = _user_sessions_key(user_id)
+    session_ids = await store.smembers(index)
     revoked = 0
     for sid in session_ids:
-        await manager.delete(cache_keys.session(sid))
-        await manager.srem(index, sid)
+        await store.delete(_session_key(sid))
+        await store.srem(index, sid)
         revoked += 1
     if revoked:
-        emit("session.revoked_all", user_id=str(user_id), sessions_revoked=revoked)
+        _emit_event("session.revoked_all", user_id=str(user_id), sessions_revoked=revoked)
     return revoked
 
 
@@ -303,7 +389,7 @@ async def enforce_session_cap(user_id: uuid.UUID, keep_session_id: str | None = 
             evicted += 1
     if evicted:
         logger.info("session cap enforced: user_id=%s evicted=%d", user_id, evicted)
-        emit("session.cap_enforced", user_id=str(user_id), evicted=evicted)
+        _emit_event("session.cap_enforced", user_id=str(user_id), evicted=evicted)
     return evicted
 
 
@@ -316,8 +402,8 @@ async def rotate_session_refresh(session_id: str, session: dict) -> str:
     session["refresh_jti"] = new_jti
     session["last_seen"] = now
     session["last_active"] = now
-    stored = await get_manager().set(
-        cache_keys.session(session_id), session, ttl=_remaining_session_ttl(session)
+    stored = await _store_or_raise().set(
+        _session_key(session_id), session, ttl=_remaining_session_ttl(session)
     )
     if not stored:
         logger.error("session rotation store failed, denying refresh")
@@ -327,29 +413,33 @@ async def rotate_session_refresh(session_id: str, session: dict) -> str:
 
 async def revoke_other_sessions(user_id: uuid.UUID, keep_session_id: str) -> int:
     """Destroy every live session except the caller's. Returns the count revoked."""
-    manager = get_manager()
-    session_ids = await manager.smembers(cache_keys.user_sessions(user_id))
+    store = _store_or_none()
+    if store is None:
+        return 0
+    session_ids = await store.smembers(_user_sessions_key(user_id))
     revoked = 0
     for sid in session_ids:
         if sid == keep_session_id:
             continue
-        await manager.delete(cache_keys.session(sid))
-        await manager.srem(cache_keys.user_sessions(user_id), sid)
+        await store.delete(_session_key(sid))
+        await store.srem(_user_sessions_key(user_id), sid)
         revoked += 1
     if revoked:
-        emit("session.revoked_others", user_id=str(user_id), sessions_revoked=revoked)
+        _emit_event("session.revoked_others", user_id=str(user_id), sessions_revoked=revoked)
     return revoked
 
 
 async def touch_session(session_id: str) -> None:
-    manager = get_manager()
-    key = cache_keys.session(session_id)
-    session = await manager.get(key)
+    store = _store_or_none()
+    if store is None:
+        return
+    key = _session_key(session_id)
+    session = await store.get(key)
     if isinstance(session, dict):
         now = datetime.now(timezone.utc).isoformat()
         session["last_seen"] = now
         session["last_active"] = now
-        await manager.set(key, session, ttl=_remaining_session_ttl(session))
+        await store.set(key, session, ttl=_remaining_session_ttl(session))
 
 
 async def touch_session_throttled(session_id: str, session: dict) -> None:
@@ -368,10 +458,12 @@ async def touch_session_throttled(session_id: str, session: dict) -> None:
 
 
 async def destroy_session(session_id: str) -> None:
-    manager = get_manager()
-    key = cache_keys.session(session_id)
-    session = await manager.get(key)
+    store = _store_or_none()
+    if store is None:
+        return
+    key = _session_key(session_id)
+    session = await store.get(key)
     if isinstance(session, dict) and session.get("user_id"):
-        await manager.srem(cache_keys.user_sessions(str(session["user_id"])), session_id)
-        emit("session.revoked", user_id=str(session["user_id"]))
-    await manager.delete(key)
+        await store.srem(_user_sessions_key(str(session["user_id"])), session_id)
+        _emit_event("session.revoked", user_id=str(session["user_id"]))
+    await store.delete(key)

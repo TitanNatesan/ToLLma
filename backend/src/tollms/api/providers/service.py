@@ -1,6 +1,5 @@
 """Provider registry: CRUD + credential encryption/masking + validation + discovery."""
 
-import inspect
 import json
 import logging
 import os
@@ -12,10 +11,10 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tollms.api.orgs.common.guards import _member_org, _require_perm
-from tollms.core.crypto import decrypt, encrypt, mask
+from tollms.api.orgs.common.membership import list_active_org_ids, require_org_member, require_org_perm
+from tollms.core.crypto import current_kid, decrypt, encrypt, mask, needs_reencrypt
 from tollms.core.egress import UnsafeEgressError, assert_safe_url
-from tollms.core.exceptions import ApplicationException, ErrorCode, NotFoundError, ValidationError
+from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.services.cache import constants as cache_ttl
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.locks import locked
@@ -27,6 +26,13 @@ from tollms.services.provider_health import (
     sanitize_validation_message,
 )
 from tollms.services.observability.events import emit
+from tollms.services.provider_credentials import (
+    REVALIDATION_COOLDOWN_SECONDS,
+    decrypted_credentials,
+    get_provider,
+    invalidate_decrypted_credentials,
+    request_revalidation,
+)  # canonical home (PY-01 cycle 5); re-exported so existing importers keep working
 from tollms.models.registered_model import AIModel
 from tollms.models.provider import Provider, ProviderType
 from tollms.api.providers.schemas import DiscoveredModelInfo, DiscoveryResult, ProviderCreate, ProviderUpdate
@@ -44,8 +50,23 @@ def masked_credentials(provider: Provider) -> dict[str, str]:
     return {k: (mask(str(v)) if k != "base_url" and "url" not in k else str(v)) for k, v in creds.items()}
 
 
-def decrypted_credentials(provider: Provider) -> dict:
-    return json.loads(decrypt(provider.credentials_encrypted))
+def reencrypt_provider_credentials(db: Session, provider: Provider) -> bool:
+    """Opt-in lazy re-encrypt: reseal under the current KEK when stale.
+
+    Read-modify-write on an already-fetched row (audited, no material
+    logged). Returns True when the row was resealed, False when the blob
+    was already current. Never called implicitly from read paths.
+    """
+    if not needs_reencrypt(provider.credentials_encrypted):
+        return False
+    plaintext = decrypt(provider.credentials_encrypted)
+    provider.credentials_encrypted = encrypt(plaintext)
+    provider.credentials_kek_id = current_kid()
+    db.commit()
+    db.refresh(provider)
+    invalidate_decrypted_credentials(provider.id)
+    logger.info("provider credentials re-encrypted under current KEK: %s", provider.id)
+    return True
 
 
 def _invalidate_provider_cache(provider_id: uuid.UUID) -> None:
@@ -54,54 +75,6 @@ def _invalidate_provider_cache(provider_id: uuid.UUID) -> None:
         cache_keys.provider(provider_id),
         cache_keys.provider_models(provider_id),
         cache_keys.provider_validation(provider_id),
-    )
-
-
-def get_provider(
-    db: Session, provider_id: uuid.UUID, user_id: uuid.UUID | None = None,
-    *, personal_only: bool = False,
-) -> Provider:
-    """Fetch one provider or raise a 404 oracle (never leaks existence).
-
-    `personal_only` (personal registry endpoints): org-owned rows 404 even
-    for org members — use the org endpoints for org rows. Validate/discover
-    keep dual visibility (personal_only=False) because the org UI reuses
-    them perm-gated via `_require_org_provider_perm`.
-    """
-    provider = db.get(Provider, provider_id)
-    if provider is None or provider.is_deleted:
-        raise NotFoundError(f"provider {provider_id} not found")
-    if personal_only and provider.org_id is not None:
-        raise NotFoundError(f"provider {provider_id} not found")
-    if user_id is None:
-        return provider  # unscoped (internal/tests): no ownership check
-    if provider.org_id is not None:
-        # Org-scoped: visible only inside one of the caller's ACTIVE orgs.
-        # (Scope is decided by org_id alone; user_id on org rows is audit.)
-        if provider.org_id not in _active_org_ids(db, user_id):
-            raise NotFoundError(f"provider {provider_id} not found")
-        return provider
-    if provider.user_id != user_id:
-        raise NotFoundError(f"provider {provider_id} not found")
-    return provider
-
-
-def _active_org_ids(db: Session, user_id: uuid.UUID) -> set[uuid.UUID]:
-    """Org ids where `user_id` holds ACTIVE, live membership.
-
-    Local Membership query (models only — never an `api.*` import, so the
-    providers engine stays below the feature-service cycle).
-    """
-    from tollms.models.organization import Membership, MembershipState
-
-    return set(
-        db.scalars(
-            select(Membership.org_id).where(
-                Membership.user_id == user_id,
-                Membership.is_deleted.is_(False),
-                Membership.state == MembershipState.ACTIVE.value,
-            )
-        )
     )
 
 
@@ -124,7 +97,7 @@ def list_providers(
         if personal_only:
             stmt = stmt.where(personal)
         else:
-            org_ids = _active_org_ids(db, user_id)
+            org_ids = list_active_org_ids(db, user_id)
             if org_ids:
                 stmt = stmt.where(or_(personal, Provider.org_id.in_(list(org_ids))))
             else:
@@ -202,6 +175,7 @@ def create_provider(
         name=data.name,
         provider_type=data.provider_type,
         credentials_encrypted=encrypt(json.dumps(credentials)),
+        credentials_kek_id=current_kid(),
         metadata_=metadata,
         is_active=data.is_active,
     )
@@ -215,11 +189,11 @@ def create_provider(
 def _require_org_provider_perm(db: Session, provider: Provider, user_id: uuid.UUID, code: str) -> None:
     """Org providers mutate only with the org permission in the same org.
 
-    Direct leaf-module import: common.guards never imports services,
-    so no cycle (the old orgs/service.py facade composed this module).
+    Membership facade imports only the guard leaf + models, so no
+    cycle (the old orgs/service.py facade composed this module).
     """
-    org, mem = _member_org(db, provider.org_id, user_id)
-    _require_perm(db, org, mem, user_id, code)
+    org, mem = require_org_member(db, provider.org_id, user_id)
+    require_org_perm(db, org, mem, user_id, code)
 
 
 def update_provider(
@@ -239,6 +213,7 @@ def update_provider(
         provider.name = data.name
     if data.credentials is not None:
         provider.credentials_encrypted = encrypt(json.dumps(_guard_base_url(dict(data.credentials))))
+        provider.credentials_kek_id = current_kid()
         provider.validation_status = "unknown"
         provider.validation_message = None
         provider.last_validated_at = None
@@ -249,6 +224,7 @@ def update_provider(
     db.commit()
     db.refresh(provider)
     _invalidate_provider_cache(provider.id)
+    invalidate_decrypted_credentials(provider.id)
     logger.info("provider updated: %s", provider.id)
     return provider
 
@@ -266,6 +242,7 @@ def delete_provider(
     org_id, owner_id = provider.org_id, provider.user_id
     db.commit()
     _invalidate_provider_cache(provider.id)
+    invalidate_decrypted_credentials(provider.id)
     if org_id is None and owner_id is not None:
         # Personal provider: drop its rows from the owner's primary-key
         # allow-list. Best-effort — the delete already committed.
@@ -300,107 +277,6 @@ async def validate_provider(
     # The api module's factory reference is the historical test seam
     # (monkeypatch on this module), so it is passed through explicitly.
     return await check_provider(db, provider, transport, adapter_factory=build_adapter)
-
-
-# Failure-triggered revalidation: minimum interval per provider between
-# revalidation probes (Valkey throttle). Stops a burst of gateway failures
-# from hammering the provider with validate calls.
-REVALIDATION_COOLDOWN_SECONDS = 300
-
-# Only these failure codes suggest the stored validation state is stale and
-# worth re-probing. Every other code (rate limits, not-found, user errors)
-# never triggers a revalidation.
-_REVALIDATION_CODES = frozenset(
-    {ErrorCode.INVALID_CREDENTIALS, ErrorCode.TIMEOUT, ErrorCode.MODEL_UNAVAILABLE}
-)
-
-
-async def request_revalidation(
-    db: Session,
-    provider_id: uuid.UUID,
-    reason: ErrorCode | str | ApplicationException | None,
-    *,
-    probe=None,
-) -> bool:
-    """Best-effort revalidation after a classified gateway failure. Never raises.
-
-    Triggers ONLY for INVALID_CREDENTIALS, TIMEOUT and MODEL_UNAVAILABLE —
-    codes that suggest the stored validation state is stale. All other codes
-    (and success paths — callers never invoke this on success) return False
-    without probing.
-
-    Throttled per provider via Valkey (`REVALIDATION_COOLDOWN_SECONDS`
-    minimum interval); a throttled call returns False without probing.
-
-    `probe` is an injectable ``async (db, provider_id)`` callable (tests pass
-    a fake). When None (production default): under PYTEST_CURRENT_TEST it only
-    emits an event + log (zero network); otherwise it clears the validation
-    result cache and calls `validate_provider` for a fresh probe.
-
-    Returns True when a probe was requested (or pytest short-circuited).
-    """
-    code: ErrorCode | None = None
-    if isinstance(reason, ErrorCode):
-        code = reason
-    elif isinstance(reason, ApplicationException):
-        code = reason.code if isinstance(reason.code, ErrorCode) else None
-    elif isinstance(reason, str):
-        try:
-            code = ErrorCode(reason)
-        except ValueError:
-            code = None
-    elif reason is not None:
-        maybe = getattr(reason, "code", None)
-        if isinstance(maybe, ErrorCode):
-            code = maybe
-    if code not in _REVALIDATION_CODES:
-        return False
-    manager = get_manager()
-    throttle_key = cache_keys.provider_revalidation(provider_id)
-    try:
-        seen = await manager.get(throttle_key)
-    except Exception:
-        logger.warning("provider %s revalidation throttle read failed", provider_id, exc_info=True)
-        seen = None
-    if seen is not None:
-        logger.info("provider %s revalidation throttled (%s)", provider_id, code.value)
-        return False
-    try:
-        await manager.set(
-            throttle_key,
-            {"at": datetime.now(timezone.utc).isoformat()},
-            ttl=REVALIDATION_COOLDOWN_SECONDS,
-        )
-    except Exception:
-        logger.warning("provider %s revalidation throttle write failed", provider_id, exc_info=True)
-    if probe is not None:
-        try:
-            result = probe(db, provider_id)
-            if inspect.isawaitable(result):
-                await result
-        except Exception:
-            logger.exception("provider %s revalidation probe failed", provider_id)
-            return False
-        emit("provider.revalidation", provider_id=str(provider_id), code=code.value)
-        logger.info("provider %s revalidation probed (%s)", provider_id, code.value)
-        return True
-    if os.getenv("PYTEST_CURRENT_TEST"):
-        emit("provider.revalidation", provider_id=str(provider_id), code=code.value)
-        logger.info("provider %s revalidation skipped under pytest (%s)", provider_id, code.value)
-        return True
-    try:
-        # Force a fresh probe past the validate_provider result cache.
-        await manager.delete(cache_keys.provider_validation(provider_id))
-    except Exception:
-        logger.warning("provider %s revalidation cache clear failed", provider_id, exc_info=True)
-    try:
-        await validate_provider(db, provider_id)
-    except Exception:
-        logger.exception("provider %s revalidation failed", provider_id)
-        return False
-    emit("provider.revalidation", provider_id=str(provider_id), code=code.value)
-    logger.info("provider %s revalidation finished (%s)", provider_id, code.value)
-    return True
 
 
 async def discover_provider_models(
@@ -674,6 +550,7 @@ def register_provider(
         name=data.name.strip(),
         provider_type=data.provider_type,
         credentials_encrypted=encrypt(json.dumps(_guard_base_url(dict(data.credentials)))),
+        credentials_kek_id=current_kid(),
         metadata_={**(data.metadata or {}), **({"description": data.description} if data.description else {})},
         validation_status=data.validation_status or "unknown",
         validation_message=sanitize_validation_message(data.validation_message) if data.validation_message else None,
@@ -698,6 +575,7 @@ def register_provider(
         match_stats[match_type if match_type in match_stats else "fallback"] += 1
     db.commit()
     db.refresh(provider)
+    invalidate_decrypted_credentials(provider.id)
     logger.info("provider registered: %s (%s) with %s models", provider.id, provider.provider_type, len(models))
     return provider, models, match_stats
 

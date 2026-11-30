@@ -12,9 +12,9 @@ pub struct Settings {
     /// Valkey URL, e.g. `redis://localhost:6379/0`.
     pub valkey_url: String,
     pub cache_enabled: bool,
-    pub s2_base_url: String,
-    pub s3_base_url: String,
-    pub s4_base_url: String,
+    pub invoke_base_url: String,
+    pub broker_base_url: String,
+    pub catalog_base_url: String,
     /// Default edge deadline budget (ms) when the client sends none.
     pub default_deadline_ms: u64,
     pub evaluator_timeout_ms: u64,
@@ -58,9 +58,9 @@ impl Settings {
             cache_enabled: env::var("CACHE_ENABLED")
                 .map(|v| v != "0" && v.to_lowercase() != "false")
                 .unwrap_or(true),
-            s2_base_url: env_or("S2_BASE_URL", "http://provider-runtime:8000"),
-            s3_base_url: env_or("S3_BASE_URL", "http://platform-workspace:8000"),
-            s4_base_url: env_or("S4_BASE_URL", "http://platform-workspace:8000"),
+            invoke_base_url: env_or("PROVIDER_RUNTIME_BASE_URL", "http://provider-runtime:8000"),
+            broker_base_url: env_or("PLATFORM_BASE_URL", "http://platform-workspace:8000"),
+            catalog_base_url: env_or("WORKSPACE_BASE_URL", "http://platform-workspace:8000"),
             default_deadline_ms: env_u64("DEFAULT_DEADLINE_MS", 120_000),
             evaluator_timeout_ms: env_u64("EVALUATOR_TIMEOUT_MS", 5000),
             internal_service_token: env_or("INTERNAL_SERVICE_TOKEN", ""),
@@ -103,9 +103,9 @@ mod tests {
             service_identity: "gateway/0.1.0".into(),
             valkey_url: "redis://localhost:6379/0".into(),
             cache_enabled: false,
-            s2_base_url: "http://s2".into(),
-            s3_base_url: "http://s3".into(),
-            s4_base_url: "http://s4".into(),
+            invoke_base_url: "http://invoke".into(),
+            broker_base_url: "http://broker".into(),
+            catalog_base_url: "http://catalog".into(),
             default_deadline_ms: 120_000,
             evaluator_timeout_ms: 5000,
             internal_service_token: "test-internal".into(),

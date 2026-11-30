@@ -21,6 +21,7 @@ import zlib
 import httpx
 import pytest
 
+from tollms.core.config import get_settings
 from tollms.core.exceptions import ValidationError
 from tollms.services.kb import ingestion as I
 from tollms.services.ocr.client import OcrClient
@@ -293,8 +294,12 @@ def test_oversize_unsupported_empty_rejected_exact(monkeypatch):
     with pytest.raises(ValidationError, match="attachment is empty"):
         I.validate_file("empty.txt", "text/plain", b"")
     monkeypatch.setenv("KB_MAX_DOC_BYTES", "10")
-    with pytest.raises(ValidationError, match="exceeds 0 MB limit"):
-        I.validate_file("big.pdf", "application/pdf", b"%PDF" + b"x" * 100)
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(ValidationError, match="exceeds 0 MB limit"):
+            I.validate_file("big.pdf", "application/pdf", b"%PDF" + b"x" * 100)
+    finally:
+        get_settings.cache_clear()
 
 
 # --------------------------------------- partial failure / timeout / ocr-down

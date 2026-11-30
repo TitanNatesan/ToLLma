@@ -224,11 +224,24 @@ function pageQuery(params: Record<string, string | number | boolean | null | und
   return s ? `?${s}` : "";
 }
 
-async function listPaged<T>(path: string): Promise<{ items: T[]; nextCursor: string | null }> {
+/**
+ * Paged read with explicit token injection. Callers pass primitives (ids,
+ * paging); the token defaults to the auth-store getter so background reads
+ * stay one-liners while tests can inject `token: null` explicitly.
+ */
+async function listPaged<T>(
+  path: string,
+  opts?: { token?: string | null; signal?: AbortSignal },
+): Promise<{ items: T[]; nextCursor: string | null }> {
   const headers = new Headers();
-  const token = getAccessToken();
+  const token = opts?.token ?? getAccessToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(apiUrl(path), { cache: "no-store", credentials: "include", headers });
+  const res = await fetch(apiUrl(path), {
+    cache: "no-store",
+    credentials: "include",
+    headers,
+    signal: opts?.signal,
+  });
   if (!res.ok) {
     const body = await res.text().catch(() => "");
     let data: unknown = body;
@@ -246,19 +259,26 @@ async function listPaged<T>(path: string): Promise<{ items: T[]; nextCursor: str
 
 // --- agents ---------------------------------------------------------------
 
+/** Token/signal injection for paged reads. Omitted → auth-store fallback. */
+export interface ListOpts {
+  token?: string | null;
+  signal?: AbortSignal;
+}
+
 export interface AgentListParams {
   owner_org_id?: string | null;
   limit?: number;
   cursor?: string;
 }
 
-export function listAgents(params: AgentListParams = {}): Promise<AgentPage> {
+export function listAgents(params: AgentListParams & ListOpts = {}): Promise<AgentPage> {
   return listPaged<Agent>(
     `${AGENTS_BASE}${pageQuery({
       owner_org_id: params.owner_org_id ?? undefined,
       limit: params.limit ?? 50,
       cursor: params.cursor ?? undefined,
     })}`,
+    params,
   );
 }
 
@@ -283,12 +303,13 @@ export function deleteAgent(id: string): Promise<void> {
 
 // --- versions (immutable rows; publish/rollback move the pointer) ----------
 
-export function listAgentVersions(id: string, opts?: { limit?: number; cursor?: string }): Promise<AgentVersionPage> {
+export function listAgentVersions(id: string, opts?: { limit?: number; cursor?: string } & ListOpts): Promise<AgentVersionPage> {
   return listPaged<AgentVersion>(
     `${AGENTS_BASE}/${encodeURIComponent(id)}/versions${pageQuery({
       limit: opts?.limit ?? 50,
       cursor: opts?.cursor ?? undefined,
     })}`,
+    opts,
   );
 }
 
@@ -350,7 +371,7 @@ export function deleteAgentGrant(id: string, grantId: string): Promise<void> {
 
 export function listAgentRuns(
   id: string,
-  opts?: { status?: string; limit?: number; cursor?: string },
+  opts?: { status?: string; limit?: number; cursor?: string } & ListOpts,
 ): Promise<AgentRunPage> {
   return listPaged<AgentRun>(
     `${AGENTS_BASE}/${encodeURIComponent(id)}/runs${pageQuery({
@@ -358,6 +379,7 @@ export function listAgentRuns(
       limit: opts?.limit ?? 50,
       cursor: opts?.cursor ?? undefined,
     })}`,
+    opts,
   );
 }
 
@@ -379,13 +401,14 @@ export function listAgentRunSteps(
 
 // --- secrets (metadata + masked_hint only) ---------------------------------
 
-export function listSecrets(params: { owner_org_id?: string | null; limit?: number; cursor?: string } = {}): Promise<SecretPage> {
+export function listSecrets(params: { owner_org_id?: string | null; limit?: number; cursor?: string } & ListOpts = {}): Promise<SecretPage> {
   return listPaged<SecretMeta>(
     `${SECRETS_BASE}${pageQuery({
       owner_org_id: params.owner_org_id ?? undefined,
       limit: params.limit ?? 50,
       cursor: params.cursor ?? undefined,
     })}`,
+    params,
   );
 }
 

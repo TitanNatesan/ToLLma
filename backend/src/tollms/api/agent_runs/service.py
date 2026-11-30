@@ -162,7 +162,7 @@ def _gateway_model_call(db: Session, version: dict,
                         user_id: uuid.UUID | None,
                         org_id: uuid.UUID | None) -> Callable:
     """Model seam bound to the resolved provider/model via the gateway."""
-    from tollms.api.providers.service import decrypted_credentials
+    from tollms.services.provider_credentials import decrypted_credentials
 
     provider, model = _resolve_provider_model(db, version, user_id, org_id)
     credentials = decrypted_credentials(provider)
@@ -427,7 +427,7 @@ def public_invoke(
             raise ValidationError(f"agent model is not available: {exc}") from exc
         logger.warning("agent_runs: model unresolvable (test-only path)")
     if gateway_call is None and provider is not None:
-        from tollms.api.providers.service import decrypted_credentials
+        from tollms.services.provider_credentials import decrypted_credentials
 
         gateway_call = executor_engine.build_gateway_model_call(
             provider, model, decrypted_credentials(provider))

@@ -33,7 +33,7 @@ class _CountingAdapter:
 
 @pytest.fixture()
 def _counting_provider(monkeypatch):
-    from tollms.api.gateway import service as gateway_service
+    from tollms.api.gateway import tree_service as gateway_service
 
     _CountingAdapter.calls = 0
     monkeypatch.setattr(gateway_service, "build_adapter",
@@ -92,7 +92,7 @@ def test_prm03_test_compare_billed_and_reconciled(
 ) -> None:
     """Fake adapter counts calls (gateway dispatch ran); reconcile spy +
     PromptLog ledger prove billing was captured, not bypassed."""
-    from tollms.api.gateway import service as gateway_service
+    from tollms.api.gateway import chat_service as gateway_service
 
     reconciled = []
     orig_reconcile = gateway_service._reconcile_chat_usage
@@ -171,7 +171,7 @@ def test_prm03_guardrail_block_withholds_output(
 ) -> None:
     """Post-generation guardrail block enforced (403) even though the fake
     provider already answered — the block path, not a bypass, decided."""
-    from tollms.api.gateway import service as gateway_service
+    from tollms.api.gateway import chat_service as gateway_service
 
     monkeypatch.setattr(gateway_service, "_guardrail_post",
                         lambda *a, **k: "blocked")

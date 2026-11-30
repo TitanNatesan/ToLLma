@@ -27,6 +27,8 @@ from tollms.api.conversations.service import (
     list_messages,
 )
 from tollms.api.gateway import service as gateway_service
+from tollms.api.gateway import stream_service as _stream_service
+from tollms.api.gateway import tree_service as _tree_service
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.public_gateway import service as pg_service
 from tollms.models.message import MessageStatus, Role
@@ -332,7 +334,7 @@ def test_s5_streaming_levels_preserved_end_to_end(db, provider_factory, model_fa
     from sqlalchemy import select
 
     _CaptureAdapter.instances.clear()
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _CaptureAdapter(
+    monkeypatch.setattr(_stream_service, "build_adapter", lambda *a, **k: _CaptureAdapter(
         credentials={"api_key": "k"}, model_id="m"))
     p = provider_factory(f"S5-{level}")
     m = model_factory(p["id"])
@@ -354,7 +356,9 @@ def test_s5_streaming_levels_preserved_end_to_end(db, provider_factory, model_fa
 def test_s5_model_switch_stream_uses_new_prefs(db, provider_factory, model_factory, monkeypatch) -> None:
     """Regeneration on another model: the new model's prefs apply, no stale state."""
     _CaptureAdapter.instances.clear()
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _CaptureAdapter(
+    monkeypatch.setattr(_stream_service, "build_adapter", lambda *a, **k: _CaptureAdapter(
+        credentials={"api_key": "k"}, model_id="m"))
+    monkeypatch.setattr(_tree_service, "build_adapter", lambda *a, **k: _CaptureAdapter(
         credentials={"api_key": "k"}, model_id="m"))
     p = provider_factory("S5Switch")
     m1 = model_factory(p["id"], model_id="m-one", name="One")
@@ -391,7 +395,7 @@ def test_s5_failed_stream_single_log_no_double_count(db, provider_factory, model
             yield StreamChunk(delta="partial", prompt_tokens=4)
             raise RuntimeError("provider error 500: boom")
 
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _Failing(
+    monkeypatch.setattr(_stream_service, "build_adapter", lambda *a, **k: _Failing(
         credentials={"api_key": "k"}, model_id="m"))
     p = provider_factory("S5Fail")
     m = model_factory(p["id"])
@@ -418,7 +422,7 @@ def test_s5_cancelled_stream_keeps_partial_no_stale_state(db, provider_factory, 
             await asyncio.sleep(10)  # cancelled while thinking
             yield StreamChunk(delta=THINK_CLOSE)
 
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _Thinking(
+    monkeypatch.setattr(_stream_service, "build_adapter", lambda *a, **k: _Thinking(
         credentials={"api_key": "k"}, model_id="m"))
     p = provider_factory("S5Cancel")
     m = model_factory(p["id"])
@@ -468,7 +472,9 @@ def _pg_bind(monkeypatch, seen: dict) -> None:
 
     fake = _Recording()
     seen["fake"] = fake
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: fake)
+    from tollms.api.public_gateway import _shared as _pg_shared
+
+    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: fake)
 
 
 def test_s7_public_levels_translation_and_usage(client, db, provider_factory, model_factory, monkeypatch) -> None:

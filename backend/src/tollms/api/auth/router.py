@@ -226,6 +226,7 @@ async def restore(
     # get_current_user only: pending accounts are denied by
     # require_active_user, but restore must stay reachable while pending.
     user: User = Depends(get_current_user),
+    _: None = Depends(rate_limit.limit("auth:restore")),
 ) -> UserRead:
     """Cancel a pending account deletion. 409 when nothing is pending."""
     restored = await service.restore_account(

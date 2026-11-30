@@ -9,8 +9,8 @@ import { API } from "./helpers";
 
 test.use({ viewport: { width: 1920, height: 1080 } });
 
-const EMAIL = process.env.LIVE_EMAIL ?? "titannatesan@gmail.com";
-const PASSWORD = process.env.LIVE_PASSWORD ?? "TitanDev@123";
+const EMAIL = process.env.LIVE_EMAIL ?? "";
+const PASSWORD = process.env.LIVE_PASSWORD ?? "";
 
 async function login(page: Page): Promise<void> {
   // API login sets the httpOnly session cookies for the shared request context
@@ -36,6 +36,7 @@ async function conversationWith(page: Page, kind: "image" | "video"): Promise<st
 }
 
 test("generated image card opens the unified viewer (blur, zoom, ESC)", async ({ page }) => {
+  test.skip(!EMAIL || !PASSWORD, "requires LIVE_EMAIL/LIVE_PASSWORD");
   test.setTimeout(4 * 60 * 1000);
   page.setDefaultTimeout(20_000);
   await login(page);
@@ -76,6 +77,7 @@ test("generated image card opens the unified viewer (blur, zoom, ESC)", async ({
 });
 
 test("generated video card opens the unified viewer with native controls", async ({ page }) => {
+  test.skip(!EMAIL || !PASSWORD, "requires LIVE_EMAIL/LIVE_PASSWORD");
   test.setTimeout(4 * 60 * 1000);
   page.setDefaultTimeout(20_000);
   await login(page);

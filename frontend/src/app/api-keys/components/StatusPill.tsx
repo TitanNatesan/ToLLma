@@ -11,6 +11,11 @@ import {
   TimerOff,
 } from "lucide-react";
 import { Badge, Tooltip } from "@/components/ui";
+import {
+  fmtDate as fmtDateCanonical,
+  fmtDateTime as fmtDateTimeCanonical,
+  fmtRelative as fmtRelativeCanonical,
+} from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { ApiKeyPolicy, ApiKeyStatus, Numeric } from "@/types/apiKeys";
 
@@ -190,40 +195,29 @@ export function ApiKeyStatusPill({
   );
 }
 
-/** Absolute timestamp: "Jan 5, 2026, 14:32". */
+/**
+ * Date display — thin pass-throughs over the `@/lib/format` canonicals.
+ * UTC is canonical (deterministic reads); behavior matches lib/format
+ * exactly. `fmtRelativeTime` keeps its legacy name + "Never" empty-state;
+ * `fmtUntil` is key-specific (expiry countdown) with no canonical equivalent.
+ */
 export function fmtDateTime(iso: string | null | undefined): string {
-  if (!iso) return "—";
-  const date = new Date(iso);
-  if (isNaN(date.getTime())) return "—";
-  return date.toLocaleString("en-US", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
+  return fmtDateTimeCanonical(iso);
 }
 
-/** Compact date-only label: "Jan 5, 2026". */
+/** Compact date-only label — pass-through over the lib/format canonical (UTC). */
 export function fmtDate(iso: string | null | undefined): string {
-  if (!iso) return "—";
-  const date = new Date(iso);
-  if (isNaN(date.getTime())) return "—";
-  return date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  return fmtDateCanonical(iso);
 }
 
-/** Relative timestamp used in list cells: "just now", "3h ago", "12d ago". */
+/**
+ * Relative timestamp used in list cells — pass-through over the lib/format
+ * canonical, preserving the legacy "Never" empty-state for null/invalid.
+ */
 export function fmtRelativeTime(iso: string | null | undefined): string {
   if (!iso) return "Never";
-  const date = new Date(iso);
-  if (isNaN(date.getTime())) return "Never";
-  const seconds = Math.max(0, Math.round((Date.now() - date.getTime()) / 1000));
-  if (seconds < 60) return "just now";
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
-  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
-  if (seconds < 7 * 86400) return `${Math.floor(seconds / 86400)}d ago`;
-  return fmtDate(iso);
+  const out = fmtRelativeCanonical(iso);
+  return out === "—" ? "Never" : out;
 }
 
 /** Upcoming timestamp for expirations: "in 12d", "expired", "Jan 5, 2027". */

@@ -102,6 +102,8 @@ class PromptVersion(Base):
         ),
         Index("ix_prompt_versions_template_created", "template_id", "created_at"),
         Index("ix_prompt_versions_sha", "sha256"),
+        Index("ix_prompt_versions_agent_version_id", "agent_version_id"),
+        Index("ix_prompt_versions_created_by", "created_by"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

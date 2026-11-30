@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import os
 
-LOCAL_MODEL_ID = os.environ.get("OCR_MODEL", "pp-ocrv5-mobile")
-LEGACY_MODEL_ID = os.environ.get("OCR_MODEL", "qwen-vl-ocr")
+from ocr.engine.adapters import PINNED_LOCAL_MODEL
+
+MODEL_ID = os.environ.get("OCR_MODEL", "").strip() or PINNED_LOCAL_MODEL
 
 
 def ocr_config() -> dict:
@@ -25,7 +26,7 @@ def ocr_config() -> dict:
     if kind == "local":
         return {
             "base_url": "local",
-            "model": LOCAL_MODEL_ID,
+            "model": MODEL_ID,
             "adapter": "paddleocr-local",
             "adapter_kind": "local",
             # None = UNCONFIRMED → fail-closed until the operator confirms.
@@ -36,7 +37,7 @@ def ocr_config() -> dict:
         }
     return {
         "base_url": os.environ.get("OCR_BASE_URL", "http://localhost:8003"),
-        "model": LEGACY_MODEL_ID,
+        "model": MODEL_ID,
         "adapter": "qwen-vl-ocr",
         "adapter_kind": "qwen-vl-ocr",
         # None = UNVERIFIED → fail-closed until the operator confirms.

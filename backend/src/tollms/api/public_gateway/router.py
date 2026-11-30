@@ -25,8 +25,6 @@ from tollms.api.public_gateway.schemas import (
     VideoGenerationRequest,
 )
 from tollms.core.deps import get_db
-from tollms.services.gateway import translators
-from tollms.services.gateway.unified import UnifiedRequest
 
 router = APIRouter(prefix="/v1", tags=["public-gateway"])
 
@@ -37,7 +35,7 @@ async def _run(
     request: Request,
     db: Session,
     ctx,
-    unified: UnifiedRequest,
+    unified: service.UnifiedRequest,
     idempotency_key: str | None = None,
 ):
     return await service.execute_unified(
@@ -223,7 +221,7 @@ async def chat_completions(
     db: Session = Depends(get_db),
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    unified = translators.from_openai_chat(data.model_dump())
+    unified = service.translators.from_openai_chat(data.model_dump())
     result = await _run(request, db, ctx, unified, idempotency_key)
     if isinstance(result, service.DeniedResult):
         return _denied(result)
@@ -240,7 +238,7 @@ async def responses(
     db: Session = Depends(get_db),
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    unified = translators.from_responses(data.model_dump())
+    unified = service.translators.from_responses(data.model_dump())
     result = await _run(request, db, ctx, unified, idempotency_key)
     if isinstance(result, service.DeniedResult):
         return _denied(result)
@@ -259,7 +257,7 @@ async def messages(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
     """Anthropic Messages shape. `anthropic-version` is accepted, not required."""
-    unified = translators.from_anthropic_messages(data.model_dump())
+    unified = service.translators.from_anthropic_messages(data.model_dump())
     result = await _run(request, db, ctx, unified, idempotency_key)
     if isinstance(result, service.DeniedResult):
         return _denied(result)
@@ -306,7 +304,7 @@ async def images_generations(
     db: Session = Depends(get_db),
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    unified = translators.from_images(data.model_dump(), edits=False)
+    unified = service.translators.from_images(data.model_dump(), edits=False)
     result = await _run(request, db, ctx, unified, idempotency_key)
     if isinstance(result, service.DeniedResult):
         return _denied(result)
@@ -321,7 +319,7 @@ async def images_edits(
     db: Session = Depends(get_db),
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    unified = translators.from_images(data.model_dump(), edits=True)
+    unified = service.translators.from_images(data.model_dump(), edits=True)
     result = await _run(request, db, ctx, unified, idempotency_key)
     if isinstance(result, service.DeniedResult):
         return _denied(result)
@@ -336,7 +334,7 @@ async def videos_generations(
     db: Session = Depends(get_db),
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    unified = translators.from_videos(data.model_dump())
+    unified = service.translators.from_videos(data.model_dump())
     result = await _run(request, db, ctx, unified, idempotency_key)
     if isinstance(result, service.DeniedResult):
         return _denied(result)

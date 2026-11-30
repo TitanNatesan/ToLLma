@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tollms.api.gateway import service as chat_service
+from tollms.api.gateway import chat_service
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.prompt_logging.settings import decrypt_body
 from tollms.models.api_key import ApiKey
@@ -301,9 +301,9 @@ def test_audit_no_platform_or_request_scope() -> None:
 
     assert "allow_store" in inspect.signature(cap.build_row_kwargs).parameters
     for module_path, func in (
-        ("tollms.api.gateway.service", "_promptlog_capture"),
+        ("tollms.api.gateway.chat_service", "_promptlog_capture"),
         ("tollms.services.generation", "GenerationDriver._promptlog_capture"),
-        ("tollms.api.public_gateway.service", "_promptlog_capture"),
+        ("tollms.api.public_gateway._shared", "_promptlog_capture"),
     ):
         src = inspect.getsource(__import__(module_path, fromlist=["x"]))
         assert "allow_store=True" in src, module_path

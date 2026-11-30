@@ -3,7 +3,7 @@
 - Branch: `rust-dev`. Source: `docs/quality/specifications/DETAILED_FUNCTIONAL_REQUIREMENTS.md` + `REQUIREMENT_TRACEABILITY_MATRIX.md` (220 requirements, all `SPECIFIED`) + `docs/quality/discovery/*` + `docs/quality/baseline/DEEP_TESTING_BASELINE.md`.
 - TC ID scheme: `TC-<REQ>-<nn>`. Category: HAPPY / NEG / BOUND / SEC / INT / STATE / UI.
 - Mark: `EXISTING <path>:<line>` (verified test def, runnable as `pytest <path> -k <name>` / `vitest <path>` / `cargo test`) or `NEW` (write in Part 8; TEST-GAP priority).
-- Evidence slot `Actual` is filled in Part 8. All backend paths relative to `backend/tests/` unless noted; frontend relative to `frontend/src/`; rust relative to `rust/s1-gateway/`.
+- Evidence slot `Actual` is filled in Part 8. All backend paths relative to `backend/tests/` unless noted; frontend relative to `frontend/src/`; rust relative to `rust/gateway/`.
 - Conventions: `U`=fresh verified user, `A`=platform admin, `K`=active API key, `CK`=chat key. Valkey/Postgres live at `127.0.0.1:6379` / `5432` (baseline).
 
 ## A. Requirement → test cases
@@ -346,7 +346,7 @@
 | TC-PERF-001 | PERF-SLO-001 | BOUND | seam call | deadline ms | 1) internal seam 50ms SLO breach → caller 503/502 degraded; 2) `x-deadline-ms` breach → 504; 3) never hangs | budgets enforced | EXISTING rust tests/api.rs:291 |
 | TC-PERF-002 | PERF-SLO-002 | BOUND | — | failures/timeouts | 1) 5 fails → open 30s; 2) attempts 3, backoff 0.2→2.0s; 3) guardrail isolate 12s; 4) idem waiter 30s; 5) claim TTLs 600s/24h; 6) Py/Rust identical | constants pinned | EXISTING test_reliability_p2b.py:51; rust differential.rs |
 | TC-PERF-003 | PERF-SLO-003 | BOUND | lifespan started | ticks + full queue | 1) holds 5m / eval 5m / health 24h / rollup 1h / 5 daily fire; 2) promptlog queue-full → drop+metric, request path unaffected | never blocks | EXISTING test_prompt_logging_queue.py:44; test_retention_sweeps_p1.py:171 |
-| TC-PERF-004 | PERF-SLO-004 | BOUND | compose deploy | — | Documented only: backend 4g/2cpu, embd/ocr 2g/2cpu, laya loopback-only; backend↔platform-py share `${BACKEND_PORT}:8000` — orchestrator stops monolith first (B132). NO TEST by design. | ops-runbook item, not a test | TEST-GAP by design (Part 8 must NOT add one) |
+| TC-PERF-004 | PERF-SLO-004 | BOUND | compose deploy | — | Documented only: backend 4g/2cpu, embd/ocr 2g/2cpu, laya loopback-only; backend↔platform-workspace share `${BACKEND_PORT}:8000` — orchestrator stops monolith first (B132). NO TEST by design. | ops-runbook item, not a test | TEST-GAP by design (Part 8 must NOT add one) |
 
 ### ERR (10)
 

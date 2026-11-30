@@ -100,6 +100,7 @@ class KnowledgeBase(SoftDeleteMixin, TimestampedModel):
         Index("ix_knowledge_bases_org", "owner_org_id"),
         Index("ix_knowledge_bases_created", "created_at"),
         Index("ix_knowledge_bases_model", "embedding_model_id"),
+        Index("ix_knowledge_bases_dual_write_model_id", "dual_write_model_id"),
     )
 
     owner_user_id: Mapped[uuid.UUID | None] = mapped_column(

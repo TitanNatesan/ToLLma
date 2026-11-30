@@ -1,9 +1,9 @@
-"""S1 -> S4 client: model-entry, ledger rows, guardrail eval, prompt-log capture.
+"""gateway -> workspace client: model-entry, ledger rows, guardrail eval, prompt-log capture.
 
-Ownership (§13, §9, §10, §12, §14): S4 owns ``request_logs`` + ``messages``,
-the model registry, and guardrail evaluation. Stage 1 runs the same engines
+Ownership (§13, §9, §10, §12, §14): workspace owns ``request_logs`` + ``messages``,
+the model registry, and guardrail evaluation. same-process runs the same engines
 in-process (identical semantics); each function is marked with its target
-``/internal/v1`` endpoint for the Stage-2 cutover.
+``/internal/v1`` endpoint for the HTTP-cut cutover.
 """
 
 import logging
@@ -21,24 +21,24 @@ GUARDRAIL_EVAL_PATH = "/internal/v1/guardrail-eval"
 def find_model_entry(db: Any, provider_type: str, model_label: str) -> Any | None:
     """Repository intelligence for one model (per-token prices, pin, flags).
 
-    STAGE1-SEAM: ``GET /internal/v1/model-entry`` (§9; miss ⇒ S1 uses
+    SEAM: ``GET /internal/v1/model-entry`` (§9; miss ⇒ gateway uses
     registered-model prices with pin ``registered-model``, never blocks — §9).
     Same-process fallback below is today's ``find_for_model`` verbatim.
     """
     from tollms.services.model_repository.lookup import find_for_model
 
-    if base_url("s4") is not None:
+    if base_url("workspace") is not None:
         return _http_model_entry(provider_type, model_label)
     return find_for_model(db, provider_type, model_label)
 
 
 def _http_model_entry(provider_type: str, model_label: str) -> Any | None:
-    """Stage-2 transport. Unreached until S4 deploys (no base URL in Stage 1)."""
+    """HTTP-cut transport. Unreached until workspace deploys (no base URL in same-process)."""
     from types import SimpleNamespace
 
     body = run_blocking(
         internal_post(
-            "s4", MODEL_ENTRY_PATH, request_id=f"model-entry:{model_label}",
+            "workspace", MODEL_ENTRY_PATH, request_id=f"model-entry:{model_label}",
             payload={"provider_type": provider_type, "model": model_label},
         )
     )
@@ -68,13 +68,13 @@ def _http_model_entry(provider_type: str, model_label: str) -> Any | None:
 def append_request_log(db: Any, entry: Any) -> Any:
     """One ``request_logs`` row (success/cancel/fail, streaming or not — §13).
 
-    STAGE1-SEAM: ``POST /internal/v1/ledger-append`` with
+    SEAM: ``POST /internal/v1/ledger-append`` with
     ``target=request_logs``. Same-process fallback below is today's
     ``request_logs.record`` verbatim (caller owns the commit).
     """
     from tollms.services import request_logs as request_log_engine
 
-    if base_url("s4") is not None:
+    if base_url("workspace") is not None:
         _http_append("request_logs", _request_log_row(entry), entry)
         return None
     return request_log_engine.record(db, entry)
@@ -111,13 +111,13 @@ def _request_log_row(entry: Any) -> dict[str, Any]:
 
 
 def _http_append(target: str, row: dict[str, Any], entry: Any) -> None:
-    """Stage-2 transport. Unreached until S4 deploys (no base URL in Stage 1)."""
+    """HTTP-cut transport. Unreached until workspace deploys (no base URL in same-process)."""
     request_id = getattr(entry, "request_id", None) or str(
         getattr(entry, "message_id", "") or getattr(entry, "conversation_id", "")
     )
     run_blocking(
         internal_post(
-            "s4", LEDGER_APPEND_PATH, request_id=request_id,
+            "workspace", LEDGER_APPEND_PATH, request_id=request_id,
             payload={"target": target, "request_id": request_id, "row": row},
         )
     )
@@ -127,13 +127,13 @@ def guardrail_pre(db: Any, *args: Any, **kwargs: Any) -> Any:
     """Pre-stage guardrail gate: blocks raise, warns log, failures fail per
     ``failure_action`` (§12). Never changes usage counters.
 
-    STAGE1-SEAM: ``POST /internal/v1/guardrail-eval`` with ``stage=pre``.
+    SEAM: ``POST /internal/v1/guardrail-eval`` with ``stage=pre``.
     Same-process fallback below is today's ``check_pre_sync`` verbatim
     (bridge death fail-closes only when a blocking pre policy demands it).
     """
     from tollms.services.guardrails import enforcement as guardrail_enforcement
 
-    if base_url("s4") is not None:
+    if base_url("workspace") is not None:
         return _http_guardrail("pre", *args, **kwargs)
     return guardrail_enforcement.check_pre_sync(db, *args, **kwargs)
 
@@ -142,18 +142,18 @@ def guardrail_post(db: Any, *args: Any, **kwargs: Any) -> Any:
     """Post-stage guardrail audit: never raises, never withholds on streams,
     never touches usage counters (§12).
 
-    STAGE1-SEAM: ``POST /internal/v1/guardrail-eval`` with ``stage=post``.
+    SEAM: ``POST /internal/v1/guardrail-eval`` with ``stage=post``.
     Same-process fallback below is today's ``record_post_sync`` verbatim.
     """
     from tollms.services.guardrails import enforcement as guardrail_enforcement
 
-    if base_url("s4") is not None:
+    if base_url("workspace") is not None:
         return _http_guardrail("post", *args, **kwargs)
     return guardrail_enforcement.record_post_sync(db, *args, **kwargs)
 
 
 def _http_guardrail(stage: str, *args: Any, **kwargs: Any) -> Any:
-    """Stage-2 transport. Unreached until S4 deploys (no base URL in Stage 1)."""
+    """HTTP-cut transport. Unreached until workspace deploys (no base URL in same-process)."""
     payload = {"stage": stage}
     for key in (
         "text", "action_text", "user_id", "org_id", "provider_id", "model_id",
@@ -165,7 +165,7 @@ def _http_guardrail(stage: str, *args: Any, **kwargs: Any) -> Any:
             payload[key] = str(value)
     body = run_blocking(
         internal_post(
-            "s4", GUARDRAIL_EVAL_PATH,
+            "workspace", GUARDRAIL_EVAL_PATH,
             request_id=str(kwargs.get("request_id") or "guardrail"),
             payload=payload,
         )
@@ -176,8 +176,10 @@ def _http_guardrail(stage: str, *args: Any, **kwargs: Any) -> Any:
 def enqueue_promptlog(db: Any, **kwargs: Any) -> str | None:
     """Immutable prompt-log ledger write (fail-open, never content-logging).
 
-    STAGE1-SEAM: the prompt-log write moves behind ``ledger-append`` when the
-    S4 owner defines its target (no contract yet — CUTOVER). Same-process
+    SEAM: the prompt-log write moves behind ``ledger-append`` when the
+    workspace owner defines its target (no contract yet — CUTOVER). CUTOVER-only:
+    ignores WORKSPACE_BASE_URL even when set — a startup warning is logged when
+    the URL is set so the silent-ignore is visible. Same-process
     fallback below is today's ``queue.enqueue_post`` verbatim.
     """
     from tollms.services.prompt_logging import queue as promptlog_queue

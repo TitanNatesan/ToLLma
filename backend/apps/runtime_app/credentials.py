@@ -1,20 +1,20 @@
-"""Credential seam (S2 side). No new decrypt code, no material logging.
+"""Credential seam (provider-runtime side). No new decrypt code, no material logging.
 
 ``CredentialProvider`` is the protocol every credential touch routes through.
-Stage 1 ships one implementation — ``LocalCredentialProvider`` — which
+same-process ships one implementation — ``LocalCredentialProvider`` — which
 resolves ``provider:<uuid>`` refs against the provider row READ-ONLY via the
 canonical ``services.provider_health.decrypted_credentials`` path
 (same decrypt, same Fernet KEK; nothing reimplemented).
 
 Every touch is audit-logged with purpose only (mirrors ``SecretAccessEvent``
 semantics: no material, no args, ref value redacted like key material per
-INTER_SERVICE_CONTRACTS.md §17). Durable rows are a REQUEST (S3-owned table;
-S2 must not write — see report).
+INTER_SERVICE_CONTRACTS.md §17). Durable rows are a REQUEST (platform-owned table;
+provider-runtime must not write — see report).
 
 CUTOVER: broker mint/redeem (``vault:s3-cred:*``, ADR-11 APPROVED 2026-11-26)
 is implemented below as ``BrokerCredentialProvider``. ``LocalCredentialProvider``
-remains the Stage-1 default until S1 pass-through wiring (C-02) lands; then
-S2 stops reading the provider row entirely and Local is deleted.
+remains the same-process default until gateway pass-through wiring (C-02) lands; then
+provider-runtime stops reading the provider row entirely and Local is deleted.
 """
 
 from __future__ import annotations
@@ -68,7 +68,7 @@ def audit_credential_access(
 
 
 class LocalCredentialProvider:
-    """Stage-1 same-process resolution. Read-only; zero new decrypt code."""
+    """same-process resolution. Read-only; zero new decrypt code."""
 
     def __init__(self, session_factory=None) -> None:
         self._sessions = session_factory  # lazy default: tollms.db.session.SessionLocal
@@ -118,24 +118,28 @@ REDEEM_TIMEOUT_SECONDS = 5.0
 
 class BrokerCredentialProvider:
     """ADR-11 broker redeem (APPROVED 2026-11-26). Single-use 60s refs minted
-    by S3: redeem once, decrypt via the canonical path, zero temps after use.
+    by platform: redeem once, decrypt via the canonical path, zero temps after use.
 
-    Primary path is S3 HTTP (`S3_BASE_URL` + shared service token); when the
-    env is unset it falls back to a same-process import of the mint store
-    (# STAGE1-SEAM: same Valkey, no HTTP cut yet). Double-redeem (or expired
+    Primary path is platform HTTP (`PLATFORM_BASE_URL` + shared
+    service token); when the env is unset it falls back to a same-process
+    import of the mint store
+    (# SEAM: same Valkey, no HTTP cut yet). Double-redeem (or expired
     or unknown ref) => NotFoundError (404/410 upstream); a ref bound to
     another request_id => ForbiddenError. Material is never logged.
     """
 
     def __init__(
-        self, session_factory=None, *, manager=None, s3_base_url=None,
+        self, session_factory=None, *, manager=None, platform_base_url=None,
         service_token=None, http_client=None,
     ) -> None:
         self._sessions = session_factory  # lazy default: tollms.db.session.SessionLocal
         self._manager = manager  # lazy default: cache get_manager()
-        if s3_base_url is None:
-            s3_base_url = os.environ.get("S3_BASE_URL", "")
-        self._s3_base_url = (s3_base_url or "").rstrip("/")
+        if platform_base_url is None:
+            platform_base_url = (
+                os.environ.get("PLATFORM_BASE_URL", "")
+                or os.environ.get("PLATFORM_WORKSPACE_BASE_URL", "")
+            )
+        self._platform_base_url = (platform_base_url or "").rstrip("/")
         if service_token is None:
             service_token = os.environ.get("INTERNAL_SERVICE_TOKEN", "")
         self._service_token = service_token
@@ -160,14 +164,14 @@ class BrokerCredentialProvider:
                 expires_at = expires_at.replace(tzinfo=timezone.utc)
             if expires_at <= datetime.now(timezone.utc):
                 raise NotFoundError("credential ref expired")
-        if self._s3_base_url:
+        if self._platform_base_url:
             return await self._resolve_via_http(raw, request_id=request_id, purpose=purpose)
         return await self._resolve_same_process(raw, request_id=request_id, purpose=purpose)
 
     async def _resolve_via_http(
         self, raw: str, *, request_id: str, purpose: str,
     ) -> ResolvedCredentials:
-        """CUTOVER path: redeem against the S3 redeem endpoint (server enforces
+        """CUTOVER path: redeem against the platform redeem endpoint (server enforces
         single-use atomically + request binding; second use => 404/410)."""
         import httpx
 
@@ -179,7 +183,7 @@ class BrokerCredentialProvider:
         try:
             try:
                 response = await client.post(
-                    f"{self._s3_base_url}{REDEEM_PATH}",
+                    f"{self._platform_base_url}{REDEEM_PATH}",
                     json={"credential_ref": raw, "request_id": request_id,
                           "purpose": purpose},
                     headers={"Authorization": f"Bearer {self._service_token}"},
@@ -219,7 +223,7 @@ class BrokerCredentialProvider:
     async def _resolve_same_process(
         self, raw: str, *, request_id: str, purpose: str,
     ) -> ResolvedCredentials:
-        """# STAGE1-SEAM: same-process import of the S3 mint store (same Valkey,
+        """# SEAM: same-process import of the platform mint store (same Valkey,
         no HTTP cut yet). CUTOVER: delete this method; HTTP path only."""
         from tollms.api.keys.internal import consume_credential_ref
 

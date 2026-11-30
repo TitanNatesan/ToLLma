@@ -146,17 +146,14 @@ export const useChatStore = create<ChatState>()(
     }),
     {
       name: "tollma-chat",
+      // Narrow persist: identity + reasoning only. Widths, open-state, draft,
+      // search and transient UI (provider search, catalog, optimistic rows,
+      // streaming flags) are ephemeral by design — fresh defaults each load.
       partialize: (s) => ({
         providerId: s.providerId,
         modelId: s.modelId,
         activeConversationId: s.activeConversationId,
-        leftSidebarOpen: s.leftSidebarOpen,
-        rightSidebarOpen: s.rightSidebarOpen,
-        sidebarWidth: s.sidebarWidth,
-        rightSidebarWidth: s.rightSidebarWidth,
-        draft: s.draft,
         thinkingLevels: s.thinkingLevels,
-        selectedProviderId: s.selectedProviderId,
       }),
     },
   ),

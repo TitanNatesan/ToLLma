@@ -25,13 +25,13 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
-import os
 import re
 import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from tollms.core.config import get_settings
 from tollms.core.exceptions import ValidationError
 from tollms.services.gateway import attachments as attachment_engine
 from tollms.services.ocr.routing import route_input
@@ -53,15 +53,22 @@ ALLOWED_MIME: frozenset[str] = frozenset({
 # text-sufficient). Images always route through the sufficiency check.
 NATIVE_EXTS = frozenset({"pdf", "docx", "txt", "csv", "xlsx", "pptx", "json", "md"})
 
-MAX_CHARS = int(os.environ.get("KB_MAX_DOC_CHARS", "500000"))
+def max_doc_chars() -> int:
+    """Operator cap for extracted text per document (boot-validated)."""
+    return get_settings().kb_max_doc_chars
+
+
+def __getattr__(name: str) -> object:
+    # PEP 562 lazy alias: ``ing.MAX_CHARS`` reads boot-validated settings
+    # without constructing Settings at import time.
+    if name == "MAX_CHARS":
+        return max_doc_chars()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def max_doc_bytes() -> int:
-    """Operator cap for one KB source file (default 100 MiB)."""
-    try:
-        return int(os.environ.get("KB_MAX_DOC_BYTES", str(100 * 1024 * 1024)))
-    except ValueError:
-        return 100 * 1024 * 1024
+    """Operator cap for one KB source file (boot-validated)."""
+    return get_settings().kb_max_doc_bytes
 
 
 def detect_file_type(filename: str) -> str:
@@ -212,8 +219,9 @@ def _finalize(
     warnings: list[str] | None = None,
 ) -> IngestResult:
     """Truncate + extraction validation + result build (fail-closed)."""
-    if len(text) > MAX_CHARS:
-        text = text[:MAX_CHARS]  # ponytail: hard cap, paginate docs if it matters
+    cap = max_doc_chars()
+    if len(text) > cap:
+        text = text[:cap]  # ponytail: hard cap, paginate docs if it matters
     # Extraction validation: never silently index empty/corrupt content.
     from tollms.services.ocr.routing import text_sufficiency
 

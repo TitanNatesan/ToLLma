@@ -249,7 +249,7 @@ def _active_member(db: Session, org_id, user_id) -> bool:
     try:
         hit = db.execute(text(
             "SELECT 1 FROM memberships WHERE org_id = :org AND user_id = :user "
-            "AND is_deleted = false AND state = 'ACTIVE' LIMIT 1"),
+            "AND is_deleted = false AND state = 'active' LIMIT 1"),
             {"org": org_id, "user": user_id}).first()
         return hit is not None
     except Exception:
@@ -313,7 +313,7 @@ def _team_ids_of(db: Session, user_id) -> tuple:
             "SELECT tm.team_id FROM team_memberships tm "
             "JOIN memberships m ON m.id = tm.membership_id "
             "WHERE m.user_id = :user AND m.is_deleted = false "
-            "AND m.state = 'ACTIVE' AND tm.team_id IS NOT NULL"),
+            "AND m.state = 'active' AND tm.team_id IS NOT NULL"),
             {"user": user_id}).all()
         return tuple(r[0] for r in rows)
     except Exception:
@@ -368,7 +368,7 @@ def _agent_authorized(db: Session, agent: dict, run_owner: tuple) -> bool:
                         "SELECT 1 FROM team_memberships tm "
                         "JOIN memberships m ON m.id = tm.membership_id "
                         "WHERE tm.team_id = :team AND m.org_id = :org "
-                        "AND m.is_deleted = false AND m.state = 'ACTIVE' "
+                        "AND m.is_deleted = false AND m.state = 'active' "
                         "LIMIT 1"),
                         {"team": gt, "org": run_org}).first()
                     if hit is not None:

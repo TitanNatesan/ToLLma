@@ -3,15 +3,17 @@
 import uuid
 from decimal import Decimal
 
+from tollms.services.analytics import aggregations
+
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.api.orgs.common.guards import (
-    _ORG_NOT_FOUND,
-    _member_org,
-    _parse_time,
-    _live_membership,
-    _parse_uuid,
+from tollms.services.orgs.guards import (
+    ORG_NOT_FOUND as _ORG_NOT_FOUND,
+    member_org as _member_org,
+    parse_time as _parse_time,
+    live_membership as _live_membership,
+    parse_uuid as _parse_uuid,
     effective_permissions,
 )
 from tollms.api.orgs.schemas import (
@@ -27,7 +29,7 @@ from tollms.api.orgs.schemas import (
     MemberAnalyticsKeyRow,
     MemberAnalyticsTrendPoint,
 )
-from tollms.api.orgs.teams.service import _get_team
+from tollms.services.orgs.teams import get_team
 from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.models.organization import Membership, TeamMembership
 from tollms.models.user import User
@@ -62,7 +64,7 @@ def org_analytics_overview(db: Session, caller_id: uuid.UUID,
     if team_id is not None:
         tid = _parse_uuid(team_id, "team_id")
         assert tid is not None
-        _get_team(db, org_id, tid)
+        get_team(db, org_id, tid)
         roster = set(r[0] for r in db.execute(
             select(Membership.user_id)
             .join(TeamMembership, TeamMembership.membership_id == Membership.id)
@@ -130,13 +132,7 @@ def org_analytics_overview(db: Session, caller_id: uuid.UUID,
             func.coalesce(func.sum(ApiRequestLog.cost), 0),
         ).where(*api_base).group_by(day_bucket_api)
     ).all()
-    by_day_map: dict[str, dict] = {}
-    for bucket, reqs, toks, cost in list(day_rows_in) + list(day_rows_api):
-        day = bucket.date().isoformat() if hasattr(bucket, "date") else str(bucket)
-        cell = by_day_map.setdefault(day, {"requests": 0, "tokens": 0, "cost": Decimal("0")})
-        cell["requests"] += int(reqs or 0)
-        cell["tokens"] += int(toks or 0)
-        cell["cost"] += Decimal(str(cost or 0))
+    by_day_map = aggregations.merge_daily_buckets(day_rows_in, day_rows_api)
     by_day = [
         AnalyticsDayPoint(date=day, requests=cell["requests"], tokens=cell["tokens"],
                           cost=_money(cell["cost"]))
@@ -481,23 +477,19 @@ def member_analytics(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID,
                                     cost=_money(cell["cost"]))
               for kid, cell in sorted(key_map.items(), key=lambda kv: -kv[1]["requests"])]
 
-    trend_map: dict[str, dict] = {}
     day_in = func.date_trunc("day", RequestLog.created_at)
     day_api = func.date_trunc("day", ApiRequestLog.created_at)
-    for bucket, reqs, toks, cost in list(db.execute(
+    trend_rows_in = db.execute(
         select(day_in, func.count(RequestLog.id),
                func.coalesce(func.sum(RequestLog.total_tokens), 0),
                func.coalesce(func.sum(RequestLog.total_cost), 0))
-        .where(*in_base).group_by(day_in)).all()) + list(db.execute(
+        .where(*in_base).group_by(day_in)).all()
+    trend_rows_api = db.execute(
         select(day_api, func.count(ApiRequestLog.id),
                func.coalesce(func.sum(ApiRequestLog.total_tokens), 0),
                func.coalesce(func.sum(ApiRequestLog.cost), 0))
-        .where(*api_base).group_by(day_api)).all()):
-        day = bucket.date().isoformat() if hasattr(bucket, "date") else str(bucket)
-        cell = trend_map.setdefault(day, {"requests": 0, "tokens": 0, "cost": Decimal("0")})
-        cell["requests"] += int(reqs or 0)
-        cell["tokens"] += int(toks or 0)
-        cell["cost"] += Decimal(str(cost or 0))
+        .where(*api_base).group_by(day_api)).all()
+    trend_map = aggregations.merge_daily_buckets(trend_rows_in, trend_rows_api)
     trend = [MemberAnalyticsTrendPoint(bucket=day, requests=cell["requests"],
                                       tokens=cell["tokens"], cost=_money(cell["cost"]))
              for day, cell in sorted(trend_map.items())]

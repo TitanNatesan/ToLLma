@@ -8,14 +8,27 @@ import {
   getConversation,
   getUsage,
   listConversationPage,
-  listConversations,
   pinConversation,
   renameConversation,
 } from "@/services/api";
 import { useChatStore } from "@/store/chat";
+import { toastApiError } from "@/lib/errors";
 
+/**
+ * Single-page conversation read for non-scrolling surfaces (command palette).
+ * The infinite feed below is canonical for the sidebar; both ride the same
+ * cursor-paged endpoint so there is exactly one list shape. Dedupe by id —
+ * search refetch races can overlap pages.
+ */
 export function useConversations(search: string) {
-  return useQuery({ queryKey: ["conversations", search], queryFn: () => listConversations(search || undefined) });
+  return useQuery({
+    queryKey: ["conversations", search],
+    queryFn: async () => (await listConversationPage(search || undefined, { limit: 50 })).items,
+    select: (items) => {
+      const seen = new Set<string>();
+      return items.filter((c) => (seen.has(c.id) ? false : (seen.add(c.id), true)));
+    },
+  });
 }
 
 const CONVERSATION_PAGE_LIMIT = 20;
@@ -76,14 +89,22 @@ export async function refreshAfterConversationDelete(qc: QueryClient, id: string
 export function useConversationMutations() {
   const qc = useQueryClient();
   const invalidateLists = () => void qc.invalidateQueries({ queryKey: ["conversations"] });
+  const onUserError = (title: string) => (e: unknown) => {
+    toastApiError(e, { title });
+  };
   return {
-    create: useMutation({ mutationFn: createConversation, onSuccess: invalidateLists }),
+    create: useMutation({
+      mutationFn: createConversation,
+      onSuccess: invalidateLists,
+      onError: onUserError("Create failed"),
+    }),
     rename: useMutation({
       mutationFn: ({ id, title }: { id: string; title: string }) => renameConversation(id, title),
       onSuccess: (_d, v) => {
         invalidateLists();
         void qc.invalidateQueries({ queryKey: ["conversation", v.id] });
       },
+      onError: onUserError("Rename failed"),
     }),
     pin: useMutation({
       mutationFn: ({ id, pinned }: { id: string; pinned: boolean }) => pinConversation(id, pinned),
@@ -91,8 +112,13 @@ export function useConversationMutations() {
         invalidateLists();
         void qc.invalidateQueries({ queryKey: ["conversation", v.id] });
       },
+      onError: onUserError("Pin failed"),
     }),
-    remove: useMutation({ mutationFn: deleteConversation, onSuccess: (_d, id) => refreshAfterConversationDelete(qc, id) }),
+    remove: useMutation({
+      mutationFn: deleteConversation,
+      onSuccess: (_d, id) => refreshAfterConversationDelete(qc, id),
+      onError: onUserError("Delete failed"),
+    }),
     refresh: (id: string | null) => {
       if (!id) return;
       void qc.invalidateQueries({ queryKey: ["conversation", id] });

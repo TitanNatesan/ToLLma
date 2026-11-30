@@ -13,11 +13,12 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tollms.api.orgs.common.audit import _audit
-from tollms.api.orgs.common.guards import _member_org, _require_perm
-from tollms.core.crypto import encrypt
+from tollms.services.orgs.audit import audit as _audit
+from tollms.services.orgs.membership import require_org_member, require_org_perm
+from tollms.core.crypto import current_kid, encrypt
 from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.models.provider import Provider, ProviderType
+from tollms.services.provider_credentials import invalidate_decrypted_credentials
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +29,8 @@ def create_org_provider(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID,
     from tollms.api.providers import service as provider_service
     from tollms.services.observability.events import emit
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Providers.Create")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Providers.Create")
     provider = provider_service.create_provider(db, data, caller_id, org_id=org_id)
     _audit(db, org_id, caller_id, "provider.created", provider_id=str(provider.id),
            provider_name=provider.name)
@@ -54,8 +55,8 @@ def register_org_provider(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID,
     from tollms.api.providers import service as provider_service
     from tollms.services.observability.events import emit
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Providers.Create")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Providers.Create")
     credentials = dict(data.credentials)
     metadata = dict(data.metadata or {})
     if getattr(data, "catalog_slug", None):
@@ -76,6 +77,7 @@ def register_org_provider(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID,
         name=data.name.strip(),
         provider_type=data.provider_type,
         credentials_encrypted=encrypt(json.dumps(credentials)),
+        credentials_kek_id=current_kid(),
         metadata_={**metadata, **({"description": data.description} if data.description else {})},
         validation_status=data.validation_status or "unknown",
         validation_message=data.validation_message,
@@ -97,6 +99,7 @@ def register_org_provider(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID,
            provider_name=provider.name, models_created=len(data.models))
     db.commit()
     db.refresh(provider)
+    invalidate_decrypted_credentials(provider.id)
     emit("provider.created", provider_id=str(provider.id), org_id=str(org_id),
          user_id=str(caller_id))
     logger.info("org provider registered: %s org=%s with %s models",
@@ -109,8 +112,8 @@ def list_org_providers(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID) -> 
     """Providers scoped to one org (config visible; secrets stay masked)."""
     from tollms.models.provider import Provider
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Providers.Read")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Providers.Read")
     stmt = (
         select(Provider)
         .where(Provider.org_id == org_id, Provider.is_deleted.is_(False))
@@ -126,8 +129,8 @@ def list_org_provider_models(db: Session, caller_id: uuid.UUID, org_id: uuid.UUI
     from tollms.api.models.schemas import read_model
     from tollms.api.providers import service as provider_service
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Providers.Read")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Providers.Read")
     provider = provider_service.get_provider(db, provider_id, caller_id)
     if provider.org_id != org_id:
         raise NotFoundError("provider not found")
@@ -152,8 +155,8 @@ def list_org_models(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID) -> lis
     from tollms.models.provider import Provider
     from tollms.models.registered_model import AIModel
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Keys.Create")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Keys.Create")
     rows = db.scalars(
         select(AIModel)
         .join(Provider, Provider.id == AIModel.provider_id)
@@ -175,8 +178,8 @@ def update_org_provider(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID,
     """Update an org provider: Providers.Update + same-org membership."""
     from tollms.api.providers import service as provider_service
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Providers.Update")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Providers.Update")
     provider = provider_service.get_provider(db, provider_id, caller_id)
     if provider.org_id != org_id:
         raise NotFoundError("provider not found")
@@ -193,8 +196,8 @@ def delete_org_provider(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID,
     from tollms.api.providers import service as provider_service
     from tollms.services.observability.events import emit
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Providers.Delete")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Providers.Delete")
     provider = provider_service.get_provider(db, provider_id, caller_id)
     if provider.org_id != org_id:
         raise NotFoundError("provider not found")
@@ -214,8 +217,8 @@ def create_org_model(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID,
     from tollms.api.models.service import create_model as _create_model
     from tollms.api.providers import service as provider_service
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Providers.Create")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Providers.Create")
     provider = provider_service.get_provider(db, provider_id, caller_id)
     if provider.org_id != org_id:
         raise NotFoundError("provider not found")
@@ -238,8 +241,8 @@ def update_org_model(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID,
     from tollms.api.models.service import update_model as _update_model
     from tollms.models.provider import Provider
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Providers.Update")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Providers.Update")
     model = _get_model(db, model_id, caller_id)
     provider = db.get(Provider, model.provider_id)
     if provider is None or provider.org_id != org_id:
@@ -260,8 +263,8 @@ def delete_org_model(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID,
     from tollms.api.models.service import get_model as _get_model
     from tollms.models.provider import Provider
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Providers.Delete")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Providers.Delete")
     model = _get_model(db, model_id, caller_id)
     provider = db.get(Provider, model.provider_id)
     if provider is None or provider.org_id != org_id:

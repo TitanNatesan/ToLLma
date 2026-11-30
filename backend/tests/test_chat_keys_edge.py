@@ -30,6 +30,7 @@ from sqlalchemy.orm import Session
 
 from tollms.api.gateway import service as gateway_service
 from tollms.api.gateway.schemas import ChatRequest
+from tollms.api.public_gateway import _shared as pg_shared
 from tollms.api.public_gateway import service as pg_service
 from tollms.core.exceptions import NotFoundError
 from tollms.main import app
@@ -109,7 +110,7 @@ def _bind_success(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_build(provider, model, credentials):
         return real_build(provider, model, credentials, transport)
 
-    monkeypatch.setattr(pg_service, "build_adapter", fake_build)
+    monkeypatch.setattr(pg_shared, "build_adapter", fake_build)
 
 
 class _BoomAdapter:
@@ -263,7 +264,7 @@ def test_streaming_failure_logs_null_usage(
     created = client.post("/api/v1/keys", json={"name": "boom"})
     assert created.status_code == 201, created.text
     raw, kid = created.json()["raw_key"], created.json()["key"]["id"]
-    monkeypatch.setattr(pg_service, "build_adapter",
+    monkeypatch.setattr(pg_shared, "build_adapter",
                         lambda provider, model, credentials: _BoomAdapter())
 
     with client.stream(

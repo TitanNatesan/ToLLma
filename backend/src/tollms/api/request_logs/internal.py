@@ -1,12 +1,12 @@
-"""S4 internal ledger-append (Stage 1 single-process seam).
+"""workspace internal ledger-append (same-process seam).
 
 Contract: docs/migration/architecture/INTER_SERVICE_CONTRACTS.md §13 +
 docs/migration/contracts/ledger_append.schema.json.
 
-Targets route to the owning service; S1 never opens PG to owner tables.
-In Stage 1 (one Python deployable) all three targets live in-process:
+Targets route to the owning service; gateway never opens PG to owner tables.
+In same-process (one Python deployable) all three targets live in-process:
 
-- ``api_request_logs`` -> S3 engine ``services.gateway.api_logs.log_request``
+- ``api_request_logs`` -> platform engine ``services.gateway.api_logs.log_request``
   (imported read-only; owned by the platform sibling).
 - ``request_logs`` -> ``services.request_logs.record`` (this side owns it).
 - ``messages`` -> messages-triplet finalize (mirrors the field mapping in
@@ -30,7 +30,7 @@ Idempotency (no new tables, no new migrations):
 Transactional: one row per call, single owner commit. ``api_request_logs``
 commits inside ``log_request`` (existing behavior, kept); the other two
 targets commit here. Append failures never poison the caller's tx: the
-handler rolls back and returns 500 (S1 fails closed on unlogged success).
+handler rolls back and returns 500 (gateway fails closed on unlogged success).
 """
 
 from __future__ import annotations
@@ -45,6 +45,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from tollms.api.internal_auth import require_internal_auth
 from tollms.core.deps import get_db
 from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.services.outbox import append as _outbox
@@ -91,7 +92,7 @@ def _uuid(value: Any, field: str) -> uuid.UUID | None:
 
 
 def _dt(value: Any, field: str):
-    """Datetime-or-ISO-string -> datetime. The Stage-2 transport sends ISO
+    """Datetime-or-ISO-string -> datetime. The HTTP-cut transport sends ISO
     strings; the engines (and today's drivers) use datetimes."""
     from datetime import datetime
 
@@ -360,6 +361,7 @@ def _append_message_triplet(db: Session, *, request_id: str, row: dict[str, Any]
 @internal_router.post("/ledger-append", response_model=LedgerAppendResponse)
 def post_ledger_append(
     data: LedgerAppendRequest,
+    _: None = Depends(require_internal_auth),
     db: Session = Depends(get_db),
     x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),

@@ -33,7 +33,9 @@ Grouped SQL only: this module never reads raw payloads (there are none) and
 never performs per-row lookups.
 """
 
+import hashlib
 import logging
+from collections.abc import Callable, Iterable
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -50,6 +52,9 @@ from tollms.services.analytics import presets as preset_vocab
 from tollms.services.analytics.costs import cost_columns, cost_from_row
 from tollms.services.analytics.latency import latency_columns, performance_from_row
 from tollms.services.analytics.tokens import token_columns, tokens_from_row
+from tollms.services.cache import constants as cache_ttl
+from tollms.services.cache import keys as cache_keys
+from tollms.services.cache.manager import cache_get_sync, cache_set_sync
 
 logger = logging.getLogger(__name__)
 
@@ -70,8 +75,53 @@ _LATENCY_START = 14
 
 _TZ_CACHE: dict[str, str] = {}
 
+# CLDR legacy zone ids browsers still report; PostgreSQL's tzdata dropped some
+# of these links. Shared here so every analytics surface normalizes identically
+# (gateway keeps non-canonical behavior by default; chat opts in explicitly).
+_TZ_ALIASES = {
+    "Asia/Calcutta": "Asia/Kolkata",
+    "Asia/Katmandu": "Asia/Kathmandu",
+    "Asia/Rangoon": "Asia/Yangon",
+    "Asia/Saigon": "Asia/Ho_Chi_Minh",
+    "Asia/Dacca": "Asia/Dhaka",
+    "Europe/Kiev": "Europe/Kyiv",
+    "America/Godthab": "America/Nuuk",
+    "Pacific/Enderbury": "Pacific/Kanton",
+    "Australia/Canberra": "Australia/Sydney",
+    "US/Eastern": "America/New_York",
+    "US/Central": "America/Chicago",
+    "US/Mountain": "America/Denver",
+    "US/Pacific": "America/Los_Angeles",
+}
 
-def _zone(name: str) -> ZoneInfo:
+
+def canonical_tz(name: str) -> str:
+    """CLDR-legacy zone id -> IANA name PostgreSQL tzdata carries."""
+    return _TZ_ALIASES.get(name, name)
+
+
+def _midnight(zone: ZoneInfo, day: date) -> datetime:
+    """Local midnight as a UTC instant (shared midnight math)."""
+    return datetime.combine(day, time.min, tzinfo=zone).astimezone(timezone.utc)
+
+
+def _zone(name: str, *, canonicalize: bool = False) -> ZoneInfo:
+    """ZoneInfo for a request timezone.
+
+    ``canonicalize=False`` (gateway default) preserves the historical gateway
+    behavior byte-for-byte: no CLDR mapping, single lookup, UTC fallback.
+    ``canonicalize=True`` (chat) applies the shared CLDR mapping first and
+    then falls back through UTC — the historical chat behavior.
+    """
+    if canonicalize:
+        canonical = canonical_tz(name)
+        for candidate in (canonical, "UTC"):
+            try:
+                return ZoneInfo(candidate)
+            except Exception:
+                continue
+        logger.warning("analytics: unknown timezone %r, falling back to UTC", name)
+        return ZoneInfo("UTC")
     try:
         return ZoneInfo(name or "UTC")
     except Exception:  # noqa: BLE001 - unknown IANA name degrades to UTC
@@ -79,13 +129,34 @@ def _zone(name: str) -> ZoneInfo:
         return ZoneInfo("UTC")
 
 
-def pick_granularity(span: timedelta) -> str:
-    """Bucket size for a window span: hour (<=2d), day (<=45d), else week."""
+def pick_granularity_for(family: str, span: timedelta, *, preset: str | None = None) -> str:
+    """Bucket size for one family's cutoffs (single code path, kept cutoffs).
+
+    * gateway — hour (<=2d), day (<=45d), else week.
+    * chat — hour (<=48h), day (<=120d), week (<=400d), else month.
+    * keys — hour for ``today``, else day (preset-driven, not span-driven).
+    """
+    if family == "keys":
+        return "hour" if preset == "today" else "day"
+    hours = span.total_seconds() / 3600
+    if family == "chat":
+        if hours <= 48:
+            return "hour"
+        if hours <= 24 * 120:
+            return "day"
+        if hours <= 24 * 400:
+            return "week"
+        return "month"
     if span <= timedelta(days=2):
         return "hour"
     if span <= timedelta(days=45):
         return "day"
     return "week"
+
+
+def pick_granularity(span: timedelta) -> str:
+    """Bucket size for a window span: hour (<=2d), day (<=45d), else week."""
+    return pick_granularity_for("gateway", span)
 
 
 def resolve_window(
@@ -109,7 +180,7 @@ def resolve_window(
     today = moment.astimezone(zone).date()
 
     def midnight(day: date) -> datetime:
-        return datetime.combine(day, time.min, tzinfo=zone).astimezone(timezone.utc)
+        return _midnight(zone, day)
 
     resolved = preset_vocab.normalize(preset, family="gateway")
     if resolved == "24h":
@@ -152,9 +223,15 @@ def window_payload(window: AnalyticsWindow) -> dict[str, Any]:
     }
 
 
-def sql_timezone(db: Session, name: str) -> str:
-    """A timezone PostgreSQL accepts for ``timezone()``, else UTC (memoized)."""
-    candidate = name or "UTC"
+def sql_timezone(db: Session, name: str, *, canonicalize: bool = False) -> str:
+    """A timezone PostgreSQL accepts for ``timezone()``, else UTC (memoized).
+
+    ``canonicalize=False`` (gateway default) preserves the historical gateway
+    behavior byte-for-byte (raw name, ``rejected`` log wording).
+    ``canonicalize=True`` (chat) applies the shared CLDR mapping first (the
+    historical chat behavior, ``does not accept`` wording).
+    """
+    candidate = canonical_tz(name) if canonicalize else (name or "UTC")
     cached = _TZ_CACHE.get(candidate)
     if cached is not None:
         return cached
@@ -162,7 +239,10 @@ def sql_timezone(db: Session, name: str) -> str:
         db.execute(select(func.timezone(candidate, func.now()))).scalar()
     except Exception:  # noqa: BLE001 - bad zone must not fail the request
         db.rollback()
-        logger.warning("analytics: PostgreSQL rejected timezone %r; using UTC", candidate)
+        if canonicalize:
+            logger.warning("analytics: PostgreSQL does not accept timezone %r; using UTC", candidate)
+        else:
+            logger.warning("analytics: PostgreSQL rejected timezone %r; using UTC", candidate)
         _TZ_CACHE[candidate] = "UTC"
         return "UTC"
     _TZ_CACHE[candidate] = candidate
@@ -382,3 +462,166 @@ def endpoint_rows(rows: list[dict[str, Any]], total_requests: int, *, limit: int
     ]
     shaped.sort(key=lambda item: item["requests"], reverse=True)
     return shaped[:limit]
+
+
+# --- unified cross-surface helpers (DUP-06 option A) ---------------------------
+# Single code path per concern; each family keeps its historical cutoffs and
+# fallback policy so every response byte and cache key is unchanged. Services
+# never import from ``api/`` so these return plain values — callers build
+# their own ``AnalyticsRange`` / ``KeyAnalytics`` / wire payloads.
+
+
+def content_digest(parts: Iterable[object], *, truncate: int | None = None) -> str:
+    """Stable sha1 over ``"|"``-joined parts.
+
+    ``truncate=16`` preserves the chat digest (``api/analytics``); ``None``
+    preserves the full-hex gateway/keys digests. Parts construction stays at
+    the call site so cache identities cannot drift.
+    """
+    digest = hashlib.sha1("|".join(str(part) for part in parts).encode("utf-8")).hexdigest()
+    return digest[:truncate] if truncate is not None else digest
+
+
+def cached_dict(user_id: Any, digest: str, loader: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Valkey-cached raw-dict payload (gateway ``analytics_api`` semantics)."""
+    key = cache_keys.analytics(user_id, digest)
+    cached = cache_get_sync(key)
+    if isinstance(cached, dict):
+        return cached
+    payload = loader()
+    cache_set_sync(key, payload, ttl=cache_ttl.ANALYTICS)
+    return payload
+
+
+def cached_model(user_id: Any, digest: str, model_cls: Any, builder: Callable[[], Any]) -> Any:
+    """Valkey-cached pydantic payload (chat ``api/analytics`` semantics)."""
+    key = cache_keys.analytics(user_id, digest)
+    hit = cache_get_sync(key)
+    if isinstance(hit, dict):
+        try:
+            return model_cls(**hit)
+        except Exception:
+            logger.warning("analytics: corrupt cache entry %s", key, exc_info=True)
+    result = builder()
+    cache_set_sync(key, result.model_dump(mode="json"), ttl=cache_ttl.ANALYTICS)
+    return result
+
+
+def gateway_digest_parts(
+    endpoint: str,
+    preset: str,
+    timezone_name: str,
+    end: datetime,
+    extra: dict[str, Any] | None,
+) -> list[str]:
+    """Cache-identity parts for gateway endpoints (minute-floored end)."""
+    import json as _json
+
+    return [
+        endpoint,
+        preset,
+        timezone_name,
+        end.replace(second=0, microsecond=0).isoformat(),
+        _json.dumps(extra or {}, sort_keys=True, default=str),
+    ]
+
+
+def resolve_chat_window(
+    preset: str,
+    timezone_name: str = "UTC",
+    start: date | None = None,
+    end: date | None = None,
+    *,
+    now: datetime | None = None,
+) -> tuple[datetime, datetime, datetime, datetime, str, str]:
+    """Calendar-window resolution with the historical chat semantics.
+
+    Returns ``(start, end, prev_start, prev_end, resolved_preset,
+    canonical_timezone)``; unknown presets fall back to ``this_month``
+    (never raise), ``custom`` requires both bounds with end-inclusive
+    local-midnight math. Byte-identical to the former
+    ``api/analytics/service.resolve_range`` body.
+    """
+    zone = _zone(timezone_name, canonicalize=True)
+    moment = now or datetime.now(timezone.utc)
+    today = moment.astimezone(zone).date()
+    resolved = preset_vocab.normalize(preset, family="chat")
+    if resolved == "today":
+        start_at, end_at = _midnight(zone, today), moment
+    elif resolved == "yesterday":
+        start_at, end_at = _midnight(zone, today - timedelta(days=1)), _midnight(zone, today)
+    elif resolved == "last_7d":
+        start_at, end_at = _midnight(zone, today - timedelta(days=6)), moment
+    elif resolved == "last_30d":
+        start_at, end_at = _midnight(zone, today - timedelta(days=29)), moment
+    elif resolved == "last_90d":
+        start_at, end_at = _midnight(zone, today - timedelta(days=89)), moment
+    elif resolved == "last_month":
+        first_this = today.replace(day=1)
+        start_at, end_at = (
+            _midnight(zone, (first_this - timedelta(days=1)).replace(day=1)),
+            _midnight(zone, first_this),
+        )
+    elif resolved == "custom" and start and end:
+        if end < start:
+            raise ValidationError("range end must not be before range start")
+        start_at, end_at = _midnight(zone, start), _midnight(zone, end + timedelta(days=1))
+    else:
+        resolved = "this_month"
+        start_at, end_at = _midnight(zone, today.replace(day=1)), moment
+    span = end_at - start_at
+    return (
+        start_at,
+        end_at,
+        start_at - span,
+        start_at,
+        resolved,
+        canonical_tz(timezone_name),
+    )
+
+
+PRESETS_KEYS = ("today", "last_7d", "last_30d", "last_90d", "this_month")
+
+
+def resolve_keys_window(
+    preset: str, *, now: datetime | None = None
+) -> tuple[datetime, datetime, str]:
+    """UTC-wall preset window with the historical keys semantics.
+
+    Returns ``(start, end, granularity)``; unknown presets and ``custom``
+    raise (fail-closed, HTTP 422) via the ``keys`` preset family.
+    Byte-identical to the former ``api/keys/analytics._preset_window``.
+    """
+    moment = now or datetime.now(timezone.utc)
+    resolved = preset_vocab.normalize(preset, family="keys")
+    midnight = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+    if resolved == "today":
+        return midnight, moment, "hour"
+    if resolved == "last_7d":
+        return midnight - timedelta(days=6), moment, "day"
+    if resolved == "last_30d":
+        return midnight - timedelta(days=29), moment, "day"
+    if resolved == "last_90d":
+        return midnight - timedelta(days=89), moment, "day"
+    if resolved == "this_month":
+        return midnight.replace(day=1), moment, "day"
+    raise ValidationError(
+        f"unknown analytics preset: {preset!r}; expected one of {', '.join(PRESETS_KEYS)}"
+    )
+
+
+def merge_daily_buckets(in_rows: Any, api_rows: Any) -> dict[str, dict]:
+    """Sum per-day ``(bucket, requests, tokens, cost)`` rows across ledgers.
+
+    Buckets keyed by ISO day; cells are ``{"requests", "tokens", "cost"}``
+    with ``Decimal`` costs. Pure fold — no queries. Shared by the org
+    overview ``by_day`` and member ``trend`` merges (identical loop).
+    """
+    merged: dict[str, dict] = {}
+    for bucket, reqs, toks, cost in list(in_rows) + list(api_rows):
+        day = bucket.date().isoformat() if hasattr(bucket, "date") else str(bucket)
+        cell = merged.setdefault(day, {"requests": 0, "tokens": 0, "cost": Decimal("0")})
+        cell["requests"] += int(reqs or 0)
+        cell["tokens"] += int(toks or 0)
+        cell["cost"] += Decimal(str(cost or 0))
+    return merged

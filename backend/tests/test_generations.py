@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from tollms.api.conversations.service import get_message, list_messages
 from tollms.api.gateway import service as gateway_service
+from tollms.api.gateway import stream_service
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.core.exceptions import ConflictError, NotFoundError
 from tollms.models.message import MessageStatus
@@ -50,7 +51,7 @@ def _request(provider_id: str, model_id: str, **kw) -> ChatRequest:
 @pytest.fixture()
 def slow(monkeypatch) -> SlowAdapter:
     adapter = SlowAdapter([f"chunk{i} " for i in range(30)], delay=0.02)
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(stream_service, "build_adapter", lambda *a, **k: adapter)
     return adapter
 
 
@@ -269,7 +270,7 @@ def test_provider_failure_marks_failed_with_partial(
     p = provider_factory("Mock")
     m = model_factory(p["id"])
     adapter = SlowAdapter(["keep ", "this ", "boom"], fail_after=2)
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(stream_service, "build_adapter", lambda *a, **k: adapter)
 
     async def _main():
         started = await gateway_service.start_generation(db, _request(p["id"], m["id"]))
@@ -402,7 +403,7 @@ def test_cancel_aborts_hung_provider_promptly(
     p = provider_factory("Mock")
     m = model_factory(p["id"])
     hung = HungAdapter()
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: hung)
+    monkeypatch.setattr(stream_service, "build_adapter", lambda *a, **k: hung)
 
     async def _main():
         started = await gateway_service.start_generation(db, _request(p["id"], m["id"]))
@@ -446,7 +447,7 @@ def test_stream_timing_instant_provider(db: Session, provider_factory, model_fac
     p = provider_factory("Mock")
     m = model_factory(p["id"])
     adapter = SlowAdapter(["tok "] * 5)
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(stream_service, "build_adapter", lambda *a, **k: adapter)
 
     async def _main():
         t0 = time.monotonic()
@@ -479,7 +480,7 @@ def _failed_run(db, maker, provider_factory, model_factory, monkeypatch, chunks,
     p = provider_factory("FailP")
     m = model_factory(p["id"])
     adapter = SlowAdapter(chunks, fail_after=fail_after)
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(stream_service, "build_adapter", lambda *a, **k: adapter)
 
     async def _main():
         started = await gateway_service.start_generation(db, _request(p["id"], m["id"]))
@@ -556,7 +557,7 @@ def test_failed_streaming_prefers_provider_reported_usage(
             )
             raise RuntimeError("provider blew up after usage")
 
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _UsageThenBoom())
+    monkeypatch.setattr(stream_service, "build_adapter", lambda *a, **k: _UsageThenBoom())
 
     async def _main():
         started = await gateway_service.start_generation(db, _request(p["id"], m["id"]))
@@ -585,7 +586,7 @@ def test_cancelled_streaming_records_estimated_usage(
     p = provider_factory("CancelP")
     m = model_factory(p["id"])
     adapter = SlowAdapter([f"word{i} " for i in range(30)], delay=0.02)
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(stream_service, "build_adapter", lambda *a, **k: adapter)
 
     async def _main():
         started = await gateway_service.start_generation(db, _request(p["id"], m["id"]))

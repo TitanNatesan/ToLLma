@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from tollms.models.budgets import BudgetHold
@@ -41,8 +42,14 @@ def create_hold(
     api_key_id: uuid.UUID | None = None,
     run_id: uuid.UUID | None = None,
     ttl_seconds: int = DEFAULT_HOLD_TTL_SECONDS,
+    request_id: str | None = None,
 ) -> BudgetHold:
-    """Insert a `held` reservation mirror. Raises 422 on bad amount/scope."""
+    """Insert a `held` reservation mirror. Raises 422 on bad amount/scope.
+
+    Idempotent on `request_id`: a retried reserve with the same key adopts
+    the existing row (pre-check + partial-UQ savepoint fallback for races),
+    never a duplicate held row.
+    """
     from tollms.core.exceptions import ValidationError
     from tollms.models.budgets import SCOPES
 
@@ -51,15 +58,40 @@ def create_hold(
     micros = usd_to_micros(amount_usd)
     if micros <= 0:
         raise ValidationError("hold amount must be > 0")
+    if request_id is not None:
+        existing = db.scalar(
+            select(BudgetHold).where(BudgetHold.request_id == request_id)
+        )
+        if existing is not None:
+            return existing
     hold = BudgetHold(
         scope_type=scope_type,
         scope_id=scope_id,
         api_key_id=api_key_id,
         run_id=run_id,
         amount_micros=micros,
+        request_id=request_id,
         status="held",
         expires_at=datetime.now(timezone.utc) + timedelta(seconds=max(1, ttl_seconds)),
     )
+    if request_id is not None:
+        try:
+            with db.begin_nested():
+                db.add(hold)
+                db.flush()
+        except IntegrityError:
+            # Drop the failed pending row so the later commit cannot retry it.
+            db.expunge(hold)
+            existing = db.scalar(
+                select(BudgetHold).where(BudgetHold.request_id == request_id)
+            )
+            if existing is None:
+                raise
+            logger.info("holds: adopted raced reserve request_id=%s", request_id)
+            return existing
+        db.commit()
+        db.refresh(hold)
+        return hold
     db.add(hold)
     db.commit()
     db.refresh(hold)
@@ -96,6 +128,7 @@ def acquire(
     return create_hold(
         db, scope_type=scope_type, scope_id=scope_id, amount_usd=estimated_cost,
         api_key_id=ctx.key_id, run_id=run_id, ttl_seconds=ttl_seconds,
+        request_id=request_id,
     )
 
 
@@ -115,6 +148,9 @@ def settle_hold(
 
     With `ctx` the reservation swaps to actuals via `reconcile_chat_usage`;
     with `ctx=None` Valkey is untouched (TTL-heal) and only the row flips.
+    The `hold.settled` outbox row stages in this same transaction (single
+    commit) whenever `request_id` is set; callers without one keep their
+    own best-effort append.
     """
     hold = db.get(BudgetHold, hold_id)
     if hold is None or hold.status != "held":
@@ -127,6 +163,26 @@ def settle_hold(
             cost=actual_cost, request_id=request_id, org_cap=org_cap,
         )
     hold.status = "settled"
+    if request_id is not None:
+        from tollms.services.outbox.append import append_event
+
+        append_event(
+            db,
+            aggregate="hold",
+            aggregate_id=str(hold.id),
+            type="hold.settled",
+            payload={
+                "hold_id": str(hold.id),
+                "scope_type": hold.scope_type,
+                "scope_id": str(hold.scope_id),
+                "amount_micros": hold.amount_micros,
+                "status": "settled",
+                "request_id": request_id,
+                "tokens": tokens,
+                "actual_cost_usd": str(actual_cost),
+            },
+            request_id=request_id,
+        )
     db.commit()
     db.refresh(hold)
     return hold
@@ -141,11 +197,15 @@ def refund_hold(
     model_id=None,
     request_id: str | None = None,
     org_cap: Decimal | None = None,
+    reason: str | None = None,
 ) -> BudgetHold | None:
     """Flip held -> refunded, releasing the Valkey reservation (existing path).
 
     With `ctx` the reservation releases (0/0) via `reconcile_chat_usage`;
     with `ctx=None` Valkey is untouched (TTL-heal) and only the row flips.
+    The `hold.refunded` outbox row stages in this same transaction (single
+    commit) whenever `request_id` is set; callers without one keep their
+    own best-effort append.
     """
     hold = db.get(BudgetHold, hold_id)
     if hold is None or hold.status != "held":
@@ -158,6 +218,27 @@ def refund_hold(
             cost=Decimal("0"), request_id=request_id, org_cap=org_cap,
         )
     hold.status = "refunded"
+    if request_id is not None:
+        from tollms.services.outbox.append import append_event
+
+        payload: dict = {
+            "hold_id": str(hold.id),
+            "scope_type": hold.scope_type,
+            "scope_id": str(hold.scope_id),
+            "amount_micros": hold.amount_micros,
+            "status": "refunded",
+            "request_id": request_id,
+        }
+        if reason is not None:
+            payload["reason"] = reason
+        append_event(
+            db,
+            aggregate="hold",
+            aggregate_id=str(hold.id),
+            type="hold.refunded",
+            payload=payload,
+            request_id=request_id,
+        )
     db.commit()
     db.refresh(hold)
     return hold

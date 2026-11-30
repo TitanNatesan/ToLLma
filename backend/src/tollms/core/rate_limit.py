@@ -10,6 +10,7 @@ with no changes to this module.
 
 import hashlib
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import Request
@@ -17,10 +18,45 @@ from redis.asyncio import Redis
 
 from tollms.core.config import get_settings
 from tollms.core.exceptions import ServiceUnavailableError, TooManyRequestsError
-from tollms.services.cache import keys as cache_keys
-from tollms.services.cache.manager import get_manager
 
 logger = logging.getLogger(__name__)
+
+
+# --- ports (PY-04): core never imports tollms.services -----------------------
+# Valkey access is injected by the api layer (tollms.api.lifespan.
+# configure_core_ports). The allowed direction is services->core, never
+# core->services. Unwired core fails CLOSED (503), same as Valkey-down.
+RateLimitClientProvider = Callable[[], Awaitable["Redis | None"]]
+
+_client_provider: RateLimitClientProvider | None = None
+
+
+def configure_rate_limit_client(provider: RateLimitClientProvider) -> None:
+    """Inject the Valkey client provider (services.cache manager)."""
+    global _client_provider
+    _client_provider = provider
+
+
+def reset_rate_limit_client() -> None:
+    """Drop the injected provider (tests)."""
+    global _client_provider
+    _client_provider = None
+
+
+def _key(section: str, identifier: str) -> str:
+    # Mirrors the services.cache.keys layout (`tollma:<section>:...`);
+    # duplicated here so core stays import-free. The canonical registry lives
+    # in services/cache/keys.py; the wire format must not drift.
+    return f"tollma:{section}:{identifier}"
+
+
+def _auth_rate_limit_key(scope: str, identifier: str) -> str:
+    safe = "".join(c if c.isalnum() or c in "-_:. " else "_" for c in identifier).strip()
+    return _key("ratelimit", f"{scope}:{safe or 'unknown'}")
+
+
+def _login_attempts_key(digest: str) -> str:
+    return _key("login_attempts", digest)
 
 
 def client_ip(request: Request) -> str:
@@ -39,7 +75,8 @@ def client_ip(request: Request) -> str:
 async def _client_or_raise() -> Redis:
     """Valkey client or fail-closed 503. Never returns None, never leaks details."""
     try:
-        client = await get_manager().resolved_client()
+        provider = _client_provider
+        client = await provider() if provider is not None else None
     except Exception:
         logger.exception("auth limiter: Valkey resolution failed, denying")
         raise ServiceUnavailableError("authentication temporarily unavailable") from None
@@ -81,7 +118,7 @@ def limit(scope: str, *, max_attempts: int | None = None, window_seconds: int | 
     async def _dependency(request: Request) -> None:
         settings = get_settings()
         await check_fixed_window(
-            key=cache_keys.auth_rate_limit(scope, client_ip(request)),
+            key=_auth_rate_limit_key(scope, client_ip(request)),
             limit=settings.auth_rate_limit_attempts if max_attempts is None else max_attempts,
             window_seconds=(
                 settings.auth_rate_limit_window_seconds
@@ -102,7 +139,7 @@ async def check_login_lockout(email: str, ip: str | None) -> None:
     """Raise 429 while the email+IP pair is locked (503 when Valkey is down)."""
     settings = get_settings()
     client = await _client_or_raise()
-    key = cache_keys.login_attempts(_attempt_digest(email, ip))
+    key = _login_attempts_key(_attempt_digest(email, ip))
     try:
         raw = await client.get(key)
         ttl = await client.ttl(key)
@@ -129,7 +166,7 @@ async def record_failed_login(email: str, ip: str | None) -> int:
     """Count a failed attempt. Returns the new total (503 when Valkey is down)."""
     settings = get_settings()
     client = await _client_or_raise()
-    key = cache_keys.login_attempts(_attempt_digest(email, ip))
+    key = _login_attempts_key(_attempt_digest(email, ip))
     count, _ = await _window_incr(client, key, settings.login_lockout_seconds)
     threshold = max(1, settings.login_max_attempts)
     if count >= threshold:
@@ -144,6 +181,9 @@ async def record_failed_login(email: str, ip: str | None) -> int:
 async def clear_failed_logins(email: str, ip: str | None) -> None:
     """Reset the counter after a successful login. Best-effort; never raises."""
     try:
-        await get_manager().delete(cache_keys.login_attempts(_attempt_digest(email, ip)))
+        provider = _client_provider
+        client = await provider() if provider is not None else None
+        if client is not None:
+            await client.delete(_login_attempts_key(_attempt_digest(email, ip)))
     except Exception:
         logger.warning("auth limiter: attempt reset failed", exc_info=True)

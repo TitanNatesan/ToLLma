@@ -10,8 +10,8 @@ test.beforeAll(async () => {
 
 test.use({ viewport: { width: 1920, height: 1080 } });
 
-const EMAIL = process.env.LIVE_EMAIL ?? "titannatesan@gmail.com";
-const PASSWORD = process.env.LIVE_PASSWORD ?? "TitanDev@123";
+const EMAIL = process.env.LIVE_EMAIL ?? "";
+const PASSWORD = process.env.LIVE_PASSWORD ?? "";
 
 async function countConversations(page: Page): Promise<number> {
   const list = await (await page.request.get(`${API}/api/v1/conversations`)).json();
@@ -54,6 +54,7 @@ test("draft chat: no conversation until the first message", async ({ page }) => 
 
 test("image generation shows the skeleton instantly and opens the lightbox", async ({ page }) => {
   test.skip(!process.env.LIVE_OPENAI_KEY, "LIVE_OPENAI_KEY not set");
+  test.skip(!EMAIL || !PASSWORD, "requires LIVE_EMAIL/LIVE_PASSWORD");
   test.setTimeout(10 * 60 * 1000);
   page.setDefaultTimeout(20_000);
 
@@ -102,6 +103,7 @@ test("image generation shows the skeleton instantly and opens the lightbox", asy
 
 test("video preview opens the fullscreen lightbox", async ({ page }) => {
   test.skip(!process.env.LIVE_OPENAI_KEY, "LIVE_OPENAI_KEY not set");
+  test.skip(!EMAIL || !PASSWORD, "requires LIVE_EMAIL/LIVE_PASSWORD");
   test.setTimeout(5 * 60 * 1000);
   page.setDefaultTimeout(20_000);
 

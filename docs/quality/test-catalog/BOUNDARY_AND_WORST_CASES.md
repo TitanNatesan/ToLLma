@@ -54,7 +54,7 @@ live tree (file:line given); settings-driven values resolve via `backend/src/tol
 | BND-040 | FUN-GEN-001 | one-active lock per (conversation,user) → `generation.py` | 1) 2 concurrent starts → one 201 one 409; 2) loser adopts or 404s cleanly | single winner | EXISTING test_generations.py:241; test_concurrent_branch_regeneration.py:166 |
 | BND-041 | FUN-GTW-009 | reservation-key serialization, loser 429 → `limits.py:144` | 1) 2 concurrent spends at cap edge → exactly one wins | no overspend | EXISTING test_org_spend_cap.py:113 |
 | BND-042 | SEC-KEY-001 | concurrent ensure single primary → `keys` service | 1) N concurrent ensures → one primary row | idempotent | EXISTING keys/test_primary_default_lifecycle.py:125 |
-| BND-043 | INT-SVC-002/006 | internal SLO 50ms → `rust/live.rs:46`; deadline `x-deadline-ms` → `ctx.rs:104` | 1) seam slower than 50ms → caller 503/502; 2) deadline breach → 504 | never hangs | EXISTING rust tests/api.rs:291 |
+| BND-043 | INT-SVC-002/006 | internal SLO 50ms → `rust/gateway/src/live.rs:46`; deadline `x-deadline-ms` → `request_context.rs:104` | 1) seam slower than 50ms → caller 503/502; 2) deadline breach → 504 | never hangs | EXISTING rust tests/api.rs:291 |
 | BND-044 | PERF-SLO-003 | queue-full drop+metric; worker restart drains; inline fallback → `queue.py` | 1) flood queue → drops counted, request unaffected; 2) worker down → inline fallback | never blocks | EXISTING test_prompt_logging_queue.py:111; test_prompt_logging_queue.py:151; test_prompt_logging_queue.py:214 |
 | BND-045 | INT-RST-004 | fingerprint shape stability; 600s/24h/30s/128 → `idempotency.rs:15-17` | 1) Py-identical hashes; 2) boundary replays | mixed-fleet safe | EXISTING rust differential.rs:207; differential.rs:220 |
 
@@ -87,7 +87,7 @@ Mark: LIVE-ONLY where external providers/keys needed. Never destructive on real 
 | WST-021 | ERR-DEP-007 | clock skew ±5m | 1) skew Valkey/PG clocks; 2) window edges bounded double-count; 3) NTP restore → self-heal | bounded edges | EXISTING test_audit_ratelimit.py:168 |
 | WST-022 | FUN-GTW-006 | guardrail bridge failure under load | 1) kill bridge mid-pipeline; 2) fail-CLOSED block + trigger row; 3) restore → allow | closed under failure | EXISTING test_guardrails_engines.py:87 |
 | WST-023 | INT-SVC-004 | outbox relay outage | 1) break relay; 2) events park, alerted, never lost; 3) restore → exactly-once delivery | poison-park | EXISTING s1_outbox/test_outbox.py:146; s1_outbox/test_outbox.py:162 |
-| WST-024 | PERF-SLO-004 | port-collision trap | Documented only: orchestrator stops monolith before platform-py. No start-both test (would bind-fail by design). | runbook item | TEST-GAP by design |
+| WST-024 | PERF-SLO-004 | port-collision trap | Documented only: orchestrator stops monolith before platform-workspace. No start-both test (would bind-fail by design). | runbook item | TEST-GAP by design |
 
 ## LIVE-ONLY index (external provider/keys; never destructive on real data)
 

@@ -51,6 +51,7 @@ from sqlalchemy.orm import Session
 from unittest.mock import patch
 
 from tollms.api.public_gateway import service as pg_service
+from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
 from tollms.models.api_key import ApiRequestLog
 from tollms.models.provider import ProviderType
 from tollms.services.api_keys.keys import KeyContext, KeyPolicy, ModelPermission
@@ -144,7 +145,7 @@ def _bind_mock(monkeypatch: pytest.MonkeyPatch, body: str = SSE_KNOWN, calls: li
             calls.append(1)
         return real_build_adapter(provider, model, credentials, transport)
 
-    monkeypatch.setattr(pg_service, "build_adapter", fake_build)
+    monkeypatch.setattr(_pg_shared, "build_adapter", fake_build)
 
 
 def _make_key(client: TestClient, name: str, policy: dict | None = None) -> dict:
@@ -604,7 +605,7 @@ def test_tpm_streaming_failure_releases_and_logs_failed(
     p = provider_factory("RlStreamBoom")
     model_factory(p["id"], supports_streaming=True)
     _freeze(monkeypatch, NOW)
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: _Boom())
+    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: _Boom())
     made = _make_key(client, "stream-boom")
     kid = uuid.UUID(made["key"]["id"])
     ref = f"{p['name']}/mock-model"
@@ -685,8 +686,8 @@ def test_tpm_streaming_disconnect_releases_reservation(
     object.__setattr__(prepared.provider, "id", pid)
     logged: list = []
     with (
-        patch.object(pg_service, "find_for_model", return_value=None),
-        patch.object(pg_service, "log_request", lambda db, entry: logged.append(entry)),
+        patch.object(_pg_shared, "find_for_model", return_value=None),
+        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
     ):
         async def _abandon():
             gen = pg_service._stream_chat(prepared, db=None)  # noqa: SLF001

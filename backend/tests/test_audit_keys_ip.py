@@ -38,6 +38,7 @@ from sqlalchemy.orm import Session
 
 from tollms.api.keys import service as key_service
 from tollms.api.public_gateway import service as pg_service
+from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
 from tollms.core import sessions as session_mod
 from tollms.main import app
 from tollms.models.api_key import ApiKey, ApiKeyPolicy, ApiRequestLog
@@ -132,7 +133,7 @@ class _FakePublicAdapter:
 
 def _bind_public(monkeypatch: pytest.MonkeyPatch, adapter: _FakePublicAdapter) -> list:
     calls: list = adapter._calls
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: adapter)
     return calls
 
 
@@ -671,7 +672,7 @@ def test_restrict_failed_call_refunds_spend_not_rpm_slot(
             self._calls.append(("chat", list(messages)))
             raise ProviderError("boom")
 
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: _Flaky(calls))
+    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: _Flaky(calls))
     raw, kid = _raw(client, name="Refund", policy={"rpm": 2})
     first = client.post("/v1/chat/completions", json=_chat_body(p), headers=_auth(raw))
     assert first.status_code == 502, first.text  # provider failure mapped
@@ -679,7 +680,7 @@ def test_restrict_failed_call_refunds_spend_not_rpm_slot(
     ctx = key_engine.authenticate(db, raw)
     assert ctx is not None and limits.current_spend(ctx) == Decimal(0)  # spend refunded
 
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: _FakePublicAdapter(calls))
+    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: _FakePublicAdapter(calls))
     retry = client.post("/v1/chat/completions", json=_chat_body(p), headers=_auth(raw))
     assert retry.status_code == 200, retry.text  # second rpm slot
     third = client.post("/v1/chat/completions", json=_chat_body(p), headers=_auth(raw))

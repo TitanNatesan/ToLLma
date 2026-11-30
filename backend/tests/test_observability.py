@@ -166,7 +166,7 @@ SSE_BODY = (
 def _bind_success(monkeypatch: pytest.MonkeyPatch) -> None:
     import httpx
 
-    from tollms.api.public_gateway import service as pg_service
+    from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
     from tollms.services.gateway.factory import build_adapter as real_build
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -179,7 +179,7 @@ def _bind_success(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_build(provider, model, credentials):
         return real_build(provider, model, credentials, transport)
 
-    monkeypatch.setattr(pg_service, "build_adapter", fake_build)
+    monkeypatch.setattr(_pg_shared, "build_adapter", fake_build)
 
 
 def _make_key(client: TestClient, **overrides) -> dict:
@@ -307,7 +307,7 @@ def test_public_provider_failure_emits_code(
     client: TestClient, user_factory, provider_factory, model_factory,
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tollms.api.public_gateway import service as pg_service
+    from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
 
     user_factory("obs-perr@tollma.ai")
     provider = provider_factory("ObsPerr")
@@ -325,7 +325,7 @@ def test_public_provider_failure_emits_code(
             raise RuntimeError("boom")
             yield  # pragma: no cover
 
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: _Boom())
+    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: _Boom())
 
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="tollms.events"):

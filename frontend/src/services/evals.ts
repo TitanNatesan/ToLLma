@@ -233,14 +233,24 @@ function pageQuery(params: Record<string, string | number | undefined>): string 
   return s ? `?${s}` : "";
 }
 
+/**
+ * Paged read with explicit token injection (primitives in, items out).
+ * Defaults to the auth-store getter; pass `token: null` to force anonymous.
+ */
 async function listPaged<T>(
   path: string,
   normalize: (raw: unknown) => T | null,
+  opts?: { token?: string | null; signal?: AbortSignal },
 ): Promise<EvalList<T>> {
   const headers = new Headers();
-  const token = getAccessToken();
+  const token = opts?.token ?? getAccessToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(apiUrl(path), { cache: "no-store", credentials: "include", headers });
+  const res = await fetch(apiUrl(path), {
+    cache: "no-store",
+    credentials: "include",
+    headers,
+    signal: opts?.signal,
+  });
   if (res.status === 401) useAuthStore.getState().reset();
   if (!res.ok) {
     const body = await res.text().catch(() => "");
@@ -262,14 +272,21 @@ async function listPaged<T>(
   return { items, nextCursor: res.headers.get("X-Next-Cursor") || bodyCursor || null };
 }
 
+/** Token/signal injection for paged reads. Omitted → auth-store fallback. */
+export interface ListOpts {
+  token?: string | null;
+  signal?: AbortSignal;
+}
+
 export function getEvalDataset(datasetId: string): Promise<EvalDataset> {
   return apiRequest<EvalDataset>(`${EVALS_BASE}/datasets/${encodeURIComponent(datasetId)}`);
 }
 
-export function listEvalDatasets(params: { org_id?: string | null; limit?: number } = {}) {
+export function listEvalDatasets(params: { org_id?: string | null; limit?: number } & ListOpts = {}) {
   return listPaged<EvalDataset>(
     `${EVALS_BASE}/datasets${pageQuery({ org_id: params.org_id ?? undefined, limit: params.limit ?? 50 })}`,
     normalizeDataset,
+    params,
   );
 }
 
@@ -283,10 +300,11 @@ export async function createEvalDataset(body: EvalDatasetCreateInput): Promise<E
   return dataset;
 }
 
-export function listEvalItems(datasetId: string, params: { org_id?: string | null } = {}) {
+export function listEvalItems(datasetId: string, params: { org_id?: string | null } & ListOpts = {}) {
   return listPaged<EvalItem>(
     `${EVALS_BASE}/datasets/${encodeURIComponent(datasetId)}/items${pageQuery({ org_id: params.org_id ?? undefined })}`,
     (raw) => normalizeItem(raw, datasetId),
+    params,
   );
 }
 
@@ -312,10 +330,11 @@ export async function addEvalItemsBulk(datasetId: string, items: EvalItemInput[]
   return (list as unknown[]).map((r) => normalizeItem(r, datasetId)).filter((t): t is EvalItem => t !== null);
 }
 
-export function listEvalRuns(datasetId: string, params: { org_id?: string | null; limit?: number } = {}) {
+export function listEvalRuns(datasetId: string, params: { org_id?: string | null; limit?: number } & ListOpts = {}) {
   return listPaged<EvalRun>(
     `${EVALS_BASE}/datasets/${encodeURIComponent(datasetId)}/runs${pageQuery({ org_id: params.org_id ?? undefined, limit: params.limit ?? 50 })}`,
     (raw) => normalizeRun(raw, datasetId),
+    params,
   );
 }
 

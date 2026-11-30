@@ -18,8 +18,7 @@ import io
 import json
 import logging
 import uuid
-from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -52,8 +51,11 @@ from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
 from tollms.services import exporters
 from tollms.services import request_logs as request_log_engine
+from tollms.services.analytics import aggregations
 from tollms.services.analytics import presets as preset_vocab
 from tollms.services.analytics.costs import projected_run_rate
+from tollms.services.analytics.ranges import RangeQuery
+from tollms.services.analytics.ranges import resolve_range as _resolve_service_range
 from tollms.services.cache import constants as cache_ttl
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.manager import cache_get_sync, cache_set_sync
@@ -66,51 +68,21 @@ MODEL_SORTS = ("most_used", "most_expensive", "fastest", "slowest")
 CONVERSATION_LIMIT = 10
 
 
-@dataclass
-class RangeQuery:
-    """Raw range request (preset + optional custom bounds + IANA timezone)."""
-
-    preset: str = "this_month"
-    timezone: str = "UTC"
-    start: date | None = None
-    end: date | None = None
-
-
-# Browsers still report CLDR legacy zone ids; PostgreSQL's tzdata dropped some
-# of these links, so normalize the common ones before they reach `timezone()`.
-_TZ_ALIASES = {
-    "Asia/Calcutta": "Asia/Kolkata",
-    "Asia/Katmandu": "Asia/Kathmandu",
-    "Asia/Rangoon": "Asia/Yangon",
-    "Asia/Saigon": "Asia/Ho_Chi_Minh",
-    "Asia/Dacca": "Asia/Dhaka",
-    "Europe/Kiev": "Europe/Kyiv",
-    "America/Godthab": "America/Nuuk",
-    "Pacific/Enderbury": "Pacific/Kanton",
-    "Australia/Canberra": "Australia/Sydney",
-    "US/Eastern": "America/New_York",
-    "US/Central": "America/Chicago",
-    "US/Mountain": "America/Denver",
-    "US/Pacific": "America/Los_Angeles",
-}
+# TZ authority lives in ``services/analytics/aggregations`` (single _zone /
+# _canonical_tz / sql_timezone code path); the names below stay as thin
+# delegates so existing imports keep working with identical outputs.
+_TZ_ALIASES = aggregations._TZ_ALIASES
 
 # Per-process memo of names PostgreSQL accepted (or rejected -> UTC).
 _sql_tz_cache: dict[str, str] = {}
 
 
 def _canonical_tz(name: str) -> str:
-    return _TZ_ALIASES.get(name, name)
+    return aggregations.canonical_tz(name)
 
 
 def _zone(name: str) -> ZoneInfo:
-    canonical = _canonical_tz(name)
-    for candidate in (canonical, "UTC"):
-        try:
-            return ZoneInfo(candidate)
-        except Exception:
-            continue
-    logger.warning("analytics: unknown timezone %r, falling back to UTC", name)
-    return ZoneInfo("UTC")
+    return aggregations._zone(name, canonicalize=True)
 
 
 def sql_timezone(db: Session, name: str) -> str:
@@ -119,69 +91,25 @@ def sql_timezone(db: Session, name: str) -> str:
     Some IANA links exist in browser/CLDR data but not in PostgreSQL's tzdata
     (`Asia/Calcutta`), which would otherwise 500 every bucketed query.
     """
-    candidate = _canonical_tz(name)
-    cached = _sql_tz_cache.get(candidate)
-    if cached is not None:
-        return cached
-    try:
-        db.execute(select(func.timezone(candidate, func.now()))).scalar()
-        _sql_tz_cache[candidate] = candidate
-        return candidate
-    except Exception:
-        db.rollback()
-        logger.warning("analytics: PostgreSQL does not accept timezone %r; using UTC", candidate)
-        _sql_tz_cache[candidate] = "UTC"
-        return "UTC"
+    return aggregations.sql_timezone(db, name, canonicalize=True)
 
 
 def resolve_range(q: RangeQuery, *, now: datetime | None = None) -> AnalyticsRange:
-    """Preset -> concrete UTC window + the equal-length preceding window."""
-    zone = _zone(q.timezone)
-    now = now or datetime.now(timezone.utc)
-    today = now.astimezone(zone).date()
+    """Preset -> concrete UTC window + the equal-length preceding window.
 
-    def midnight(day: date) -> datetime:
-        return datetime.combine(day, time.min, tzinfo=zone).astimezone(timezone.utc)
-
-    preset = preset_vocab.normalize(q.preset, family="chat")
-    if preset == "today":
-        start, end = midnight(today), now
-    elif preset == "yesterday":
-        start, end = midnight(today - timedelta(days=1)), midnight(today)
-    elif preset == "last_7d":
-        start, end = midnight(today - timedelta(days=6)), now
-    elif preset == "last_30d":
-        start, end = midnight(today - timedelta(days=29)), now
-    elif preset == "last_90d":
-        start, end = midnight(today - timedelta(days=89)), now
-    elif preset == "last_month":
-        first_this = today.replace(day=1)
-        start, end = midnight((first_this - timedelta(days=1)).replace(day=1)), midnight(first_this)
-    elif preset == "custom" and q.start and q.end:
-        if q.end < q.start:
-            raise ValidationError("range end must not be before range start")
-        start, end = midnight(q.start), midnight(q.end + timedelta(days=1))
-    else:
-        preset = "this_month"
-        start, end = midnight(today.replace(day=1)), now
-
-    span = end - start
+    Thin API-schema adapter over the services resolver (identical values).
+    """
+    resolved = _resolve_service_range(q, now=now)
     return AnalyticsRange(
-        preset=preset, timezone=_canonical_tz(q.timezone),
-        start=start, end=end, prev_start=start - span, prev_end=start,
+        preset=resolved.preset, timezone=resolved.timezone,
+        start=resolved.start, end=resolved.end,
+        prev_start=resolved.prev_start, prev_end=resolved.prev_end,
     )
 
 
 def pick_granularity(rng: AnalyticsRange) -> str:
     """Sensible default bucketing for the selected span."""
-    hours = (rng.end - rng.start).total_seconds() / 3600
-    if hours <= 48:
-        return "hour"
-    if hours <= 24 * 120:
-        return "day"
-    if hours <= 24 * 400:
-        return "week"
-    return "month"
+    return aggregations.pick_granularity_for("chat", rng.end - rng.start)
 
 
 # --- shared query helpers ---------------------------------------------------
@@ -198,21 +126,12 @@ def _scope(user_id: uuid.UUID, start: datetime, end: datetime):
 
 
 def _digest(*parts: object) -> str:
-    return hashlib.sha1("|".join(str(p) for p in parts).encode()).hexdigest()[:16]
+    return aggregations.content_digest(parts, truncate=16)
 
 
 def _cached(user_id: uuid.UUID, digest: str, model_cls, builder):
     """Read-through cache: the payload is fully rebuildable from PostgreSQL."""
-    key = cache_keys.analytics(user_id, digest)
-    hit = cache_get_sync(key)
-    if isinstance(hit, dict):
-        try:
-            return model_cls(**hit)
-        except Exception:
-            logger.warning("analytics: corrupt cache entry %s", key, exc_info=True)
-    result = builder()
-    cache_set_sync(key, result.model_dump(mode="json"), ttl=cache_ttl.ANALYTICS)
-    return result
+    return aggregations.cached_model(user_id, digest, model_cls, builder)
 
 
 def _f(value) -> float | None:

@@ -1,15 +1,15 @@
 // Manual live-provider suite: real OpenAI + OpenWebUI API calls.
 // Skipped unless LIVE_OPENAI_KEY is set. Run headed:
-//   LIVE_OPENAI_KEY=sk-... LIVE_IMAGE=/home/ond/Downloads/Ben_10_Omnitrix.png \
+//   LIVE_OPENAI_KEY=sk-... LIVE_IMAGE=/path/to/image.png \
 //   npx playwright test e2e/live-openai.spec.ts --headed --workers=1
 import { expect, test, type Page } from "@playwright/test";
 import { selectDropdown } from "./helpers";
 
 const API = "http://localhost:8000";
-const EMAIL = process.env.LIVE_EMAIL ?? "titannatesan@gmail.com";
-const PASSWORD = process.env.LIVE_PASSWORD ?? "TitanDev@123";
+const EMAIL = process.env.LIVE_EMAIL ?? "";
+const PASSWORD = process.env.LIVE_PASSWORD ?? "";
 const OPENAI_KEY = process.env.LIVE_OPENAI_KEY ?? "";
-const IMAGE = process.env.LIVE_IMAGE ?? "/home/ond/Downloads/Ben_10_Omnitrix.png";
+const IMAGE = process.env.LIVE_IMAGE ?? "";
 const OPENWEBUI_NAME = process.env.LIVE_OPENWEBUI_NAME ?? "OpenWebUI";
 
 test.describe.configure({ mode: "serial" });
@@ -32,6 +32,7 @@ async function selectModel(page: Page, modelId: string): Promise<void> {
 }
 
 test("live: OpenAI provider registration and model matrix", async ({ page }) => {
+  test.skip(!EMAIL || !PASSWORD, "requires LIVE_EMAIL/LIVE_PASSWORD");
   test.setTimeout(35 * 60 * 1000);
   page.setDefaultTimeout(20_000);
 
@@ -128,6 +129,7 @@ test("live: OpenAI provider registration and model matrix", async ({ page }) => 
   await page.screenshot({ path: "test-results/live-gpt-4.1-nano-text.png" });
 
   // --- gpt-4.1-nano: image -> text with the real attachment ----------------
+  test.skip(!IMAGE, "requires LIVE_IMAGE");
   await page.setInputFiles('[data-testid="attach-input"]', IMAGE);
   await expect(page.locator("[data-testid^='attachment-chip-']").first()).toHaveAttribute(
     "data-status",

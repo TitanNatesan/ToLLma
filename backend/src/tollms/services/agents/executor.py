@@ -865,13 +865,13 @@ def _org_still_member(db: Session, run: dict) -> bool:
     try:
         from sqlalchemy import select
 
-        from tollms.models.organization import Membership
+        from tollms.models.organization import Membership, MembershipState
 
         hit = db.scalar(select(Membership.org_id).where(
             Membership.org_id == run["owner_org_id"],
             Membership.user_id == run["initiated_by_user_id"],
             Membership.is_deleted.is_(False),
-            Membership.state == "ACTIVE",
+            Membership.state == MembershipState.ACTIVE.value,
         ).limit(1))
         return hit is not None
     except Exception:

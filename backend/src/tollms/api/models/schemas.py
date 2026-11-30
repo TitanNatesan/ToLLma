@@ -147,49 +147,10 @@ def read_model(m) -> ModelRead:
     """Map one registered-model ORM row to its public read shape (no secrets).
 
     Single home for the mapping so the registry router and the scoped chat
-    picker (`chat_models_for_key`) serialize identically.
+    picker (`chat_models_for_key`) serialize identically. Delegates to the
+    services-layer payload builder (no duplication).
     """
-    return ModelRead(
-        id=m.id,
-        provider_id=m.provider_id,
-        model_id=m.model_id,
-        name=m.name,
-        description=m.description,
-        endpoint_type=m.endpoint_type,
-        primary_endpoint=m.primary_endpoint,
-        supported_endpoints=list(m.supported_endpoints or []),
-        input_price=m.input_price,
-        output_price=m.output_price,
-        cache_read_price=m.cache_read_price,
-        cache_write_price=m.cache_write_price,
-        supports_text=m.supports_text,
-        supports_vision=m.supports_vision,
-        supports_audio_input=m.supports_audio_input,
-        supports_audio_output=m.supports_audio_output,
-        supports_image_generation=m.supports_image_generation,
-        supports_video_generation=m.supports_video_generation,
-        supports_tool_calling=m.supports_tool_calling,
-        supports_reasoning=m.supports_reasoning,
-        supports_embeddings=m.supports_embeddings,
-        supports_streaming=m.supports_streaming,
-        # bool(): transient (pre-flush) rows read None here; the columns
-        # are NOT NULL DEFAULT FALSE so persisted rows are always bools.
-        supports_ocr_extraction=bool(m.supports_ocr_extraction),
-        supports_text_embeddings=bool(m.supports_text_embeddings),
-        supports_multimodal_embeddings=bool(m.supports_multimodal_embeddings),
-        supports_reranking=bool(m.supports_reranking),
-        context_window=m.context_window,
-        max_output_tokens=m.max_output_tokens,
-        release_date=m.release_date,
-        repository_model_key=m.repository_model_key,
-        reasoning_options=(
-            m.metadata_.get("reasoning_options")
-            if isinstance(getattr(m, "metadata_", None), dict)
-            and isinstance(m.metadata_.get("reasoning_options"), list)
-            else None
-        ),
-        metadata=m.metadata_,
-        is_active=m.is_active,
-        created_at=m.created_at,
-        updated_at=m.updated_at,
-    )
+    from tollms.services.model_repository.reading import read_model_payload
+
+    return ModelRead(**read_model_payload(m))
+

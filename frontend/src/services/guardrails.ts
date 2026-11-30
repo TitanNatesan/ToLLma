@@ -7,8 +7,8 @@
  * rides in the POST body per `PolicyCreate`); personal scope omits it.
  */
 
-import { ApiError, apiUrl } from "@/services/api";
-import { getAccessToken, setStoredAccessToken, useAuthStore } from "@/store/auth";
+import { ApiError, apiUrl, withRefresh } from "@/services/api";
+import { getAccessToken, useAuthStore } from "@/store/auth";
 
 export const GUARDRAILS_BASE = "/api/v1/guardrails";
 
@@ -223,37 +223,14 @@ export interface CredentialsValidateResult {
   latency_ms: number;
 }
 
+/**
+ * Delegates transport to `withRefresh` in `@/services/api` (persist-both,
+ * 204 handling, default error shape — same contract as the previous local
+ * helper). The cursor-header list endpoints below stay raw: they need the
+ * response headers, which `withRefresh` does not return.
+ */
 async function request<T>(path: string, init?: RequestInit, retry = true): Promise<T> {
-  const headers = new Headers(init?.headers);
-  if (init?.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-  const token = getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(apiUrl(path), { cache: "no-store", credentials: "include", ...init, headers });
-  if (res.status === 401 && retry) {
-    const refreshed = await fetch(apiUrl("/auth/refresh"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-      credentials: "include",
-    }).catch(() => null);
-    if (refreshed?.ok) {
-      const data = (await refreshed.json().catch(() => null)) as { access_token?: string } | null;
-      if (data?.access_token) {
-        setStoredAccessToken(data.access_token);
-        useAuthStore.getState().setAccessToken(data.access_token);
-      }
-      return request<T>(path, init, false);
-    }
-    useAuthStore.getState().reset();
-  }
-  if (res.status === 204) return undefined as T;
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let data: unknown = body;
-    try { data = JSON.parse(body); } catch { /* not JSON */ }
-    throw new ApiError(res.status, res.statusText, data, `${init?.method ?? "GET"} ${path} -> ${res.status} ${body.slice(0, 200)}`);
-  }
-  return res.json() as Promise<T>;
+  return withRefresh<T>(path, init, retry);
 }
 
 const get = <T,>(path: string) => request<T>(path);

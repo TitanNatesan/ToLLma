@@ -5,6 +5,7 @@ import uuid
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.orm import Session
 
+from tollms.core import rate_limit as rate_limiter
 from tollms.core.deps import get_db
 from tollms.core.security import require_active_user
 from tollms.models.user import User
@@ -107,7 +108,7 @@ def branches(
 
 
 @router.post("/{conversation_id}/branches", response_model=BranchRead, status_code=201)
-def create_branch(
+async def create_branch(
     conversation_id: uuid.UUID,
     data: BranchCreateRequest,
     db: Session = Depends(get_db),
@@ -115,6 +116,13 @@ def create_branch(
 ) -> BranchRead:
     from tollms.api.messages import service as message_service
 
+    # REL-02 per-user fork throttle (generous default: 30 branches/min;
+    # Valkey fixed-window: 429 past the cap, 503 fail-closed when Valkey is
+    # unreachable). Keyed by user id, not IP — mirrors the embd_probe gate.
+    await rate_limiter.check_fixed_window(
+        key=service.branch_create_rate_key(user.id),
+        limit=30, window_seconds=60, scope="branch_create",
+    )
     branch = message_service.create_branch(
         db, conversation_id, data.message_id, user.id, data.branch_name
     )

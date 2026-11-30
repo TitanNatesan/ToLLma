@@ -24,6 +24,7 @@ from tollms.services.gateway.adapters.base import (
 )
 from tollms.services.gateway.adapters.bedrock import BedrockAdapter, bedrock_thinking_fields
 from tollms.services.gateway.adapters.gemini import GeminiAdapter, VertexAdapter
+from tollms.api.gateway import stream_service
 from tollms.services.gateway.adapters.openai import OpenAIChatAdapter, OpenAIResponsesAdapter
 
 
@@ -620,7 +621,7 @@ def _forward_adapter(db, provider_factory, model_factory, monkeypatch, level: st
         captured["adapter"] = adapter
         return adapter
 
-    monkeypatch.setattr(gateway_service, "build_adapter", fake_build)
+    monkeypatch.setattr(stream_service, "build_adapter", fake_build)
     p = provider_factory("Cap")
     m = model_factory(p["id"], max_output_tokens=64000)
     req = ChatRequest(
@@ -693,7 +694,7 @@ def test_thinking_duration_persisted_on_completion(db, provider_factory, model_f
     from tollms.services import generation as generation_engine
 
     adapter = _ThinkingAdapter(hold_s=0.15)
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(stream_service, "build_adapter", lambda *a, **k: adapter)
     p = provider_factory("Think")
     m = model_factory(p["id"])
     req = ChatRequest(provider_id=uuid.UUID(p["id"]), model_id=uuid.UUID(m["id"]), message="hi")
@@ -719,7 +720,7 @@ def test_thinking_duration_persisted_when_interrupted(db, provider_factory, mode
     from tollms.services import generation as generation_engine
 
     adapter = _ThinkingAdapter(hold_s=0.15, cancel_after_s=True)
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(stream_service, "build_adapter", lambda *a, **k: adapter)
     p = provider_factory("Think")
     m = model_factory(p["id"])
     req = ChatRequest(provider_id=uuid.UUID(p["id"]), model_id=uuid.UUID(m["id"]), message="hi")
@@ -845,7 +846,7 @@ def test_validated_reasoning_level_preserves_none_under_catalog_options() -> Non
     into None: "none"/"default" survive verbatim for every option kind."""
     from types import SimpleNamespace
 
-    from tollms.api.gateway.service import validated_reasoning_level
+    from tollms.api.gateway._shared import validated_reasoning_level
 
     catalogs = [
         {"reasoning_options": [{"type": "effort", "values": ["low", "medium", "high"]}]},
@@ -870,7 +871,7 @@ def _run_chat_capture(db, provider_factory, model_factory, monkeypatch, level: s
     """run_chat (non-streaming path) with a capturing adapter; returns it."""
     import uuid as _uuid
 
-    from tollms.api.gateway import service as gateway_service
+    from tollms.api.gateway import chat_service as gateway_service
     from tollms.api.gateway.schemas import ChatRequest
     from tollms.services.gateway.adapters.base import StreamChunk
 
@@ -931,7 +932,10 @@ def test_gateway_regen_forwards_none_level_to_adapter(
         captured["adapter"] = adapter
         return adapter
 
-    monkeypatch.setattr(gateway_service, "build_adapter", fake_build)
+    from tollms.api.gateway import tree_service as _tree_service
+
+    monkeypatch.setattr(_tree_service, "build_adapter", fake_build)
+    monkeypatch.setattr(stream_service, "build_adapter", fake_build)
     p = provider_factory("CapRegen")
     m = model_factory(p["id"], **{"model_id": "regen-mock", "name": "RegenMock"})
     req = ChatRequest(
@@ -1028,7 +1032,9 @@ def test_public_prepare_propagates_reasoning_level(
                          completion_tokens=5, total_tokens=15)
 
     fake = _Recording()
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: fake)
+    from tollms.api.public_gateway import _shared as _pg_shared
+
+    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: fake)
 
     r = client.post("/api/v1/keys", json={"name": "Reason key"})
     assert r.status_code == 201, r.text

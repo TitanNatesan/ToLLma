@@ -6,14 +6,14 @@
  * responses is the only moment a secret crosses this client — callers must
  * hand it straight to the show-once dialog and drop it on close.
  *
- * Follows the `@/services/admin` pattern: resolved API base, bearer +
- * httpOnly cookie credentials, one silent refresh-and-retry on 401, and
- * `ApiError` wrapping. The replace endpoints (policy, IP rules, model
+ * Delegates transport to `withRefresh` in `@/services/api` (persist-both,
+ * 204 handling, default error shape — same contract as the previous local
+ * helper): resolved API base, bearer + httpOnly cookie credentials, one
+ * silent refresh-and-retry on 401, and `ApiError` wrapping. The replace endpoints (policy, IP rules, model
  * permissions) return the updated `KeyRead`.
  */
 
-import { ApiError, apiUrl } from "@/services/api";
-import { getAccessToken, setStoredAccessToken, useAuthStore } from "@/store/auth";
+import { ApiError, withRefresh } from "@/services/api";
 import type {
   AnalyticsGroupBy,
   ApiKey,
@@ -40,58 +40,7 @@ const BASE = "/api/v1/keys";
 const ANALYTICS_BASE = "/api/analytics/api-keys";
 
 async function request<T>(path: string, init?: RequestInit, retry = true): Promise<T> {
-  const headers = new Headers(init?.headers);
-  if (init?.body && !headers.has("Content-Type")) {
-    headers.set("Content-Type", "application/json");
-  }
-  const token = getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-
-  const res = await fetch(apiUrl(path), {
-    cache: "no-store",
-    credentials: "include", // httpOnly session cookies
-    ...init,
-    headers,
-  });
-
-  if (res.status === 401 && retry) {
-    // Access token may have expired mid-session: one silent refresh, then retry.
-    const refreshed = await fetch(apiUrl("/auth/refresh"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-      credentials: "include",
-    }).catch(() => null);
-    if (refreshed?.ok) {
-      const data = (await refreshed.json().catch(() => null)) as { access_token?: string } | null;
-      if (data?.access_token) {
-        setStoredAccessToken(data.access_token);
-        useAuthStore.getState().setAccessToken(data.access_token);
-      }
-      return request<T>(path, init, false);
-    }
-    useAuthStore.getState().reset();
-  }
-
-  if (res.status === 204) return undefined as T;
-
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let data: unknown = body;
-    try {
-      data = JSON.parse(body);
-    } catch {
-      // not JSON
-    }
-    const method = init?.method ?? "GET";
-    throw new ApiError(
-      res.status,
-      res.statusText,
-      data,
-      `${method} ${path} -> ${res.status} ${body.slice(0, 200)}`,
-    );
-  }
-  return res.json() as Promise<T>;
+  return withRefresh<T>(path, init, retry);
 }
 
 const get = <T,>(path: string) => request<T>(path);

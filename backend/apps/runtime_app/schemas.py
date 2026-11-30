@@ -1,7 +1,7 @@
-"""Versioned internal wire models (S2 side of INTER_SERVICE_CONTRACTS.md).
+"""Versioned internal wire models (provider-runtime side of INTER_SERVICE_CONTRACTS.md).
 
 Field-for-field mirror of ``docs/migration/contracts/*.schema.json`` for the
-S2-owned contracts (§4 UnifiedProviderRequest, §5 ProviderStreamChunk,
+provider-runtime-owned contracts (§4 UnifiedProviderRequest, §5 ProviderStreamChunk,
 §6 ProviderResponse, §7 ProviderError). Core chat/media shapes reuse the
 canonical dataclasses (converted in ``wiring``); only the NEW envelope
 fields (request_id, deadline_ms, credential_ref, service_identity,
@@ -48,7 +48,7 @@ class ChatMessageIn(_Wire):
 
 
 class UnifiedProviderRequest(_Wire):
-    """S1->S2 POST /internal/v1/invoke body (contract §4)."""
+    """gateway->provider-runtime POST /internal/v1/invoke body (contract §4)."""
 
     endpoint: str
     model_identifier: str = Field(min_length=1)
@@ -81,7 +81,7 @@ class UnifiedProviderRequest(_Wire):
 
 
 class ProviderStreamChunkBody(_Wire):
-    """S2->S1 SSE event payload (contract §5, verbatim StreamChunk)."""
+    """provider-runtime->gateway SSE event payload (contract §5, verbatim StreamChunk)."""
 
     delta: str = ""
     prompt_tokens: int | None = None
@@ -96,7 +96,7 @@ class ProviderStreamChunkBody(_Wire):
 
 
 class ProviderResponseBody(_Wire):
-    """S2->S1 non-streaming result (contract §6, verbatim ChatResult)."""
+    """provider-runtime->gateway non-streaming result (contract §6, verbatim ChatResult)."""
 
     text: str
     prompt_tokens: int = 0

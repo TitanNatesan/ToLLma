@@ -1,14 +1,14 @@
-"""S1 -> S2 provider-execution client (INTER_SERVICE_CONTRACTS §4-§7).
+"""gateway -> provider-runtime execution client (INTER_SERVICE_CONTRACTS §4-§7).
 
-Stage 1: S2 does not exist yet, so every call takes the same-process fallback
+same-process: provider-runtime does not exist yet, so every call takes the same-process fallback
 — the exact in-process adapter path used today (breaker-guarded non-streaming
 calls, direct streaming iteration, dispatch for media endpoints). Call sites in
 ``api/public_gateway/service.py`` and ``api/gateway/service.py`` invoke the
 provider ONLY through this module; adapter *construction* (credentials +
-``build_adapter``) stays in the api layer until the S3 credential broker mints
+``build_adapter``) stays in the api layer until the platform credential broker mints
 ``credential_ref`` (ADR-11, CUTOVER).
 
-Stage 2: set ``S2_BASE_URL`` and pass a ``credential_ref`` — execution moves to
+HTTP-cut: set ``PROVIDER_RUNTIME_BASE_URL`` and pass a ``credential_ref`` — execution moves to
 ``POST /internal/v1/invoke`` with the §3 headers, and responses parse back
 into ``ChatResult`` / ``StreamChunk`` per §5-§6 (provider signal preserved in
 ``provider_status``/``provider_code``, never branched on).
@@ -40,7 +40,7 @@ def invoke_envelope(
 
     Pure: field-for-field from ``UnifiedRequest`` plus the NEW envelope keys
     (``request_id``, ``deadline_ms``, ``credential_ref``, ``service_identity``,
-    ``idempotency_key``). ``credential_ref`` is None in Stage 1 (no S3 broker
+    ``idempotency_key``). ``credential_ref`` is None in same-process (no platform broker
     yet — the HTTP path requires it, see ``_http_ready``).
     """
     return {
@@ -84,8 +84,13 @@ def invoke_envelope(
 
 
 def _http_ready(envelope: dict[str, Any]) -> bool:
-    """True only when S2 is deployed AND the S3 broker minted a ref (Stage 2)."""
-    return base_url("s2") is not None and envelope.get("credential_ref") is not None
+    """True only when provider-runtime is deployed AND the broker minted a ref (HTTP-cut).
+
+    A set PROVIDER_RUNTIME_BASE_URL alone silently stays same-process until a
+    ``credential_ref`` is passed — the startup seam-visibility line logs the
+    base URL plus this per-call ref requirement so the silent fallback is visible.
+    """
+    return base_url("provider_runtime") is not None and envelope.get("credential_ref") is not None
 
 
 def _result_from_wire(body: dict[str, Any]) -> Any:
@@ -122,7 +127,7 @@ async def chat(
 ) -> Any:
     """Non-streaming provider call (§6). Bounded retries, safe codes only.
 
-    STAGE1-SEAM: ``POST /internal/v1/invoke`` (Stage 2, needs S2 app +
+    SEAM: ``POST /internal/v1/invoke`` (HTTP-cut, needs provider-runtime app +
     credential_ref). Same-process fallback below is today's path verbatim.
     """
     from tollms.services.reliability import breaker as reliability
@@ -136,7 +141,7 @@ async def chat(
     )
     if envelope is not None and _http_ready(envelope):
         body = await internal_post(
-            "s2", INVOKE_PATH, request_id=envelope["request_id"],
+            "provider_runtime", INVOKE_PATH, request_id=envelope["request_id"],
             payload=envelope, deadline_ms=deadline_ms,
             idempotency_key=idempotency_key,
         )
@@ -160,7 +165,7 @@ async def chat_stream(
 ) -> AsyncIterator[Any]:
     """Streaming provider call (§5 ``ProviderStreamChunk`` SSE events).
 
-    STAGE1-SEAM: ``POST /internal/v1/invoke`` with SSE response (Stage 2).
+    SEAM: ``POST /internal/v1/invoke`` with SSE response (HTTP-cut).
     Same-process fallback below is today's direct iteration verbatim — no
     retry after first byte, cancel propagates as close + Valkey flag (driver).
     """
@@ -182,7 +187,7 @@ async def chat_stream(
 async def _http_chat_stream(
     envelope: dict[str, Any], deadline_ms: int | None, idempotency_key: str | None
 ) -> AsyncIterator[Any]:
-    """Stage-2 SSE transport. Unreached until S2 deploys (see ``_http_ready``)."""
+    """HTTP-cut SSE transport. Unreached until provider-runtime deploys (see ``_http_ready``)."""
     import json
 
     import httpx
@@ -190,7 +195,7 @@ async def _http_chat_stream(
     from tollms.services.clients.transport import service_headers
     from tollms.services.gateway.adapters.base import StreamChunk
 
-    base = base_url("s2")
+    base = base_url("provider_runtime")
     assert base is not None
     async with httpx.AsyncClient(timeout=None) as client:
         async with client.stream(
@@ -235,13 +240,13 @@ async def call_endpoint(
 ) -> Any:
     """Media/utility endpoint dispatch (images, video, audio, embeddings).
 
-    STAGE1-SEAM: ``POST /internal/v1/invoke`` with the media ``endpoint`` +
-    ``prompt``/``media_options`` (Stage 2). Same-process fallback below is
+    SEAM: ``POST /internal/v1/invoke`` with the media ``endpoint`` +
+    ``prompt``/``media_options`` (HTTP-cut). Same-process fallback below is
     today's ``dispatch.call_endpoint`` verbatim (breaker-guarded per call).
     """
     from tollms.services.gateway import dispatch as gateway_dispatch
 
-    _ = request_id  # envelope correlation rides the HTTP path in Stage 2.
+    _ = request_id  # envelope correlation rides the HTTP path in HTTP-cut.
     return await gateway_dispatch.call_endpoint(
         adapter, endpoint, provider_key=provider_key, **kwargs
     )

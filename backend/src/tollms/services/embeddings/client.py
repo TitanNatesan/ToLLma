@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 import logging
 
+from tollms.core.config import get_settings
 from tollms.services.embeddings.errors import (
     EmbeddingKind,
     EmbeddingModelNotFoundError,
@@ -27,9 +28,9 @@ logger = logging.getLogger(__name__)
 
 
 def _base_url() -> str:
-    # Canonical EMBEDDING_BASE_URL first, legacy EMBD_URL fallback.
-    return (os.environ.get("EMBEDDING_BASE_URL")
-            or os.environ.get("EMBD_URL", "http://embd:8002")).rstrip("/")
+    # Single slot: Settings owns canonical EMBEDDING_BASE_URL + legacy
+    # EMBD_URL fallback via AliasChoices — no second winner here.
+    return get_settings().embedding_base_url.rstrip("/")
 
 
 def _token() -> str | None:

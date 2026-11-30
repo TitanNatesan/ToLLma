@@ -29,7 +29,7 @@
 - `final2.log` (09:46 IST, i.e. after `0305187` 08:26, before docs-only HEAD 09:48):
   `2 failed, 2132 passed, 68 skipped`. Valid for current HEAD (empty diff on `backend/ rust/`).
 - Fresh subset run with `POSTGRES_HOST=127.0.0.1 POSTGRES_PORT=5432 VALKEY_HOST=127.0.0.1 VALKEY_PORT=6379`:
-  `58 passed` (`tests/s2_contract`, `tests/s1_boundary`, `tests/s1_outbox`).
+  `58 passed` (`tests/runtime_contract`, `tests/boundary`, `tests/s1_outbox`).
 - Port note: at final2.log time the stack used remapped ports (test log shows cache `127.0.0.1:6380`);
   the live stack now uses standard ports (`5432`/`6379`). Port values below are the live ones.
 

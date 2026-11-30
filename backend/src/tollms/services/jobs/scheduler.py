@@ -158,6 +158,116 @@ def _send_deletion_notices(db, now: datetime) -> None:
             logger.exception("deletion notice failed: user_id=%s", user.id)
 
 
+def _drop_qdrant_points(by_collection: dict[str, list[str]], label: str) -> int:
+    """Best-effort per-collection Qdrant point drops (account-purge path).
+
+    Same grouped ``{collection: [point_id]}`` shape as
+    services.memory_expiry._drop_grouped, kept local so the purge stays
+    services-layer (services must never import tollms.api, so the
+    api.kb.purge point seam is off-limits). Unreachable Qdrant drops 0 and
+    only logs — PG hard deletes stay authoritative, and orphan points fail
+    closed at read time (their KB rows / memory scopes are gone, so
+    retrieval drops them).
+    """
+    if not by_collection:
+        return 0
+    try:
+        from tollms.services.kb.qdrant_store import HttpQdrantStore
+
+        store = HttpQdrantStore()
+    except Exception:
+        logger.warning(
+            "account purge: qdrant unavailable, %s points left for read-time drop",
+            label, exc_info=True,
+        )
+        return 0
+    dropped = 0
+    for collection, point_ids in by_collection.items():
+        try:
+            asyncio.run(store.delete_points(collection, point_ids))
+            dropped += len(point_ids)
+        except Exception:
+            logger.warning(
+                "account purge: qdrant drop failed (%s, %d points)",
+                collection, len(point_ids), exc_info=True,
+            )
+    if dropped:
+        logger.info("account purge dropped %d %s vector points", dropped, label)
+    return dropped
+
+
+def _delete_kb_object(uri: str) -> None:
+    """Best-effort KB blob delete (never raises).
+
+    Services-layer mirror of api.kb.purge._attachment_delete — same
+    ``storage_root()/"kb"`` + ``://`` -> ``/`` layout the ingest path
+    writes via ``kb://{kb}/{doc}/{file}`` storage_uris. api.* is off-limits
+    to services, so the layout is repeated here instead of imported.
+    """
+    try:
+        from tollms.services.gateway.attachments import storage_root
+
+        root = (storage_root() / "kb").resolve()
+        dest = (root / uri.replace("://", "/")).resolve()
+        if dest == root or root not in dest.parents:
+            return
+        dest.unlink(missing_ok=True)
+    except Exception:
+        logger.warning("account purge: kb object delete failed: %s", uri, exc_info=True)
+
+
+def _ensure_org_transfer(db, user_id: uuid.UUID) -> None:
+    """Transfer-or-block gate for org ownership (fail fast, pre-delete).
+
+    For every live org the user roots or belongs to: with no other live
+    member -> raise an actionable error (never orphan an org; the caller
+    records the failed audit row and the data is retained). Otherwise move
+    root_user_id onto another live member when it points at the departing
+    user; membership rows are deleted by the purge body. Soft-deleted orgs
+    never block here (their husks fail closed on the root FK if truly
+    unowned — pathological, no live data at stake).
+    """
+    from sqlalchemy import select
+
+    from tollms.models.organization import Membership, MembershipState, Organization
+
+    org_ids = set(
+        db.scalars(
+            select(Organization.id).where(
+                Organization.root_user_id == user_id,
+                Organization.is_deleted.is_(False),
+            )
+        ).all()
+    ) | set(
+        db.scalars(
+            select(Membership.org_id).where(
+                Membership.user_id == user_id,
+                Membership.is_deleted.is_(False),
+            )
+        ).all()
+    )
+    for org_id in org_ids:
+        others = list(
+            db.scalars(
+                select(Membership.user_id).where(
+                    Membership.org_id == org_id,
+                    Membership.user_id != user_id,
+                    Membership.is_deleted.is_(False),
+                    Membership.state != MembershipState.REMOVED.value,
+                )
+            ).all()
+        )
+        if not others:
+            raise RuntimeError(
+                f"account purge blocked: sole owner of organization {org_id}; "
+                "transfer ownership or delete the organization first"
+            )
+        org = db.get(Organization, org_id)
+        if org is not None and org.root_user_id == user_id:
+            org.root_user_id = others[0]
+            logger.info("account purge: org %s root transferred", org_id)
+
+
 def _purge_user_data(db, user_id: uuid.UUID) -> dict[str, int]:
     """Hard-delete one account's data in dependency order. No commit."""
     from sqlalchemy import delete, func, select, update
@@ -180,6 +290,29 @@ def _purge_user_data(db, user_id: uuid.UUID) -> dict[str, int]:
     from tollms.models.usage_aggregate import UsageDailyAggregate
     from tollms.services.api_keys import keys as key_engine
     from tollms.services.gateway.attachments import delete_bytes
+    from tollms.models.agents import Agent, AgentGrant, AgentRun
+    from tollms.models.embedding_mappings import KbChunkEmbedding
+    from tollms.models.embedding_models import EmbeddingModel
+    from tollms.models.evals import EvalDataset, EvalItem, EvalRun
+    from tollms.models.kb import KbChunk, KbDocument, KnowledgeBase
+    from tollms.models.memory import USER as MEMORY_USER_SCOPE, MemoryFact
+    from tollms.models.organization import (
+        AuditLog,
+        Invitation,
+        Membership,
+        MembershipPermissionSet,
+        PermissionSet,
+        TeamMembership,
+    )
+    from tollms.models.privacy import ConsentRecord, DSREvent, DSRRequest, RetentionPolicy
+    from tollms.models.prompts import PromptTemplate, PromptVersion
+    from tollms.models.secrets import Secret, SecretAccessEvent, SecretVersion
+    from tollms.models.tools import McpServer, Tool, ToolInvocation
+    from tollms.services import memory_expiry as memory_engine
+
+    # Org transfer-or-block gate first: a sole live-org owner raises here,
+    # before any destructive step (caller rolls back + failed audit row).
+    _ensure_org_transfer(db, user_id)
 
     # Disk paths first: conversation-linked rows vanish via CASCADE below.
     # Non-deleted rows only (soft-deleted rows already lost their bytes at
@@ -285,6 +418,229 @@ def _purge_user_data(db, user_id: uuid.UUID) -> dict[str, int]:
         .where(SecurityAuditEvent.actor_user_id == user_id)
         .values(actor_user_id=None)
     ).rowcount or 0
+    # --- agent plane (runs before agents: agent_version_id is RESTRICT;
+    # grants addressed to the user die explicitly, grants on the user's own
+    # agents CASCADE with the agent delete below) ---
+    agent_runs = db.execute(
+        delete(AgentRun).where(
+            (AgentRun.owner_user_id == user_id)
+            | (AgentRun.initiated_by_user_id == user_id)
+        )
+    ).rowcount or 0
+    agent_grants = db.execute(
+        delete(AgentGrant).where(AgentGrant.grantee_user_id == user_id)
+    ).rowcount or 0
+    agents = db.execute(
+        delete(Agent).where(Agent.owner_user_id == user_id)
+    ).rowcount or 0
+    # --- KB plane (before embedding models: KB embedding_model_id is
+    # RESTRICT; agent->KB bindings already died with the agent plane).
+    # Vectors drop best-effort via the services-layer Qdrant path, blobs
+    # via the services-layer object mirror, PG rows CASCADE off the KB. ---
+    kb_point_rows = db.execute(
+        select(KbChunkEmbedding.collection_name, KbChunkEmbedding.point_id)
+        .join(KbChunk, KbChunk.id == KbChunkEmbedding.chunk_id)
+        .join(KbDocument, KbDocument.id == KbChunk.doc_id)
+        .join(KnowledgeBase, KnowledgeBase.id == KbDocument.kb_id)
+        .where(KnowledgeBase.owner_user_id == user_id)
+    ).all()
+    kb_by_collection: dict[str, list[str]] = {}
+    for collection_name, point_id in kb_point_rows:
+        kb_by_collection.setdefault(str(collection_name), []).append(str(point_id))
+    kb_points_dropped = _drop_qdrant_points(kb_by_collection, "kb")
+    kb_uris = [
+        row[0]
+        for row in db.execute(
+            select(KbDocument.storage_uri)
+            .join(KnowledgeBase, KnowledgeBase.id == KbDocument.kb_id)
+            .where(KnowledgeBase.owner_user_id == user_id)
+        ).all()
+    ]
+    for uri in kb_uris:
+        _delete_kb_object(uri)
+    kb_objects_deleted = len(kb_uris)
+    knowledge_bases = db.execute(
+        delete(KnowledgeBase).where(KnowledgeBase.owner_user_id == user_id)
+    ).rowcount or 0
+    # --- tools plane: invocations first (tool_id RESTRICT), then tools
+    # (credentials CASCADE), then MCP servers (tools held the RESTRICT
+    # pointer). Secrets go later — credentials/servers point at them. ---
+    tool_invocations = db.execute(
+        delete(ToolInvocation).where(ToolInvocation.invoked_by == user_id)
+    ).rowcount or 0
+    tools = db.execute(
+        delete(Tool).where(Tool.owner_user_id == user_id)
+    ).rowcount or 0
+    mcp_servers = db.execute(
+        delete(McpServer).where(McpServer.owner_user_id == user_id)
+    ).rowcount or 0
+    # --- prompt plane: templates CASCADE versions. Agent->version
+    # associations died with the agent plane; a surviving org agent version
+    # bound to the user's version still RESTRICT-blocks here (fail-closed).
+    user_template_ids = select(PromptTemplate.id).where(
+        PromptTemplate.owner_user_id == user_id
+    )
+    prompt_versions = db.scalar(
+        select(func.count())
+        .select_from(PromptVersion)
+        .where(PromptVersion.template_id.in_(user_template_ids))
+    ) or 0
+    prompt_templates = db.execute(
+        delete(PromptTemplate).where(PromptTemplate.owner_user_id == user_id)
+    ).rowcount or 0
+    # --- eval plane: runs first (dataset_id RESTRICT), then datasets
+    # (items CASCADE). Run target_ids are plain strings (no FK). ---
+    user_dataset_ids = select(EvalDataset.id).where(
+        EvalDataset.owner_user_id == user_id
+    )
+    eval_runs = db.execute(
+        delete(EvalRun).where(EvalRun.dataset_id.in_(user_dataset_ids))
+    ).rowcount or 0
+    eval_items = db.scalar(
+        select(func.count())
+        .select_from(EvalItem)
+        .where(EvalItem.dataset_id.in_(user_dataset_ids))
+    ) or 0
+    eval_datasets = db.execute(
+        delete(EvalDataset).where(EvalDataset.owner_user_id == user_id)
+    ).rowcount or 0
+    # --- memory plane: facts carry no user FK (scope_type/scope_id).
+    # Canonical vector drops first (mapping read-back, grouped), then facts
+    # (mappings CASCADE). Before embedding models (mapping RESTRICT). ---
+    mem_fact_ids = list(
+        db.scalars(
+            select(MemoryFact.id).where(
+                MemoryFact.scope_type == MEMORY_USER_SCOPE,
+                MemoryFact.scope_id == user_id,
+            )
+        ).all()
+    )
+    memory_points_dropped = (
+        memory_engine.drop_fact_points(db, mem_fact_ids) if mem_fact_ids else 0
+    )
+    memory_facts = db.execute(
+        delete(MemoryFact).where(
+            MemoryFact.scope_type == MEMORY_USER_SCOPE,
+            MemoryFact.scope_id == user_id,
+        )
+    ).rowcount or 0
+    # --- embedding-model plane (after KBs + memory mappings that RESTRICT
+    # model deletes; before secrets the models may point at). ---
+    embedding_models = db.execute(
+        delete(EmbeddingModel).where(EmbeddingModel.owner_user_id == user_id)
+    ).rowcount or 0
+    # --- secrets plane (highest sensitivity, after every secret-pointer
+    # holder: tools, servers, embedding models). Events first (secret_id
+    # RESTRICT), then secrets (versions CASCADE). ---
+    user_secret_ids = select(Secret.id).where(Secret.owner_user_id == user_id)
+    secret_access_events = db.execute(
+        delete(SecretAccessEvent).where(
+            SecretAccessEvent.secret_id.in_(user_secret_ids)
+        )
+    ).rowcount or 0
+    secret_versions = db.scalar(
+        select(func.count())
+        .select_from(SecretVersion)
+        .where(SecretVersion.secret_id.in_(user_secret_ids))
+    ) or 0
+    secrets = db.execute(
+        delete(Secret).where(Secret.owner_user_id == user_id)
+    ).rowcount or 0
+    # --- privacy plane: consent/retention/DSR rows CASCADE off the user
+    # row at the DB level; deleted explicitly here for erasure counts (DSR
+    # events CASCADE off requests). Bare-UUID attributions on surviving
+    # rows carry no FK and are nulled. ---
+    consent_records = db.execute(
+        delete(ConsentRecord).where(ConsentRecord.user_id == user_id)
+    ).rowcount or 0
+    retention_policies = db.execute(
+        delete(RetentionPolicy).where(RetentionPolicy.user_id == user_id)
+    ).rowcount or 0
+    user_dsr_ids = select(DSRRequest.id).where(DSRRequest.user_id == user_id)
+    dsr_events = db.execute(
+        delete(DSREvent).where(DSREvent.dsr_id.in_(user_dsr_ids))
+    ).rowcount or 0
+    dsr_requests = db.execute(
+        delete(DSRRequest).where(DSRRequest.user_id == user_id)
+    ).rowcount or 0
+    dsr_attribution_anonymized = (
+        db.execute(
+            update(DSRRequest)
+            .where(DSRRequest.decided_by == user_id)
+            .values(decided_by=None)
+        ).rowcount or 0
+    ) + (
+        db.execute(
+            update(DSREvent)
+            .where(DSREvent.actor == user_id)
+            .values(actor=None)
+        ).rowcount or 0
+    )
+    # --- org plane (gate already passed: no sole live-org ownership here).
+    # Link rows before memberships (both FKs are NO ACTION): team rosters,
+    # then direct sets, then memberships. Surviving org rows keep working:
+    # nullable user attributions are nulled, never deleted. ---
+    membership_ids = select(Membership.id).where(Membership.user_id == user_id)
+    org_team_memberships = db.execute(
+        delete(TeamMembership).where(
+            TeamMembership.membership_id.in_(membership_ids)
+        )
+    ).rowcount or 0
+    org_membership_sets = db.execute(
+        delete(MembershipPermissionSet).where(
+            MembershipPermissionSet.membership_id.in_(membership_ids)
+        )
+    ).rowcount or 0
+    org_memberships = db.execute(
+        delete(Membership).where(Membership.user_id == user_id)
+    ).rowcount or 0
+    org_audit_anonymized = db.execute(
+        update(AuditLog)
+        .where(AuditLog.actor_user_id == user_id)
+        .values(actor_user_id=None)
+    ).rowcount or 0
+    org_attribution_anonymized = (
+        db.execute(
+            update(Invitation)
+            .where(Invitation.user_id == user_id)
+            .values(user_id=None)
+        ).rowcount or 0
+    ) + (
+        db.execute(
+            update(Invitation)
+            .where(Invitation.invited_by == user_id)
+            .values(invited_by=None)
+        ).rowcount or 0
+    ) + (
+        db.execute(
+            update(PermissionSet)
+            .where(PermissionSet.created_by == user_id)
+            .values(created_by=None)
+        ).rowcount or 0
+    ) + (
+        db.execute(
+            update(PermissionSet)
+            .where(PermissionSet.updated_by == user_id)
+            .values(updated_by=None)
+        ).rowcount or 0
+    ) + (
+        db.execute(
+            update(PromptLoggingSetting)
+            .where(PromptLoggingSetting.updated_by == user_id)
+            .values(updated_by=None)
+        ).rowcount or 0
+    )
+    # No-code planes (DB-enforced, FK ondelete verified in models/*):
+    # scores (user CASCADE), conversation shares + search entries
+    # (conversation CASCADE, user SET NULL), message history + benchmark
+    # runs (user SET NULL), incidents/vulns/complaints/legal-request
+    # reporters + owners + verifiers (SET NULL), API-key issued_by/
+    # created_by (SET NULL), agent approvals decided_by + run cancelled_by
+    # (SET NULL), secret-access actors on surviving secrets (SET NULL),
+    # run api_key/conversation pointers (SET NULL), prompt-version agent
+    # pointers (SET NULL). AbuseReport.reporter_user_id is CASCADE: the
+    # reporter's own intake dies with the account (intended — reporter
+    # erasure covers their reports; cascade direction unchanged).
     return {
         "conversations": conversations,
         "attachments": len(paths),
@@ -305,6 +661,36 @@ def _purge_user_data(db, user_id: uuid.UUID) -> dict[str, int]:
         "export_events": export_events,
         "notifications": notifications,
         "security_audit_anonymized": audit_anonymized,
+        "agent_runs": agent_runs,
+        "agent_grants": agent_grants,
+        "agents": agents,
+        "kb_points_dropped": kb_points_dropped,
+        "kb_objects_deleted": kb_objects_deleted,
+        "knowledge_bases": knowledge_bases,
+        "tool_invocations": tool_invocations,
+        "tools": tools,
+        "mcp_servers": mcp_servers,
+        "prompt_templates": prompt_templates,
+        "prompt_versions": prompt_versions,
+        "eval_runs": eval_runs,
+        "eval_items": eval_items,
+        "eval_datasets": eval_datasets,
+        "memory_facts": memory_facts,
+        "memory_points_dropped": memory_points_dropped,
+        "embedding_models": embedding_models,
+        "secrets": secrets,
+        "secret_versions": secret_versions,
+        "secret_access_events": secret_access_events,
+        "consent_records": consent_records,
+        "retention_policies": retention_policies,
+        "dsr_requests": dsr_requests,
+        "dsr_events": dsr_events,
+        "dsr_attribution_anonymized": dsr_attribution_anonymized,
+        "org_memberships": org_memberships,
+        "org_team_memberships": org_team_memberships,
+        "org_membership_sets": org_membership_sets,
+        "org_audit_anonymized": org_audit_anonymized,
+        "org_attribution_anonymized": org_attribution_anonymized,
     }
 
 
@@ -331,6 +717,24 @@ def _purge_due_accounts(db, now: datetime) -> None:
         try:
             if _legal_hold_active(db):
                 logger.warning("purge deferred for %s: active legal hold", user_id)
+                continue
+            # Per-user legal-hold carve-out: acceptance rows are append-only
+            # evidence (no UPDATE/DELETE path) and their user_id FK has no
+            # ON DELETE action, so erasure cannot proceed past them — legal
+            # hold beats erasure. Deferred like the global hold above: the
+            # account stays pending, no audit row.
+            from tollms.models.legal import LegalAcceptance
+
+            retained = db.execute(
+                select(LegalAcceptance.id)
+                .where(LegalAcceptance.user_id == user_id)
+                .limit(1)
+            ).first()
+            if retained is not None:
+                logger.warning(
+                    "purge deferred for %s: legal acceptances retained (carve-out)",
+                    user_id,
+                )
                 continue
             counts = _purge_user_data(db, user_id)
             key_hashes = counts.pop("key_hashes")
@@ -522,66 +926,105 @@ def _eval_worker_job() -> None:
 # Module-level table consumed by start() so tests can assert the schedule
 # without starting the scheduler under pytest.
 
+# Dedup policy (every entry): coalesce missed runs into one, never run two
+# copies concurrently, tolerate late firing well under the interval
+# (5m jobs: 120s grace; 1h job: 600s; 24h/1d jobs: 3600s).
+# Lock note: all ops jobs share LOCK_SCHEDULER, so any two jobs overlapping in
+# time contend — the loser skips and logs, then self-heals on its next tick.
+# Windows are small (jobs run seconds; intervals are minutes to days), so skips
+# are rare; split to per-job locks if skip logs become frequent.
 JOB_DEFS: tuple[dict, ...] = (
     {
         "id": "budget-holds",
         "func": _budget_holds_job,
         "trigger": "interval",
         "minutes": 5,
+        "misfire_grace_time": 120,
+        "coalesce": True,
+        "max_instances": 1,
     },
     {
         "id": "provider-health",
         "func": _provider_health_job,
         "trigger": "interval",
         "hours": 24,
+        "misfire_grace_time": 3600,
+        "coalesce": True,
+        "max_instances": 1,
     },
     {
         "id": "usage-rollup",
         "func": _usage_rollup_job,
         "trigger": "interval",
         "hours": 1,
+        "misfire_grace_time": 600,
+        "coalesce": True,
+        "max_instances": 1,
     },
     {
         "id": "ops-cleanup",
         "func": _cleanup_job,
         "trigger": "interval",
         "days": 1,
+        "misfire_grace_time": 3600,
+        "coalesce": True,
+        "max_instances": 1,
     },
     {
         "id": "account-deletion",
         "func": _deletion_job,
         "trigger": "interval",
         "days": 1,
+        "misfire_grace_time": 3600,
+        "coalesce": True,
+        "max_instances": 1,
     },
     {
         "id": "promptlog-cleanup",
         "func": _promptlog_cleanup_job,
         "trigger": "interval",
         "days": 1,
+        "misfire_grace_time": 3600,
+        "coalesce": True,
+        "max_instances": 1,
     },
     {
         "id": "memory-sweep",
         "func": _memory_sweep_job,
         "trigger": "interval",
         "days": 1,
+        "misfire_grace_time": 3600,
+        "coalesce": True,
+        "max_instances": 1,
     },
     {
         "id": "retention-purge",
         "func": _retention_purge_job,
         "trigger": "interval",
         "days": 1,
+        "misfire_grace_time": 3600,
+        "coalesce": True,
+        "max_instances": 1,
     },
     {
         "id": "eval-worker",
         "func": _eval_worker_job,
         "trigger": "interval",
         "minutes": 5,
+        "misfire_grace_time": 120,
+        "coalesce": True,
+        "max_instances": 1,
     },
 )
 
 
 def start() -> None:
-    """Start the operations scheduler. Idempotent; skipped under pytest."""
+    """Start the operations scheduler. Idempotent; skipped under pytest.
+
+    Replica policy: deploy a single active replica. The shared LOCK_SCHEDULER
+    guard is crash-recovery dedup, not leader election — a second live
+    scheduler would contend on the same lock and log skips, never double-run.
+    """
     global _scheduler
     if _scheduler is not None or os.getenv("PYTEST_CURRENT_TEST"):
         return
@@ -594,7 +1037,7 @@ def start() -> None:
         sched.add_job(func, trigger, id=job_id, replace_existing=True, **options)
     sched.start()
     _scheduler = sched
-    logger.info("operations scheduler started (holds 5m, eval 5m, health 24h, rollup 1h, cleanup 1d, deletion 1d, promptlog 1d, memory 1d, retention 1d)")
+    logger.info("operations scheduler started (holds 5m, eval 5m, health 24h, rollup 1h, cleanup 1d, deletion 1d, promptlog 1d, memory 1d, retention 1d; dedup: coalesce=True, max_instances=1, per-job misfire grace)")
 
 
 def shutdown() -> None:

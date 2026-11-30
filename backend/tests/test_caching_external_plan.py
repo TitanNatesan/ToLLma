@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from tollms.api.gateway import service as chat_service
+from tollms.api.gateway import _shared
 from tollms.api.public_gateway import service as pg_service
 from tollms.models.provider import ProviderType
 from tollms.services.gateway import caching
@@ -100,7 +100,7 @@ def _bind_prepare(
         lambda c, **kw: SimpleNamespace(allowed=True, reason=None, status_code=200, retry_after=None),
     )
     monkeypatch.setattr(
-        chat_service, "find_for_model",
+        _shared, "find_for_model",
         lambda db, ptype, mid: SimpleNamespace(supports_prompt_caching=supported),
     )
     return fake_adapter

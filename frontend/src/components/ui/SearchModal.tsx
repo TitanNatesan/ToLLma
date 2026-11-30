@@ -60,6 +60,7 @@ export function SearchModal({ open, onOpenChange, onSelect }: SearchModalProps) 
           <Search className="size-4 shrink-0 text-zinc-400" />
           <input
             autoFocus
+            aria-label="Search conversations and messages"
             className="h-11 w-full bg-transparent text-sm outline-none placeholder:text-zinc-400"
             data-testid="search-modal-input"
             onChange={(event) => setQuery(event.target.value)}

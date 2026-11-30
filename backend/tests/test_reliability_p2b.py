@@ -16,6 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from tollms.api.public_gateway import service as pg_service
+from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
 from tollms.core.exceptions import (
     ProviderError,
     TooManyRequestsError,
@@ -211,7 +212,7 @@ def _setup(client: TestClient, db: Session, user_factory, provider_factory, mode
     p = provider_factory("RelP")
     model_factory(p["id"])
     raw, kid = _make_key(client)
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: adapter)
     ctx = key_engine.authenticate(db, raw)
     assert ctx is not None
     return p, raw, kid, ctx
@@ -464,7 +465,7 @@ def test_internal_gateway_idempotency_key_adopts(
     client: TestClient, db: Session, user_factory, provider_factory, model_factory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tollms.api.gateway import service as chat_service
+    from tollms.api.gateway import chat_service  # canonical: run_chat reads chat_service.build_adapter
     from tollms.api.gateway.schemas import ChatRequest
 
     user = user_factory()

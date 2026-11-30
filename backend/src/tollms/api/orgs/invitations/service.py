@@ -9,24 +9,24 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from tollms.api.auth import service as auth_service
-from tollms.api.orgs.common.audit import _audit, _notify
-from tollms.api.orgs.common.guards import (
+from tollms.services.orgs.audit import audit as _audit, notify as _notify
+from tollms.services.orgs.guards import (
     PERMISSION_CATALOG,
-    _VALID_KINDS,
-    _any_membership,
-    _check_grantable,
-    _clamp_limit,
-    _clamp_offset,
-    _get_org,
+    VALID_KINDS as _VALID_KINDS,
+    any_membership as _any_membership,
+    check_grantable as _check_grantable,
+    clamp_limit as _clamp_limit,
+    clamp_offset as _clamp_offset,
+    get_org as _get_org,
     effective_permissions,
-    _live_membership,
-    _member_org,
-    _require_perm,
-    _resolve_sets,
-    _search_like,
-    _set_codes,
+    live_membership as _live_membership,
+    member_org as _member_org,
+    require_perm as _require_perm,
+    resolve_sets as _resolve_sets,
+    search_like as _search_like,
+    set_codes as _set_codes,
 )
-from tollms.api.orgs.overview.service import _read_org
+from tollms.services.orgs.lookup import read_org
 from tollms.api.orgs.schemas import (
     AcceptNewResponse,
     InvitationRead,
@@ -300,7 +300,12 @@ def accept_invitation(db: Session, user_id: uuid.UUID, token: str) -> OrgRead:
                     org_id=org.id, invitation_id=str(inv.id))
     db.commit()
     logger.info("invitation accepted: org_id=%s user_id=%s", org.id, user_id)
-    return _read_org(db, org, user_id)
+    view = read_org(db, org, user_id)
+    return OrgRead(
+        id=org.id, name=org.name, slug=org.slug, description=org.description, website=org.website,
+        industry=org.industry, location=org.location, size=org.size, status=org.status,
+        is_root=view.is_root, permissions=view.permissions, created_at=org.created_at,
+    )
 
 
 

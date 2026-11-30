@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from tollms.api.public_gateway import service as gateway_service
+from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter/limits.record_usage)
 from tollms.core.exceptions import ValidationError
 from tollms.models.api_key import ApiRequestLog
 from tollms.models.provider import ProviderType
@@ -221,7 +222,7 @@ def _bind_mock(monkeypatch) -> None:
     def fake_build_adapter(provider, model, credentials):
         return real_build_adapter(provider, model, credentials, transport)
 
-    monkeypatch.setattr(gateway_service, "build_adapter", fake_build_adapter)
+    monkeypatch.setattr(_pg_shared, "build_adapter", fake_build_adapter)
 
 
 def _make_key(client: TestClient) -> str:
@@ -432,9 +433,9 @@ def test_streaming_success_logs_exactly_one_row() -> None:
     prepared = _stream_prepared("openai", [StreamChunk(delta="hi", prompt_tokens=3, completion_tokens=2, total_tokens=5)])
     logged: list = []
     with (
-        patch.object(gateway_service, "find_for_model", return_value=None),
-        patch.object(gateway_service, "record_usage", lambda *a, **k: None),
-        patch.object(gateway_service, "log_request", lambda db, entry: logged.append(entry)),
+        patch.object(_pg_shared, "find_for_model", return_value=None),
+        patch.object(_pg_shared, "record_usage", lambda *a, **k: None),
+        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
     ):
         frames = asyncio.run(_collect(gateway_service._stream_chat(prepared, db=None)))  # noqa: SLF001
     assert len(logged) == 1
@@ -451,9 +452,9 @@ def test_streaming_midstream_failure_logs_failed_once() -> None:
     prepared = _stream_prepared("openai", _Failing())
     logged: list = []
     with (
-        patch.object(gateway_service, "find_for_model", return_value=None),
-        patch.object(gateway_service, "record_usage", lambda *a, **k: None),
-        patch.object(gateway_service, "log_request", lambda db, entry: logged.append(entry)),
+        patch.object(_pg_shared, "find_for_model", return_value=None),
+        patch.object(_pg_shared, "record_usage", lambda *a, **k: None),
+        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
     ):
         frames = asyncio.run(_collect(gateway_service._stream_chat(prepared, db=None)))  # noqa: SLF001
     assert len(logged) == 1
@@ -474,9 +475,9 @@ def test_streaming_timeout_maps_to_TIMEOUT_code() -> None:
     prepared = _stream_prepared("openai", _TimeoutMidStream())
     logged: list = []
     with (
-        patch.object(gateway_service, "find_for_model", return_value=None),
-        patch.object(gateway_service, "record_usage", lambda *a, **k: None),
-        patch.object(gateway_service, "log_request", lambda db, entry: logged.append(entry)),
+        patch.object(_pg_shared, "find_for_model", return_value=None),
+        patch.object(_pg_shared, "record_usage", lambda *a, **k: None),
+        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
     ):
         frames = asyncio.run(_collect(gateway_service._stream_chat(prepared, db=None)))  # noqa: SLF001
     assert len(logged) == 1
@@ -494,9 +495,9 @@ def test_streaming_cancelled_error_logs_cancelled_once() -> None:
     prepared = _stream_prepared("openai", _Cancelled())
     logged: list = []
     with (
-        patch.object(gateway_service, "find_for_model", return_value=None),
-        patch.object(gateway_service, "record_usage", lambda *a, **k: None),
-        patch.object(gateway_service, "log_request", lambda db, entry: logged.append(entry)),
+        patch.object(_pg_shared, "find_for_model", return_value=None),
+        patch.object(_pg_shared, "record_usage", lambda *a, **k: None),
+        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
     ):
         with pytest.raises(asyncio.CancelledError):
             asyncio.run(_collect(gateway_service._stream_chat(prepared, db=None)))  # noqa: SLF001
@@ -509,9 +510,9 @@ def test_streaming_generator_exit_logs_cancelled_once() -> None:
     logged: list = []
     recorded: list = []
     with (
-        patch.object(gateway_service, "find_for_model", return_value=None),
-        patch.object(gateway_service, "record_usage", lambda *a, **k: recorded.append(k)),
-        patch.object(gateway_service, "log_request", lambda db, entry: logged.append(entry)),
+        patch.object(_pg_shared, "find_for_model", return_value=None),
+        patch.object(_pg_shared, "record_usage", lambda *a, **k: recorded.append(k)),
+        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
     ):
         async def _abandon():
             gen = gateway_service._stream_chat(prepared, db=None)  # noqa: SLF001
@@ -542,7 +543,7 @@ def test_streaming_http_failure_persists_single_failed_row(
             yield StreamChunk(delta="partial")
             raise _httpx.TimeoutException("timed out", request=None)
 
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _BoomAdapter())
+    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: _BoomAdapter())
 
     with client.stream(
         "POST", "/v1/chat/completions",

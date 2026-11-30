@@ -89,14 +89,11 @@ def resolve_window(query: AnalyticsQuery) -> AnalyticsWindow:
 def _digest(endpoint: str, window: AnalyticsWindow, extra: dict[str, Any] | None) -> str:
     """Stable cache identity: preset/timezone, the range end floored to the
     minute (preset windows end at ``now``), and the endpoint's extra params."""
-    parts = [
-        endpoint,
-        window.preset,
-        window.timezone,
-        window.end.replace(second=0, microsecond=0).isoformat(),
-        json.dumps(extra or {}, sort_keys=True, default=str),
-    ]
-    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()
+    return aggregations.content_digest(
+        aggregations.gateway_digest_parts(
+            endpoint, window.preset, window.timezone, window.end, extra
+        )
+    )
 
 
 def _cached(
@@ -107,13 +104,7 @@ def _cached(
     loader: Callable[[], dict[str, Any]],
 ) -> dict[str, Any]:
     """Valkey-cached loader (60s). Misses/failures fall through to ``loader``."""
-    key = cache_keys.analytics(user_id, _digest(endpoint, window, extra))
-    cached = cache_get_sync(key)
-    if isinstance(cached, dict):
-        return cached
-    payload = loader()
-    cache_set_sync(key, payload, ttl=cache_ttl.ANALYTICS)
-    return payload
+    return aggregations.cached_dict(user_id, _digest(endpoint, window, extra), loader)
 
 
 def _cost_section(

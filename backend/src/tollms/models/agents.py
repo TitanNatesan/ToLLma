@@ -74,6 +74,7 @@ class Agent(SoftDeleteMixin, TimestampedModel):
         Index("ix_agents_user", "owner_user_id"),
         Index("ix_agents_org", "owner_org_id"),
         Index("ix_agents_created", "created_at"),
+        Index("ix_agents_active_version_id", "active_version_id"),
     )
 
     owner_user_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -264,6 +265,9 @@ class AgentRun(TimestampedModel):
         Index("ix_agent_runs_org_created", "owner_org_id", "created_at"),
         Index("ix_agent_runs_user_created", "owner_user_id", "created_at"),
         Index("ix_agent_runs_key_created", "api_key_id", "created_at"),
+        Index("ix_agent_runs_agent_id", "agent_id"),
+        Index("ix_agent_runs_initiated_by_user_id", "initiated_by_user_id"),
+        Index("ix_agent_runs_cancelled_by", "cancelled_by"),
     )
 
     agent_version_id: Mapped[uuid.UUID] = mapped_column(
@@ -371,6 +375,8 @@ class AgentApproval(TimestampedModel):
         ),
         Index("ix_agent_approvals_run_status", "run_id", "status"),
         Index("ix_agent_approvals_expiry", "status", "expires_at"),
+        Index("ix_agent_approvals_step_id", "step_id"),
+        Index("ix_agent_approvals_decided_by", "decided_by"),
     )
 
     run_id: Mapped[uuid.UUID] = mapped_column(

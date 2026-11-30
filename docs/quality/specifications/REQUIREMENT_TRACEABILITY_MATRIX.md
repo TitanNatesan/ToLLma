@@ -3,7 +3,7 @@
 - Requirement → test file(s) (existing) or `TEST-GAP` (no covering test) → F-xx → discovery behavior ID.
 - Statuses: all requirements `SPECIFIED`; `VERIFIED` count = 0 (Part 8 owns verification).
 - `TEST-GAP` = no covering test at the stated level; indirect coverage noted where it exists (honest gaps per cross-validation §7–§8 + D4/D5/D6/D11 corrections).
-- Paths: backend tests relative to `backend/tests/`; frontend relative to `frontend/src/`; rust relative to `rust/s1-gateway/tests/`; sidecars relative to `{embd,ocr,laya}/tests`.
+- Paths: backend tests relative to `backend/tests/`; frontend relative to `frontend/src/`; rust relative to `rust/gateway/tests/`; sidecars relative to `{embd,ocr,laya}/tests`.
 
 | Requirement | Test file(s) / TEST-GAP | F-xx | Behavior |
 |---|---|---|---|

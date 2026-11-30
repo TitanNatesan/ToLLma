@@ -3,13 +3,14 @@
 import { expect, test } from "@playwright/test";
 
 const API = "http://localhost:8000";
-const EMAIL = process.env.LIVE_EMAIL ?? "titannatesan@gmail.com";
-const PASSWORD = process.env.LIVE_PASSWORD ?? "TitanDev@123";
+const EMAIL = process.env.LIVE_EMAIL ?? "";
+const PASSWORD = process.env.LIVE_PASSWORD ?? "";
 const OPENAI_KEY = process.env.LIVE_OPENAI_KEY ?? "";
 
 test.skip(!OPENAI_KEY, "LIVE_OPENAI_KEY not set");
 
 test("live: fix gpt-image-1 endpoint and show gpt-5-mini reasoning", async ({ page }) => {
+  test.skip(!EMAIL || !PASSWORD, "requires LIVE_EMAIL/LIVE_PASSWORD");
   test.setTimeout(10 * 60 * 1000);
   page.setDefaultTimeout(20_000);
 

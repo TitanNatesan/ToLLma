@@ -18,8 +18,9 @@ This module is the single enforcement point both planes share:
   window. Exists because chat never wrote Valkey, so Valkey can read 0 while
   Postgres shows the key exhausted. The fallback denies before Valkey when the
   stored spend already covers the cap; the Valkey check still runs after for
-  atomic reservation. Fail-open: any Postgres error returns 0 (the Valkey
-  check remains the live gate).
+  atomic reservation. Fail-closed: a Postgres error raises, and the deny
+  wrapper below converts it into a denial (a snapshot outage must never
+  read as zero spend).
 * `org_cap_usd` — live org spend cap (None = personal key or uncapped).
 * `enforce_chat_policy` — ordered gate raising 404-oracle / 403 / 429.
 
@@ -142,23 +143,20 @@ def postgres_spend(db: Session, key_id, *, since: datetime | None = None) -> Dec
     One round trip: two indexed scalar subqueries (both ledgers share the
     `(api_key_id, created_at)` composite). Counts every row regardless of
     status — mirrors the analytics SUMs, and conservative (fail-closed)
-    direction keeps the pre-check safe. Never raises (0 on error).
+    direction keeps the pre-check safe. Raises on Postgres error: callers
+    must fail closed (a snapshot outage must never read as zero spend).
     """
-    try:
-        api_sum = select(func.coalesce(func.sum(ApiRequestLog.cost), 0)).where(
-            ApiRequestLog.api_key_id == key_id
-        )
-        chat_sum = select(func.coalesce(func.sum(RequestLog.total_cost), 0)).where(
-            RequestLog.api_key_id == key_id
-        )
-        if since is not None:
-            api_sum = api_sum.where(ApiRequestLog.created_at >= since)
-            chat_sum = chat_sum.where(RequestLog.created_at >= since)
-        total = db.execute(select(api_sum.scalar_subquery() + chat_sum.scalar_subquery())).scalar()
-        return Decimal(str(total or 0))
-    except Exception:
-        logger.warning("key policy: postgres spend lookup failed", exc_info=True)
-        return Decimal(0)
+    api_sum = select(func.coalesce(func.sum(ApiRequestLog.cost), 0)).where(
+        ApiRequestLog.api_key_id == key_id
+    )
+    chat_sum = select(func.coalesce(func.sum(RequestLog.total_cost), 0)).where(
+        RequestLog.api_key_id == key_id
+    )
+    if since is not None:
+        api_sum = api_sum.where(ApiRequestLog.created_at >= since)
+        chat_sum = chat_sum.where(RequestLog.created_at >= since)
+    total = db.execute(select(api_sum.scalar_subquery() + chat_sum.scalar_subquery())).scalar()
+    return Decimal(str(total or 0))
 
 
 def postgres_deny(db: Session, ctx: KeyContext, estimated_cost: Decimal) -> tuple[str, int | None] | None:
@@ -168,8 +166,9 @@ def postgres_deny(db: Session, ctx: KeyContext, estimated_cost: Decimal) -> tupl
     budget truth even when the Valkey counters are cold (flush/restart) or
     behind. One aggregate call per configured cap; None when the key is
     uncapped. Dated caps carry a UTC retry_after mirroring the Valkey path
-    (`limits._seconds_until_*`); lifetime budgets carry none. Never raises
-    (None on error — Valkey remains the live gate).
+    (`limits._seconds_until_*`); lifetime budgets carry none. Never raises:
+    a spend-lookup error denies with the cap under evaluation (fail-closed —
+    an unreadable ledger must never read as zero spend).
     """
     return _deny_over_postgres(db, ctx, estimated_cost, datetime.now(timezone.utc))
 
@@ -207,7 +206,17 @@ def _deny_over_postgres(
     for limit, since, reason, retry_after in candidates:
         if limit is None:
             continue
-        spent = postgres_spend(db, ctx.key_id, since=since)
+        try:
+            spent = postgres_spend(db, ctx.key_id, since=since)
+        except Exception:
+            # Fail-closed: the ledger is unreadable, so the cap cannot be
+            # proven unbreached — deny with the cap under evaluation (keeps
+            # its time-derived retry_after). Never allow on snapshot outage.
+            logger.warning(
+                "key policy: spend lookup failed; denying key %s on %s",
+                ctx.key_id, reason, exc_info=True,
+            )
+            return reason, retry_after
         if spent + Decimal(str(estimated_cost)) > Decimal(str(limit)):
             return reason, retry_after
     return None
@@ -234,7 +243,8 @@ def enforce_chat_policy(
     ip_blocked) -> model allow-list (403 model_not_allowed) -> Postgres spend
     fallback (403 *_budget_exceeded) -> Valkey limits (403/429 with reason +
     retry_after). Emits one metrics-only deny event; enforcement itself never
-    fails open beyond the documented fail-open paths in `limits`/`postgres`.
+    fails open beyond the documented fail-open paths in `limits` (Valkey
+    reservation counters).
     """
     from tollms.services.observability.events import incr_counter
 
@@ -326,7 +336,7 @@ def _deny_over_pools(
     event to the pool ledger. Lazy import: budgets engines must stay
     importable without the gateway layer (no top-level cycle).
     """
-    # STAGE1-SEAM: S3 budget-pool check (no contract path yet; holds API in
+    # SEAM: platform budget-pool check (no contract path yet; holds API in
     # §11 covers reserve/settle/refund) via the client; same-process
     # fallback is today's check_pools verbatim, including fail-open polarity.
     from tollms.services.clients import platform as platform_client

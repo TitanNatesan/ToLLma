@@ -1,8 +1,8 @@
 "use client";
 
-import { Bar, BarChart, LabelList, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Bar, BarChart, LabelList, XAxis, YAxis } from "recharts";
 import { chartColor } from "@/components/charts/palette";
-import { ChartTooltip } from "./ChartTooltip";
+import { AdminChartShell, AdminChartTooltip } from "./AdminChartShell";
 import { fmtCompact, truncateLabel } from "./format";
 
 export interface HBarDatum {
@@ -43,45 +43,35 @@ export function HBarChart({
   }
   const chartHeight = Math.max(height, data.length * 34 + 24);
   return (
-    <div
-      role="img"
-      aria-label={ariaLabel}
-      data-testid={testId}
-      className="w-full text-zinc-400 dark:text-zinc-500"
-    >
-      <ResponsiveContainer width="100%" height={chartHeight}>
-        <BarChart data={data} layout="vertical" margin={{ top: 4, right: 60, left: 8, bottom: 4 }}>
-          <XAxis type="number" hide />
-          <YAxis
-            type="category"
-            dataKey="name"
-            width={152}
-            tick={{ fill: "currentColor", fontSize: 10 }}
-            tickLine={false}
-            axisLine={false}
-            tickFormatter={(value: string) => truncateLabel(String(value), 22)}
-          />
-          <Tooltip
-            content={<ChartTooltip valueFormat={valueFormat} />}
-            cursor={{ fill: "rgba(113,113,122,0.08)" }}
-          />
-          <Bar
+    <AdminChartShell ariaLabel={ariaLabel} testId={testId} height={chartHeight}>
+      <BarChart data={data} layout="vertical" margin={{ top: 4, right: 60, left: 8, bottom: 4 }}>
+        <XAxis type="number" hide />
+        <YAxis
+          type="category"
+          dataKey="name"
+          width={152}
+          tick={{ fill: "currentColor", fontSize: 10 }}
+          tickLine={false}
+          axisLine={false}
+          tickFormatter={(value: string) => truncateLabel(String(value), 22)}
+        />
+        <AdminChartTooltip valueFormat={valueFormat} cursor={{ fill: "rgba(113,113,122,0.08)" }} />
+        <Bar
+          dataKey="value"
+          name={valueName}
+          fill={chartColor(colorIndex)}
+          radius={[0, 4, 4, 0]}
+          isAnimationActive={false}
+        >
+          <LabelList
             dataKey="value"
-            name={valueName}
-            fill={chartColor(colorIndex)}
-            radius={[0, 4, 4, 0]}
-            isAnimationActive={false}
-          >
-            <LabelList
-              dataKey="value"
-              position="right"
-              formatter={(value: unknown) => valueFormat(Number(value))}
-              className="fill-zinc-500 dark:fill-zinc-400"
-              style={{ fontSize: 10 }}
-            />
-          </Bar>
-        </BarChart>
-      </ResponsiveContainer>
-    </div>
+            position="right"
+            formatter={(value: unknown) => valueFormat(Number(value))}
+            className="fill-zinc-500 dark:fill-zinc-400"
+            style={{ fontSize: 10 }}
+          />
+        </Bar>
+      </BarChart>
+    </AdminChartShell>
   );
 }

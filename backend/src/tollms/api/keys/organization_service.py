@@ -18,34 +18,32 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from tollms.api.keys import service as keys_service
-from tollms.api.orgs.common.audit import _audit
-from tollms.api.orgs.common.guards import (
-    _clamp_limit,
-    _clamp_offset,
-    _live_membership,
-    _member_org,
-    _require_perm,
-    _search_like,
+from tollms.services.orgs.audit import audit as _audit
+from tollms.services.orgs.guards import (
+    clamp_limit as _clamp_limit,
+    clamp_offset as _clamp_offset,
+    search_like as _search_like,
+)
+from tollms.services.orgs.membership import (
+    get_live_membership,
+    list_active_org_ids,
+    require_org_member,
+    require_org_perm,
 )
 from tollms.api.orgs.schemas import OrgKeyRead
 from tollms.core.exceptions import NotFoundError, ValidationError
-from tollms.models.organization import Membership, MembershipState
 from tollms.models.user import User
 
 logger = logging.getLogger(__name__)
 
 
 def active_org_ids(db: Session, user_id: uuid.UUID) -> set[uuid.UUID]:
-    """Org ids where `user_id` holds ACTIVE, live membership."""
-    return set(
-        r[0] for r in db.execute(
-            select(Membership.org_id).where(
-                Membership.user_id == user_id,
-                Membership.is_deleted.is_(False),
-                Membership.state == MembershipState.ACTIVE.value,
-            )
-        ).all()
-    )
+    """Org ids where `user_id` holds ACTIVE, live membership.
+
+    Compat alias (re-exported via ``api.orgs.keys.service``): delegates
+    to :func:`membership.list_active_org_ids`, the canonical predicate.
+    """
+    return list_active_org_ids(db, user_id)
 
 
 
@@ -127,9 +125,9 @@ def create_org_key(
     from tollms.models.api_key import ApiKey
     from tollms.services.observability.events import emit
 
-    org, mem = _member_org(db, org_id, caller_id)
-    granter = _require_perm(db, org, mem, caller_id, "Keys.Create")
-    assignee = _live_membership(db, org_id, assignee_user_id)
+    org, mem = require_org_member(db, org_id, caller_id)
+    granter = require_org_perm(db, org, mem, caller_id, "Keys.Create")
+    assignee = get_live_membership(db, org_id, assignee_user_id)
     if assignee is None:
         raise NotFoundError("member not found")
     effective_policy = policy
@@ -149,7 +147,7 @@ def create_org_key(
         model_permissions=list(model_permissions or []),
     )
     parts = keys_service.prepare_key_parts(
-        db, data, caller_id, visible_org_ids=active_org_ids(db, caller_id),
+        db, data, caller_id, visible_org_ids=list_active_org_ids(db, caller_id),
         key_org_id=org_id,
     )
     _ = granter  # visibility (not code-grant) gates model scope per spec
@@ -186,9 +184,9 @@ def get_org_key(db: Session, caller_id: uuid.UUID, key_id: uuid.UUID):
     key = db.scalar(_org_key_select().where(ApiKey.id == key_id))
     if key is None or key.org_id is None:
         raise NotFoundError("api key not found")
-    org, mem = _member_org(db, key.org_id, caller_id)
+    org, mem = require_org_member(db, key.org_id, caller_id)
     if key.user_id != caller_id:
-        _require_perm(db, org, mem, caller_id, "Keys.Read")
+        require_org_perm(db, org, mem, caller_id, "Keys.Read")
     return key
 
 
@@ -203,8 +201,8 @@ def list_org_keys(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID, *,
     full list, the historical default)."""
     from tollms.models.api_key import ApiKey, ApiRequestLog
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Keys.Read")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Keys.Read")
     stmt = (
         _org_key_select()
         .where(ApiKey.org_id == org_id)
@@ -245,8 +243,8 @@ def revoke_org_key(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID,
     from tollms.services.api_keys import keys as key_engine
     from tollms.services.observability.events import emit
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Keys.Revoke")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Keys.Revoke")
     key = db.scalar(
         _org_key_select().where(ApiKey.id == key_id, ApiKey.org_id == org_id)
     )
@@ -348,8 +346,8 @@ def update_org_key(
     from tollms.services.api_keys import keys as key_engine
     from tollms.services.observability.events import emit
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Keys.Update")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Keys.Update")
     key = db.scalar(
         _org_key_select().where(ApiKey.id == key_id, ApiKey.org_id == org_id)
     )
@@ -394,8 +392,8 @@ def put_org_key_policy(
     from tollms.services.api_keys import keys as key_engine
     from tollms.services.observability.events import emit
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Keys.Update")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Keys.Update")
     key = db.scalar(
         _org_key_select().where(ApiKey.id == key_id, ApiKey.org_id == org_id)
     )
@@ -434,8 +432,8 @@ def put_org_key_ip_rules(
     from tollms.services.api_keys import keys as key_engine
     from tollms.services.observability.events import emit
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Keys.Update")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Keys.Update")
     key = db.scalar(
         _org_key_select().where(ApiKey.id == key_id, ApiKey.org_id == org_id)
     )
@@ -472,8 +470,8 @@ def put_org_key_model_permissions(
     from tollms.services.api_keys import keys as key_engine
     from tollms.services.observability.events import emit
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Keys.Update")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Keys.Update")
     key = db.scalar(
         _org_key_select().where(ApiKey.id == key_id, ApiKey.org_id == org_id)
     )
@@ -481,7 +479,7 @@ def put_org_key_model_permissions(
         raise NotFoundError("api key not found")
     key_hash = key.key_hash
     permissions = keys_service._validated_model_permissions(
-        db, items, caller_id, visible_org_ids=active_org_ids(db, caller_id),
+        db, items, caller_id, visible_org_ids=list_active_org_ids(db, caller_id),
         require_org_id=org_id,
     )
     key.model_permissions.clear()
@@ -513,8 +511,8 @@ def rotate_org_key(
     from tollms.services.api_keys import keys as key_engine
     from tollms.services.observability.events import emit
 
-    org, mem = _member_org(db, org_id, caller_id)
-    _require_perm(db, org, mem, caller_id, "Keys.Rotate")
+    org, mem = require_org_member(db, org_id, caller_id)
+    require_org_perm(db, org, mem, caller_id, "Keys.Rotate")
     key = db.scalar(
         _org_key_select().where(ApiKey.id == key_id, ApiKey.org_id == org_id)
     )

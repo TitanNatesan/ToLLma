@@ -5499,3 +5499,36 @@ Implementation Summary: root cause = lifespan jobs (sweep_stale_running, catalog
 Files Changed: backend/src/.../generation.py + model_repository/scheduler.py, backend/tests/test_lifespan_schema_guard.py. Commit 79965ef (reviewed, tree clean).
 Testing Performed: 31/31 pytest (new 8 + 23 neighbors, isolated DB dropped); cargo untouched (no rust changes); boot-log forensics pre/post; DNS/readiness/catalog counts.
 Architecture Notes: auto-migrate deliberately NOT implemented (concurrent writers + Alembic locking); manual migrate + restart remains the fresh-DB path. The ccache/HF/Paddle warnings, test-DB FATAL probes, and keyless-401s are benign/environmental, not app defects. Never pushed; org untouched.
+
+## 2026-11-30 - P0 remediation: SEC-01 + ENV-04 + ENV-05 VERIFIED, login-04 adopted (staged, uncommitted)
+
+Requirement: implement P0 audit findings (SEC-01 internal auth, ENV-04 e2e credentials, ENV-05 service token) + adopt shadcn login-04; continue through tracker without stopping; no commits/pushes.
+Implementation Summary:
+- SEC-01 VERIFIED: new api/internal_auth.py gate (empty->503, mismatch->401, Bearer/X-Internal-Token) on all 14 internal routes (7 routers); transport sends Bearer; summarize X-User-ID fail-closed (IDOR closed); stale _require_mint_token deleted, test migrated.
+- ENV-05 VERIFIED: Settings internal_service_token (32-byte hex enforced), 3-app lifespan fail-closed (prod-prefix + merged S2/S3/S4 wired check incl. .env-only), docs/.env.example narrowed (commented URLs, paste-safe generation, 3-lifespan scope); dev .env token provisioned (healthy); compose ./docs:/docs:ro mount for s2 contracts.
+- ENV-04 VERIFIED (purge): 8 e2e files real-shaped defaults -> ""+skip guards; rotation BLOCKED (owner-authorized, unclaimed); secret-scanning CI gap open.
+- WS0 VERIFIED: git HEAD==audit f4e7deb; infra 9/9 Up; dev DB EMPTY confirmed -> migrated 101 tables head 1cc5e1d21232 check green; isolated upgrade PASS pre-migration.
+- login-04 adopted: AuthCard split layout, no framer-motion, behavior/contract preserved; review APPROVED; auth e2e 16/16 PASS.
+Files Changed (staged, 33 paths + audit report preserved, no commit): backend/src api/internal_auth + 7 internal.py + transport + core/config + 3 apps mains; backend/tests 2 new + 5 harness edits; frontend AuthCard + 8 e2e; .env.example, MICROSERVICE_DEVELOPMENT.md, docker-compose.yml, REQUIREMENT_TRACKER.md. .env gitignored (dev token, never staged).
+Testing Performed: new gates 6/6, authz 42/42, s1 contracts 10/10, s2 44/44, boot-matrix 19/19, post-hex regression 102 (10+44+48); tsc EXIT 0 (frontend), lint 0 errors, vitest scoped green; Playwright auth 16/16 on healthy backend. No unexplained failures.
+Architecture Notes: gate in FastAPI layer only (engines stay in-process callable); fail-closed boot + per-request 503 defense-in-depth; hex/prefix/merged-source close .env-only bypass; s2 docs mount is test-vehicle-only; no traffic cutover authorized (Rust shadow stays out of path).
+
+## 2026-11-30 - Full audit remediation closeout: all 116 findings dispositioned, verified changes staged (uncommitted)
+
+Requirement: implement + verify every improvement from docs/quality/audit/TOLLMA_COMPREHENSIVE_CODEBASE_AUDIT.md + login-04 adoption + S2/S3/S4->domain rename; no commit/push/reset; stage verified only; stop only when no actionable finding remains without owner authorization.
+Implementation Summary:
+- WS0/P0 VERIFIED earlier (SEC-01 gate 14/14, ENV-04 purge, ENV-05 fail-closed gate, login-04 adopted, shared dev DB migrated to db02_db11_missing_fk_indexes, alembic check green).
+- WS2 COMPLETE (ENV-01-21 dispositioned; rotation/strict-flip/per-service-scoping/DEBUG-default deferred with gates).
+- WS3 VERIFIED (DB-01/02/03/05/08/09/10/11 + SEC-10; DB-06/07 policy doc; DB-04 gate standing, no destructive forward migration).
+- WS4 VERIFIED (DUP-02 fail-closed spend/ledger + injection 6/6, DUP-03 single tokens, DUP-04 facade 6/6, DUP-05 single finalize parity YES, DUP-06 internal dedup 24/24, DUP-07/08 keep-separate APPROVED; DUP-01 retained for rollback, removal traffic-gated).
+- PY-01 VERIFIED (boundary + core-never-imports-services checks; cycles/helpers/_shared moved; ACTIVE-literal + 7-site sweep fixed; item 9 accepted; pin/originator hygiene intentionally kept).
+- PY-02 functionally COMPLETE: splits 1-8 + KB (6 modules + facade) VERIFIED (verbatim moves + same-object delegates/re-exports; gateway 522 all-delegate + execution 34 re-export + intentional _shared seam + 5 small public fns; splits 9-10 STOP as churn); S2/S3/S4 eradicated incl. comments/compose/Rust/tests (wire vault:s3-cred: + history exempt).
+- PY-04 VERIFIED (core rate_limit/sessions decoupled via injected ports, dual wiring lifespan+create_app, wire formats preserved, 503-write/silent-read preserved; 28/28 incl. wiring assertion; reviewer APPROVED).
+- PY-06 VERIFIED (shared middleware/lifespan; 53+4 green). PY-03/05 ACCEPTED (conventions documented, no repo-wide rewrite).
+- SEC-07 VERIFIED (churn+heavy limits only, reads untouched, 7/7 incl. 429+Retry-After + legit-burst). SEC-05/06/11 + T-01/02/03 + REL-03/04 ACCEPTED, PERF-04 INVALIDATED, RS-07 info. PERF-02 VERIFIED (120s decrypt cache + after-commit invalidation at 5 sites, 10/10).
+- RS-01-11 + REL-01 VERIFIED (cargo 93, clippy 0, fmt clean). FE-01-14 VERIFIED (tsc 0, vitest 542/542, eslint 0 after qc-dep fix; consolidated reviewer APPROVED, retry() valid per installed contract; browser FE-core 19/19 + batch 15/19).
+- A-01 PROVEN-HARNESS (removal deferred to cutover), A-03/04/05 VERIFIED, A-07 recorded. WS9 VERIFIED (loopback binds, sidecar gates, coordinated restart; reviewer APPROVED). T-04 CUTOVER_CHECKLIST PREPARED (6 missing gates explicit) + SEC-12 ACCEPTED_RISKS RECORDED (2 pending owner sign-off).
+- BLOCKED on owner auth (unchanged): prod credential rotation, traffic cutover, trust-legal seed-vs-expectation, org-validation harness script.
+Files Changed (staged, 314 files +22374/-10403, no commit): 4 alembic migrations; new modules (gateway _shared/chat/tree/stream/policy/media/attachments, public _shared/execution/idem/accounting, kb 6 clusters, provider_credentials cache, core ports, internal_auth); tracked mods backend/frontend/rust/compose/example/root docs; docs/quality records (CUTOVER_CHECKLIST, ACCEPTED_RISKS, REQUIREMENT_TRACKER, MIGRATION_SAFETY, REGISTRY/LEDGER_OWNERSHIP); audit report preserved staged; .env never staged.
+Testing Performed: final backend affected-scope 377 PASS + residual sweep 81/81 (red 15 -> canonical _shared retargets) + sdk-compat/token-vector retargets; frontend tsc 0 + vitest 542/542 + eslint 0; all lane suites green (gateway 60, media 50, public 184+71, KB 70, keys 7, creds-cache 10, core-ports 28-scope, pricing/analytics/token vectors); full tests/ (216 entries) over 20-min budget — outside-subset interference unverified (recorded residual).
+Architecture Notes: canonical-home discipline (patch the module the executing path reads); fail-closed money paths, fail-open prompt-log/Valkey; services->core direction restored via ports; intentional seam (_shared) over churn splits; cutover/rollback/rotation gates require explicit owner authorization.

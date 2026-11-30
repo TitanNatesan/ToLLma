@@ -1,4 +1,4 @@
-"""Internal service-auth stub (S2 side).
+"""Internal service-auth stub (provider-runtime side).
 
 Accepts a shared internal token from ``INTERNAL_SERVICE_TOKEN`` via
 ``Authorization: Bearer`` or ``X-Internal-Token`` (constant-time compare).
@@ -37,7 +37,7 @@ async def require_internal_auth(request: Request) -> None:
 
 
 def require_service_identity(identity: str | None, *, field: str = "service_identity") -> None:
-    """S2 accepts ``s1-<name>/<version>`` (legacy) and the renamed ``gateway`` identity. 403 otherwise."""
+    """provider-runtime accepts ``s1-<name>/<version>`` (legacy) and the renamed ``gateway`` identity. 403 otherwise."""
     lowered = (identity or "").lower()
     if not lowered or not (lowered.startswith(SERVICE_CALLER_PREFIX) or lowered.startswith(GATEWAY_CALLER_PREFIX)):
         raise ForbiddenError(f"{field} must identify an s1/gateway caller (got {identity!r})")

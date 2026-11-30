@@ -34,9 +34,11 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.api.gateway import service as chat_service
+from tollms.api.gateway import chat_service  # canonical: run_chat reads chat_service.build_adapter
+from tollms.api.gateway import stream_service as _stream_service  # canonical: start/cancel read stream_service.build_adapter
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.public_gateway import service as pg_service
+from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
 from tollms.core.exceptions import ForbiddenError, NotFoundError, TooManyRequestsError
 from tollms.models.api_key import ApiKey, ApiRequestLog
 from tollms.models.request_log import RequestLog, RequestStatus
@@ -115,13 +117,19 @@ class _FakeChatAdapter:
 
 def _bind_public(monkeypatch: pytest.MonkeyPatch, adapter: _FakePublicAdapter) -> list:
     calls: list = adapter._calls  # noqa: SLF001
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: adapter)
     return calls
 
 
 def _bind_chat(monkeypatch: pytest.MonkeyPatch, adapter: _FakeChatAdapter) -> list:
     calls: list = adapter._calls  # noqa: SLF001
     monkeypatch.setattr(chat_service, "build_adapter", lambda *a, **k: adapter)
+    return calls
+
+
+def _bind_stream(monkeypatch: pytest.MonkeyPatch, adapter: _FakeChatAdapter) -> list:
+    calls: list = adapter._calls  # noqa: SL001
+    monkeypatch.setattr(_stream_service, "build_adapter", lambda *a, **k: adapter)
     return calls
 
 
@@ -488,8 +496,9 @@ def test_postgres_fallback_sums_both_ledgers_with_window(db: Session, user_facto
     db.commit()
     assert key_policy.postgres_spend(db, key.id) == Decimal("10.04")
     assert key_policy.postgres_spend(db, key.id, since=now - timedelta(days=7)) == Decimal("0.05")
-    # Fail-open: broken session reads as zero, Valkey remains the live gate.
-    assert key_policy.postgres_spend(object(), key.id) == Decimal(0)
+    # Fail-closed (owner-approved DUP-02): unreadable ledger must raise, never read as zero spend.
+    with pytest.raises(Exception):
+        key_policy.postgres_spend(object(), key.id)
 
 
 # --- IP rules: allow/deny, deny-wins, fail-closed, trusted proxy -------------
@@ -763,13 +772,13 @@ def test_reservation_cleanup_on_fail_and_cancel(
             yield StreamChunk(delta="partial ")
             await _aio.sleep(30)
 
-    monkeypatch.setattr(chat_service, "build_adapter", lambda *a, **k: _Slow([]))
+    monkeypatch.setattr(_stream_service, "build_adapter", lambda *a, **k: _Slow([]))
     ckey = f"cancel-{uuid.uuid4().hex}"
 
     async def _cancel_main():
-        started = await chat_service.start_generation(
+        started = await _stream_service.start_generation(
             db, _chat_req(p["id"], m["id"], kid, client_key=ckey), user_id=uid)
-        await chat_service.cancel_generation(db, started.generation_id)
+        await _stream_service.cancel_generation(db, started.generation_id)
         active = generation_engine.manager.get(started.generation_id)
         if active is not None and active.task is not None:
             await active.task
@@ -1009,7 +1018,7 @@ def test_upstream_errors_mapped_and_reservation_released(
 
     # Non-streaming provider boom -> 502 PROVIDER_ERROR, one failed row.
     monkeypatch.setattr(
-        pg_service, "build_adapter",
+        _pg_shared, "build_adapter",
         lambda *a, **k: _FakePublicAdapter([], error=RuntimeError("provider blew up")))
     raw, kid = _make_key(client)
     boom = client.post("/v1/chat/completions",
@@ -1026,7 +1035,7 @@ def test_upstream_errors_mapped_and_reservation_released(
 
     # Streaming timeout mid-stream -> TIMEOUT frame + one failed row.
     monkeypatch.setattr(
-        pg_service, "build_adapter",
+        _pg_shared, "build_adapter",
         lambda *a, **k: _FakePublicAdapter(
             [], error=_httpx.TimeoutException("timed out", request=None)))
     with client.stream("POST", "/v1/chat/completions",
@@ -1355,11 +1364,11 @@ def test_regeneration_enforces_policy_before_new_rows(
     uid = uuid.UUID(user["id"])
     p = provider_factory("RegenPol")
     m = model_factory(p["id"])
-    _bind_chat(monkeypatch, _FakeChatAdapter([]))
+    _bind_stream(monkeypatch, _FakeChatAdapter([]))
     raw, kid = _make_key(client)
 
     async def _seed():
-        started = await chat_service.start_generation(
+        started = await _stream_service.start_generation(
             db, _chat_req(p["id"], m["id"], kid), user_id=uid)
         active = generation_engine.manager.get(started.generation_id)
         if active is not None and active.task is not None:

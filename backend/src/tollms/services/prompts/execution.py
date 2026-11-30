@@ -1,0 +1,141 @@
+"""Shared prompt-execution contract (services home).
+
+Canonical home of the agents<->prompts shared surface (PY-01 item 7):
+``validate_agent_slot_bindings`` moved verbatim from
+``tollms.api.prompts.service``; the agent-visibility predicates moved
+verbatim from ``tollms.api.agents.service``. Both API domains depend
+downward on this module and never import each other. Leaf: imports ONLY
+models/*, core/*, sibling services leaves and stdlib. Never ``tollms.api``.
+"""
+
+from __future__ import annotations
+
+import uuid
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from tollms.core.exceptions import NotFoundError, ValidationError
+from tollms.models.agents import Agent, AgentGrant, AgentVersion
+from tollms.models.organization import Membership, MembershipState, TeamMembership
+from tollms.models.prompts import (
+    PUBLISHED,
+    PromptAssociation,
+    PromptTemplate,
+    PromptVersion,
+)
+from tollms.services.agents.membership import member_org_ids
+from tollms.services.orgs.guards import member_org as _member_org
+
+GRANT_RANK = {"viewer": 1, "runner": 1, "editor": 2}
+# Mirrors tollms.api.agents.service.GRANT_RANK (kept in sync; follow-up:
+# canonicalize the rank map in one home).
+
+
+def _user_team_ids(db: Session, user_id: uuid.UUID) -> list[uuid.UUID]:
+    return list(
+        db.scalars(
+            select(TeamMembership.team_id)
+            .join(Membership,
+                  Membership.id == TeamMembership.membership_id)
+            .where(Membership.user_id == user_id,
+                   Membership.is_deleted.is_(False),
+                   Membership.state == MembershipState.ACTIVE.value)
+        )
+    )
+
+
+def _user_grant(db: Session, agent: Agent, user_id: uuid.UUID) -> AgentGrant | None:
+    direct = db.scalar(
+        select(AgentGrant).where(AgentGrant.agent_id == agent.id,
+                                 AgentGrant.grantee_user_id == user_id))
+    if direct is not None:
+        return direct
+    team_ids = _user_team_ids(db, user_id)
+    if not team_ids:
+        return None
+    return db.scalar(
+        select(AgentGrant).where(AgentGrant.agent_id == agent.id,
+                                 AgentGrant.grantee_team_id.in_(team_ids)))
+
+
+def _scope_check_agent(db: Session, agent: Agent, user_id: uuid.UUID) -> None:
+    if agent.owner_user_id is not None:
+        if agent.owner_user_id == user_id:
+            return
+    elif agent.owner_org_id is not None:
+        try:
+            _member_org(db, agent.owner_org_id, user_id)
+            return
+        except NotFoundError:
+            pass  # fall through to grant/visibility checks below
+    if _user_grant(db, agent, user_id) is not None:
+        return
+    if (agent.visibility == "org" and agent.owner_org_id is not None
+            and agent.owner_org_id in member_org_ids(db, user_id)):
+        return
+    raise NotFoundError("agent not found")
+
+
+def get_visible_agent(db: Session, agent_id: uuid.UUID, user_id: uuid.UUID) -> Agent:
+    """404-oracle agent read (mirrors api.agents.service.get_agent scope)."""
+    agent = db.get(Agent, agent_id)
+    if agent is None or agent.is_deleted:
+        raise NotFoundError("agent not found")
+    _scope_check_agent(db, agent, user_id)
+    return agent
+
+
+def require_agent_role(db: Session, agent: Agent, user_id: uuid.UUID,
+                       minimum: str) -> None:
+    """Owner always passes; grants pass at rank (editor >= viewer/runner)."""
+    if agent.owner_user_id == user_id:
+        return
+    if agent.owner_org_id is not None:
+        try:
+            _member_org(db, agent.owner_org_id, user_id)
+            return
+        except NotFoundError:
+            pass
+    grant = _user_grant(db, agent, user_id)
+    if grant is not None and GRANT_RANK[grant.role] >= GRANT_RANK[minimum]:
+        return
+    raise NotFoundError("agent not found")
+
+
+def require_agent_version_visible(
+    db: Session, agent_version_id: uuid.UUID, user_id: uuid.UUID,
+) -> AgentVersion:
+    """404-oracle: the agent version must exist and its agent must be
+    visible to the caller. Never 403, never leaks other scopes."""
+    version = db.get(AgentVersion, agent_version_id)
+    if version is None:
+        raise NotFoundError("agent version not found")
+    get_visible_agent(db, version.agent_id, user_id)
+    return version
+
+
+def validate_agent_slot_bindings(db: Session, agent_version_id: uuid.UUID) -> None:
+    """Agent pre-publish gate: the LIVE binding per slot (latest created
+    per ``(agent_version_id, slot)``) must still resolve to a published
+    version. Superseded history rows are ignored, never deleted — the
+    ledger stays append-only. Unknown/deleted templates fail the publish."""
+    rows = list(db.scalars(
+        select(PromptAssociation).where(
+            PromptAssociation.agent_version_id == agent_version_id
+        ).order_by(PromptAssociation.slot,
+                   PromptAssociation.created_at.desc(),
+                   PromptAssociation.id.desc())))
+    seen: set[str] = set()
+    for row in rows:
+        if row.slot in seen:
+            continue  # superseded history: validated only at its own time
+        seen.add(row.slot)
+        version = db.get(PromptVersion, row.prompt_version_id)
+        template = (db.get(PromptTemplate, version.template_id)
+                    if version is not None else None)
+        if (version is None or template is None or template.is_deleted
+                or version.status != PUBLISHED):
+            raise ValidationError(
+                f"agent slot '{row.slot}' references an unknown or "
+                "unpublished prompt template")

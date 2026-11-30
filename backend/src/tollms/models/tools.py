@@ -62,6 +62,7 @@ class Tool(SoftDeleteMixin, TimestampedModel):
         Index("ix_tools_user", "owner_user_id"),
         Index("ix_tools_org", "owner_org_id"),
         Index("ix_tools_kind", "kind"),
+        Index("ix_tools_mcp_server_id", "mcp_server_id"),
     )
 
     owner_user_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -117,6 +118,7 @@ class McpServer(SoftDeleteMixin, TimestampedModel):
         ),
         Index("ix_mcp_servers_user", "owner_user_id"),
         Index("ix_mcp_servers_org", "owner_org_id"),
+        Index("ix_mcp_servers_secret_id", "secret_id"),
     )
 
     owner_user_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -141,6 +143,7 @@ class ToolCredential(TimestampedModel):
     __tablename__ = "tool_credentials"
     __table_args__ = (
         UniqueConstraint("tool_id", name="uq_tool_credentials_tool"),
+        Index("ix_tool_credentials_secret_id", "secret_id"),
     )
 
     tool_id: Mapped[uuid.UUID] = mapped_column(

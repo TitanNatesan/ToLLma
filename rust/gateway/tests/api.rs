@@ -26,9 +26,9 @@ fn test_settings() -> Settings {
         service_identity: "gateway/0.1.0".into(),
         valkey_url: "redis://localhost:6379/0".into(),
         cache_enabled: false,
-        s2_base_url: "http://s2".into(),
-        s3_base_url: "http://s3".into(),
-        s4_base_url: "http://s4".into(),
+        invoke_base_url: "http://invoke".into(),
+        broker_base_url: "http://broker".into(),
+        catalog_base_url: "http://catalog".into(),
         default_deadline_ms: 120_000,
         evaluator_timeout_ms: 5000,
         internal_service_token: "test-internal".into(),
@@ -76,9 +76,9 @@ fn chunks() -> Vec<ProviderStreamChunk> {
     ]
 }
 
-fn app_with(s2: StubUpstream, mutate: impl Fn(&mut TestPorts)) -> axum::Router {
+fn app_with(invoke: StubUpstream, mutate: impl Fn(&mut TestPorts)) -> axum::Router {
     let mut ports = TestPorts {
-        s2,
+        invoke,
         ..Default::default()
     };
     ports.base.ctx = Some(key_ctx());
@@ -169,8 +169,8 @@ async fn health_endpoints() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    // Dual-publish: canonical role-noun keys plus one-release legacy stage keys.
-    for k in ["invoke", "broker", "catalog", "s2", "s3", "s4"] {
+    // Canonical role-noun keys only.
+    for k in ["invoke", "broker", "catalog"] {
         assert!(v.get(k).is_some(), "health ready missing key: {k}");
     }
 }
@@ -312,7 +312,7 @@ async fn rate_limit_denial_carries_retry_after() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    let (s2, h2, b2) = post_json(
+    let (second, h2, b2) = post_json(
         app,
         "/v1/chat/completions",
         chat_body("default/m", false),
@@ -320,7 +320,7 @@ async fn rate_limit_denial_carries_retry_after() {
     )
     .await;
     assert_eq!(
-        s2,
+        second,
         StatusCode::TOO_MANY_REQUESTS,
         "{}",
         String::from_utf8_lossy(&b2)
@@ -330,9 +330,9 @@ async fn rate_limit_denial_carries_retry_after() {
 
 #[tokio::test]
 async fn idempotency_replay_is_zero_touch() {
-    let s2 = StubUpstream::with_chunks(chunks());
-    let calls = s2.calls.clone();
-    let app = app_with(s2, |_| {});
+    let invoke = StubUpstream::with_chunks(chunks());
+    let calls = invoke.calls.clone();
+    let app = app_with(invoke, |_| {});
     let headers = [("authorization", "Bearer tok"), ("idempotency-key", "k-1")];
     let (s, _, _b1) = post_json(
         app.clone(),
@@ -375,11 +375,11 @@ async fn idempotency_replay_is_zero_touch() {
 
 #[tokio::test]
 async fn provider_error_passthrough_preserves_signal() {
-    let s2 = StubUpstream {
+    let invoke = StubUpstream {
         error: Some("Rate limit exceeded".into()),
         ..Default::default()
     };
-    let app = app_with(s2, |_| {});
+    let app = app_with(invoke, |_| {});
     let (s, h, b) = post_json(
         app,
         "/v1/chat/completions",
@@ -605,11 +605,11 @@ async fn internal_gateway_chat_json_outcome() {
 }
 
 #[tokio::test]
-async fn broker_failure_fails_closed_before_s2() {
+async fn broker_failure_fails_closed_before_invoke() {
     // BUG-1: no broker ref ⇒ 503 before any upstream I/O, no reservation to settle.
-    let s2 = StubUpstream::with_chunks(chunks());
-    let calls = s2.calls.clone();
-    let app = app_with(s2, |p| {
+    let invoke = StubUpstream::with_chunks(chunks());
+    let calls = invoke.calls.clone();
+    let app = app_with(invoke, |p| {
         p.base.credential_ref = None;
     });
     let (s, _, b) = post_json(
@@ -633,11 +633,11 @@ async fn broker_failure_fails_closed_before_s2() {
 }
 
 #[tokio::test]
-async fn unresolved_provider_fails_closed_before_s2() {
+async fn unresolved_provider_fails_closed_before_invoke() {
     // BUG-1: model entry without a provider UUID cannot mint ⇒ 503.
-    let s2 = StubUpstream::with_chunks(chunks());
-    let calls = s2.calls.clone();
-    let app = app_with(s2, |p| {
+    let invoke = StubUpstream::with_chunks(chunks());
+    let calls = invoke.calls.clone();
+    let app = app_with(invoke, |p| {
         p.base.entry.as_mut().unwrap().provider_id = None;
     });
     let (s, _, b) = post_json(
@@ -662,10 +662,10 @@ async fn ledger_failure_refunds_with_no_settle() {
     // reservation and appends nothing. Spend returns to pre-request zero.
     use gateway::routes::AppState;
     use std::sync::Arc;
-    let s2 = StubUpstream::with_chunks(chunks());
-    let s2_calls = s2.calls.clone();
+    let invoke = StubUpstream::with_chunks(chunks());
+    let invoke_calls = invoke.calls.clone();
     let mut ports = TestPorts {
-        s2,
+        invoke,
         ..Default::default()
     };
     ports.base.ctx = Some(key_ctx());
@@ -706,7 +706,7 @@ async fn ledger_failure_refunds_with_no_settle() {
         "{}",
         String::from_utf8_lossy(&b)
     );
-    assert_eq!(s2_calls.lock().await.len(), 1);
+    assert_eq!(invoke_calls.lock().await.len(), 1);
     assert!(
         ledger.lock().await.is_empty(),
         "no ledger row on failed append"
@@ -720,14 +720,14 @@ async fn ledger_failure_refunds_with_no_settle() {
 }
 
 #[tokio::test]
-async fn credential_ref_attached_to_s2_invoke() {
+async fn credential_ref_attached_to_invoke() {
     // BUG-1 handler-level proof: the minted ref rides the upstream body.
     use gateway::routes::AppState;
     use std::sync::Arc;
-    let s2 = StubUpstream::with_chunks(chunks());
-    let s2_calls = s2.calls.clone();
+    let invoke = StubUpstream::with_chunks(chunks());
+    let invoke_calls = invoke.calls.clone();
     let mut ports = TestPorts {
-        s2,
+        invoke,
         ..Default::default()
     };
     ports.base.ctx = Some(key_ctx());
@@ -760,7 +760,7 @@ async fn credential_ref_attached_to_s2_invoke() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-    let sent = &s2_calls.lock().await[0];
+    let sent = &invoke_calls.lock().await[0];
     let cref = sent.credential_ref.as_ref().expect("BUG-1: ref attached");
     assert_eq!(cref.reference, "vault:s3-cred:test");
     assert_eq!(
@@ -779,12 +779,12 @@ async fn stream_prebytes_failure_releases_and_fails_claim() {
     use gateway::routes::AppState;
     use std::sync::Arc;
     fn failing_ports() -> TestPorts {
-        let s2 = StubUpstream {
+        let invoke = StubUpstream {
             error: Some("Rate limit exceeded".into()),
             ..Default::default()
         };
         let mut ports = TestPorts {
-            s2,
+            invoke,
             ..Default::default()
         };
         ports.base.ctx = Some(key_ctx());
@@ -841,7 +841,7 @@ async fn stream_prebytes_failure_releases_and_fails_claim() {
     // Same-key retry must not 409 on a stale in-progress claim: the claim
     // was failed, so the duplicate resolves immediately (422 under the
     // fail-drop fingerprint rule, never a 30s wait into 409).
-    let (s2, _, b2) = post_json(
+    let (retry_status, _, b2) = post_json(
         make_app(cache.clone()),
         "/v1/chat/completions",
         chat_body("default/m", true),
@@ -849,7 +849,7 @@ async fn stream_prebytes_failure_releases_and_fails_claim() {
     )
     .await;
     assert_ne!(
-        s2,
+        retry_status,
         StatusCode::CONFLICT,
         "retry must not 409: {}",
         String::from_utf8_lossy(&b2)
@@ -864,7 +864,7 @@ async fn full_model_identifier_reaches_entry_and_ledger() {
     use gateway::routes::AppState;
     use std::sync::Arc;
     let mut ports = TestPorts {
-        s2: StubUpstream::with_chunks(chunks()),
+        invoke: StubUpstream::with_chunks(chunks()),
         ..Default::default()
     };
     ports.base.ctx = Some(key_ctx());

@@ -22,6 +22,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -85,7 +86,7 @@ class BudgetEvent(TimestampedModel):
 class BudgetHold(TimestampedModel):
     """Durable mirror of an outstanding spend reservation.
 
-    `run_id` is a plain UUID (agent_runs lands in P4; no FK until then).
+    `run_id` references agent_runs.id (nullable, SET NULL on delete; money rows are never cascaded).
     Terminal states: settled (success), refunded (cancel/fail), expired
     (reconciler closed a stale held row; Valkey counters self-heal by TTL).
     """
@@ -97,9 +98,16 @@ class BudgetHold(TimestampedModel):
             "status IN ('held', 'settled', 'refunded', 'expired')", name="ck_budget_holds_status"
         ),
         CheckConstraint("amount_micros > 0", name="ck_budget_holds_amount_positive"),
+        Index(
+            "uq_budget_holds_request_id",
+            "request_id",
+            unique=True,
+            postgresql_where=text("request_id IS NOT NULL"),
+        ),
         Index("ix_budget_holds_scope", "scope_type", "scope_id"),
         Index("ix_budget_holds_status", "status"),
         Index("ix_budget_holds_key", "api_key_id"),
+        Index("ix_budget_holds_run_id", "run_id"),
         Index("ix_budget_holds_created", "created_at"),
     )
 
@@ -108,8 +116,11 @@ class BudgetHold(TimestampedModel):
     api_key_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("api_keys.id", ondelete="SET NULL"), nullable=True
     )
-    run_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    run_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("agent_runs.id", ondelete="SET NULL"), nullable=True
+    )
     amount_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    request_id: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
     status: Mapped[str] = mapped_column(String(16), default="held", nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 

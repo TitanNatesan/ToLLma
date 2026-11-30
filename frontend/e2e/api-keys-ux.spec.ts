@@ -7,10 +7,11 @@ import { API } from "./helpers";
 
 test.use({ viewport: { width: 1920, height: 1080 } });
 
-const EMAIL = process.env.LIVE_EMAIL ?? "titannatesan@gmail.com";
-const PASSWORD = process.env.LIVE_PASSWORD ?? "TitanDev@123";
+const EMAIL = process.env.LIVE_EMAIL ?? "";
+const PASSWORD = process.env.LIVE_PASSWORD ?? "";
 
 test("api keys console: budget bar, styled form, admin section", async ({ page }) => {
+  test.skip(!EMAIL || !PASSWORD, "requires LIVE_EMAIL/LIVE_PASSWORD");
   test.setTimeout(4 * 60 * 1000);
   page.setDefaultTimeout(30_000);
 

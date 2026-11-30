@@ -7,19 +7,19 @@ from datetime import datetime, timezone
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from tollms.api.orgs.common.audit import _audit, _notify
-from tollms.api.orgs.common.guards import (
+from tollms.services.orgs.audit import audit as _audit, notify as _notify
+from tollms.services.orgs.guards import (
     PERMISSION_CATALOG,
-    _VALID_STATES,
-    _any_membership,
-    _clamp_limit,
-    _clamp_offset,
-    _live_membership,
-    _member_org,
-    _require_perm,
-    _search_like,
+    VALID_STATES as _VALID_STATES,
+    any_membership as _any_membership,
+    clamp_limit as _clamp_limit,
+    clamp_offset as _clamp_offset,
+    live_membership as _live_membership,
+    member_org as _member_org,
+    require_perm as _require_perm,
+    search_like as _search_like,
 )
-from tollms.api.orgs.keys.service import _revoke_member_keys
+from tollms.services.orgs.membership import revoke_member_keys
 from tollms.api.orgs.schemas import MemberRead, TeamRef
 from tollms.core.exceptions import ConflictError, NotFoundError
 from tollms.models.organization import (
@@ -172,7 +172,7 @@ def suspend_member(db: Session, actor_id: uuid.UUID, org_id: uuid.UUID, target_u
     if target.is_root:
         raise ConflictError("cannot suspend the root")
     target.state = MembershipState.SUSPENDED.value
-    _revoke_member_keys(db, org_id, target_user_id, reason="member.suspended", actor_id=actor_id)
+    revoke_member_keys(db, org_id, target_user_id, reason="member.suspended", actor_id=actor_id)
     _audit(db, org_id, actor_id, "member.suspended", user_id=str(target_user_id))
     _notify(db, target_user_id, "member.suspended", f"Your membership in {org.name} was suspended",
             org_id=org_id)
@@ -214,7 +214,7 @@ def remove_member(db: Session, actor_id: uuid.UUID, org_id: uuid.UUID, target_us
     # Membership-keyed team roster rows die with the membership; the team
     # itself and every other member are untouched.
     db.query(TeamMembership).filter(TeamMembership.membership_id == target.id).delete()
-    _revoke_member_keys(db, org_id, target_user_id, reason="member.removed", actor_id=actor_id)
+    revoke_member_keys(db, org_id, target_user_id, reason="member.removed", actor_id=actor_id)
     _audit(db, org_id, actor_id, "member.removed", user_id=str(target_user_id))
     _notify(db, target_user_id, "member.removed", f"You were removed from {org.name}", org_id=org_id)
     db.commit()
@@ -233,7 +233,7 @@ def leave_organization(db: Session, user_id: uuid.UUID, org_id: uuid.UUID) -> No
     # Self-removal drops the leaver's team roster rows like an admin removal.
     db.query(TeamMembership).filter(TeamMembership.membership_id == mem.id).delete()
     # Self-removal revokes the leaver's org keys like an admin removal does.
-    _revoke_member_keys(db, org_id, user_id, reason="member.left", actor_id=user_id)
+    revoke_member_keys(db, org_id, user_id, reason="member.left", actor_id=user_id)
     _audit(db, org.id, user_id, "member.left")
     db.commit()
 

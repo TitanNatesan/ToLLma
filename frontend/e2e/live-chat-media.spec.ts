@@ -3,9 +3,9 @@
 import { expect, test, type Page } from "@playwright/test";
 
 const API = "http://localhost:8000";
-const EMAIL = process.env.LIVE_EMAIL ?? "titannatesan@gmail.com";
-const PASSWORD = process.env.LIVE_PASSWORD ?? "TitanDev@123";
-const IMAGE = process.env.LIVE_IMAGE ?? "/home/ond/Downloads/Ben_10_Omnitrix.png";
+const EMAIL = process.env.LIVE_EMAIL ?? "";
+const PASSWORD = process.env.LIVE_PASSWORD ?? "";
+const IMAGE = process.env.LIVE_IMAGE ?? "";
 
 test.use({ viewport: { width: 1920, height: 1080 } });
 test.describe.configure({ mode: "serial" });
@@ -36,6 +36,7 @@ async function selectModel(page: Page, modelId: string) {
 }
 
 test("live chat media: image in chat, streaming progress, refresh persistence", async ({ page }) => {
+  test.skip(!EMAIL || !PASSWORD, "requires LIVE_EMAIL/LIVE_PASSWORD");
   test.setTimeout(20 * 60 * 1000);
   page.setDefaultTimeout(20_000);
 
@@ -79,6 +80,7 @@ test("live chat media: image in chat, streaming progress, refresh persistence", 
 });
 
 test("live chat media: video in chat with progress and player", async ({ page }) => {
+  test.skip(!EMAIL || !PASSWORD, "requires LIVE_EMAIL/LIVE_PASSWORD");
   test.setTimeout(20 * 60 * 1000);
   page.setDefaultTimeout(20_000);
 
@@ -103,6 +105,7 @@ test("live chat media: video in chat with progress and player", async ({ page })
 });
 
 test("live chat media: retry a failed media message in place", async ({ page }) => {
+  test.skip(!EMAIL || !PASSWORD, "requires LIVE_EMAIL/LIVE_PASSWORD");
   test.setTimeout(10 * 60 * 1000);
   page.setDefaultTimeout(20_000);
   await login(page);

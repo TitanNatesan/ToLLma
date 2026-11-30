@@ -10,12 +10,17 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
-from tollms.api.attachments import service as attachment_service
 from tollms.api.attachments.schemas import AttachmentRead
+from tollms.api.messages.schemas import GenerationRunRead
 from tollms.core.exceptions import ConflictError, NotFoundError, ValidationError
 from tollms.services.cache import constants as cache_ttl
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.manager import cache_delete_sync, cache_get_sync, cache_set_sync
+from tollms.services.conversation_reads import (
+    list_messages_batched,  # noqa: F401  (re-export: canonical home, keeps old import path working)
+    message_read_data,
+    run_payloads,
+)
 from tollms.services import search as search_engine
 from tollms.services.observability.events import emit
 from tollms.models.conversation import Conversation
@@ -36,11 +41,9 @@ _MILLION = Decimal(1_000_000)
 logger = logging.getLogger(__name__)
 
 
-def calc_cost(model: AIModel, prompt_tokens: int, completion_tokens: int) -> tuple[Decimal, Decimal, Decimal]:
-    unit = Decimal(1_000_000)
-    input_cost = Decimal(prompt_tokens) * model.input_price / unit
-    output_cost = Decimal(completion_tokens) * model.output_price / unit
-    return input_cost, output_cost, input_cost + output_cost
+def branch_create_rate_key(user_id: uuid.UUID) -> str:
+    """Valkey fixed-window key for the per-user branch-create throttle."""
+    return cache_keys.auth_rate_limit("branch_create", str(user_id))
 
 
 def get_conversation(
@@ -156,7 +159,7 @@ def create_conversation(
     db: Session, data: ConversationCreate, user_id: uuid.UUID | None = None
 ) -> Conversation:
     if data.provider_id is not None:
-        from tollms.api.providers.service import get_provider as _get_provider
+        from tollms.services.provider_credentials import get_provider as _get_provider
 
         _get_provider(db, data.provider_id, user_id)  # 404 unless visible
     if data.model_id is not None:
@@ -326,17 +329,26 @@ def add_message(
     client_key: str | None = None,
     parent_message_id: uuid.UUID | None = None,
     use_active_leaf: bool = True,
+    commit: bool = True,
 ) -> Message:
     """Insert one tree node and advance the conversation's active leaf to it.
 
     Default parenting is the live active leaf (new sends continue the
     selected branch); pass an explicit parent for siblings, or
     use_active_leaf=False for a new root. Versioning is max-sibling+1.
+
+    commit=False stages only (add + flush, no commit): the caller owns the
+    commit (gateway single-commit block). Staged rows expose msg.id; cache
+    drop runs pre-commit (Valkey-only, safe) and the search index joins the
+    outer commit via _index_message(commit=False) so no early commit breaks
+    atomicity. On flush conflict the whole transaction rolls back (staged
+    siblings included) and ConflictError propagates — all-or-nothing.
     """
     parent = _resolve_parent(db, conversation_id, parent_message_id, use_active_leaf, user_id)
     _soft_check_alternation(parent, role)
     msg = Message(
         user_id=user_id,
+        created_at=datetime.now(timezone.utc),
         conversation_id=conversation_id,
         parent_message_id=parent.id if parent is not None else None,
         version_number=next_sibling_version(
@@ -376,6 +388,14 @@ def add_message(
     conv = db.get(Conversation, conversation_id)
     if conv is not None:
         conv.active_leaf_message_id = msg.id
+    if not commit:
+        # Staged: flush assigned msg.id + leaf; the caller commits.
+        # Valkey drop is safe pre-commit; the search index joins the outer
+        # commit (no early commit) so crash-before-commit leaves nothing.
+        cache_delete_sync(cache_keys.usage_totals(conversation_id, user_id))
+        if content.strip():
+            _index_message(db, msg, commit=False)
+        return msg
     try:
         db.commit()
     except IntegrityError as exc:
@@ -390,8 +410,13 @@ def add_message(
     return msg
 
 
-def _index_message(db: Session, message: Message) -> None:
-    """Keep the FTS document in sync (title + provider/model labels included)."""
+def _index_message(db: Session, message: Message, *, commit: bool = True) -> None:
+    """Keep the FTS document in sync (title + provider/model labels included).
+
+    commit=False stages the index row into the caller's transaction (flush,
+    no commit, no rollback on failure) so a single-commit caller stays
+    atomic; index failures stay best-effort and never wipe staged rows.
+    """
     try:
         title = db.execute(
             select(Conversation.title).where(Conversation.id == message.conversation_id)
@@ -413,9 +438,13 @@ def _index_message(db: Session, message: Message) -> None:
             provider_name=provider_name,
             model_name=model_name,
         )
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
     except Exception:
-        db.rollback()
+        if commit:
+            db.rollback()
         logger.warning("search index update failed for message %s", message.id, exc_info=True)
 
 
@@ -710,31 +739,18 @@ def message_reads(
 ) -> list[MessageRead]:
     """Message rows -> read models with attachments + generation history.
 
-    Three grouped queries total, independent of message count.
+    Thin api shell over services.conversation_reads (three grouped queries
+    total, independent of message count): query + grouping live in
+    message_read_data, the GenerationRunRead field mapping in run_payloads.
     """
-    from tollms.api.messages.service import run_reads
-    from tollms.models.message_history import GenerationRun, MessageVersion
-
-    ids = [m.id for m in messages]
-    grouped = attachment_service.attachments_for_messages(db, ids, user_id)
-    run_rows = list(
-        db.execute(
-            select(GenerationRun)
-            .where(GenerationRun.message_id.in_(ids or [None]))
-            .order_by(GenerationRun.generation_number.asc())
-        ).scalars()
+    grouped, run_rows, runs_by_message, version_counts = message_read_data(
+        db, messages, user_id
     )
-    runs_by_message: dict[uuid.UUID, list] = {}
-    for run in run_rows:
-        runs_by_message.setdefault(run.message_id, []).append(run)
-    runs_read = {run.id: read for run, read in zip(run_rows, run_reads(db, run_rows))}
-    version_counts = dict(
-        db.execute(
-            select(MessageVersion.message_id, func.count())
-            .where(MessageVersion.message_id.in_(ids or [None]))
-            .group_by(MessageVersion.message_id)
-        ).all()
-    )
+    payloads = run_payloads(db, run_rows)
+    runs_read = {
+        run.id: GenerationRunRead(**payload)
+        for run, payload in zip(run_rows, payloads)
+    }
 
     out = []
     for m in messages:
@@ -903,8 +919,11 @@ def _usage_totals_uncached(db: Session, conversation_id: uuid.UUID) -> UsageTota
     )
 
 
-def touch(db: Session, conv: Conversation, *, title: str | None = None) -> None:
+def touch(db: Session, conv: Conversation, *, title: str | None = None, commit: bool = True) -> None:
+    """Stamp updated_at (+ default-title promotion). commit=False stages only."""
     conv.updated_at = datetime.now(timezone.utc)
     if title and conv.title == "New conversation":
         conv.title = title
+    if not commit:
+        return
     db.commit()

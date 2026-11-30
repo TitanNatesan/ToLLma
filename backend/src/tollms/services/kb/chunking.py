@@ -15,13 +15,14 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import re
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping
 
+from tollms.core.config import get_settings
 from tollms.core.exceptions import ValidationError
+from tollms.services.tokens import estimate_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -31,9 +32,9 @@ STRATEGIES: tuple[str, ...] = ("fixed", "sentence", "section", "table-aware")
 _SENT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])")
 
 
-def estimate_tokens(text: str) -> int:
-    """Char/4 fallback estimator (documented; real tokenizer when it lands)."""
-    return max(1, len(text) // 4)
+# NOTE (DUP-03): estimate_tokens is re-exported from
+# tollms.services.tokens (canonical char/4 estimator); kept here so
+# ``from tollms.services.kb.chunking import estimate_tokens`` keeps working.
 
 
 @dataclass(frozen=True)
@@ -55,10 +56,7 @@ class ChunkingConfig:
         raw = dict(raw or {})
         size = int(raw.get("size", 2000) or 2000)
         overlap = int(raw.get("overlap", 200) or 0)
-        try:
-            cap = int(os.environ.get("KB_MAX_CHUNK_CHARS", "8000"))
-        except ValueError:
-            cap = 8000
+        cap = get_settings().kb_max_chunk_chars
         return cls(strategy=raw.get("strategy", "table-aware"),
                    size=min(size, cap), overlap=min(overlap, size - 1))
 

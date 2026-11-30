@@ -63,13 +63,41 @@ def assert_secret_scope(secret: Secret, *,
     raise NotFoundError("secret not found")
 
 
+def _reencrypt_version(db: Session, secret: Secret, material: str,
+                       actor_user_id: uuid.UUID | None) -> None:
+    """Append a same-material version sealed under the current KEK.
+
+    SecretVersion rows are IMMUTABLE (no UPDATE): lazy re-encryption is a
+    rotation-shaped insert + pointer bump, audited as action=reencrypt
+    (no material, no args, ever).
+    """
+    max_no = db.scalar(select(func.max(SecretVersion.version_no)).where(
+        SecretVersion.secret_id == secret.id)) or 0
+    db.add(SecretVersion(secret_id=secret.id, version_no=max_no + 1,
+                         encrypted_blob=crypto.encrypt(
+                             json.dumps({"material": material})),
+                         kek_id=crypto.current_kid(),
+                         created_by=actor_user_id or secret.created_by))
+    secret.current_version_no = max_no + 1
+    secret.rotated_at = datetime.now(timezone.utc)
+    _audit(db, secret, actor_user_id=actor_user_id,
+           purpose={"action": "reencrypt"})
+    logger.info("secret re-encrypted under current KEK (id=%s version=%s)",
+                secret.id, secret.current_version_no)
+
+
 def resolve_secret_material(db: Session, *, secret_id: uuid.UUID,
                             actor_user_id: uuid.UUID | None,
-                            purpose: dict) -> str:
+                            purpose: dict,
+                            reencrypt_stale: bool = False) -> str:
     """Decrypt the live version in memory + audit the read.
 
     Executor-only: the plaintext must be used for the single outbound call
     and dropped — never persisted, logged, or embedded in rows or spans.
+
+    `reencrypt_stale` (default False: reads stay pure) additionally reseals
+    a non-current-KEK blob under the current KEK via a rotation-shaped
+    insert + pointer bump (audited, no material logged).
     """
     secret = db.get(Secret, secret_id)
     if secret is None or secret.is_deleted:
@@ -80,6 +108,8 @@ def resolve_secret_material(db: Session, *, secret_id: uuid.UUID,
     if version is None:
         raise NotFoundError("secret version not found")
     material = _decrypt_material(version.encrypted_blob)
+    if reencrypt_stale and crypto.needs_reencrypt(version.encrypted_blob):
+        _reencrypt_version(db, secret, material, actor_user_id)
     _audit(db, secret, actor_user_id=actor_user_id, purpose=purpose)
     db.commit()
     logger.info("secret resolved (id=%s action=%s)", secret.id,
@@ -101,6 +131,7 @@ def rotate_secret_material(db: Session, *, secret_id: uuid.UUID,
     db.add(SecretVersion(secret_id=secret.id, version_no=max_no + 1,
                          encrypted_blob=crypto.encrypt(
                              json.dumps({"material": material})),
+                         kek_id=crypto.current_kid(),
                          created_by=actor_user_id or secret.created_by))
     secret.current_version_no = max_no + 1
     secret.rotated_at = datetime.now(timezone.utc)

@@ -102,6 +102,7 @@ export function PolicyForm({ value, onChange, disabled }: PolicyFormProps) {
           />
           <SelectField
             label="Budget reset"
+            ariaLabel="Budget reset"
             size="sm"
             value={customReset ? "custom" : String(resetDays ?? "unlimited")}
             disabled={disabled}

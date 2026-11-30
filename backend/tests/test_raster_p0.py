@@ -14,6 +14,9 @@ import io
 import os
 import tempfile
 
+import pytest
+
+from tollms.core.config import ConfigurationError, get_settings
 from tollms.services.kb import ingestion as ING
 from tollms.services.kb import raster as RASTER
 
@@ -262,16 +265,20 @@ def test_blank_pdf_without_service_fails_closed():
 
 def test_page_cap_enforced(monkeypatch):
     monkeypatch.setenv("PDF_RASTER_MAX_PAGES", "2")
-    assert RASTER.raster_max_pages() == 2
-    fake = _FakeOcr()
-    res = _ingest(filename="big.pdf", content_type="application/pdf",
-                  data=_scanned_pdf(3), extraction_service=fake)
-    assert res.status == "failed" and res.text == ""
-    assert "exceeds max 2" in res.error
-    assert fake.calls == []
-    capped = RASTER.render_pdf_pages(_scanned_pdf(3), pages=[1, 2, 3],
-                                     max_pages=2)
-    assert [r.ok for r in capped] == [True, True, False]
+    get_settings.cache_clear()
+    try:
+        assert RASTER.raster_max_pages() == 2
+        fake = _FakeOcr()
+        res = _ingest(filename="big.pdf", content_type="application/pdf",
+                      data=_scanned_pdf(3), extraction_service=fake)
+        assert res.status == "failed" and res.text == ""
+        assert "exceeds max 2" in res.error
+        assert fake.calls == []
+        capped = RASTER.render_pdf_pages(_scanned_pdf(3), pages=[1, 2, 3],
+                                         max_pages=2)
+        assert [r.ok for r in capped] == [True, True, False]
+    finally:
+        get_settings.cache_clear()
 
 
 # --- raster unit ---
@@ -295,9 +302,19 @@ def test_dpi_config_sizes_and_clamp():
 
 def test_raster_dpi_env(monkeypatch):
     monkeypatch.setenv("PDF_RASTER_DPI", "72")
-    assert RASTER.raster_dpi() == 72
+    get_settings.cache_clear()
+    try:
+        assert RASTER.raster_dpi() == 72
+    finally:
+        get_settings.cache_clear()
+    # ENV-13: non-numeric DPI no longer silently defaults — boot refuses.
     monkeypatch.setenv("PDF_RASTER_DPI", "bogus")
-    assert RASTER.raster_dpi() == RASTER.DEFAULT_DPI
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(ConfigurationError, match="PDF_RASTER_DPI"):
+            RASTER.raster_dpi()
+    finally:
+        get_settings.cache_clear()
 
 
 def test_raster_page_shapes():
@@ -406,16 +423,21 @@ def test_total_deadline_caps_slow_document(monkeypatch):
 
 
 def test_invalid_timeout_clamped_not_instant_fail(monkeypatch):
-    """Non-positive timeouts clamp to the default (LOW): real renders pass."""
+    """Per-call non-positive timeouts still clamp to the default (LOW):
+    real renders pass. ENV-13: env-level invalid timeouts no longer
+    silently default — Settings construction boot-refuses instead."""
     data = _blank_pdf()
     assert RASTER.render_pdf_page(data, 1, timeout_s=0).ok is True
     assert RASTER.render_pdf_page(data, 1, timeout_s=-5).ok is True
-    monkeypatch.setenv("PDF_RASTER_TIMEOUT_S", "0")
-    assert RASTER.raster_timeout_s() == RASTER.DEFAULT_TIMEOUT_S
-    monkeypatch.setenv("PDF_RASTER_TIMEOUT_S", "-3")
-    assert RASTER.raster_timeout_s() == RASTER.DEFAULT_TIMEOUT_S
-    monkeypatch.setenv("PDF_RASTER_TIMEOUT_S", "bogus")
-    assert RASTER.raster_timeout_s() == RASTER.DEFAULT_TIMEOUT_S
+    for bad in ("0", "-3", "bogus"):
+        monkeypatch.setenv("PDF_RASTER_TIMEOUT_S", bad)
+        get_settings.cache_clear()
+        try:
+            with pytest.raises(ConfigurationError,
+                                match="PDF_RASTER_TIMEOUT_S"):
+                RASTER.raster_timeout_s()
+        finally:
+            get_settings.cache_clear()
 
 
 def test_handles_always_closed():

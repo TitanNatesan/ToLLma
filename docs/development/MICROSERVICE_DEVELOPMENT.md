@@ -1,4 +1,4 @@
-# Microservice Development (Stage 1: Python deployables)
+# Microservice Development (Python deployables)
 
 Three Python deployables share the `backend/` build context (one image,
 three commands). The monolith service `backend` stays until cutover
@@ -73,8 +73,8 @@ From `backend/`:
 
 ```bash
 cd backend
-.venv/bin/pytest tests/s2_contract -q          # one service (runtime/S2 wire)
-.venv/bin/pytest tests/s1_boundary -q          # one service (boundary)
+.venv/bin/pytest tests/runtime_contract -q          # one service (runtime wire)
+.venv/bin/pytest tests/boundary -q          # one service (boundary)
 .venv/bin/pytest tests/ -q -x                  # all tests
 .venv/bin/pytest tests/test_infra_e2e.py tests/test_live_e2e_sweep.py -q   # integration / live sweep
 ```
@@ -130,28 +130,44 @@ no URL change at cutover. Inter-service URLs default to compose DNS and can
 be overridden in `.env`:
 
 ```bash
-S2_BASE_URL=http://provider-runtime:8000
-S3_BASE_URL=http://platform-workspace:8000
-S4_BASE_URL=http://platform-workspace:8000
+PROVIDER_RUNTIME_BASE_URL=http://provider-runtime:8000
+PLATFORM_BASE_URL=http://platform-workspace:8000
+WORKSPACE_BASE_URL=http://platform-workspace:8000
 ```
 
-### INTERNAL_SERVICE_TOKEN (dev setup)
+### INTERNAL_SERVICE_TOKEN (fail-closed contract)
 
 Runtime internal routes (`/internal/v1/*`) require a shared Bearer token
-(`apps/runtime_app/auth.py` reads `INTERNAL_SERVICE_TOKEN`; empty in dev
-means "no token configured" — set one to exercise auth):
+(`apps/runtime_app/auth.py` reads `INTERNAL_SERVICE_TOKEN`; the same
+fail-closed gate runs in all three lifespans — gateway, runtime, and
+platform all refuse boot under the rule below and return 503 per-request
+when unconfigured). Empty is
+local-dev ONLY with no `PROVIDER_RUNTIME/PLATFORM/WORKSPACE_BASE_URL`
+set — unconfigured internal routes
+return 503 per-request. Any inter-service base URL set, or `ENVIRONMENT=prod*`,
+refuses boot without a 32-byte hex token:
 
 ```bash
-# .env (gitignored, local only — never commit real values)
-INTERNAL_SERVICE_TOKEN=$(python3 -c "import secrets; print(secrets.token_hex(32))")
+python3 -c "import secrets; print(secrets.token_hex(32))"
+# paste the printed value into .env (gitignored, local only — never commit real values):
+# INTERNAL_SERVICE_TOKEN=<pasted-64-hex-chars>
 ```
 
 Generate a fresh value per checkout (`secrets.token_hex(32)` ≥ 32 chars),
 share it across the three services via the single `.env` (compose
 `env_file` already injects it into all of them), and use the same value as
 the `Authorization: Bearer …` header when calling internal routes or
-writing contract tests (`tests/s2_contract/conftest.py` uses
+writing contract tests (`tests/runtime_contract/conftest.py` uses
 `monkeypatch.setenv` with a fake — no real token needed there).
+
+### Offline / model cache (air-gap pre-pull)
+
+`EMBD_MODEL_CACHE` / `OCR_MODEL_CACHE` (`.env.example`, default `/models`)
+persist weights on the compose model-cache volumes — first boot downloads,
+restarts reuse without re-downloading. For offline/air-gap: while online,
+pre-pull (`docker compose run --rm ocr python scripts/prepull_models.py`,
+see the prepull note in `docker-compose.yml`), then boot offline against
+the warm volumes.
 
 ## Cutover note
 

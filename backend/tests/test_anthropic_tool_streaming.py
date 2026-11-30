@@ -10,6 +10,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from tollms.api.public_gateway import service
+from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: limits.record_usage/factory.build_adapter)
 from tollms.services.gateway import translators
 from tollms.services.gateway.adapters.base import StreamChunk
 
@@ -77,9 +78,9 @@ def _frames(prepared) -> list:
         return [frame async for frame in service._stream_chat(prepared, db=None)]
 
     with (
-        patch.object(service, "find_for_model", return_value=None),
-        patch.object(service, "record_usage", lambda *a, **k: None),
-        patch.object(service, "log_request", lambda db, entry: None),
+        patch.object(_pg_shared, "find_for_model", return_value=None),
+        patch.object(_pg_shared, "record_usage", lambda *a, **k: None),
+        patch.object(_pg_shared, "log_request", lambda db, entry: None),
     ):
         return asyncio.run(_collect())
 
@@ -145,7 +146,7 @@ def test_messages_tool_stream_end_to_end(
     provider = provider_factory("AnthStream")
     model_factory(provider["id"], model_id="tool-model", supports_tool_calling=True)
     monkeypatch.setattr(
-        service, "build_adapter", lambda *a, **k: _FakeStreamAdapter()
+        _pg_shared, "build_adapter", lambda *a, **k: _FakeStreamAdapter()
     )
     raw = client.post("/api/v1/keys", json={"name": "k"}).json()["raw_key"]
 

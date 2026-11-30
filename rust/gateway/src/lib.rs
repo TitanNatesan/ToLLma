@@ -7,6 +7,7 @@
 //! - [`breaker`] — circuit breaker + bounded retry (`services/reliability/breaker.py`)
 //! - [`idempotency`] — Valkey idempotency claims (`services/reliability/idempotency.py`)
 //! - [`limits`] — reservation protocol (`services/gateway/limits.py`)
+//! - [`live`] — cutover HTTP ports (`HttpPorts`: platform-workspace + provider-runtime + Valkey)
 //! - [`costing`] — pure billing math (`services/gateway/costing.py`)
 //! - [`guardrails`] — deterministic scans + resolution (`services/guardrails/`)
 //! - [`providers`] — KeyContext/spend/model-entry/pricing ports (`KeyContextProvider` trait etc.)
@@ -26,6 +27,7 @@ pub mod error;
 pub mod guardrails;
 pub mod idempotency;
 pub mod limits;
+pub mod live;
 pub mod providers;
 pub mod request_context;
 pub mod routes;

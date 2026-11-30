@@ -5,12 +5,12 @@ import uuid
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
-from tollms.api.orgs.common.guards import (
-    _clamp_limit,
-    _member_org,
-    _parse_time,
-    _parse_uuid,
-    _require_perm,
+from tollms.services.orgs.guards import (
+    clamp_limit as _clamp_limit,
+    member_org as _member_org,
+    parse_time as _parse_time,
+    parse_uuid as _parse_uuid,
+    require_perm as _require_perm,
 )
 from tollms.api.orgs.common.audit_registry import format_event
 from tollms.api.orgs.schemas import AuditRead

@@ -17,6 +17,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    String,
     Text,
     UniqueConstraint,
     func,
@@ -107,6 +108,11 @@ class SecretVersion(Base):
     version_no: Mapped[int] = mapped_column(Integer, nullable=False)
     # Fernet JSON {"material": "..."} — decrypted in memory only, never logged.
     encrypted_blob: Mapped[str] = mapped_column(Text, nullable=False)
+    # KEK id that sealed encrypted_blob (crypto.DEFAULT_KID; legacy rows
+    # backfilled 'v1'). version_no stays the material version, NOT the KEK.
+    kek_id: Mapped[str] = mapped_column(
+        String(32), default="v1", server_default="v1", nullable=False
+    )
     created_by: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id"), nullable=False
     )

@@ -26,26 +26,43 @@ def test_internal_routes_absent_from_main_app(client: TestClient) -> None:
 
 
 def test_require_mint_token_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tollms.api.keys.internal import _require_mint_token
+    import asyncio
+
+    from fastapi import Request
+
+    from tollms.api.internal_auth import require_internal_auth
     from tollms.core.exceptions import AuthenticationError, ServiceUnavailableError
+
+    def _req(authorization=None, x_internal_token=None) -> Request:
+        raw: list[tuple[bytes, bytes]] = []
+        if authorization is not None:
+            raw.append((b"authorization", authorization.encode("latin-1")))
+        if x_internal_token is not None:
+            raw.append((b"x-internal-token", x_internal_token.encode("latin-1")))
+        return Request({"type": "http", "headers": raw})
+
+    def _call(authorization=None, x_internal_token=None):
+        return asyncio.run(
+            require_internal_auth(_req(authorization, x_internal_token))
+        )
 
     monkeypatch.delenv("INTERNAL_SERVICE_TOKEN", raising=False)
     with pytest.raises(ServiceUnavailableError):
-        _require_mint_token("Bearer s3cr3t", None)  # fail CLOSED when unset
+        _call("Bearer s3cr3t", None)  # fail CLOSED when unset
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "s3cr3t")
     with pytest.raises(AuthenticationError):
-        _require_mint_token(None, None)
+        _call(None, None)
     with pytest.raises(AuthenticationError):
-        _require_mint_token("Bearer wrong", None)
+        _call("Bearer wrong", None)
     with pytest.raises(AuthenticationError):
-        _require_mint_token("Bearer ", "   ")
+        _call("Bearer ", "   ")
     # A session JWT is not the service token.
     with pytest.raises(AuthenticationError):
-        _require_mint_token("Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig", None)
+        _call("Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig", None)
     # Correct token passes via either header (constant-time compare).
-    assert _require_mint_token("Bearer s3cr3t", None) is None
-    assert _require_mint_token(None, "s3cr3t") is None
-    assert _require_mint_token("Bearer s3cr3t", "wrong") is None  # Bearer wins
+    assert _call("Bearer s3cr3t", None) is None
+    assert _call(None, "s3cr3t") is None
+    assert _call("Bearer s3cr3t", "wrong") is None  # Bearer wins
 
 
 def test_credential_ref_single_use_and_ttl(

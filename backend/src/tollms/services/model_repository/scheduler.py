@@ -36,7 +36,9 @@ def _schema_missing(db) -> bool:
 
 
 def _sync_job() -> None:
-    with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
+    # Dedicated repo-sync lock, not the shared ops LOCK_SCHEDULER: the 6h catalog
+    # fetch must never contend with the 5m/1h/1d ops jobs sharing that key.
+    with locked_sync(cache_keys.LOCK_REPO_SYNC, cache_ttl.LOCK_REPO_SYNC * 1000) as acquired:
         if not acquired:
             logger.warning("scheduled model repository sync skipped: previous run still holds the lock")
             return
@@ -65,7 +67,12 @@ def start() -> None:
 
     sched = BackgroundScheduler(timezone="UTC")
     # Always sync once at startup (catches catalog drift while offline),
-    # then refresh every 6 hours. Overlapping runs are lock-guarded.
+    # then refresh every 6 hours. Overlapping runs are deduped twice:
+    # APScheduler coalesce/max_instances drops them in-process, and the
+    # dedicated LOCK_REPO_SYNC guard drops them across processes. The lock is
+    # crash-recovery dedup, not leader election: deploy a single active
+    # replica; a second live scheduler would contend on the same lock and log
+    # skips instead of double-syncing.
     sched.add_job(
         _sync_job,
         "interval",
@@ -73,6 +80,11 @@ def start() -> None:
         id="model-repository-sync",
         replace_existing=True,
         next_run_time=datetime.now(timezone.utc),
+        # Dedup policy: coalesce missed runs into one, tolerate 30m late
+        # firing (6h interval), never run two copies concurrently.
+        misfire_grace_time=1800,
+        coalesce=True,
+        max_instances=1,
     )
     sched.start()
     _scheduler = sched

@@ -47,6 +47,7 @@ from tollms.core.exceptions import ValidationError
 from tollms.models.api_key import ApiKey, ApiRequestLog
 from tollms.models.registered_model import AIModel
 from tollms.models.request_log import RequestLog
+from tollms.services.analytics import aggregations
 from tollms.services.analytics import presets as preset_vocab
 from tollms.services.cache import constants as cache_ttl
 from tollms.services.cache import keys as cache_keys
@@ -66,22 +67,10 @@ def _preset_window(preset: str, now: datetime | None = None) -> tuple[datetime, 
 
     Legacy aliases from the other analytics surfaces are accepted via the
     shared preset vocabulary; unknown presets (and ``custom``, which takes
-    no date bounds here) still raise (HTTP 422).
+    no date bounds here) still raise (HTTP 422). Single code path behind
+    ``aggregations.resolve_keys_window`` with identical outputs.
     """
-    now = now or datetime.now(timezone.utc)
-    preset = preset_vocab.normalize(preset, family="keys")
-    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    if preset == "today":
-        return midnight, now, "hour"
-    if preset == "last_7d":
-        return midnight - timedelta(days=6), now, "day"
-    if preset == "last_30d":
-        return midnight - timedelta(days=29), now, "day"
-    if preset == "last_90d":
-        return midnight - timedelta(days=89), now, "day"
-    if preset == "this_month":
-        return midnight.replace(day=1), now, "day"
-    raise ValidationError(f"unknown analytics preset: {preset!r}; expected one of {', '.join(PRESETS)}")
+    return aggregations.resolve_keys_window(preset, now=now)
 
 
 def _log_scope(key: ApiKey, user_id: uuid.UUID, start: datetime, end: datetime) -> tuple:

@@ -1,9 +1,15 @@
 "use client";
 
 import { memo, useMemo } from "react";
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Area, AreaChart } from "recharts";
 import { chartColor, compactNumber } from "@/components/charts/palette";
-import { ChartTooltip } from "./ChartTooltip";
+import {
+  AdminCategoryAxis,
+  AdminChartGrid,
+  AdminChartShell,
+  AdminChartTooltip,
+  AdminValueAxis,
+} from "./AdminChartShell";
 import { fmtNumber } from "./format";
 import type { LiveHealthSample } from "@/types/admin";
 
@@ -55,51 +61,43 @@ const LiveMetricChart = memo(function LiveMetricChart({
     );
   }
   return (
-    <div role="img" aria-label={ariaLabel} data-testid={testId} className="w-full text-zinc-400 dark:text-zinc-500">
-      <p className="mb-1 text-[11px] font-medium uppercase tracking-wider text-zinc-400">{title}</p>
-      <ResponsiveContainer width="100%" height={170}>
-        <AreaChart data={data} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
-          <CartesianGrid strokeDasharray="3 3" vertical={false} className="stroke-zinc-200 dark:stroke-zinc-800" />
-          <XAxis
-            dataKey="time"
-            tick={{ fill: "currentColor", fontSize: 10 }}
-            tickLine={false}
-            axisLine={false}
-            minTickGap={44}
-            tickFormatter={(value) => fmtClock(String(value))}
-          />
-          <YAxis
-            tick={{ fill: "currentColor", fontSize: 10 }}
-            tickLine={false}
-            axisLine={false}
-            width={44}
-            domain={percent ? [0, 100] : [0, "auto"]}
-            tickFormatter={(value) => (percent ? `${value}%` : compactNumber(Number(value)))}
-          />
-          <Tooltip
-            content={
-              <ChartTooltip
-                valueFormat={percent ? (value) => `${value.toFixed(1)}%` : fmtNumber}
-                labelFormat={(label) => fmtClock(String(label))}
-              />
-            }
-            cursor={{ stroke: "#a1a1aa", strokeDasharray: "3 3" }}
-          />
-          <Area
-            type="monotone"
-            dataKey="value"
-            name={title}
-            stroke={color}
-            fill={color}
-            fillOpacity={0.18}
-            strokeWidth={2}
-            dot={false}
-            activeDot={{ r: 3 }}
-            isAnimationActive={false}
-          />
-        </AreaChart>
-      </ResponsiveContainer>
-    </div>
+    <AdminChartShell
+      ariaLabel={ariaLabel}
+      testId={testId}
+      height={170}
+      header={<p className="mb-1 text-[11px] font-medium uppercase tracking-wider text-zinc-400">{title}</p>}
+    >
+      <AreaChart data={data} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
+        <AdminChartGrid />
+        <AdminCategoryAxis
+          dataKey="time"
+          labelFormat={(value) => fmtClock(String(value))}
+          minTickGap={44}
+        />
+        <AdminValueAxis
+          width={44}
+          domain={percent ? [0, 100] : [0, "auto"]}
+          axisFormat={(value) => (percent ? `${value}%` : compactNumber(Number(value)))}
+        />
+        <AdminChartTooltip
+          valueFormat={percent ? (value) => `${value.toFixed(1)}%` : fmtNumber}
+          labelFormat={(label) => fmtClock(String(label))}
+          cursor={{ stroke: "#a1a1aa", strokeDasharray: "3 3" }}
+        />
+        <Area
+          type="monotone"
+          dataKey="value"
+          name={title}
+          stroke={color}
+          fill={color}
+          fillOpacity={0.18}
+          strokeWidth={2}
+          dot={false}
+          activeDot={{ r: 3 }}
+          isAnimationActive={false}
+        />
+      </AreaChart>
+    </AdminChartShell>
   );
 });
 

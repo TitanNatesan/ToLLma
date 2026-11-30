@@ -1046,7 +1046,7 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
         },
       );
     },
-    [activeId, attachRegeneration, editMutation, refreshAll, handlePolicyDenial],
+    [activeId, attachRegeneration, editMutation, refreshAll, handlePolicyDenial, qc],
   );
 
   const handleRegenerate = useCallback(

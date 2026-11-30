@@ -49,6 +49,7 @@ class MemoryFact(Base):
         Index("ix_memory_facts_scope_status", "scope_type", "scope_id", "status"),
         Index("ix_memory_facts_agent", "agent_id"),
         Index("ix_memory_facts_expires", "expires_at"),
+        Index("ix_memory_facts_supersedes_id", "supersedes_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

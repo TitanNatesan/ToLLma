@@ -28,6 +28,8 @@ from tollms.api.conversations.service import (
     create_conversation,
 )
 from tollms.api.gateway import service as gateway_service
+from tollms.api.gateway import stream_service as _stream_service
+from tollms.api.gateway import tree_service as _tree_service
 from tollms.api.keys.service import ensure_primary_key
 from tollms.core.exceptions import ConflictError
 from tollms.models.message import Message, MessageStatus, Role
@@ -285,7 +287,7 @@ def test_s2_regen_earlier_version_after_compact_no_future_leak(
     assert follow_a.parent_message_id == follow_q.id  # chain linked
 
     _StreamFake.seen.clear()
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _StreamFake("regen text"))
+    monkeypatch.setattr(_tree_service, "build_adapter", lambda *a, **k: _StreamFake("regen text"))
     key_id = ensure_primary_key(db, user_id).id
 
     async def _regen_old():
@@ -373,7 +375,7 @@ def test_s2_second_compaction_preserves_regen_sibling_and_chains(
         provider=p, model=m, adapter=_adapter_ns(), window=WINDOW, min_ratio=None))
     db.expire_all()
 
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _StreamFake("regen text"))
+    monkeypatch.setattr(_tree_service, "build_adapter", lambda *a, **k: _StreamFake("regen text"))
     key_id = ensure_primary_key(db, user_id).id
 
     async def _regen(mid, prov, mod, kid):
@@ -445,7 +447,7 @@ def test_s2_regen_on_compacted_line_chains_second_compact(
     follow_a = add_message(db, conv.id, Role.ASSISTANT, "s2 follow-up answer " + "g" * 600, user_id=user_id)
     key_id = ensure_primary_key(db, user_id).id
     _StreamFake.seen.clear()
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _StreamFake("regen text"))
+    monkeypatch.setattr(_tree_service, "build_adapter", lambda *a, **k: _StreamFake("regen text"))
 
     async def _regen():
         started = await gateway_service.start_regeneration(
@@ -635,7 +637,7 @@ def test_s9_regen_failed_after_compact_sibling_not_rewrite(
                     if m.role == Role.USER]
 
     p, m = _provider_model(db, provider, model)
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _StreamFake("recovered"))
+    monkeypatch.setattr(_tree_service, "build_adapter", lambda *a, **k: _StreamFake("recovered"))
     key_id = ensure_primary_key(db, user_id).id
 
     async def _regen_failed():
@@ -893,7 +895,7 @@ def test_s10_duplicate_client_key_adopts_then_compacts_cleanly(
     user_factory(email="s10key@tollma.ai")
     provider = provider_factory()
     model = model_factory(provider["id"])
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _StreamFake("answer"))
+    monkeypatch.setattr(_stream_service, "build_adapter", lambda *a, **k: _StreamFake("answer"))
     ckey = f"key-{uuid.uuid4().hex}"
 
     from tollms.api.gateway.schemas import ChatRequest

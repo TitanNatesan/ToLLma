@@ -5,7 +5,6 @@ import uuid
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.orm import Session
 
-from tollms.api.auth.router import _set_session_cookies as _set_auth_cookies
 from tollms.api.orgs.invitations import service
 from tollms.api.orgs.schemas import (
     AcceptNewRequest,
@@ -20,6 +19,7 @@ from tollms.core import rate_limit
 from tollms.core.deps import get_db
 from tollms.core.security import client_meta, require_active_user
 from tollms.models.user import User
+from tollms.services.auth.sessions import set_session_cookies as _set_auth_cookies
 
 router = APIRouter()
 

@@ -17,6 +17,11 @@ import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+try:  # defusedxml ships transitively via fpdf2 (uv.lock); stdlib fallback below.
+    from defusedxml.ElementTree import fromstring as _dxml_fromstring
+except ImportError:  # pragma: no cover
+    _dxml_fromstring = None
+
 import httpx
 
 from tollms.core.config import get_settings
@@ -25,6 +30,15 @@ from tollms.core.exceptions import ProviderError, ValidationError
 logger = logging.getLogger(__name__)
 
 MAX_TEXT_CHARS = 100_000
+
+# SEC-08: pre-read zip-bomb guards. Compressed input is already capped at
+# max_upload_mb (core/config.py:160, 25MB default); these bound the
+# *decompressed* side, which the input cap cannot see. Checked from ZipInfo
+# metadata before any member is read or parsed.
+_MAX_ZIP_ENTRIES = 1024
+_MAX_ZIP_MEMBER_BYTES = 20 * 1024 * 1024
+_MAX_ZIP_TOTAL_BYTES = 50 * 1024 * 1024
+_MAX_ZIP_RATIO = 100
 
 EXT_KIND: dict[str, str] = {
     **dict.fromkeys(["png", "jpg", "jpeg", "gif", "webp"], "image"),
@@ -160,10 +174,55 @@ def _decode(data: bytes) -> str:
         return data.decode("latin-1")
 
 
+def _guard_archive(zf: zipfile.ZipFile, data_len: int) -> None:
+    """Pre-read zip-bomb screen. Raises ValidationError; reads no member data."""
+    infos = zf.infolist()
+    if len(infos) > _MAX_ZIP_ENTRIES:
+        raise ValidationError(f"archive has too many entries ({len(infos)} > {_MAX_ZIP_ENTRIES})")
+    total = 0
+    for info in infos:
+        if info.filename.lower().rstrip("/").endswith(".zip"):
+            raise ValidationError(f"nested archives are not supported: {info.filename}")
+        if info.file_size > _MAX_ZIP_MEMBER_BYTES:
+            raise ValidationError(f"archive member too large: {info.filename}")
+        total += info.file_size
+    if total > _MAX_ZIP_TOTAL_BYTES:
+        raise ValidationError(
+            f"archive decompresses to more than {_MAX_ZIP_TOTAL_BYTES // (1024 * 1024)}MB")
+    if data_len > 0 and total > data_len * _MAX_ZIP_RATIO:
+        raise ValidationError(
+            f"archive compression ratio exceeds {_MAX_ZIP_RATIO}:1 (possible zip bomb)")
+
+
+def _read_capped(zf: zipfile.ZipFile, name: str) -> bytes:
+    """zf.read plus a post-read bound (covers lying ZipInfo headers)."""
+    raw = zf.read(name)  # KeyError on missing part — the xlsx caller relies on it.
+    if len(raw) > _MAX_ZIP_MEMBER_BYTES:
+        raise ValidationError(f"archive member too large: {name}")
+    return raw
+
+
+def _parse_xml_part(raw: bytes, part: str) -> ET.Element:
+    """Entity-safe XML parse. Raises ValidationError on DTD/entity constructs."""
+    lowered = raw.lower()
+    if b"<!doctype" in lowered or b"<!entity" in lowered:
+        logger.warning("rejected XML with DOCTYPE/entity declarations: %s", part)
+        raise ValidationError(f"unsupported XML constructs in {part}")
+    if _dxml_fromstring is not None:
+        return _dxml_fromstring(raw)
+    return ET.fromstring(raw)
+
+
 def _ooxml_texts(zf: zipfile.ZipFile, part: str) -> list[str]:
-    """All <*t> runs from one OOXML part. Never raises."""
+    """All <*t> runs from one OOXML part.
+
+    Raises ValidationError on guard trips (zip-bomb/entity); returns []
+    for corrupt parts and KeyError for missing parts (both pre-existing).
+    """
     try:
-        root = ET.fromstring(zf.read(part))
+        root = _parse_xml_part(_read_capped(zf, part), part)
+    except (ValidationError, KeyError):
+        raise
     except Exception:
         return []
     return [n.text or "" for n in root.iter() if n.tag.endswith("}t") and n.text]
@@ -171,11 +230,13 @@ def _ooxml_texts(zf: zipfile.ZipFile, part: str) -> list[str]:
 
 def _extract_docx(data: bytes) -> str:
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        _guard_archive(zf, len(data))
         return "\n".join(_ooxml_texts(zf, "word/document.xml"))
 
 
 def _extract_xlsx(data: bytes) -> str:
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        _guard_archive(zf, len(data))
         try:
             shared = _ooxml_texts(zf, "xl/sharedStrings.xml")
         except KeyError:
@@ -185,7 +246,9 @@ def _extract_xlsx(data: bytes) -> str:
             if not (name.startswith("xl/worksheets/sheet") and name.endswith(".xml")):
                 continue
             try:
-                root = ET.fromstring(zf.read(name))
+                root = _parse_xml_part(_read_capped(zf, name), name)
+            except (ValidationError, KeyError):
+                raise
             except Exception:
                 continue
             for row in root.iter():
@@ -208,6 +271,7 @@ def _extract_xlsx(data: bytes) -> str:
 
 def _extract_pptx(data: bytes) -> str:
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        _guard_archive(zf, len(data))
         slides = sorted(n for n in zf.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml"))
         out = []
         for name in slides:

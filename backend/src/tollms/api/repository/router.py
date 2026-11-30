@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from tollms.core.deps import get_db
 from tollms.core import rate_limit
-from tollms.core.security import get_current_user
+from tollms.core.security import get_current_user, require_active_user
 from tollms.models.user import User
 from tollms.core.exceptions import NotFoundError
 from tollms.api.repository import service
@@ -122,21 +122,19 @@ def lookup_model(
 
 
 @router.post("/sync", response_model=SyncRunRead)
-def trigger_sync(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> SyncRunRead:
+def trigger_sync(db: Session = Depends(get_db), user: User = Depends(require_active_user)) -> SyncRunRead:
     # Plain def: FastAPI runs it in a threadpool so the blocking fetch is safe.
     return SyncRunRead.model_validate(service.run_sync(db))
 
 
 @router.post("/map", response_model=dict)
-def map_models(body: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+def map_models(body: dict, db: Session = Depends(get_db), user: User = Depends(require_active_user)) -> dict:
     """Map discovered model ids to repository entries.
 
     Body: {provider_type?, base_url?, model_ids: [...]}.
     """
-    from tollms.services.model_repository.mapping import map_models as _map
-
     return {
-        "mapped": _map(
+        "mapped": service.map_models(
             db,
             [str(m) for m in body.get("model_ids", [])],
             provider_type=body.get("provider_type"),

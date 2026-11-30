@@ -498,7 +498,7 @@ def full_account_export(db: Session, user_id: uuid.UUID) -> dict:
 
 
 def _export_conversations(db: Session, user_id: uuid.UUID, bundle: dict) -> None:
-    from tollms.api.conversations.service import list_messages
+    from tollms.services.conversation_reads import list_messages_batched
     from tollms.api.exports import service as exports_service
     from tollms.core.exceptions import NotFoundError as _NotFound
 
@@ -509,12 +509,13 @@ def _export_conversations(db: Session, user_id: uuid.UUID, bundle: dict) -> None
     except Exception:
         logger.warning("privacy export conversations failed", exc_info=True)
         return
+    try:
+        messages_by_conv = list_messages_batched(db, [c.id for c in conversations])
+    except Exception:
+        logger.warning("privacy export messages failed", exc_info=True)
+        messages_by_conv = {}
     for conv in conversations:
-        try:
-            messages = list_messages(db, conv.id, user_id)
-        except Exception:
-            logger.warning("privacy export messages failed: conv=%s", conv.id, exc_info=True)
-            messages = []
+        messages = messages_by_conv.get(conv.id, [])
         bundle["conversations"].append(
             {
                 "id": conv.id,

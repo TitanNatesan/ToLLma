@@ -1,6 +1,6 @@
 """gateway-python-legacy deployable (Python edge; Rust gateway not yet serving).
 
-Standalone FastAPI app serving ONLY the S1 gateway surface:
+Standalone FastAPI app serving ONLY the gateway surface:
 
 * ``GET /health*``                         — liveness/readiness
 * ``/v1/*`` (``api.public_gateway``)       — key-authenticated provider API
@@ -11,28 +11,32 @@ until its owning service deploys. Run with::
 
     PYTHONPATH=backend:backend/src uvicorn apps.gateway_app.main:app --port 8000
 
-Lifespan owns exactly the S1 runtime: Valkey connect, the stale-generation
+Lifespan owns exactly the gateway runtime: Valkey connect, the stale-generation
 restart sweep (``QUEUED/RUNNING -> FAILED`` — tasks are gone after a restart),
 clearing the non-durable active-state cache, and the prompt-log writer. It
 deliberately does NOT start the model-repository or jobs schedulers — those
-belong to the S4/platform deployable, not the gateway.
+belong to the workspace/platform deployable, not the gateway.
 """
 
 import logging
 import sys
-import time
-import uuid
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from tollms.api.gateway.router import chat_router as gateway_chat_router
 from tollms.api.gateway.router import router as gateway_router
 from tollms.api.health.router import router as health_router
 from tollms.api.public_gateway.router import router as public_gateway_router
-from tollms.core.config import get_settings
+from tollms.core.config import ensure_internal_service_token, get_settings
 from tollms.core.exceptions import register_handlers
+from tollms.api.middleware import (
+    GATEWAY_HSTS_VALUE,
+    GATEWAY_PERMISSIONS_POLICY,
+    add_access_log,
+    add_security_headers,
+)
 from tollms.services import cache as cache_service
 from tollms.services import generation as generation_engine
 from tollms.services.prompt_logging import queue as promptlog_queue
@@ -42,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    ensure_internal_service_token(get_settings())
     await cache_service.connect()
     _sweep_stale_generations("gateway restarted")
     await generation_engine.manager.clear_all_cached_state()
@@ -105,34 +110,15 @@ def create_gateway_app() -> FastAPI:
     )
     register_handlers(app)
 
-    @app.middleware("http")
-    async def security_headers(request: Request, call_next):
-        response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation()"
-        if get_settings().environment == "prod":
-            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubdomains"
-        if request.url.path.startswith("/api/") or request.url.path.startswith("/v1/"):
-            response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
-        return response
-
-    @app.middleware("http")
-    async def access_log(request: Request, call_next):
-        request_id = uuid.uuid4().hex[:8]
-        start = time.monotonic()
-        try:
-            response = await call_next(request)
-            logger.info(
-                "%s %s %s -> %s %.0fms",
-                request_id, request.method, request.url.path,
-                response.status_code, (time.monotonic() - start) * 1000,
-            )
-            return response
-        except Exception:
-            logger.exception("%s %s %s failed", request_id, request.method, request.url.path)
-            raise
+    # Gateway variants preserved, not unified: Permissions-Policy omits the
+    # trailing geolocation=(); HSTS spells includeSubdomains; access_log stays
+    # log-only (no admin_activity tracking, no admin.read emit).
+    add_security_headers(
+        app,
+        permissions_policy=GATEWAY_PERMISSIONS_POLICY,
+        hsts_value=GATEWAY_HSTS_VALUE,
+    )
+    add_access_log(app, logger=logger, emit_admin_events=False)
 
     app.include_router(health_router)
     app.include_router(public_gateway_router)

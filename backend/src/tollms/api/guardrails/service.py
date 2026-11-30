@@ -856,7 +856,7 @@ def _require_llm_provider(db: Session, caller_id: uuid.UUID,
     own provider. Personal policies need a caller-owned personal provider
     (personal_only semantics); org policies need a provider in the same org.
     Misses are 404 oracles, never 403."""
-    from tollms.api.providers import service as provider_service
+    from tollms.services import provider_credentials as provider_service
 
     if policy.org_id is None:
         provider_service.get_provider(db, provider_id, caller_id, personal_only=True)

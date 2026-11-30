@@ -18,7 +18,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from tollms.core.exceptions import ConflictError, NotFoundError, ValidationError
-from tollms.models.organization import Membership
+from tollms.models.organization import Membership, MembershipState
 from tollms.models.tools import MCP_TRANSPORTS, McpServer, Tool
 from tollms.services.tools import security as security_engine
 from tollms.services.tools.registry import (
@@ -114,7 +114,7 @@ def _server_scope_ok(db: Session, server: McpServer,
             Membership.org_id == server.owner_org_id,
             Membership.user_id == user_id,
             Membership.is_deleted.is_(False),
-            Membership.state == "ACTIVE").first()
+            Membership.state == MembershipState.ACTIVE.value).first()
         if hit is not None:
             return
     raise NotFoundError("mcp server not found")

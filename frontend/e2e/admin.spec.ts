@@ -6,8 +6,8 @@ import { API, apiLoginAs } from "./helpers";
 
 test.use({ viewport: { width: 1920, height: 1080 } });
 
-const EMAIL = process.env.LIVE_EMAIL ?? "titannatesan@gmail.com";
-const PASSWORD = process.env.LIVE_PASSWORD ?? "TitanDev@123";
+const EMAIL = process.env.LIVE_EMAIL ?? "";
+const PASSWORD = process.env.LIVE_PASSWORD ?? "";
 
 const SECTIONS = [
   "overview",
@@ -34,6 +34,7 @@ test("regular users see the forbidden state and no admin navigation", async ({ p
 });
 
 test("platform admin sees one section at a time with hash navigation", async ({ page }) => {
+  test.skip(!EMAIL || !PASSWORD, "requires LIVE_EMAIL/LIVE_PASSWORD");
   test.setTimeout(3 * 60 * 1000);
   page.setDefaultTimeout(20_000);
   const response = await page.request.post(`${API}/auth/login`, {
@@ -90,6 +91,7 @@ test("platform admin sees one section at a time with hash navigation", async ({ 
 });
 
 test("live health streams over SSE and updates cards and charts", async ({ page }) => {
+  test.skip(!EMAIL || !PASSWORD, "requires LIVE_EMAIL/LIVE_PASSWORD");
   test.setTimeout(3 * 60 * 1000);
   page.setDefaultTimeout(25_000);
   const response = await page.request.post(`${API}/auth/login`, {

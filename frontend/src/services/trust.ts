@@ -6,12 +6,14 @@
  * throws ApiError on failure — callers decide between seed fallback (legal
  * catalogue) and EmptyState/ErrorState (registries with no seed).
  *
- * The small GET/POST/PUT helpers mirror `services/admin.ts:adminGet` (same
- * auth contract: bearer + httpOnly cookies, one silent refresh-and-retry on
- * 401) because the shared `get` helper in `services/api.ts` is module-private.
+ * Transport delegates to `withRefresh` in `services/api.ts` (store-only token
+ * persistence, body-less error shape, no 204 handling, no `/auth/*` guard —
+ * same contract as the previous local helper): bearer + httpOnly cookies,
+ * one silent refresh-and-retry on 401. The cursor-header compliance fetch
+ * below stays raw: it needs the response headers.
  */
 
-import { ApiError, apiUrl } from "@/services/api";
+import { ApiError, apiUrl, withRefresh } from "@/services/api";
 import { getAccessToken, useAuthStore } from "@/store/auth";
 import type { AuthResponse } from "@/types";
 import type {
@@ -35,42 +37,18 @@ import type {
 } from "@/types/trust";
 
 async function trustReq<T>(method: string, path: string, body?: unknown, retry = true): Promise<T> {
-  const headers = new Headers();
-  if (body !== undefined) headers.set("Content-Type", "application/json");
-  const token = getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(apiUrl(path), {
-    method,
-    cache: "no-store",
-    credentials: "include",
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  if (res.status === 401 && retry) {
-    const refreshed = await fetch(apiUrl("/auth/refresh"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-      credentials: "include",
-    }).catch(() => null);
-    if (refreshed?.ok) {
-      const data = (await refreshed.json().catch(() => null)) as { access_token?: string } | null;
-      if (data?.access_token) useAuthStore.getState().setAccessToken(data.access_token);
-      return trustReq<T>(method, path, body, false);
-    }
-    useAuthStore.getState().reset();
-  }
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    let data: unknown = text;
-    try {
-      data = JSON.parse(text);
-    } catch {
-      // backend 500s may be non-JSON (e.g. reaccept bug) — keep raw text
-    }
-    throw new ApiError(res.status, res.statusText, data, `${method} ${path} -> ${res.status}`);
-  }
-  return res.json() as Promise<T>;
+  return withRefresh<T>(
+    path,
+    { method, body: body === undefined ? undefined : JSON.stringify(body) },
+    retry,
+    {
+      persist: "store",
+      handle204: false,
+      // No `/auth/*` guard: signup/confirm-age ride this helper, same as before.
+      guardAuthPaths: false,
+      formatError: (m, p, status) => `${m} ${p} -> ${status}`,
+    },
+  );
 }
 
 const trustGet = <T,>(path: string) => trustReq<T>("GET", path);

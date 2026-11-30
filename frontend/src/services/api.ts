@@ -84,6 +84,103 @@ export class ApiError extends Error {
   }
 }
 
+/** Token persistence for the shared refresh: "both" (storage + store — the
+ *  api/apiKeys/budgets/guardrails contract) vs "store" (auth store only —
+ *  the admin/trust contract, which never touches storage directly). */
+export type RefreshPersistMode = "both" | "store";
+
+/**
+ * Single silent refresh against `/auth/refresh`. Returns whether the refresh
+ * itself succeeded plus the new access token (persisted per `persist`, only
+ * when present). No store reset here — callers reset only after their one
+ * retry is exhausted, preserving the exact one-retry-then-reset contract.
+ * Never call for `/auth/*` paths (login/signup/refresh itself): `withRefresh`
+ * guards those, and the stream path only calls this on gateway routes.
+ */
+export async function refreshAccessToken(
+  persist: RefreshPersistMode = "both",
+): Promise<{ ok: boolean; token: string | null }> {
+  const refreshed = await fetch(`${apiBase()}/auth/refresh`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+    credentials: "include",
+  }).catch(() => null);
+  if (!refreshed?.ok) return { ok: false, token: null };
+  const data = (await refreshed.json().catch(() => null)) as { access_token?: string } | null;
+  const token = data?.access_token ?? null;
+  if (token) {
+    if (persist === "both") setStoredAccessToken(token);
+    useAuthStore.getState().setAccessToken(token);
+  }
+  return { ok: true, token };
+}
+
+export interface WithRefreshOptions {
+  persist?: RefreshPersistMode;
+  /** Resolve 204 No Content to undefined instead of parsing JSON. */
+  handle204?: boolean;
+  /** Skip the silent refresh for `/auth/*` paths (login/signup/refresh itself). */
+  guardAuthPaths?: boolean;
+  /** Error message builder; defaults to the api.ts `METHOD path -> status body…` shape. */
+  formatError?: (method: string, path: string, status: number, body: string) => string;
+}
+
+/**
+ * Shared authenticated fetch with one silent refresh-and-retry on 401. The
+ * thin services (admin/apiKeys/budgets/guardrails/trust) delegate here
+ * instead of owning a copy of the refresh block; behavior is parametrized,
+ * not changed: same base URL, bearer + httpOnly-cookie credentials, one
+ * retry, then store reset. 403/verification refetch and Retry-After mapping
+ * stay in `req` (api.ts-only behavior).
+ */
+export async function withRefresh<T>(
+  path: string,
+  init?: RequestInit,
+  retry = true,
+  opts: WithRefreshOptions = {},
+): Promise<T> {
+  const { persist = "both", handle204 = true, guardAuthPaths = true } = opts;
+  const formatError =
+    opts.formatError ?? ((method, p, status, body) => `${method} ${p} -> ${status} ${body.slice(0, 200)}`);
+  const headers = new Headers(init?.headers);
+  if (init?.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const token = getAccessToken();
+  if (token && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const res = await fetch(`${apiBase()}${path}`, {
+    cache: "no-store",
+    credentials: "include", // httpOnly session cookies
+    ...init,
+    headers,
+  });
+  if (res.status === 204 && handle204) return undefined as T;
+  if (res.status === 401 && retry && (!guardAuthPaths || !path.startsWith("/auth/"))) {
+    const refreshed = await refreshAccessToken(persist);
+    if (refreshed.ok) return withRefresh<T>(path, init, false, opts);
+    useAuthStore.getState().reset();
+  }
+  if (res.status === 401 && !retry && (!guardAuthPaths || !path.startsWith("/auth/"))) {
+    // Refresh minted but the retried request still 401s (e.g. revocation):
+    // the retry is exhausted, so reset like `req` does — no second retry.
+    useAuthStore.getState().reset();
+  }
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    let data: unknown = body;
+    try {
+      data = JSON.parse(body);
+    } catch {
+      // not JSON
+    }
+    throw new ApiError(res.status, res.statusText, data, formatError(init?.method ?? "GET", path, res.status, body));
+  }
+  return res.json() as Promise<T>;
+}
+
 /** Shared low-level request helper (auth headers, refresh-and-retry, envelope errors). */
 export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   return req<T>(path, init);
@@ -474,18 +571,10 @@ async function postStream(path: string, body: unknown, cb: StreamCallbacks): Pro
   // Handle 401 session expiration mid-use with silent refresh and a single retry
   if (res.status === 401) {
     try {
-      const refreshed = await fetch(`${apiBase()}/auth/refresh`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-        credentials: "include",
-      });
+      const refreshed = await refreshAccessToken("both");
       if (refreshed.ok) {
-        const data = await refreshed.json().catch(() => null);
-        if (data?.access_token) {
-          setStoredAccessToken(data.access_token);
-          useAuthStore.getState().setAccessToken(data.access_token);
-          headers["Authorization"] = `Bearer ${data.access_token}`;
+        if (refreshed.token) {
+          headers["Authorization"] = `Bearer ${refreshed.token}`;
         }
         res = await fetch(`${apiBase()}${path}`, {
           method: "POST",
