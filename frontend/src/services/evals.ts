@@ -314,7 +314,10 @@ export async function addEvalItem(datasetId: string, body: EvalItemInput): Promi
     `${EVALS_BASE}/datasets/${encodeURIComponent(datasetId)}/items`,
     { method: "POST", body: JSON.stringify(body) },
   );
-  const item = normalizeItem(raw, datasetId);
+  // Single-add may return the EvalItemList envelope; unwrap like the bulk helper.
+  const list = Array.isArray(raw) ? raw : asRecord(raw).items;
+  const single = Array.isArray(list) ? list[0] : raw;
+  const item = normalizeItem(single, datasetId);
   if (!item) throw new Error("The server returned an unreadable item.");
   return item;
 }

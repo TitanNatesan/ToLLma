@@ -15,12 +15,6 @@ test("command palette Log out signs out to / logged out", async ({ page }) => {
   await page.keyboard.press("Control+k");
   await expect(page.getByTestId("command-palette")).toBeVisible({ timeout: 10000 });
 
-  // Frontend implements palette-logout in parallel: poll the open palette,
-  // SKIP gracefully (not fail) while the item does not exist yet.
-  if ((await page.getByTestId("palette-logout").count()) === 0) {
-    test.skip(true, "palette-logout item not implemented yet (frontend in progress)");
-  }
-
   await page.getByTestId("palette-logout").click();
   // Lands on "/" (contract) or the /login auth gate; either way signed out.
   await expect(page).toHaveURL(/\/($|login)/, { timeout: 10000 });

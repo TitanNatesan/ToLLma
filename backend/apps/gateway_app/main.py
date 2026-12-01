@@ -34,6 +34,7 @@ from tollms.core.config import (
     ensure_prod_secrets,
     get_settings,
 )
+from tollms.api.lifespan import configure_core_ports
 from tollms.core.exceptions import register_handlers
 from tollms.api.middleware import (
     GATEWAY_HSTS_VALUE,
@@ -50,6 +51,7 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    configure_core_ports()
     ensure_internal_service_token(get_settings())
     await cache_service.connect()
     _sweep_stale_generations("gateway restarted")
@@ -88,6 +90,7 @@ async def _shutdown_generations() -> None:
 
 def create_gateway_app() -> FastAPI:
     settings = get_settings()
+    configure_core_ports()
     # Fail-closed boot gates (monolith mirror): prod placeholder secrets
     # (M2) + required internal service token. Non-prod boots unchanged.
     ensure_prod_secrets(settings)

@@ -59,6 +59,32 @@ export function Shell({ children }: { children: React.ReactNode }) {
     }
   }, [checked, user, bare, router]);
 
+  // Rescue: an authenticated, verified user has no business on the
+  // login/signup forms. The form-level router.push after a 200 login can be
+  // swallowed by stale router state on the logout -> login re-entry path,
+  // stranding a valid session on /login with no banner. Bounce to "/" (or
+  // the pending invite target, mirroring AuthCard.afterAuth) so a 200 login
+  // ALWAYS lands inside the app. Unverified users are mid-verification
+  // (signup parks them on /login deliberately) and are left alone.
+  // Primitive deps (rerender-dependencies): re-run only when the gate
+  // inputs change, not on unrelated user object updates.
+  const verifiedUser = user?.email_verified === true;
+  useEffect(() => {
+    if (!checked || !user || !verifiedUser) return;
+    if (pathname !== "/login" && pathname !== "/signup") return;
+    let invite: string | null = null;
+    try {
+      invite =
+        new URLSearchParams(window.location.search).get("invite") ??
+        window.sessionStorage.getItem("tollma_invite_token");
+    } catch {
+      invite = null;
+    }
+    router.replace(
+      invite ? `/organizations/invites?token=${encodeURIComponent(invite)}` : "/",
+    );
+  }, [checked, user, verifiedUser, pathname, router]);
+
   let content: React.ReactNode;
   if (bare) {
     content = children;

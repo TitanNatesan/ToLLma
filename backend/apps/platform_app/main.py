@@ -83,6 +83,7 @@ from tollms.core.config import (
 )
 from tollms.core.exceptions import register_handlers
 from tollms.api.lifespan import (
+    configure_core_ports,
     register_kb_purge_backends,
     start_schedulers,
     stop_generation_tasks,
@@ -96,6 +97,7 @@ from tollms.services.prompt_logging import queue as promptlog_queue
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    configure_core_ports()
     ensure_internal_service_token(get_settings())
     await cache_service.connect()
     # A-03 single-owner sweep rule: gateway_app is the canonical generation
@@ -118,6 +120,7 @@ async def _shutdown_generations() -> None:
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    configure_core_ports()
     # Fail-closed boot gates (monolith mirror): prod placeholder secrets
     # (M2) + required internal service token. Non-prod boots unchanged.
     ensure_prod_secrets(settings)

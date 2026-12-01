@@ -69,10 +69,20 @@ test("password policy is enforced on the change form", async ({ page }) => {
 });
 
 test("login page links to forgot password and the response is generic", async ({ page }) => {
+  // Precondition: this file runs under the project's authenticated storageState,
+  // but this test asserts a LOGGED-OUT flow. Without clearing auth state the
+  // D3 rescue (verified users on /login are replaced to /) bounces the page
+  // away and the link click lands nowhere.
+  await page.goto("/");
+  await page.evaluate(() => localStorage.clear());
+  await page.context().clearCookies();
   await page.goto("/login");
   await expect(page.getByTestId("login-page")).toBeVisible();
+  // No rescue bounce: still on /login proves the logged-out precondition holds.
+  await expect(page).toHaveURL(/\/login$/);
 
   await page.getByTestId("forgot-password-link").click();
+  await page.waitForURL(/\/auth\/forgot-password/, { timeout: 15000 });
   await expect(page.getByTestId("forgot-password-page")).toBeVisible();
 
   await page.getByTestId("forgot-email").fill(`nobody-${Date.now()}@example.com`);

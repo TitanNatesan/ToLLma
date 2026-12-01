@@ -363,7 +363,8 @@ function CreateFactDialog({
         scope_type: scopeType,
         scope_id: scopeId,
         content: content.trim(),
-        importance: importanceNum,
+        // Omit when blank so the server default (0.5) applies; explicit null 422s.
+        ...(importance.trim() === "" ? {} : { importance: importanceNum }),
         expires_at: expiresAt.trim() || null,
         // Agent-scoped facts ride their agent id; the backend validates it.
         agent_id: scopeType === "agent" ? scopeId : null,

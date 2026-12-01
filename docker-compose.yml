@@ -64,6 +64,19 @@ services:
   # both (compose UI is superseded by host `next dev :3000`). Rollback /
   # monolith opt-in: stop `platform-workspace` first (it holds :8000), then
   # `docker compose -p tollms --profile monolith up -d backend`.
+  # START-01: one-shot schema migration (fresh-volume self-heal). Same
+  # image/env as platform-workspace; runs `alembic upgrade heads` (verbatim
+  # backend/Dockerfile CMD form, plural) then exits. No ports.
+  migrate:
+    build: { context: ./backend }
+    container_name: tollms-migrate
+    env_file: [ .env ]
+    restart: "no"
+    command: [ "alembic", "upgrade", "heads" ]
+    depends_on:
+      postgres: { condition: service_healthy }
+    volumes: [ "./backend:/app", "./docs:/docs:ro" ]
+
   gateway-python-legacy:
     build: { context: ./backend }
     container_name: tollms-gateway-python-legacy
@@ -86,6 +99,7 @@ services:
       qdrant: { condition: service_started }
       embd: { condition: service_healthy }
       ocr: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
     volumes: [ "./backend:/app" ]
     networks:
       default:
@@ -156,6 +170,7 @@ services:
       qdrant: { condition: service_started }
       embd: { condition: service_healthy }
       ocr: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
     volumes: [ "./backend:/app", "./docs:/docs:ro" ]
     networks:
       default:

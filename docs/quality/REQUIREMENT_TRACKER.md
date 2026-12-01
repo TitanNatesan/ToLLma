@@ -137,7 +137,7 @@ dispositioned" claim FALSE: 15 audit IDs had no tracker row. Closed below.
 | PERF-06 pinned-DNS lock | INVALIDATED_WITH_EVIDENCE | explore | INFORMATIONAL tradeoff, self-documented (`tools/security.py:12-19,85-96`); no defect |
 | REL-03 health-always-200 | INVALIDATED_WITH_EVIDENCE | explore + rust | By design, documented in code (`routes.rs:202-203`); Python PG-gate differs intentionally |
 | A-06 Rust staged gaps | INVALIDATED_WITH_EVIDENCE | explore + rust | Informational staged gaps, all present-by-design until cutover (`live.rs:437-443`) |
-| START-01 migration gate | VERIFIED | backend + reviewer | Runbook step CONFIRMED (`MICROSERVICE_DEVELOPMENT.md:174-178`); enforced by reviewed readiness gate |
+| START-01 migration gate | VERIFIED | general + backend + reviewer + tester(loop) | Self-healing: `migrate` init service (`docker-compose.yml:67-78`, `alembic upgrade heads`) + `service_completed_successfully` gates (`:102,:173`); reviewer APPROVED; PROVEN by owner-prescribed down-v loop (fresh volume → migrate exit 0 to db02_db11 head → gateway/platform 200, zero manual alembic, 503 pattern absent) |
 | START-02/DB-01 readiness gate | VERIFIED | backend + tester + reviewer | `health/router.py:18-57,66-111` version==head else 503 + `catalog_seeded` reported-never-gating; tests 3/3; reviewer APPROVED; live 200 both apps |
 | DB-04 data-loss surface | VERIFIED (policy) | orchestrator + reviewer | Forward-destructive rule in `MIGRATION_SAFETY.md:46-58` (count-and-log + backup + never-edit-applied-DDL); reviewer APPROVED; historical DELETEs already executed, disclosed |
 | REL-04 shutdown sweep | VERIFIED | general + reviewer | `stop_grace_period: 30s` on embd/ocr/qdrant (`docker-compose.yml:174,194,235`); reviewer APPROVED |

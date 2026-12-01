@@ -49,6 +49,7 @@ import type { ReasoningStatus } from "./reasoning";
 import type { ChatMessage } from "@/types";
 import type { OptimisticMessage } from "@/store/chat";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import { isGuardrailBlockError } from "@/services/api";
 import { useModels, useProviders } from "@/hooks/useProviders";
 import { useAllChatKeyModels, useChatKeys } from "@/hooks/useChatKeys";
 import { Badge, Button, Textarea } from "@/components/ui/primitives";
@@ -326,6 +327,22 @@ function mediaProgressLabel(kind: "image" | "video", content: string): string {
   return lines[lines.length - 1] ?? `Generating ${kind}…`;
 }
 
+/**
+ * Block-enforcement guardrail reason for a user turn. Optimistic blocked
+ * echoes carry `blockedReason` ("" = blocked with no text, generic fallback
+ * below); persisted rows fall back to a guardrail-looking `error` so a
+ * backend that persists the denial still renders. Null = not blocked.
+ */
+function blockedReasonFor(message: MessageLike): string | null {
+  const optReason = (message as { blockedReason?: unknown }).blockedReason;
+  if (typeof optReason === "string") return optReason;
+  const msg = message as ChatMessage;
+  if (typeof msg.error === "string" && msg.error.trim() && isGuardrailBlockError(msg.error)) {
+    return msg.error;
+  }
+  return null;
+}
+
 function MessageHeaderMeta({
   role,
   timestamp,
@@ -494,6 +511,10 @@ function MessageViewInner({
   const sources = (metadata?.sources as CitationSource[] | undefined) ?? messageSources;
   const toolCalls = (metadata?.tool_calls as ToolCallProps[] | undefined) ?? undefined;
   const contextItems = (metadata?.context_items as ContextItem[] | undefined) ?? undefined;
+  // Block-enforcement guardrail: the turn was stopped pre-stage and the
+  // backend persisted no rows. The optimistic echo stays visible with this
+  // reason banner (mirrors the assistant failed-banner structure below).
+  const blockedReason = isUser ? blockedReasonFor(message) : null;
 
   return (
     <motion.div
@@ -582,6 +603,30 @@ function MessageViewInner({
             ) : (
               <>
                 <CollapsibleUserContent content={message.content} isStreaming={isStreaming} />
+                {blockedReason !== null && (
+                  <div
+                    className="mt-1.5 flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2 py-1.5 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/20 dark:text-amber-200"
+                    data-testid={`blocked-${message.id}`}
+                    role="alert"
+                  >
+                    <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
+                      <AlertCircle className="size-3.5 shrink-0" />
+                      <span className="truncate">
+                        Blocked{blockedReason ? `: ${blockedReason}` : " by a guardrail policy"}
+                      </span>
+                    </span>
+                    {blockedReason && (
+                      <details className="w-full text-[11px]" data-testid={`blocked-details-${message.id}`}>
+                        <summary className="cursor-pointer select-none underline-offset-2 hover:underline">
+                          Show full reason
+                        </summary>
+                        <pre className="mt-1 max-h-32 overflow-auto rounded bg-amber-100/60 p-2 font-mono text-[10px] break-all whitespace-pre-wrap dark:bg-amber-950/40">
+                          {blockedReason}
+                        </pre>
+                      </details>
+                    )}
+                  </div>
+                )}
                 {hasSiblingNav && siblingList && (
                   <div className="mt-1 flex justify-end">
                     <div

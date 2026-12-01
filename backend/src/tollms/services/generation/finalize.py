@@ -236,8 +236,11 @@ class FinalizeMixin:
         estimated = partial
         prompt, completion = result.prompt_tokens, result.completion_tokens
         if not prompt and not completion:
-            prompt, completion = estimate_tokens(spec.history_text), estimate_tokens(result.text)
-            estimated = True
+            if not (result.text or "").strip():
+                prompt, completion, estimated = 0, 0, False
+            else:
+                prompt, completion = estimate_tokens(spec.history_text), estimate_tokens(result.text)
+                estimated = True
         total = result.total_tokens or (prompt + completion)
         tokens = UsageTokens(
             prompt=prompt, completion=completion,

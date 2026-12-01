@@ -119,6 +119,11 @@ function ProvidersPageInner() {
   // The org list carries the viewer's effective perms (is_root/permissions),
   // the same fields the org dashboard gates on — no extra detail fetch.
   const orgs = useOrgs();
+  // The scope chip + scope rows must never paint the wrong workspace: hold a
+  // neutral placeholder until the workspace context settles (org scope also
+  // waits for the org list, which settles perms), so no stale scope is ever
+  // observed. Derived during render — no mount effect needed.
+  const scopeReady = !isOrg || !orgs.isPending;
   const orgEntry = orgId ? (orgs.data ?? []).find((o) => o.id === orgId) : undefined;
   const canOrg = (code: string) =>
     !!orgEntry && (orgEntry.is_root || orgEntry.permissions.includes(code));
@@ -322,7 +327,7 @@ function ProvidersPageInner() {
         className="flex min-w-0 flex-1 flex-col overflow-y-auto divide-zinc-200 xl:flex-row xl:overflow-hidden xl:divide-x dark:divide-zinc-800"
         aria-label="Provider details"
       >
-        {providersQuery.isPending ? (
+        {providersQuery.isPending || !scopeReady ? (
           <LoadingState message="Loading providers…" className="flex-1 py-16" />
         ) : providersQuery.error ? (
           isOrg && isNotFoundError(providersQuery.error) ? (
@@ -416,7 +421,13 @@ function ProvidersPageInner() {
                     <Badge variant="outline" className="text-xs">
                       {providerTypeLabel(selected.provider_type)}
                     </Badge>
-                    {isOrg ? (
+                    {!scopeReady ? (
+                      <span
+                        className="h-5 w-16 animate-pulse rounded bg-zinc-200 dark:bg-zinc-800"
+                        aria-hidden
+                        data-testid="provider-scope-loading"
+                      />
+                    ) : isOrg ? (
                       <Badge
                         variant="secondary"
                         className="text-xs"

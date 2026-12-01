@@ -1180,6 +1180,20 @@ export function classifyChatKeyProblem(status: number, data: unknown): ChatKeyPr
   return null;
 }
 
+/**
+ * Block-enforcement guardrail denial (pre-stage): the backend persisted no
+ * rows, so the chat must keep the user's turn visible with the enforcement
+ * reason instead of clearing to an empty state. Matches only guardrail-
+ * specific signals — key-policy denials (classifyChatKeyProblem) are handled
+ * separately and never reach here.
+ */
+export function isGuardrailBlockError(message: unknown): boolean {
+  if (typeof message !== "string" || !message.trim()) return false;
+  const text = message.toLowerCase();
+  if (/guardrail|enforcement|prompt.?injection/.test(text)) return true;
+  return /block/.test(text) && /polic|guardrail|enforcement|injection/.test(text);
+}
+
 export interface PolicyDenialCopy {
   problem: ChatKeyProblem;
   title: string;

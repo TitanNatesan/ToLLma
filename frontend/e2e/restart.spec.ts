@@ -30,9 +30,15 @@ test("restart docker stack, providers + models + conversations persist", async (
   const stamp = Date.now();
   const { id: providerId } = await apiCreateProvider(page.request, `pw-xprov-${stamp}`);
   const { id: modelId } = await apiCreateModel(page.request, providerId, `pw-xmodel-${stamp}`);
+  // Gateway now mandates an explicit key (KEY_REQUIRED, 422 otherwise):
+  // provision one for this run and pass its id.
+  const { key: createdKey } = await (
+    await page.request.post(`${API}/api/v1/keys`, { data: { name: `pw-xkey-${stamp}` } })
+  ).json();
+  const keyId = createdKey.id;
   const chat = await (
     await page.request.post(`${API}/api/v1/gateway/chat`, {
-      data: { provider_id: providerId, model_id: modelId, message: `survive restart ${stamp}` },
+      data: { provider_id: providerId, model_id: modelId, key_id: keyId, message: `survive restart ${stamp}` },
     })
   ).json();
   expect(chat.content).toContain("Hello");

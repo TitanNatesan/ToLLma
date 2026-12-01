@@ -157,8 +157,13 @@ function OrgDashboardInner() {
   // ?section=operations&tab=keys → /api-keys). Context is already org, so the
   // unified pages render org data. Never redirect on error: the error guard
   // below owns that render.
+  // Never redirect during the initial load: a spec `goto ...?section=providers`
+  // aborts when the client replace commits mid-load. Wait for the org query
+  // so the initial navigation commits first, the redirect lands as a second
+  // step, and the context-sync effect above runs first (otherwise the unified
+  // page would render the personal scope). Never redirect on error either.
   useEffect(() => {
-    if (org.isError) return;
+    if (org.isLoading || org.isError) return;
     if (LEGACY_TABS[section]) {
       router.replace(`/organizations/${orgId}?section=operations&tab=${LEGACY_TABS[section]}`);
     } else if (section === "providers") {
@@ -170,7 +175,7 @@ function OrgDashboardInner() {
     } else if (section === "keys") {
       router.replace("/api-keys");
     }
-  }, [section, tabParam, orgId, router, org.isError]);
+  }, [section, tabParam, orgId, router, org.isError, org.isLoading]);
 
   async function run(p: Promise<unknown>, ok: string) {
     try {

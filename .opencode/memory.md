@@ -5555,3 +5555,16 @@ Architecture Notes: fail-closed ledger vs fail-open reservation is the cross-cut
   on the committed tree: 93/0/clean holds, delta fail-closed-preserving + bounded-memory hardening.
 - FINAL_RELEASE_READINESS_REPORT.md §§1-2,9 updated for the commit; verification-phase delta = 39 staged
   files; zero unstaged tracked leftovers; `.env` never staged.
+
+## 2026-11-30 - START-01 self-healing migrate service + down-v loop PASS (staged, uncommitted)
+
+- User proved fresh-volume stack never self-healed (no default service migrated; readiness 503 forever).
+- Fix: `migrate` one-shot service (same build/env/mounts as platform-workspace, `alembic upgrade heads`, restart no, postgres-healthy dep) + `service_completed_successfully` gates on gateway + platform; reviewer APPROVED (fail-closed, loud; heads≡head on linear chain).
+- Owner-prescribed loop iteration 1 PASS: down -v → rebuild → migrate exit 0 to db02_db11 head on empty volume → all endpoints 200 (gateway/platform/provider-runtime/embd/ocr/laya), 503 pattern absent, zero manual alembic. Stack left up and healthy.
+
+## 2026-12-01 - Manual UI testing mission COMPLETE (staged, uncommitted)
+
+Full end-to-end browser validation: 28-module inventory; Waves A–H executed with fix→review→retest loops.
+- 15 defects filed (D1–D15): 9 FIXED-RETESTED (D1 login 503, D4 blocked render, D5 importance, D6 eval unwrap, D8 failed metering, D9 reattach, D10 spec race, D11 draft persist, restart key_id), 1 genuine open defect D3 (in-session relogin strand — code exonerated, workaround documented), 2 blocked on fixtures (D14 admin, D12 live), 2 accepted limitations (D7 eval delete, D15 org delete), 1 spec quarantine (NAV-SPEC flake), D2 intended-gated.
+- E2E: 220 pass full run; post-fix targeted reruns green (auth-provider, composer-reload, generation, restart, palette-logout un-skipped); remaining reds env-blocked or quarantined with evidence.
+- Verdict: CONDITIONAL GO (D3 + admin creds + live-infra decisions). See docs/quality/manual-ui-testing/UI_FINAL_ACCEPTANCE_REPORT.md. Staged, uncommitted; .env never touched.

@@ -9,6 +9,8 @@ export interface OptimisticMessage {
   content: string;
   isStreaming?: boolean;
   created_at: string;
+  /** Block-enforcement guardrail reason (present only on blocked turns). */
+  blockedReason?: string | null;
 }
 
 export interface ActiveGenerationRef {
@@ -58,6 +60,8 @@ interface ChatState {
   setOptimisticContent: (id: string, content: string) => void;
   removeOptimistic: (id: string) => void;
   clearOptimistic: () => void;
+  /** Keep the in-flight user echo visible as a blocked turn (no rows persisted). */
+  flagUserBlocked: (reason: string) => void;
   setActiveGeneration: (gen: ActiveGenerationRef | null) => void;
   setAddProviderOpen: (open: boolean) => void;
   setCatalogOpen: (open: boolean) => void;
@@ -136,6 +140,12 @@ export const useChatStore = create<ChatState>()(
           optimisticMessages: s.optimisticMessages.filter((m) => m.id !== id),
         })),
       clearOptimistic: () => set({ optimisticMessages: [] }),
+      flagUserBlocked: (reason) =>
+        set((prev) => ({
+          optimisticMessages: prev.optimisticMessages.map((m) =>
+            m.role === "user" && m.blockedReason === undefined ? { ...m, blockedReason: reason } : m,
+          ),
+        })),
       setActiveGeneration: (activeGeneration) => set({ activeGeneration }),
       setAddProviderOpen: (addProviderOpen) => set({ addProviderOpen }),
       setCatalogOpen: (catalogOpen) => set({ catalogOpen }),
@@ -146,14 +156,17 @@ export const useChatStore = create<ChatState>()(
     }),
     {
       name: "tollma-chat",
-      // Narrow persist: identity + reasoning only. Widths, open-state, draft,
-      // search and transient UI (provider search, catalog, optimistic rows,
-      // streaming flags) are ephemeral by design — fresh defaults each load.
+      // Narrow persist: identity + reasoning + composer draft only. Widths,
+      // open-state, search and transient UI (provider search, catalog,
+      // optimistic rows, streaming flags) are ephemeral by design — fresh
+      // defaults each load. Draft is user-typed prompt text (same sensitivity
+      // as persisted conversation content) — never secrets or tokens.
       partialize: (s) => ({
         providerId: s.providerId,
         modelId: s.modelId,
         activeConversationId: s.activeConversationId,
         thinkingLevels: s.thinkingLevels,
+        draft: s.draft,
       }),
     },
   ),

@@ -24,6 +24,7 @@ import {
   getConversation,
   getGeneration,
   getGenerationByClientKey,
+  isGuardrailBlockError,
   policyDenialCopy,
   streamChat,
   streamGeneration,
@@ -447,9 +448,19 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
       setStreaming(false);
       setPreparing(false);
       setActiveGeneration(null);
-      clearOptimistic();
       clearPendingSend();
       perfDone("error");
+      if (isGuardrailBlockError(m)) {
+        // Block-enforcement pre-stage: the backend persisted no rows, so
+        // dropping the echo would render an empty chat. Keep the user's turn
+        // visible with the enforcement reason (MessageView blocked banner)
+        // and still toast + refresh for server truth.
+        useChatStore.getState().flagUserBlocked(m?.trim() ? m : "");
+        toast.error("Chat failed", { description: m, contrast: true });
+        refreshAll(convId);
+        return;
+      }
+      clearOptimistic();
       toast.error("Chat failed", { description: m, contrast: true });
       refreshAll(convId);
     },
@@ -913,8 +924,22 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
     }
     if (activeId) {
       if (recoveredFor.current === activeId) return;
+      // Superseding a previous recovery claim (conversation switch): drop
+      // its subscription before overwriting abortRef, or the handle is lost
+      // with the stream still open. Scoped to recovery claims only — a live
+      // send implies streaming, and the effect early-returns above, so a
+      // send-owned ctrl is never touched here: user-owned streams keep
+      // surviving navigation per the owner-routing contract. Abort is
+      // side-effect-free (AbortError returns silently — no toast) and
+      // lossless (the backend generation continues; navigating back
+      // re-probes and reattaches from snapshot).
+      if (recoveredFor.current !== null) {
+        abortRef.current?.abort();
+      }
       recoveredFor.current = activeId;
       let settled = false;
+      let attached = false;
+      let cancelled = false;
       const ctrl = new AbortController();
       abortRef.current = ctrl;
       void (async () => {
@@ -926,21 +951,42 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
           // on cached truth.
           active = null;
         }
+        if (cancelled) return;
         if (!active || (active.status !== "running" && active.status !== "queued")) {
           recoveredFor.current = null;
           return;
         }
-        attachToGeneration(activeId, active, ctrl, () => {
-          settled = true;
-        });
+        try {
+          attached = true;
+          attachToGeneration(activeId, active, ctrl, () => {
+            settled = true;
+          });
+        } catch {
+          // A sync throw would otherwise pin recoveredFor forever (the
+          // trailing .catch swallows the rejection): release the claim so a
+          // later run can re-probe.
+          attached = false;
+          recoveredFor.current = null;
+        }
       })().catch(() => {
         // Best-effort refresh recovery; a failed probe leaves cached truth
         // in place (the error panel/retry covers a real outage).
       });
       return () => {
-        if (!settled) {
+        // Teardown discriminates by subscription state, not by destination:
+        // cleanup runs before the next body, so it cannot tell re-fire from
+        // switch from unmount — and aborting an attached subscription here
+        // would freeze the tail on every same-conversation re-fire with no
+        // resubscribe (the original defect), or strand streaming=true with
+        // no owner (AbortError settles nothing). A still-probing run is
+        // cancelled so it can't attach with a stale signal; the guard resets
+        // so the next run re-probes. A live subscription is never aborted
+        // here: on a switch the next body supersedes it above; on unmount it
+        // completes in the background (onDone → finishGeneration + toast),
+        // the documented behavior shared with send-owned streams.
+        cancelled = true;
+        if (!attached && !settled) {
           recoveredFor.current = null;
-          ctrl.abort();
         }
       };
     }
