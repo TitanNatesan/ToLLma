@@ -28,6 +28,9 @@ class ModelSpec:
     dimensions_hint: int | None = None
     # Host-RAM estimate (GB) for the switch memory_warning (non-blocking).
     min_mem_gb: float = 1.0
+    # BERT-compatible checkpoint whose text vectors are byte-for-byte
+    # servable by TEI (same CLS pooling + L2 norm; measured cosine 1.0 vs ST).
+    tei_compatible: bool = False
 
 
 BGE_SMALL = ModelSpec(
@@ -38,6 +41,7 @@ BGE_SMALL = ModelSpec(
     notes="384d BERT CLS+Normalize; no required prefix; ~127MB safetensors.",
     dimensions_hint=384,
     min_mem_gb=1.0,
+    tei_compatible=True,  # plain BERT CLS+Normalize, no prompts
 )
 
 EMBEDDING_GEMMA = ModelSpec(

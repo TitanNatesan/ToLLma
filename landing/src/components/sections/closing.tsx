@@ -256,6 +256,10 @@ export function Footer() {
             interface to connect, route, govern, and observe your AI
             infrastructure.
           </p>
+          <p className="max-w-md text-xs leading-relaxed text-coal/45">
+            GitHub, docs, and roadmap links are placeholders until the public
+            repository exists.
+          </p>
           <span className="foot-pill shrink-0">Apache 2.0 · Self-hosted</span>
           <div className="flex flex-wrap items-center gap-x-5 gap-y-2 lg:ml-auto">
             <span className="text-xs font-semibold text-coal/50">Stay connected</span>

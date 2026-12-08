@@ -1,154 +1,153 @@
-// Budget pools console: list, create validation, detail usage + events ledger.
-// Uses fresh signups + route mocking only (no live provider calls).
-// Stable seams: budgets-page, pools-table, pool-row-*, pool-details-panel,
-// pool-usage-*, pool-events-list, pool-form-*.
+// Organization budget pools: card numbers, summary details, cap validation + edit, permission empty state.
+// The personal pools console was removed (frontend/src/app/budgets/** deleted):
+// /budgets now renders the app not-found page, and the personal sidebar/palette
+// carry no Budgets entry. Org coverage lives here and must not shrink.
+// Stable seams: org-budget, org-budget-cap/allocated/unallocated,
+// org-budget-summary(-panel), org-budget-edit/dialog/cap-input/cap-error/submit,
+// org-budget-forbidden/empty, org-budget-sidebar, org-section-budgets.
 import { expect, test, type Page } from "@playwright/test";
-import { apiLoginAs } from "./helpers";
+import { API, apiLoginAs } from "./helpers";
 
-const POOL = {
-  id: "11111111-1111-1111-1111-111111111111",
-  scope_type: "user",
-  scope_id: "22222222-2222-2222-2222-222222222222",
-  window: "rolling",
-  limit_usd: "10.00",
-  notify_at_pct: 80,
-  spent_micros: 2500000,
-  balance_micros: 7500000,
-  created_at: "2026-01-01T00:00:00Z",
-  updated_at: "2026-01-01T00:00:00Z",
+const BUDGET = {
+  max_spend: "500",
+  max_budget_usd: "500",
+  cap: null,
+  allocated: "125.5",
+  unallocated: "374.5",
 };
 
-const EVENTS = [
-  { id: "e1", pool_id: POOL.id, kind: "threshold_exceeded", created_at: "2026-01-02T00:00:00Z" },
-  { id: "e2", pool_id: POOL.id, kind: "reset", created_at: "2026-01-01T00:00:00Z" },
-];
-
-/** Mock the whole pools API: list/detail/events reads plus create. */
-async function mockPools(page: Page, opts: { pools?: unknown[]; events?: unknown[]; forbidden?: boolean } = {}) {
-  const pools = opts.pools ?? [POOL];
-  const events = opts.events ?? EVENTS;
-  await page.route("**/api/v1/budgets/pools**", async (route) => {
+/** Mock the org budget read + cap update. PATCH statefully updates the card. */
+async function mockOrgBudget(
+  page: Page,
+  orgId: string,
+  opts: { budget?: Record<string, unknown>; forbidden?: boolean } = {},
+) {
+  let current: Record<string, unknown> = { ...BUDGET, ...(opts.budget ?? {}) };
+  let patchHits = 0;
+  await page.route(`**/api/v1/orgs/${orgId}/budget`, async (route) => {
     const req = route.request();
-    const url = req.url();
     if (opts.forbidden) {
       await route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ detail: "forbidden" }) });
       return;
     }
-    if (req.method() === "POST") {
-      const body = (req.postDataJSON() ?? {}) as Record<string, unknown>;
-      const created = { ...POOL, ...body, id: "99999999-9999-9999-9999-999999999999" };
-      await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify(created) });
-      return;
-    }
     if (req.method() === "PATCH") {
+      patchHits += 1;
       const body = (req.postDataJSON() ?? {}) as Record<string, unknown>;
-      const id = url.split("/pools/")[1]?.split("?")[0].split("/")[0];
-      const found = (pools as Array<Record<string, unknown>>).find((p) => p.id === id) ?? POOL;
-      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ...found, ...body }) });
+      current = { ...current, ...body };
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(current) });
       return;
     }
     if (req.method() !== "GET") {
       await route.continue();
       return;
     }
-    if (url.endsWith("/api/v1/budgets/pools")) {
-      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(pools) });
-      return;
-    }
-    if (url.includes("/events")) {
-      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(events) });
-      return;
-    }
-    const id = url.split("/pools/")[1]?.split("?")[0].split("/")[0];
-    const found = (pools as Array<Record<string, unknown>>).find((p) => p.id === id);
-    if (found) {
-      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(found) });
-      return;
-    }
-    await route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ detail: "not found" }) });
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(current) });
   });
+  return { patchCount: () => patchHits };
 }
 
-test.describe("budget pools", () => {
-  test("list, detail usage bar and events ledger", async ({ page }) => {
+async function createOrg(request: Page["request"], tag: string): Promise<{ id: string }> {
+  const res = await request.post(`${API}/api/v1/orgs`, { data: { name: `Budget Org ${tag} ${Date.now()}` } });
+  expect(res.ok(), await res.text()).toBeTruthy();
+  return res.json();
+}
+
+test.describe("organization budget pools", () => {
+  test("personal /budgets route is gone: not-found, no pools console", async ({ page }) => {
+    await apiLoginAs(page, "budgets-gone");
+    const resp = await page.goto("/budgets");
+    console.log(`goto /budgets -> status=${resp?.status()} url=${page.url()}`);
+    await expect(page.getByTestId("budgets-page")).toHaveCount(0);
+    await expect(page.getByText("Page not found")).toBeVisible({ timeout: 20000 });
+  });
+
+  test("card numbers, sidebar summary and details panel", async ({ page }) => {
     await apiLoginAs(page, "budgets");
-    await mockPools(page);
+    const org = await createOrg(page.request, "card");
+    await mockOrgBudget(page, org.id);
 
-    await page.goto("/budgets");
-    await expect(page.getByTestId("budgets-page")).toBeVisible({ timeout: 20000 });
-    await expect(page.getByTestId("pools-table")).toBeVisible({ timeout: 20000 });
-    await expect(page.getByTestId(`pool-row-${POOL.id}`)).toBeVisible();
+    await page.goto(`/organizations/${org.id}?section=budgets`);
+    await expect(page.getByTestId("org-section-budgets")).toBeVisible({ timeout: 20000 });
+    await expect(page.getByTestId("org-budget")).toBeVisible({ timeout: 20000 });
 
-    // Usage bar: 25% of $10 spent.
-    const usage = page.getByTestId(`pool-usage-${POOL.id}`);
-    await expect(usage).toContainText("25");
-    await expect(usage).toContainText("remaining");
+    // Card: cap / allocated / unallocated from the same pool numbers.
+    await expect(page.getByTestId("org-budget-cap")).toContainText("$500");
+    await expect(page.getByTestId("org-budget-allocated")).toContainText("$125.5");
+    await expect(page.getByTestId("org-budget-unallocated")).toContainText("$374.5");
+    // Sidebar carries the same read-only summary.
+    await expect(page.getByTestId("org-budget-sidebar")).toBeVisible();
+    await expect(page.getByTestId("org-budget-sidebar")).toContainText("$500");
 
-    // Detail opens from the row: usage meter + events ledger.
-    await page.getByTestId(`pool-row-${POOL.id}`).click();
-    const panel = page.getByTestId("pool-details-panel");
+    // Details opens the summary panel with the same numbers.
+    await page.getByTestId("org-budget-summary").click();
+    const panel = page.getByTestId("org-budget-summary-panel");
     await expect(panel).toBeVisible({ timeout: 20000 });
-    await expect(panel.getByTestId("pool-usage")).toBeVisible();
-    await expect(page.getByTestId("pool-events-list")).toBeVisible({ timeout: 20000 });
-    await expect(page.getByTestId("pool-event-e1")).toContainText("Threshold exceeded");
-    await expect(page.getByTestId("pool-event-e2")).toContainText("Window reset");
+    await expect(panel).toContainText("Cap");
+    await expect(panel).toContainText("$500");
+    await expect(panel).toContainText("Allocated");
 
     await page.screenshot({ path: "/tmp/opencode/tollma-shots/budgets-detail.png" });
     await page.keyboard.press("Escape");
     await expect(panel).not.toBeVisible();
   });
 
-  test("create validates scope, limit and threshold before POST", async ({ page }) => {
-    await apiLoginAs(page, "budgets-create");
-    await mockPools(page, { pools: [] });
+  test("cap edit validates negative input before PATCH, valid input saves", async ({ page }) => {
+    await apiLoginAs(page, "budgets-cap");
+    const org = await createOrg(page.request, "cap");
+    const mock = await mockOrgBudget(page, org.id);
 
-    await page.goto("/budgets");
-    await expect(page.getByTestId("pools-empty")).toBeVisible({ timeout: 20000 });
+    await page.goto(`/organizations/${org.id}?section=budgets`);
+    await expect(page.getByTestId("org-budget")).toBeVisible({ timeout: 20000 });
 
-    await page.getByTestId("create-pool-empty").click();
-    const dialog = page.getByTestId("pool-form-dialog");
+    await page.getByTestId("org-budget-edit").click();
+    const dialog = page.getByTestId("org-budget-dialog");
     await expect(dialog).toBeVisible();
 
-    // Invalid scope UUID is rejected client-side (no request fires).
-    await page.getByTestId("pool-scope-id").fill("not-a-uuid");
-    await page.getByTestId("pool-limit").fill("10");
-    await page.getByTestId("pool-form-submit").click();
-    await expect(page.getByTestId("pool-form-error")).toContainText("UUID");
+    // Negative cap is rejected client-side (no request fires).
+    await page.getByTestId("org-budget-cap-input").fill("-5");
+    await expect(page.getByTestId("org-budget-cap-error")).toBeVisible();
+    await page.getByTestId("org-budget-submit").click();
+    // Save rejects the same way (live validator + save error share the copy).
+    await expect(dialog.getByText("Enter a non-negative number").first()).toBeVisible();
+    expect(mock.patchCount()).toBe(0);
 
-    // Non-positive limit is rejected client-side too.
-    await page.getByTestId("pool-scope-id").fill(POOL.scope_id);
-    await page.getByTestId("pool-limit").fill("0");
-    await page.getByTestId("pool-form-submit").click();
-    await expect(page.getByTestId("pool-form-error")).toContainText("greater than $0");
-
-    // Valid input creates and closes.
-    await page.getByTestId("pool-limit").fill("10");
-    await page.getByTestId("pool-form-submit").click();
+    // Valid input saves and closes.
+    await page.getByTestId("org-budget-cap-input").fill("750");
+    await page.getByTestId("org-budget-submit").click();
     await expect(dialog).not.toBeVisible({ timeout: 20000 });
+    expect(mock.patchCount()).toBe(1);
+    await expect(page.getByTestId("org-budget-cap")).toContainText("$750");
   });
 
   test("403 renders the permission empty state, not a crash", async ({ page }) => {
     await apiLoginAs(page, "budgets-403");
-    await mockPools(page, { forbidden: true });
+    const org = await createOrg(page.request, "denied");
+    await mockOrgBudget(page, org.id, { forbidden: true });
 
-    await page.goto("/budgets");
-    await expect(page.getByTestId("pools-forbidden")).toBeVisible({ timeout: 20000 });
+    await page.goto(`/organizations/${org.id}?section=budgets`);
+    await expect(page.getByTestId("org-budget-forbidden")).toBeVisible({ timeout: 20000 });
+    await expect(page.getByTestId("org-budget-forbidden")).toContainText("Budgets.Read");
   });
 
   test.describe("mobile", () => {
     test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
 
-    test("list and detail stay usable on a small viewport", async ({ page }) => {
+    test("card and cap edit stay usable on a small viewport", async ({ page }) => {
       await apiLoginAs(page, "budgets-mobile");
-      await mockPools(page);
+      const org = await createOrg(page.request, "mobile");
+      const mock = await mockOrgBudget(page, org.id);
 
-      await page.goto("/budgets");
-      await expect(page.getByTestId("pools-table")).toBeVisible({ timeout: 20000 });
-      await expect(page.getByTestId(`pool-row-${POOL.id}`)).toBeVisible();
+      await page.goto(`/organizations/${org.id}?section=budgets`);
+      await expect(page.getByTestId("org-budget")).toBeVisible({ timeout: 20000 });
+      await expect(page.getByTestId("org-budget-cap")).toContainText("$500");
 
-      await page.getByTestId(`pool-row-${POOL.id}`).click();
-      await expect(page.getByTestId("pool-details-panel")).toBeVisible({ timeout: 20000 });
-      await expect(page.getByTestId("pool-events-list")).toBeVisible({ timeout: 20000 });
+      await page.getByTestId("org-budget-edit").click();
+      await expect(page.getByTestId("org-budget-dialog")).toBeVisible({ timeout: 20000 });
+      await page.getByTestId("org-budget-cap-input").fill("750");
+      await page.getByTestId("org-budget-submit").click();
+      await expect(page.getByTestId("org-budget-dialog")).not.toBeVisible({ timeout: 20000 });
+      expect(mock.patchCount()).toBe(1);
+      await expect(page.getByTestId("org-budget-cap")).toContainText("$750");
       await page.screenshot({ path: "/tmp/opencode/tollma-shots/budgets-mobile.png" });
     });
   });

@@ -15,7 +15,7 @@ import { MagneticButton } from "@/components/ui/magnetic-button";
 import { Reveal } from "@/components/ui/reveal";
 import { useDataParallax } from "@/components/ui/parallax";
 import { prefersReducedMotion, usePointerTilt } from "@/lib/animations";
-import { GET_STARTED_URL } from "@/lib/site";
+import { DOCS_URL, GET_STARTED_URL } from "@/lib/site";
 
 // Per-square parallax strengths across the collage — each square drifts at
 // its own speed (and the small chip drifts against scroll) so the cluster
@@ -122,10 +122,20 @@ export function CTA() {
         <div className="relative">
           <div aria-hidden="true" data-parallax="0.1" className="cta-glow absolute -inset-10" />
           <h2 className="relative max-w-md font-serif text-4xl font-medium tracking-tight text-coal md:text-5xl">
-            Move from juggling keys to running the business.
+            Run your own gateway.
           </h2>
           <p className="relative mt-5 max-w-md text-[1.05rem] leading-relaxed text-coal/70">
-            One gateway for all your AI models and agents. Open source, Apache 2.0.
+            One gateway for all your AI models and agents. Open source, Apache 2.0 — your infra, your keys.
+          </p>
+          <p className="relative mt-6">
+            <a
+              href={DOCS_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="foot-link text-[0.95rem] font-semibold text-coal"
+            >
+              Read the docs <span aria-hidden="true">→</span>
+            </a>
           </p>
         </div>
         <div className="relative">

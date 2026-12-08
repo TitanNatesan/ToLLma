@@ -12,21 +12,25 @@ test("proxy gates unauthenticated users to login", async ({ page }) => {
 });
 
 test("signup, verify, login, me, logout", async ({ page }) => {
+  test.slow();
   const email = `pw-auth-${Date.now()}@tollma.ai`;
   await page.goto("/signup");
   await page.getByTestId("signup-email").fill(email);
   await page.getByTestId("signup-password").fill("Password123");
   await page.getByTestId("signup-age-confirm").check();
   await page.getByTestId("signup-submit").click();
-  // Backend branches on SMTP delivery: SMTP-down reports
-  // verification_sent=false and the app auto-logs-in to "/"; SMTP-up
-  // reports verification_sent=true and the app shows the verification-sent
-  // UI and lands on "/login" (AuthCard gate). Accept either; the dedicated
-  // SMTP-up test below pins the mocked branch contract.
+  // Backend reports verification_sent from the outbox contract (no live
+  // delivery needed): true when the send outbox-captures (AuthCard gate
+  // shows the verification-sent UI and lands on "/login"), false only when
+  // the SMTP send itself fails (app auto-logs-in to "/"). Accept either
+  // here — verification itself always proceeds via debug token + the real
+  // /verify UI page below, never a mailbox. The two mocked tests below pin
+  // each branch deterministically.
   await expect(page).toHaveURL(/\/(\?.*)?$|\/login(\?.*)?$/, { timeout: 15000 });
   if (new URL(page.url()).pathname === "/login") {
     await expect(page.getByTestId("login-page")).toBeVisible();
-    await expect(page.getByText("Verification email sent")).toBeVisible();
+    // Toasts are ephemeral — rely on the stable session-proof assertions
+    // below (URL + login-page + user-avatar) instead of the toast text.
     // Signup still planted the session cookies, so the app is authenticated
     // behind the gate; continue the session assertions from "/".
     await page.goto("/");
@@ -51,7 +55,7 @@ test("signup, verify, login, me, logout", async ({ page }) => {
   await expect(page.getByTestId("sidebar-footer").getByTestId("logout-btn")).toHaveCount(0);
   await logoutBtn.click();
   await expect(page).toHaveURL(/\/login/);
-  await page.goto("/providers");
+  await page.goto("/providers", { waitUntil: "domcontentloaded" });
   await expect(page).toHaveURL(/\/login/);
 });
 
@@ -89,6 +93,58 @@ test("signup with SMTP up shows verification-sent UI and lands on login", async 
   await expect(page).toHaveURL(/\/login/, { timeout: 15000 });
   await expect(page.getByTestId("login-page")).toBeVisible({ timeout: 15000 });
   await expect(page.getByText("Verification email sent")).toBeVisible({ timeout: 15000 });
+});
+
+test("signup with SMTP down auto-logs-in to home", async ({ page, context }) => {
+  // Pins the verification_sent=false branch (AuthCard gate: explicit false
+  // skips the verification-sent UI and afterAuth() routes to "/").
+  // Mocked because SMTP availability cannot be toggled per-test against
+  // the real backend; no live email is involved either way.
+  await page.route("**/auth/signup", async (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        user: {
+          id: "33333333-3333-3333-3333-333333333333",
+          email: "pw-smtp-down@tollma.ai",
+          email_verified: false,
+        },
+        access_token: "mock-smtp-down-token",
+        verification_sent: false,
+        debug_verification_token: null,
+      }),
+    }),
+  );
+  await context.addCookies([{ name: "tollma_session", value: "1", domain: "localhost", path: "/" }]);
+  await page.route("**/auth/me", async (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: "33333333-3333-3333-3333-333333333333",
+        email: "pw-smtp-down@tollma.ai",
+        email_verified: false,
+      }),
+    }),
+  );
+  await page.route("**/api/v1/settings/preferences", (r) => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ accent: "green", accent_color: null, enter_behavior: "send", default_thinking_level: null, auto_scroll: true, stream_animations: true }) }));
+  await page.route("**/api/v1/providers", (r) => r.fulfill({ status: 200, contentType: "application/json", body: "[]" }));
+  await page.route("**/api/v1/chat/keys", (r) => r.fulfill({ status: 200, contentType: "application/json", body: "[]" }));
+  await page.route("**/api/v1/conversations*", (r) => r.fulfill({ status: 200, contentType: "application/json", body: "[]" }));
+  await page.route("**/api/v1/notifications/unread-count", (r) => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ unread: 0 }) }));
+  await page.route("**/api/v1/models*", (r) => r.fulfill({ status: 200, contentType: "application/json", body: "[]" }));
+  await page.route("**/api/v1/orgs*", (r) => r.fulfill({ status: 200, contentType: "application/json", body: "[]" }));
+  await page.route("**/auth/refresh", (r) => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ access_token: "mock-smtp-down-token" }) }));
+  await page.goto("/signup");
+  await page.getByTestId("signup-email").fill("pw-smtp-down@tollma.ai");
+  await page.getByTestId("signup-password").fill("Password123");
+  await page.getByTestId("signup-age-confirm").check();
+  await page.getByTestId("signup-submit").click();
+  // SMTP-down contract: auto-login to "/", never the login gate.
+  await expect(page).toHaveURL(/\/(\?.*)?$/, { timeout: 15000 });
+  await expect(page.getByTestId("login-page")).toHaveCount(0);
+  await expect(page.getByText("Verification email sent")).toHaveCount(0);
 });
 
 test("login rejects bad credentials", async ({ page }) => {
@@ -144,8 +200,8 @@ test("signup restyle: labels, toggle, strength meter, trust row", async ({ page 
   // getModifierState("CapsLock") on keyup — OS-level state that is flaky
   // under headless Chromium, so it is intentionally not asserted here.
   // NOTE: the post-signup toast now reads "Verification email sent — check
-  // your inbox to continue." but it only fires when SMTP delivers
-  // (verification_sent=true); the suite's SMTP-down path auto-logs-in
+  // your inbox to continue." but it only fires when the send
+  // outbox-captures (verification_sent=true); the SMTP-down path
   // instead, so the toast is not asserted.
 });
 

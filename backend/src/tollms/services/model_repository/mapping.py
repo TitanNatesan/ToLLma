@@ -120,6 +120,7 @@ def map_one(
     *,
     provider_type: str | None = None,
     base_url: str | None = None,
+    repository_version: str | None = None,
 ) -> dict[str, Any]:
     """Map one discovered model id. Returns match_type + suggested payload."""
     default_endpoint = PROVIDER_DEFAULT_ENDPOINTS.get((provider_type or "").upper())
@@ -132,19 +133,21 @@ def map_one(
             return _mapped(
                 entry, db, model_id, "provider_specific", base_url,
                 default_endpoint=default_endpoint, lock_endpoint=lock_endpoint,
+                repository_version=repository_version,
             )
     entry = lookup(db, model_id)
     if entry is not None:
         return _mapped(
             entry, db, model_id, "global", base_url,
             default_endpoint=default_endpoint, lock_endpoint=lock_endpoint,
+            repository_version=repository_version,
         )
     return {
         "model_id": model_id,
         "match_type": "fallback",
         "repository_model_key": None,
         "suggested": _fallback_suggested(model_id, provider_type),
-        "repository_match": _match_meta(db, "fallback", base_url, tail),
+        "repository_match": _match_meta(db, "fallback", base_url, tail, repository_version),
     }
 
 
@@ -156,6 +159,7 @@ def _mapped(
     base_url: str | None,
     default_endpoint: str | None = None,
     lock_endpoint: bool = False,
+    repository_version: str | None = None,
 ) -> dict[str, Any]:
     suggested = suggest_payload(entry)
     suggested["model_id"] = model_id  # discovered id wins; repo id stays in the key
@@ -182,16 +186,22 @@ def _mapped(
         "match_type": match_type,
         "repository_model_key": entry.model_key,
         "suggested": suggested,
-        "repository_match": _match_meta(db, match_type, base_url, entry.model_key),
+        "repository_match": _match_meta(db, match_type, base_url, entry.model_key, repository_version),
     }
 
 
-def _match_meta(db: Session, match_type: str, base_url: str | None, key: str) -> dict[str, Any]:
+def _match_meta(
+    db: Session,
+    match_type: str,
+    base_url: str | None,
+    key: str,
+    repository_version: str | None = None,
+) -> dict[str, Any]:
     return {
         "match_type": match_type,
         "source_url": base_url,
         "repository_model_key": key,
-        "repository_version": _repository_version(db),
+        "repository_version": repository_version if repository_version is not None else _repository_version(db),
         "last_synced_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -204,10 +214,19 @@ def map_models(
     base_url: str | None = None,
 ) -> list[dict[str, Any]]:
     """Map many ids. Never raises per-item: failures degrade to fallback."""
+    repository_version = _repository_version(db)  # one stats() per batch, not per model
     out = []
     for model_id in model_ids:
         try:
-            out.append(map_one(db, model_id, provider_type=provider_type, base_url=base_url))
+            out.append(
+                map_one(
+                    db,
+                    model_id,
+                    provider_type=provider_type,
+                    base_url=base_url,
+                    repository_version=repository_version,
+                )
+            )
         except Exception:
             logger.exception("mapping failed for %s", model_id)
             out.append(
@@ -216,7 +235,7 @@ def map_models(
                     "match_type": "fallback",
                     "repository_model_key": None,
                     "suggested": _fallback_suggested(model_id, provider_type),
-                    "repository_match": _match_meta(db, "fallback", base_url, model_id),
+                    "repository_match": _match_meta(db, "fallback", base_url, model_id, repository_version),
                 }
             )
     return out

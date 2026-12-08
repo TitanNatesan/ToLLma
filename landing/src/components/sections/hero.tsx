@@ -41,7 +41,7 @@ type Pill = {
 };
 
 const STREAMING_COUNT = PROVIDERS.filter((p) => p.streaming).length;
-const SCOPES = POLICY_SCOPE.map((s) => (s === "api_key" ? "per-key" : s)).join(" or ");
+const SCOPES = POLICY_SCOPE.map((s) => (s === "key" ? "per-key" : s)).join(" or ");
 
 const PILLS: Pill[] = [
   { label: "Multi-provider", bg: "#72ddb1", pos: "left-[4%] top-[4%]", dur: "6.5s", delay: "0s", speed: 0.55, tip: `${PROVIDERS.length} adapters · one endpoint` },

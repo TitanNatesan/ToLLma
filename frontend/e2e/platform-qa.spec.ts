@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext, type Browser, type Page } from "@playwright/test";
-import { API } from "./helpers";
+import { API, clickCoveredButton } from "./helpers";
 
 /**
  * Full Platform QA (outside chat): orgs, users, permissions, admin.
@@ -16,13 +16,17 @@ import { API } from "./helpers";
 
 test.use({ viewport: { width: 1920, height: 1080 } });
 test.describe.configure({ mode: "serial" });
-// Wall-clock is dominated by real Gmail SMTP latency in this environment
-// (~25-60s per email-bound action); size the budget accordingly.
-test.setTimeout(600000);
+// No live email in this suite: the backend captures sends to the in-memory
+// outbox (route_email) when SMTP is unconfigured, so invite/resend APIs
+// resolve fast. Invite acceptance goes through the in-app inbox UI and
+// DB-token links — never a mailbox. Timeouts stay at normal UI scale.
+test.setTimeout(180000);
 
 const SHOT = "/tmp/platform-qa";
 const PW = "Password123";
-const EMAIL_TIMEOUT = 90000;
+// Dialog settlement: the invite API persists + outbox-captures server-side
+// (no live delivery), so a closed modal proves the round-trip completed.
+const DIALOG_TIMEOUT = 20000;
 const D = "test.tollma.ai";
 /** Run-scoped identities: fixed @test addresses poison across runs
  * (unknown passwords, unverified leftovers). U() is the single choke point,
@@ -115,7 +119,7 @@ async function ensureMemberUI(rootPage: Page, orgId: string, email: string) {
       await rootPage.keyboard.press("Escape");
       return;
     }
-    await expect(rootPage.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
+    await expect(rootPage.getByTestId("org-invite-dialog")).toBeHidden({ timeout: DIALOG_TIMEOUT });
   }
 }
 
@@ -143,7 +147,7 @@ async function setMemberSetsUI(rootPage: Page, orgId: string, email: string, wan
   // Navigate (not reload: reload keeps whatever section is showing) so the
   // member list remounts and converges on memberships other actors created.
   await dash(rootPage, orgId, "members");
-  const card = rootPage.locator('[data-testid^="org-member-"]').filter({ hasText: email }).first();
+  const card = rootPage.locator('[data-testid^="org-member-row-"]').filter({ hasText: email }).first();
   // Split assertion: API must return the member (data layer) before the card
   // is expected (render layer). Distinguishes backend vs frontend drops.
   const url = rootPage.url().match(/organizations\/([0-9a-f-]{36})/)?.[1] ?? "";
@@ -151,7 +155,10 @@ async function setMemberSetsUI(rootPage: Page, orgId: string, email: string, wan
   expect(apiMembers.status(), "members API reachable").toBe(200);
   expect(await apiMembers.text(), `member ${email} in API`).toContain(email);
   await expect(card).toBeVisible({ timeout: 20000 });
-  await card.getByRole("button", { name: "Assign sets" }).click();
+  await card.getByRole("button", { name: "View" }).click();
+  const drawer = rootPage.getByTestId("org-member-detail");
+  await expect(drawer).toBeVisible({ timeout: 20000 });
+  await drawer.getByRole("button", { name: "Assign sets" }).click();
   const dlg = rootPage.getByTestId("org-assign-dialog");
   await expect(dlg).toBeVisible({ timeout: 10000 });
   // Wait for the set list to load: submitting an empty list would wipe grants.
@@ -321,13 +328,13 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     await root.page.getByTestId("org-invite-email").fill(U("existing-user"));
     await root.page.getByTestId("org-invite-review").click();
     await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
-    // Wait for the send to complete (SMTP-bound): only a closed modal proves it.
-    await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
+    // Outbox contract: only a closed modal proves the invite persisted (no live mail).
+    await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: DIALOG_TIMEOUT });
     // If already a member from a prior run, proceed; else accept via UI.
     await dash(root.page, S.org1!, "members");
     const present = await root.page.locator('[data-testid^="org-member-"]').filter({ hasText: U("existing-user") }).count();
     if (!present) {
-      await acceptInviteUI(member.page, await orgSlug(root.page, S.org1!));
+      await acceptInviteForSlugUI(member.page, S.org1slug!, "ToLLma QA Organization");
       await setMemberSetsUI(root.page, S.org1!, U("existing-user"), ["Member Manager"]);
     }
     // Assigned set visible on the member card.
@@ -343,7 +350,7 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     await root.page.getByTestId("org-invite-email").fill(U("existing-reject"));
     await root.page.getByTestId("org-invite-review").click();
     await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
-    await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
+    await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: DIALOG_TIMEOUT });
     await rejecter.page.goto("/settings#organizations");
     const rcard = rejecter.page.locator('[data-testid^="org-invite-"]').filter({ hasText: "ToLLma QA Organization" }).first();
     if (await rcard.count()) {
@@ -369,7 +376,7 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     await root.page.getByTestId("org-invite-email").fill(U("new-user"));
     await root.page.getByTestId("org-invite-review").click();
     await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
-    await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
+    await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: DIALOG_TIMEOUT });
     const newcomer = await mkPersona(browser, request, U("new-user"));
     await acceptInviteForSlugUI(newcomer.page, S.org1slug!, "ToLLma QA Organization");
     // New user reject.
@@ -378,9 +385,9 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     await root.page.getByTestId("org-invite-email").fill(U("new-user-reject"));
     await root.page.getByTestId("org-invite-review").click();
     await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
-    await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
+    await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: DIALOG_TIMEOUT });
     const decliner = await mkPersona(browser, request, U("new-user-reject"));
-    await decliner.page.goto("/settings#organizations");
+    await decliner.page.goto("/organizations/invites");
     const dcard = decliner.page.locator('[data-testid^="org-invite-"]').filter({ hasText: `/${S.org1slug}` }).first();
     await expect(dcard).toBeVisible({ timeout: 20000 });
     await dcard.getByRole("button", { name: "Reject" }).click();
@@ -395,7 +402,7 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     await root.page.getByTestId("org-invite-email").fill(U("resend-target"));
     await root.page.getByTestId("org-invite-review").click();
     await root.page.getByTestId("org-invite-submit").click();  // review step first: submit only renders on the review screen
-    await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: EMAIL_TIMEOUT });
+    await expect(root.page.getByTestId("org-invite-dialog")).toBeHidden({ timeout: DIALOG_TIMEOUT });
     await dashOps(root.page, S.org1!, "invitations");
     // Operations exposes only requests + invitations (keys moved to /api-keys).
     await expect(root.page.getByTestId("org-ops-tab-requests")).toBeVisible();
@@ -406,9 +413,9 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     {
       const iid = (await icard.getAttribute("data-testid"))?.replace("org-inv-", "");
       await root.page.getByTestId(`org-inv-resend-${iid}`).click();
-      await expect(root.page.getByText("fresh link")).toBeVisible({ timeout: EMAIL_TIMEOUT });
+      await expect(root.page.getByText("fresh link")).toBeVisible({ timeout: DIALOG_TIMEOUT });
     }
-    await target.page.goto("/settings#organizations");
+    await target.page.goto("/organizations/invites");
     const tcard = target.page.locator('[data-testid^="org-invite-"]').filter({ hasText: `/${S.org1slug}` }).first();
     await expect(tcard).toBeVisible({ timeout: 20000 });
     await tcard.getByRole("button", { name: "Accept" }).click();
@@ -522,10 +529,10 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     }
     await expect(multi.page.getByTestId("rail-org-chat")).toHaveAttribute("aria-current", "page");
     await expect(multi.page.getByTestId("rail-nav-toggle")).toHaveAttribute("aria-label", "Hide navigation");
-    await multi.page.getByTestId("rail-profile-menu").click();
+    await clickCoveredButton(multi.page, "rail-profile-menu");
     await expect(multi.page.getByTestId("workspace-menu")).toBeVisible();
     await multi.page.keyboard.press("Escape");
-    await multi.page.getByTestId("rail-expand").click();
+    await clickCoveredButton(multi.page, "rail-expand");
     await expect(multi.page.getByTestId("sidebar-org-nav")).toBeVisible({ timeout: 20000 });
     await multi.page.goto(`/organizations/${S.org1}`);
     await expect(multi.page.getByTestId("sidebar-org-nav")).toBeVisible({ timeout: 20000 });
@@ -533,18 +540,30 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     // Suspension via UI: blocked, then restored. Button flips prove the
     // mutations settled before API state is asserted (no commit races).
     await dash(root.page, S.org1!, "members");
-    const mcard = root.page.locator('[data-testid^="org-member-"]').filter({ hasText: U("limited-member") }).first();
-    await mcard.getByRole("button", { name: "Suspend" }).click();
-    await expect(mcard.getByRole("button", { name: "Reactivate" })).toBeVisible({ timeout: 20000 });
+    const mcard = root.page.locator('[data-testid^="org-member-row-"]').filter({ hasText: U("limited-member") }).first();
+    await expect(mcard).toBeVisible({ timeout: 20000 });
+    await mcard.getByRole("button", { name: "View" }).click();
+    const mdrawer = root.page.getByTestId("org-member-detail");
+    await expect(mdrawer).toBeVisible({ timeout: 20000 });
+    await mdrawer.getByRole("button", { name: "Suspend" }).click();
+    await root.page.getByTestId("org-confirm-action").click();
+    // Suspend closes the drawer on success; reopen to observe the new state.
+    await mcard.getByRole("button", { name: "View" }).click();
+    await expect(mdrawer).toBeVisible({ timeout: 20000 });
+    await expect(mdrawer.getByRole("button", { name: "Reactivate" })).toBeVisible({ timeout: 20000 });
     const blocked = await multi.page.request.get(`${API}/api/v1/orgs/${S.org1}`);
     expect(blocked.status()).toBe(404);
     // Personal workspace intact while suspended.
     expect((await multi.page.request.get(`${API}/auth/me`)).status()).toBe(200);
-    await mcard.getByRole("button", { name: "Reactivate" }).click();
-    await expect(mcard.getByRole("button", { name: "Suspend" })).toBeVisible({ timeout: 20000 });
+    await mdrawer.getByRole("button", { name: "Reactivate" }).click();
+    await root.page.getByTestId("org-confirm-action").click();
+    // Reactivate closes the drawer on success; reopen to observe the new state.
+    await mcard.getByRole("button", { name: "View" }).click();
+    await expect(mdrawer).toBeVisible({ timeout: 20000 });
+    await expect(mdrawer.getByRole("button", { name: "Suspend" })).toBeVisible({ timeout: 20000 });
     expect((await multi.page.request.get(`${API}/api/v1/orgs/${S.org1}`)).status()).toBe(200);
     // Removal via UI dialog.
-    await mcard.getByRole("button", { name: "Remove" }).click();
+    await mdrawer.getByRole("button", { name: "Remove" }).click();
     await root.page.getByTestId("org-confirm-action").click();
     await expect(mcard).toHaveCount(0, { timeout: 20000 });
     expect((await multi.page.request.get(`${API}/api/v1/orgs/${S.org1}`)).status()).toBe(404);

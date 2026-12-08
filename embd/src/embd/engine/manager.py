@@ -235,11 +235,27 @@ class ModelManager:
     def _build_runtime(self, model_id: str, revision: str, snapshot: str) -> Any:
         from embd.engine.runtime import QwenRuntime, STTextRuntime
 
+        if self._config.text_backend == "tei":
+            tei_spec = get_spec(model_id)
+            if tei_spec is None or not tei_spec.tei_compatible:
+                # Explicit tei never silently implies TEI everywhere: models
+                # outside the BERT-compatible set keep their local runtime.
+                logger.warning(
+                    "EMBD_TEXT_BACKEND=tei has no TEI route for %s (TEI serves "
+                    "text-only BERT-compatible models); using the local runtime",
+                    model_id)
         if model_id == QWEN_MODEL_ID:
             return ("qwen", QwenRuntime(
                 cache_dir=self._config.cache_dir, revision=revision,
                 precision=self._config.precision))
         if model_id in TEXT_RUNTIME_IDS:
+            spec = get_spec(model_id)
+            tei = None
+            if (spec is not None and spec.tei_compatible
+                    and self._config.text_backend != "st"):
+                from embd.engine.tei import TeiClient
+
+                tei = TeiClient(self._config.tei_url)
             return ("st-text", STTextRuntime(
                 snapshot, device=self._config.device,
                 precision=self._config.precision,
@@ -247,7 +263,8 @@ class ModelManager:
                 max_batch_size=self._config.max_batch_size,
                 max_concurrency=self._config.max_concurrency,
                 query_prefix=self._config.query_prefix,
-                doc_prefix=self._config.doc_prefix))
+                doc_prefix=self._config.doc_prefix,
+                tei=tei, tei_mode=self._config.text_backend))
         raise InvalidConfigurationError(
             f"no local runtime for model {model_id!r}")
 

@@ -97,12 +97,12 @@ export const GUARDRAIL_CATEGORIES = [
   "tool_action",
 ] as const;
 
-/** Guardrail evaluator engines. */
-export const EVALUATORS = ["internal", "laya", "openai_moderation", "jev", "llm"] as const;
+/** Guardrail evaluator engines (models/guardrail.py EvaluatorType). */
+export const EVALUATORS = ["deterministic", "laya", "openai_moderation", "jev", "llm"] as const;
 
 /** Enforcement modes + policy scope. */
-export const ENFORCEMENT = ["monitor", "block"] as const;
-export const POLICY_SCOPE = ["global", "api_key"] as const;
+export const ENFORCEMENT = ["monitor", "warn", "block"] as const;
+export const POLICY_SCOPE = ["global", "provider", "key"] as const;
 
 /** Top-level backend services/modules (for the "how it works" + features). */
 export const MODULES = [

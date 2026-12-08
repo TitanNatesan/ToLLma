@@ -20,7 +20,9 @@ This module is the single enforcement point both planes share:
   stored spend already covers the cap; the Valkey check still runs after for
   atomic reservation. Fail-closed: a Postgres error raises, and the deny
   wrapper below converts it into a denial (a snapshot outage must never
-  read as zero spend).
+  read as zero spend). Multi-cap keys fetch every window in ONE combined
+  aggregate (`_postgres_spends`); single-cap keys keep the `postgres_spend`
+  path, so the per-cap deny order and fail-closed polarity are unchanged.
 * `org_cap_usd` — live org spend cap (None = personal key or uncapped).
 * `enforce_chat_policy` — ordered gate raising 404-oracle / 403 / 429.
 
@@ -159,13 +161,37 @@ def postgres_spend(db: Session, key_id, *, since: datetime | None = None) -> Dec
     return Decimal(str(total or 0))
 
 
+def _postgres_spends(db: Session, key_id, sinces: list[datetime | None]) -> list[Decimal]:
+    """Stored spend per window in ONE round trip (dual-ledger SUM per window).
+
+    Column ``i`` covers ``sinces[i]`` (``None`` = all-time). Raises on
+    Postgres error: callers fail closed (an unreadable ledger must never
+    read as zero spend).
+    """
+    columns = []
+    for i, since in enumerate(sinces):
+        api_sum = select(func.coalesce(func.sum(ApiRequestLog.cost), 0)).where(
+            ApiRequestLog.api_key_id == key_id
+        )
+        chat_sum = select(func.coalesce(func.sum(RequestLog.total_cost), 0)).where(
+            RequestLog.api_key_id == key_id
+        )
+        if since is not None:
+            api_sum = api_sum.where(ApiRequestLog.created_at >= since)
+            chat_sum = chat_sum.where(RequestLog.created_at >= since)
+        columns.append((api_sum.scalar_subquery() + chat_sum.scalar_subquery()).label(f"spend_{i}"))
+    row = db.execute(select(*columns)).one()
+    return [Decimal(str(value or 0)) for value in row]
+
+
 def postgres_deny(db: Session, ctx: KeyContext, estimated_cost: Decimal) -> tuple[str, int | None] | None:
     """(reason, retry_after) when stored Postgres spend already covers a cap.
 
     Shared by the in-app and public gates so both planes enforce identical
     budget truth even when the Valkey counters are cold (flush/restart) or
-    behind. One aggregate call per configured cap; None when the key is
-    uncapped. Dated caps carry a UTC retry_after mirroring the Valkey path
+    behind. One combined aggregate for all configured caps (single round
+    trip); None when the key is uncapped. Dated caps carry a UTC retry_after
+    mirroring the Valkey path
     (`limits._seconds_until_*`); lifetime budgets carry none. Never raises:
     a spend-lookup error denies with the cap under evaluation (fail-closed —
     an unreadable ledger must never read as zero spend).
@@ -178,9 +204,9 @@ def _deny_over_postgres(
 ) -> tuple[str, int | None] | None:
     """(reason, retry_after) when stored spend already covers a cap, else None.
 
-    One aggregate call per configured cap (keys usually carry 0-1 caps, so
-    usually zero calls); early-exits on the first denial. Skipped entirely
-    when the key has no spend caps.
+    One combined aggregate for all configured caps (keys usually carry 0-1
+    caps, so usually zero or one query); early denial order matches the
+    per-cap loop. Skipped entirely when the key has no spend caps.
     """
     from tollms.services.gateway.limits import (  # shared engine internals
         _seconds_until_utc_day_end,
@@ -203,9 +229,16 @@ def _deny_over_postgres(
             _seconds_until_utc_month_end(now),
         ),
     ]
-    for limit, since, reason, retry_after in candidates:
-        if limit is None:
-            continue
+    wanted = [
+        (limit, since, reason, retry_after)
+        for limit, since, reason, retry_after in candidates
+        if limit is not None
+    ]
+    if not wanted:
+        return None
+    if len(wanted) == 1:
+        # Single-cap keys keep the one-query path (same order, same polarity).
+        limit, since, reason, retry_after = wanted[0]
         try:
             spent = postgres_spend(db, ctx.key_id, since=since)
         except Exception:
@@ -217,6 +250,22 @@ def _deny_over_postgres(
                 ctx.key_id, reason, exc_info=True,
             )
             return reason, retry_after
+        if spent + Decimal(str(estimated_cost)) > Decimal(str(limit)):
+            return reason, retry_after
+        return None
+    try:
+        spends = _postgres_spends(db, ctx.key_id, [since for _, since, _, _ in wanted])
+    except Exception:
+        # Fail-closed: a single statement either succeeds or raises, so the
+        # outage the per-cap loop would hit on its first query denies here
+        # with the first configured cap — identical outcome, same polarity.
+        reason, retry_after = wanted[0][2], wanted[0][3]
+        logger.warning(
+            "key policy: spend lookup failed; denying key %s on %s",
+            ctx.key_id, reason, exc_info=True,
+        )
+        return reason, retry_after
+    for (limit, _since, reason, retry_after), spent in zip(wanted, spends):
         if spent + Decimal(str(estimated_cost)) > Decimal(str(limit)):
             return reason, retry_after
     return None

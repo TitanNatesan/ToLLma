@@ -148,8 +148,8 @@ export default function Solutions() {
           Provider-agnostic by design
         </h2>
         <p data-reveal className="mx-auto mt-5 max-w-xl text-center text-[1.05rem] leading-relaxed text-coal/70">
-          The ToLLma gateway plugs seamlessly into any provider. Apps and
-          agents integrate once — without locking you into any vendor or model.
+          Five families plus any OpenAI-compatible endpoint. Apps and
+          agents integrate once against the gateway&apos;s /v1 surface — no vendor lock-in.
         </p>
 
         <div

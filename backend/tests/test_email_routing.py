@@ -56,6 +56,9 @@ def test_pytest_mode_suppresses_smtp_and_keeps_original_recipient(
 
 def test_local_mode_sandboxes_recipient(monkeypatch: pytest.MonkeyPatch) -> None:
     """Local env reroutes to the parsed smtp_from address (original replaced)."""
+    # QUARANTINED delenv: sanctioned exception for exercising the non-pytest
+    # layers. Everywhere else PYTEST_CURRENT_TEST stays set, so pytest
+    # suppression remains the default (zero SMTP under test).
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     settings = get_settings()
     monkeypatch.setattr(settings, "environment", "local")
@@ -76,6 +79,8 @@ def test_local_mode_falls_back_without_parseable_smtp_from(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Empty smtp_from still sandboxes — to the constant fallback."""
+    # QUARANTINED delenv: sanctioned exception for exercising the non-pytest
+    # layers (see note on the first delenv in this file). Default stays suppressed.
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     settings = get_settings()
     monkeypatch.setattr(settings, "environment", "local")
@@ -88,6 +93,8 @@ def test_local_mode_falls_back_without_parseable_smtp_from(
 
 def test_nonlocal_mode_preserves_recipient(monkeypatch: pytest.MonkeyPatch) -> None:
     """Production (SMTP unset) keeps the real recipient via outbox capture."""
+    # QUARANTINED delenv: sanctioned exception for exercising the non-pytest
+    # layers (see note on the first delenv in this file). Default stays suppressed.
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     settings = get_settings()
     monkeypatch.setattr(settings, "environment", "production")
@@ -128,3 +135,44 @@ def test_every_sender_wrapper_routes_centrally() -> None:
     assert by_kind["account-restored"]["subject"] == "Your ToLLma account was restored"
     assert by_kind["account-purged"]["subject"] == "Your ToLLma account has been deleted"
     assert len(email_service.outbox) == 8
+
+
+def test_invite_resend_and_request_approved_kinds_never_touch_smtp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Invite/resend/request-approved paths route centrally: pytest suppression
+    holds for the exact kinds those paths send, with zero SMTP/network.
+
+    Covers invite + resend (both call _send_invite_email → route_email with
+    kind "org_invite": invitations/service.py:88-95, :134, :350) and
+    request-approve (route_email "org_request_approved":
+    requests/service.py:141-143).
+    """
+    # No delenv here: suppression must stay default on the invite/resend paths.
+    from tollms.api.orgs.invitations.service import _send_invite_email
+
+    calls: list = []
+
+    class _Boom:
+        def __init__(self, *args, **kwargs) -> None:
+            calls.append((args, kwargs))
+
+        def __enter__(self):
+            raise AssertionError("SMTP must not be touched under pytest")
+
+        def __exit__(self, *args) -> bool:
+            return False
+
+    monkeypatch.setattr(smtplib, "SMTP", _Boom)
+    monkeypatch.setattr(get_settings(), "smtp_host", "smtp.example.com")
+
+    _send_invite_email("invitee@example.com", "Acme", "root@example.com", "tok123")
+    assert email_service.route_email(
+        "org_request_approved", "requester@example.com", "Subject", "<p>hi</p>"
+    ) is True
+
+    assert calls == []
+    by_kind = {m["kind"]: m for m in email_service.outbox}
+    assert by_kind["org_invite"]["to"] == "invitee@example.com"
+    assert by_kind["org_request_approved"]["to"] == "requester@example.com"
+    assert len(email_service.outbox) == 2

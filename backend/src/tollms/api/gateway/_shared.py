@@ -37,6 +37,7 @@ from tollms.models.message import Message, Role
 from tollms.models.provider import Provider, ProviderType
 from tollms.models.registered_model import AIModel
 from tollms.services.api_keys import keys as key_engine
+from tollms.services.cache.manager import cache_get_sync, cache_set_sync
 from tollms.services.clients import provider_runtime as provider_runtime_client
 from tollms.services.clients import workspace as workspace_client
 from tollms.services.cost_estimator import (
@@ -183,6 +184,46 @@ def media_options(endpoint: str) -> dict:
     return dict(IMAGE_DEFAULT_OPTIONS if endpoint == "images/generations" else VIDEO_DEFAULT_OPTIONS)
 
 
+_UNSET = object()
+
+# Memo slot on Session.info: the first repository resolution in a request is
+# reused by estimate/cache/finalize with zero round-trips. Per-session state
+# (never shared across requests); expire_on_commit=False keeps the memoized
+# identity-map object usable after intermediate commits.
+_REPO_INFO_KEY = "tollms.gateway.repo_entry"
+
+
+def _repo_for(db: Session, provider_type: str, model_label: str, repo=_UNSET):
+    """One repository resolution per session, shared by estimate/cache/finalize.
+
+    The first call resolves via the module-global find_for_model (existing
+    patch surface keeps working) and memos the entry on Session.info; later
+    calls with the same (provider_type, model_label) reuse it with no I/O.
+    An explicit repo (including None for a known miss) overrides and refreshes
+    the memo. Sessions without a real info dict (e.g. Mock dbs in tests) skip
+    the memo and resolve directly.
+    """
+    box = None
+    try:
+        info = getattr(db, "info", None)
+        if isinstance(info, dict):
+            slot = info.setdefault(_REPO_INFO_KEY, {})
+            box = slot if isinstance(slot, dict) else None
+    except Exception:
+        box = None
+    if repo is _UNSET:
+        tag = (provider_type, model_label)
+        if box is not None and tag in box:
+            return box[tag]
+        repo = find_for_model(db, provider_type, model_label)
+    if box is not None:
+        try:
+            box[(provider_type, model_label)] = repo
+        except Exception:
+            pass
+    return repo
+
+
 def media_cost_estimate(db: Session, provider, model, endpoint: str, options: dict) -> CostEstimate:
     """Estimated cost for one media generation, honouring the media rate card.
 
@@ -190,7 +231,7 @@ def media_cost_estimate(db: Session, provider, model, endpoint: str, options: di
     adapter upgrades it to actual provider usage when the endpoint reports it.
     """
     # SEAM: workspace model-entry (GET /internal/v1/model-entry).
-    repo = find_for_model(db, provider.provider_type.value, model.model_id)
+    repo = _repo_for(db, provider.provider_type.value, model.model_id)
     card = media_rate_card(model, repo)
     if endpoint == "images/generations":
         return estimate_image_cost(
@@ -210,17 +251,18 @@ def media_cost_estimate(db: Session, provider, model, endpoint: str, options: di
     )
 
 
-def caching_for_model(db: Session, provider, model, conversation_id=None) -> caching_engine.CachingPlan:
+def caching_for_model(db: Session, provider, model, conversation_id=None, repo=_UNSET) -> caching_engine.CachingPlan:
     """Provider-aware prompt-cache plan for a freshly built adapter.
 
     Unsupported models get a disabled plan, so the request body is unchanged.
     OpenAI keys are stable per (provider, model) — conversation_id is accepted
-    for caller compat but never enters the key.
+    for caller compat but never enters the key. Pass the setup-resolved repo
+    to skip re-resolution (memoized per session either way).
     """
     if _is_media_model(model):
         return caching_engine.plan(provider.provider_type.value, supported=False)
     # SEAM: workspace model-entry (GET /internal/v1/model-entry).
-    repo = find_for_model(db, provider.provider_type.value, model.model_id)
+    repo = _repo_for(db, provider.provider_type.value, model.model_id, repo)
     return caching_engine.plan(
         provider.provider_type.value,
         supported=caching_engine.supports_prompt_caching(model, repo),
@@ -504,6 +546,34 @@ def _key_expired(key: ApiKey, now: datetime) -> bool:
     return False
 
 
+# Eligible-model set per API key: every chat/stream setup calls
+# _enforce_key_model (2 SELECTs: live providers + live models). Cached as id
+# strings for _ELIGIBLE_TTL_S. Revocation-by-disable/delete/expiry stays
+# immediate via _require_chat_key's live row checks — only permission-row
+# edits and provider/model deactivation lag up to the TTL. Those mutation
+# sites (keys/service.put_model_permissions, provider/model deactivation)
+# live outside this module, so invalidation here is TTL-only by design.
+# Follow-up for the owning lane: promote the key to services/cache/keys.py
+# and invalidate beside key_engine.invalidate_context(key_hash).
+_ELIGIBLE_TTL_S = 60
+_ELIGIBLE_CACHE_PREFIX = "tollma:gateway:eligible"
+
+
+def _eligible_cache_key(key: ApiKey) -> str:
+    return f"{_ELIGIBLE_CACHE_PREFIX}:{key.id}"
+
+
+def _eligible_model_ids(db: Session, key: ApiKey) -> frozenset:
+    """Cached id set backing _enforce_key_model. Misses rebuild from the
+    uncached _eligible_models (single source of truth — same allow/deny)."""
+    hit = cache_get_sync(_eligible_cache_key(key))
+    if isinstance(hit, dict) and isinstance(hit.get("ids"), list):
+        return frozenset(str(v) for v in hit["ids"])
+    ids = frozenset(str(m.id) for m in _eligible_models(db, key, key.user_id))
+    cache_set_sync(_eligible_cache_key(key), {"ids": sorted(ids)}, ttl=_ELIGIBLE_TTL_S)
+    return ids
+
+
 def _eligible_models(db: Session, key: ApiKey, user_id: uuid.UUID | None) -> list[AIModel]:
     """Models servable under `key`: allow-list ∩ provider live+active ∩
     model live+active. No permission ROWS at all means all live models in
@@ -563,14 +633,15 @@ def _enforce_key_model(db: Session, key: ApiKey | None, model_id: uuid.UUID) -> 
     """Requested model must be in the key's eligible set, else 403."""
     if key is None:
         return
-    if all(m.id != model_id for m in _eligible_models(db, key, key.user_id)):
+    if str(model_id) not in _eligible_model_ids(db, key):
         raise ForbiddenError(
             f"model_not_allowed: model {model_id} is not allowed for this API key"
         )
 
 
 def _chat_estimate(
-    db: Session, provider: Provider, model: AIModel, text: str, media_tokens: int = 0
+    db: Session, provider: Provider, model: AIModel, text: str, media_tokens: int = 0,
+    repo=_UNSET,
 ) -> tuple[int, Decimal]:
     """Pre-flight estimate for the key policy: prompt tokens + shared pricing.
 
@@ -585,7 +656,7 @@ def _chat_estimate(
     """
     tokens = estimate_tokens(text) + max(0, media_tokens)
     # SEAM: workspace model-entry (GET /internal/v1/model-entry).
-    repo = find_for_model(db, provider.provider_type.value, model.model_id)
+    repo = _repo_for(db, provider.provider_type.value, model.model_id, repo)
     cost = calculate(UsageTokens(prompt=tokens), prices_for_model(model, repo)).total_cost
     return tokens, cost
 

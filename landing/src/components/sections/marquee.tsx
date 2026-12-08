@@ -1,18 +1,28 @@
 "use client";
 
-// Infinite auto-scroll provider strip — runs on its own slow clock,
+// Infinite auto-scroll capability strip — runs on its own slow clock,
 // independent of page scroll. Pauses on hover AND keyboard focus; each
-// name brightens on hover. No customer claims: every name is a verified
-// adapter (or adapter class) from site.ts. Reduced-motion: static list.
+// name brightens on hover. Capability nouns only (no verbs of superiority,
+// no customer claims): every item names a shipped surface — gateway shapes
+// (public_gateway/router.py), governance (keys/budgets/guardrails), and
+// observability + agents (analytics/evals/agents/MCP). Reduced-motion:
+// static list.
 import { Container } from "@/components/ui/layout";
 import { useInViewToggle } from "@/lib/animations";
-import { PROVIDERS } from "@/lib/site";
 
 const NAMES = [
-  ...PROVIDERS.filter((p) => p.id !== "custom").map((p) => p.name),
-  "vLLM",
-  "Ollama",
-  "OpenAI-compatible",
+  "Chat Completions",
+  "Responses",
+  "Messages",
+  "Images",
+  "Video",
+  "Keys",
+  "Budgets",
+  "Guardrails",
+  "Analytics",
+  "Evals",
+  "Agents",
+  "MCP",
 ];
 
 export default function Marquee() {
@@ -34,7 +44,7 @@ export default function Marquee() {
     <section
       ref={ref}
       data-playing={playing}
-      aria-label="Providers"
+      aria-label="Capability ticker"
       className="marquee marquee-slow overflow-hidden border-b border-cream-line bg-cream"
     >
       <Container width="wide" className="flex items-center gap-8 py-5">

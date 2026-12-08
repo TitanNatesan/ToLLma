@@ -944,7 +944,7 @@ export function ProviderWizardModal({
                                 <span className="font-semibold text-xs truncate">{meta.name}</span>
                                 {isSelected && <Check className="size-3.5 ml-auto shrink-0" />}
                               </div>
-                              <span className={cn("text-[10px] mt-1 line-clamp-2", isSelected ? "text-zinc-300 dark:text-zinc-600" : "text-zinc-500")}>
+                              <span className={cn("text-[10px] mt-1 line-clamp-2", isSelected ? "text-white/80 dark:text-white/80" : "text-zinc-500")}>
                                 {meta.subtitle}
                               </span>
                               <span className="mt-auto flex flex-wrap gap-1 pt-1.5">
@@ -954,7 +954,7 @@ export function ProviderWizardModal({
                                     className={cn(
                                       "rounded px-1.5 py-0.5 text-[9px] font-medium",
                                       isSelected
-                                        ? "bg-white/15 text-white"
+                                        ? "bg-white/25 text-white"
                                         : "bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400",
                                     )}
                                   >

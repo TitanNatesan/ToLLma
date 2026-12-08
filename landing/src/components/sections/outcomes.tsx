@@ -3,7 +3,7 @@
 // Outcomes carousel — SCROLL-DRIVEN via a ~350vh sticky stage on md+ only:
 // the eyebrow + heading ride INSIDE the sticky viewport (pinned like a
 // ScrollTrigger pin — visible the whole time cards are shown, released when
-// the tall region ends), scroll progress selects slide 0→1→2→3 (thin
+// the tall region ends), scroll progress selects slide 0→1→2 (thin
 // progress ticks track the active slide), with a smooth switch (stat wipes
 // first, quote crossfades). The ← → buttons scroll to that slide's position
 // while a suppress flag keeps the scroll driver from hard-cutting the
@@ -11,12 +11,12 @@
 // the slides render as a static stacked list instead (no sticky, no
 // overflow-hidden clipping). Stats count up 0→value (1.2s ease-out) at 50%
 // visibility, once per activation; stacked cards enter staggered and drift
-// at 0.9/1.0/1.1/1.0 parallax; a mint gradient shifts behind at 0.1. Each
+// at 0.9/1.0/1.1 parallax; a mint gradient shifts behind at 0.1. Each
 // card carries an abstract mini-visual (aria-hidden, NOT a count — 6 dots /
 // 10 ticks / endpoint pulse) that runs once on entry then idles; cards lift
-// + stat weight shifts on hover. Slide 0 keeps verified site.ts-adjacent
-// copy; slides 1–3 carry DRAFT copy (see marks) with 200+/9000+ flagged
-// unverified below — never presented as verified facts.
+// + stat weight shifts on hover. All three slides carry code-backed copy
+// only — stats are product facts (403 status, 3 ledgers, 10 categories),
+// never marketing metrics.
 // Reduced-motion / no-JS: static slide 0, no sticky, final numbers.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Container } from "@/components/ui/layout";
@@ -44,50 +44,39 @@ export type OutcomeStat = {
   verified: boolean;
 };
 
-/* Four ordered outcomes. `verified:false` on the two unconfirmed draft
-   figures (200+, 9000+) — flagged in UI + report, never stated as fact. */
+/* Three code-backed outcomes. Stats are product facts, not marketing
+   metrics: 403 = the pre-provider deny status (limits), 3 = the per-request
+   ledgers (metadata/cost/tokens), 10 = guardrail categories
+   (models/guardrail.py). Visuals are abstract and aria-hidden. */
 export const OUTCOME_STATS: OutcomeStat[] = [
   {
-    display: "1",
-    countTo: 1,
+    display: "403",
+    countTo: 403,
     suffix: "",
-    label: "One Proxy",
+    label: "Budgets that stop spend",
     quote:
-      "One OpenAI-compatible endpoint for every provider — Chat Completions plus Responses.",
-    attr: "ToLLma · Providers",
+      "Daily, monthly, and lifetime caps trip a 403 before the provider is called — no overage, every denial on the ledger.",
+    attr: "ToLLma · Budgets",
     verified: true,
   },
-  /* DRAFT copy — unverified */
   {
-    display: "200+",
-    countTo: 200,
-    suffix: "+",
-    label: "API Providers",
-    quote:
-      "Every provider behind one OpenAI-compatible shape — swap APIs without rewriting calls.",
-    attr: "ToLLma · Providers",
-    verified: false,
-  },
-  /* DRAFT copy — unverified */
-  {
-    display: "9000+",
-    countTo: 9000,
-    suffix: "+",
-    label: "Models",
-    quote:
-      "Every model behind the same gateway — switch by name, never by SDK.",
-    attr: "ToLLma · Models",
-    verified: false,
-  },
-  /* DRAFT copy — unverified */
-  {
-    display: "∞",
-    countTo: null,
+    display: "3",
+    countTo: 3,
     suffix: "",
-    label: "Endless Integrations",
+    label: "Every request on the ledger",
     quote:
-      "Wire agents, tools, and pipelines once — every integration speaks the same protocol.",
-    attr: "ToLLma · Integrations",
+      "Metadata, cost, and token ledgers record every request — analytics and exports read the same rows.",
+    attr: "ToLLma · Request logs",
+    verified: true,
+  },
+  {
+    display: "10",
+    countTo: 10,
+    suffix: "",
+    label: "Guardrail categories",
+    quote:
+      "Policies enforced pre- and post-provider across 10 categories — monitor, warn, or block, with a trigger ledger.",
+    attr: "ToLLma · Guardrails",
     verified: true,
   },
 ];
@@ -134,9 +123,9 @@ function CountStat({ value, suffix = "" }: { value: number; suffix?: string }) {
 
 /* Per-card mini-visual: runs once on entry, then idles on CSS. Abstract and
    aria-hidden — dot/tick counts illustrate, they are NOT the card figures.
-   1 → provider dots light in sequence (PROVIDERS.length, verified);
-   2 → generic ticks fill; 0 + 3 → endpoint pulse (CSS-only).
-   Static finals under reduced-motion. */
+   0 → endpoint pulse (blocked/spend); 1 → provider dots (PROVIDERS.length,
+   verified); 2 → generic ticks (guardrail categories). Static finals under
+   reduced-motion. */
 function SlideVisual({ n }: { n: number }) {
   const [ref, seen] = useInViewOnce<HTMLDivElement>(0.4);
 
@@ -164,7 +153,6 @@ function SlideVisual({ n }: { n: number }) {
         {PROVIDERS.map((p, i) => (
           <span
             key={p.id}
-            title={p.name}
             className="viz-bit viz-dot"
             style={{ animationDelay: `${(i * 0.35).toFixed(2)}s` }}
           />
@@ -234,22 +222,15 @@ function OutcomeHeading() {
         data-reveal
         className="mx-auto mt-4 max-w-3xl text-center font-serif text-4xl font-medium tracking-tight text-coal md:text-5xl"
       >
-        One gateway. Every model. Fully governed.
+        One gateway. Every request governed.
       </h2>
     </>
   );
 }
 
-/* Subtle unverified-figures flag — keeps draft 200+/9000+ from reading as fact. */
-function DraftNote() {
-  return (
-    <p className="mt-6 text-center text-xs text-coal/45">
-      Draft figures — 200+ providers and 9000+ models are placeholders pending verification.
-    </p>
-  );
-}
+/* No unverified-figures flag: every stat on this band resolves to code. */
 
-const CARD_SPEEDS = [0.9, 1.0, 1.1, 1.0];
+const CARD_SPEEDS = [0.9, 1.0, 1.1];
 
 export default function Outcomes() {
   const [index, setIndex] = useState(0);
@@ -322,7 +303,7 @@ export default function Outcomes() {
       const total = el.offsetHeight - window.innerHeight;
       const rect = el.getBoundingClientRect();
       const v = total > 0 ? Math.min(1, Math.max(0, -rect.top / total)) : 0;
-      const next = v < 1 / 4 ? 0 : v < 2 / 4 ? 1 : v < 3 / 4 ? 2 : 3;
+      const next = v < 1 / 3 ? 0 : v < 2 / 3 ? 1 : 2;
       if (next === indexRef.current) return;
       if (phaseRef.current === "idle") {
         transitionTo(next);
@@ -468,7 +449,6 @@ export default function Outcomes() {
         <Container width="wide" className="relative pb-20 pt-20 md:pt-28">
           <OutcomeHeading />
           <div className="pt-12">{card}</div>
-          <DraftNote />
         </Container>
       ) : (
         <>
@@ -482,7 +462,6 @@ export default function Outcomes() {
               </Container>
               <div className="relative mt-8 w-full">
                 {card}
-                <DraftNote />
               </div>
             </div>
           </div>
@@ -498,7 +477,6 @@ export default function Outcomes() {
                 </Parallax>
               ))}
             </div>
-            <DraftNote />
           </div>
         </>
       )}

@@ -87,12 +87,27 @@ def _find_for_model_uncached(
             )
             if match is not None:
                 return match
-        # Fallback: any active entry whose provider model id canonicalizes the same.
-        for entry in db.scalars(
-            select(RepositoryModel).where(
-                RepositoryModel.is_active.is_(True), RepositoryModel.is_deleted.is_(False)
+        # Fallback: one bounded candidate probe instead of a Python walk over
+        # every active row. `%wanted%` is a superset of "canonical last segment
+        # == wanted" (the segment survives verbatim in the raw id:
+        # canonicalization only lowercases and folds separators outside it),
+        # so the exact canonical check below keeps identical match semantics.
+        # Ordered by model_key (deterministic) instead of scan order; the
+        # normal single-match case resolves to the same row either way.
+        if not wanted:
+            return None
+        like = f"%{_escape_like(wanted)}%"
+        candidates = db.scalars(
+            select(RepositoryModel)
+            .where(
+                RepositoryModel.is_active.is_(True),
+                RepositoryModel.is_deleted.is_(False),
+                RepositoryModel.provider_model_id.ilike(like, escape="\\"),
             )
-        ):
+            .order_by(RepositoryModel.model_key)
+            .limit(50)
+        )
+        for entry in candidates:
             if canonicalize(entry.provider_model_id).split("/")[-1] == wanted:
                 return entry
         return None
@@ -286,13 +301,17 @@ def suggest_payload(entry: RepositoryModel) -> dict[str, Any]:
 
 
 def stats(db: Session) -> dict[str, Any]:
-    base = select(RepositoryModel).where(RepositoryModel.is_deleted.is_(False))
-    total = db.scalar(select(func.count()).select_from(base.subquery())) or 0
-    active = db.scalar(select(func.count()).select_from(base.where(RepositoryModel.is_active.is_(True)).subquery())) or 0
-    deprecated = db.scalar(
-        select(func.count()).select_from(base.where(RepositoryModel.is_deprecated.is_(True)).subquery())
-    ) or 0
-    providers = db.scalar(select(func.count(func.distinct(RepositoryModel.provider))).where(RepositoryModel.is_deleted.is_(False))) or 0
+    # One table scan for all four aggregates (FILTER) instead of four separate
+    # COUNT scans; by_provider and last_run stay as their own queries.
+    not_deleted = RepositoryModel.is_deleted.is_(False)
+    total, active, deprecated, providers = db.execute(
+        select(
+            func.count().filter(not_deleted),
+            func.count().filter(not_deleted, RepositoryModel.is_active.is_(True)),
+            func.count().filter(not_deleted, RepositoryModel.is_deprecated.is_(True)),
+            func.count(func.distinct(RepositoryModel.provider)).filter(not_deleted),
+        )
+    ).one()
     by_provider = {
         row[0]: row[1]
         for row in db.execute(

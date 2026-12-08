@@ -86,7 +86,7 @@ type Layer = {
  * L03 unknown→401, disabled/expired/policy→403, resolves workspace +
  * budget pre-call. L04 rpm/rph/rpd + token caps, over-limit DENY with
  * Retry-After (429/403), NO queue. L05 10 categories, monitor/warn/block
- * (default warn), scope global/key. L06 provider/model hint resolution, 6
+ * (default warn), scope global/provider/key. L06 provider/model hint resolution, 6
  * families, wire→native, Gemini stream-only (no tools). L07 normalized to
  * unified result, re-emitted in requested wire shape. L08 metadata/cost/
  * token ledgers + encrypted bounded prompt/response captures, analytics
@@ -126,7 +126,7 @@ const LAYERS: Layer[] = [
     id: "guardrails", n: "05", lane: "request", title: "Guardrails",
     sub: "10 CATEGORIES",
     desc: "Ten categories; monitor / warn / block enforcement, default warn.",
-    lines: ["Warn by default", "Global/key scope"],
+    lines: ["Warn by default", "Global/provider/key"],
   },
   {
     id: "route", n: "06", lane: "request", title: "Route / translate",
@@ -150,7 +150,7 @@ const LAYERS: Layer[] = [
 
 /** Provider families (text names only). Gemini is stream-only (no tools). */
 const PROVIDERS: { id: string; name: string; note: string }[] = [
-  { id: "openai", name: "OpenAI", note: "+7 ADAPTERS" },
+  { id: "openai", name: "OpenAI", note: "TOOLS · STREAM" },
   { id: "anthropic", name: "Anthropic", note: "TOOLS · STREAM" },
   { id: "gemini", name: "Google Gemini", note: "STREAM-ONLY" },
   { id: "vertex", name: "Vertex AI", note: "STREAM-ONLY" },

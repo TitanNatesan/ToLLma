@@ -28,25 +28,38 @@ export const metadata: Metadata = {
   keywords: [
     "AI gateway",
     "LLM gateway",
+    "self-hosted AI gateway",
     "OpenAI-compatible",
     "Anthropic",
     "Gemini",
     "Bedrock",
-    "guardrails",
+    "virtual API keys",
+    "AI cost tracking",
+    "LLM guardrails",
+    "AI agents",
     "open source",
   ],
   openGraph: {
     type: "website",
     title: "ToLLma — One Gateway for All Your AI Models & Agents",
     description:
-      "One OpenAI-compatible endpoint for every provider, with keys, usage & cost tracking, guardrails, and org management. Apache 2.0.",
+      "One OpenAI-compatible endpoint for every provider, with keys, hard budgets, guardrails, usage & cost tracking, and org management. Apache 2.0.",
     siteName: "ToLLma",
+    images: [
+      {
+        url: "/icon-512.png",
+        width: 512,
+        height: 512,
+        alt: "ToLLma",
+      },
+    ],
   },
   twitter: {
     card: "summary_large_image",
     title: "ToLLma — One Gateway for All Your AI Models & Agents",
     description:
       "The open-source AI gateway for models and agents. Apache 2.0.",
+    images: ["/icon-512.png"],
   },
   icons: {
     icon: [
@@ -74,7 +87,6 @@ export const metadata: Metadata = {
         type: "image/png",
         media: "(prefers-color-scheme: dark)",
       },
-      { url: "/icon.svg?v=2", type: "image/svg+xml" },
     ],
     shortcut: "/favicon.ico?v=2",
     apple: [

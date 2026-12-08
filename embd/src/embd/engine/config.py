@@ -69,6 +69,10 @@ class EmbdConfig:
     query_prefix: str = ""       # operator override (bge retrieval setups)
     doc_prefix: str = ""
     min_free_gb: float = 5.0     # disk preflight floor for download/switch-fetch
+    # Text-embedding routing: "auto" | "tei" | "st". TEI only ever serves
+    # catalog models flagged tei_compatible; everything else stays on ST.
+    tei_url: str = "http://tei:80"
+    text_backend: str = "auto"
 
 
 def _resolve_device(raw: str) -> str:
@@ -144,6 +148,14 @@ def load_config() -> EmbdConfig:
     min_free_gb = _env_float("EMBD_MIN_FREE_GB", 5.0)
     if min_free_gb < 0:
         raise InvalidConfigurationError("EMBD_MIN_FREE_GB must be >= 0")
+    tei_url = _env("EMBD_TEI_URL", "http://tei:80") or "http://tei:80"
+    if not tei_url.startswith(("http://", "https://")):
+        raise InvalidConfigurationError(
+            f"EMBD_TEI_URL must be an http(s) URL, got {tei_url!r}")
+    text_backend = (_env("EMBD_TEXT_BACKEND", "auto") or "auto").lower()
+    if text_backend not in ("auto", "tei", "st"):
+        raise InvalidConfigurationError(
+            f"EMBD_TEXT_BACKEND={text_backend!r} invalid (expected auto|tei|st)")
     return EmbdConfig(
         model_id=model_id, revision=revision, cache_dir=cache_dir,
         device=_resolve_device(_env("EMBD_DEVICE", "auto")),
@@ -156,4 +168,6 @@ def load_config() -> EmbdConfig:
         query_prefix=query_prefix,
         doc_prefix=doc_prefix,
         min_free_gb=min_free_gb,
+        tei_url=tei_url,
+        text_backend=text_backend,
     )

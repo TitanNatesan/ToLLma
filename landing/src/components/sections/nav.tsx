@@ -1,15 +1,17 @@
 "use client";
 
 // Floating dynamic-island navbar: a centered liquid-glass pill, detached
-// from the viewport top. At the top (or whenever the island is hovered /
-// focused / tapped open) it shows everything — wordmark, all section
-// links, API Docs and Get Started. While scrolled down and idle it
-// collapses to just the wordmark, the current scroll-spy section, and Get
-// Started. No progress line. The collapse/expand is a smooth FLIP-measured
-// width glide (curtain reveal, exact widths, no snapping) plus a crossfade
-// between the link row and the section label; transform/opacity-only
-// otherwise. Static full nav under reduced motion (no collapse —
-// everything stays visible).
+// from the viewport top. Slimmer and visually secondary to the hero —
+// compact min-height, tighter gaps, refined type scale, hairline border +
+// soft ambient shadow over the restrained GlassSurface frost (no stronger
+// glassmorphism). At the top (or whenever the island is hovered / focused /
+// tapped open) it shows everything — wordmark, all section links, and Get
+// Started. While scrolled down and idle it collapses to just the wordmark,
+// the current scroll-spy section, and Get Started. No progress line. The
+// collapse/expand is a smooth FLIP-measured width glide (curtain reveal,
+// exact widths, no snapping) plus a crossfade between the link row and the
+// section label; transform/opacity-only otherwise. Static full nav under
+// reduced motion (no collapse — everything stays visible).
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { MagneticButton } from "@/components/ui/magnetic-button";
@@ -182,18 +184,20 @@ export default function Nav() {
 
   return (
     <>
-      <header className="pointer-events-none fixed inset-x-0 top-3 z-50 flex justify-center px-4 sm:top-4">
+      <header className="pointer-events-none fixed inset-x-0 top-2.5 z-50 flex justify-center px-3 sm:top-4 sm:px-4">
         <nav
           aria-label="Primary"
           onMouseEnter={() => setHovered(true)}
           onMouseLeave={() => setHovered(false)}
           onFocus={() => setFocused(true)}
-          onBlur={() => setFocused(false)}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocused(false);
+          }}
           onClick={() => {
             // Touch: tapping the collapsed island expands it.
             if (!expanded) setTouchOpen(true);
           }}
-          className={`pointer-events-auto relative isolate flex max-w-full items-center gap-3 rounded-full px-4 py-2 text-coal transition-[padding] duration-300 ease-out sm:gap-4 sm:px-5 sm:py-2.5 ${
+          className={`pointer-events-auto relative isolate flex max-w-full items-center gap-2 rounded-full border border-white/60 px-3 py-2 text-coal shadow-[0_12px_32px_-16px_rgba(23,25,20,0.28),0_2px_8px_-4px_rgba(23,25,20,0.1)] transition-[padding,box-shadow] duration-300 ease-out sm:gap-3 sm:px-4 sm:py-2 min-h-[3rem] sm:min-h-[3.25rem] ${
             expanded ? "" : "cursor-pointer"
           }`}
         >
@@ -214,11 +218,11 @@ export default function Nav() {
             <img
               src={tollmaInk.src}
               alt=""
-              width={28}
-              height={28}
-              className="size-[28px]"
+              width={26}
+              height={26}
+              className="size-[26px]"
             />
-            <span className="hidden text-[1.05rem] font-semibold tracking-tight min-[400px]:inline">
+            <span className="hidden text-[1rem] font-semibold tracking-[-0.01em] min-[400px]:inline sm:text-[1.02rem]">
               ToLLma
             </span>
           </Link>
@@ -230,11 +234,11 @@ export default function Nav() {
           <div ref={foldRef} className="island-fold min-w-0">
             <div className="relative">
               <div
-                className={`items-center gap-4 whitespace-nowrap transition-opacity duration-200 lg:gap-6 ${
+                className={`items-center whitespace-nowrap transition-opacity duration-200 ${
                   expanded ? "flex opacity-100 max-lg:hidden" : "hidden"
                 }`}
               >
-                <ul className="flex items-center gap-1 lg:gap-3">
+                <ul className="flex items-center gap-0.5 lg:gap-1">
                   {LINKS.map((l) => {
                     const isActive = active === l.id;
                     return (
@@ -247,7 +251,7 @@ export default function Nav() {
                             setTouchOpen(false);
                             setOpen(false);
                           }}
-                          className={`nav-link nav-link-light nav-link-glass text-[0.95rem] font-medium transition-opacity hover:opacity-80 ${
+                          className={`nav-link nav-link-light nav-link-glass text-[0.9rem] font-medium tracking-[-0.005em] transition-opacity hover:opacity-80 lg:text-[0.93rem] ${
                             isActive ? "text-coal" : "text-coal/70"
                           }`}
                         >
@@ -267,9 +271,9 @@ export default function Nav() {
               >
                 <Link
                   href={current.href}
-                  aria-current={active ? "true" : undefined}
+                  aria-current={active === current.id ? "true" : undefined}
                   onClick={(e) => e.stopPropagation()}
-                  className="truncate text-[0.95rem] font-medium text-coal/75"
+                  className="truncate text-[0.9rem] font-medium tracking-[-0.005em] text-coal/75"
                 >
                   {current.label}
                 </Link>
@@ -278,7 +282,7 @@ export default function Nav() {
           </div>
 
           <MagneticButton strength={5} className="shrink-0">
-            <span className="btn-shine inline-flex shrink-0 items-center rounded-full border border-white/20 bg-coal px-4 py-1.5 text-[0.85rem] font-semibold text-cream shadow-[0_2px_10px_rgba(23,25,20,0.25)] transition-transform duration-150 ease-out active:scale-[0.98] sm:px-5 sm:py-2 sm:text-[0.9rem]">
+            <span className="btn-shine inline-flex shrink-0 items-center rounded-full border border-white/20 bg-coal px-4 py-[0.55rem] text-[0.85rem] font-semibold tracking-[-0.005em] text-cream shadow-[0_2px_10px_rgba(23,25,20,0.25)] transition-transform duration-150 ease-out active:scale-[0.98] sm:px-5 sm:py-[0.6rem] sm:text-[0.875rem]">
               <Link
                 href={GET_STARTED_URL}
                 onClick={(e) => e.stopPropagation()}
@@ -301,7 +305,7 @@ export default function Nav() {
                 ref={toggleRef}
                 type="button"
                 tabIndex={expanded ? 0 : -1}
-                className="inline-flex size-10 items-center justify-center rounded-full text-coal"
+                className="inline-flex size-9 items-center justify-center rounded-full text-coal"
                 aria-expanded={open}
                 aria-controls="nav-mobile-panel"
                 aria-label={open ? "Close menu" : "Open menu"}
@@ -322,14 +326,14 @@ export default function Nav() {
         <div
           id="nav-mobile-panel"
           ref={panelRef}
-          inert={!open}
-          className={`fixed inset-x-4 top-[72px] z-50 grid transition-[grid-template-rows,opacity] duration-300 ease-out lg:hidden ${
+          {...(!open ? { inert: true } : {})}
+          className={`fixed inset-x-4 top-[68px] z-50 grid transition-[grid-template-rows,opacity] duration-300 ease-out lg:hidden ${
             open ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
           }`}
         >
           <div className="overflow-hidden">
             <div
-              className={`relative isolate flex flex-col gap-1 rounded-3xl p-3 text-coal ${
+              className={`relative isolate flex flex-col gap-0.5 rounded-3xl p-3 text-coal ${
                 open ? undefined : "invisible"
               }`}
             >
@@ -375,6 +379,9 @@ export default function Nav() {
       <style>{`
         .nav-link-light::after { background: currentColor; }
         .island-fold { overflow: hidden; }
+        @media (prefers-reduced-motion: reduce) {
+          header nav, header nav *, #nav-mobile-panel, #nav-mobile-panel * { transition: none !important; }
+        }
       `}</style>
     </>
   );

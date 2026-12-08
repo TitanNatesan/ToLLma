@@ -5568,3 +5568,152 @@ Full end-to-end browser validation: 28-module inventory; Waves A–H executed wi
 - 15 defects filed (D1–D15): 9 FIXED-RETESTED (D1 login 503, D4 blocked render, D5 importance, D6 eval unwrap, D8 failed metering, D9 reattach, D10 spec race, D11 draft persist, restart key_id), 1 genuine open defect D3 (in-session relogin strand — code exonerated, workaround documented), 2 blocked on fixtures (D14 admin, D12 live), 2 accepted limitations (D7 eval delete, D15 org delete), 1 spec quarantine (NAV-SPEC flake), D2 intended-gated.
 - E2E: 220 pass full run; post-fix targeted reruns green (auth-provider, composer-reload, generation, restart, palette-logout un-skipped); remaining reds env-blocked or quarantined with evidence.
 - Verdict: CONDITIONAL GO (D3 + admin creds + live-infra decisions). See docs/quality/manual-ui-testing/UI_FINAL_ACCEPTANCE_REPORT.md. Staged, uncommitted; .env never touched.
+
+## 2026-12-02 - Landing page content revamp COMPLETE (competitor research + audit + rewrite, uncommitted)
+
+### Requirement
+Research the current market, audit actual ToLLma capabilities, define positioning, and completely update the landing page content (landing/**) to reflect verified product capabilities — no fabricated claims, no invented metrics/links/pricing.
+
+### Implementation Summary
+- Phase 1 research (general lane): 12 competitors classified (direct LiteLLM/Portkey; partial OpenRouter/Helicone/Vercel/Cloudflare; adjacent Langfuse/LangSmith/Open WebUI/Lago/OpenMeter; enterprise-oss Kong), official-source evidence with access dates + confidence, pricing/licensing table → docs/market-research/COMPETITOR_RESEARCH.md.
+- DISCOVER mapping (explore lane): landing app location (landing/src/app/page.tsx 10-section order, site.ts placeholder links, metadata strong but no robots/sitemap/og-image), product surface pointers (frontend ~30 routes, backend ~50 routers, rust 18 files, compose 13 services).
+- Phase 3 audit (4 parallel read-only lanes): backend ~45-router capability table (gateway/public/media/routing/limits/costing/idempotency/health/embeddings/OCR/budgets/analytics/orgs/guardrails/prompt-logging/privacy/legal/tools/agents/evals; absences: no SSO/SAML/OIDC/SCIM, no Stripe/billing, no webhooks, no SDK/CLI, Python gateway legacy, Rust NOT serving); frontend all-routes verified (trust/legal partial honest states); rust ACTIVE (SSE/limits/costing/guardrails-deterministic/idempotency/breaker) vs PORTED-INERT (ingress/upstream/spend/auth/ledger behind cutover); db/license single head db02_db11, 93 tables, Apache-2.0 (rust/Cargo.toml license-field gap flagged).
+- Synthesis (general lane): COMPETITIVE_GAP_ANALYSIS.md (30-row A–G matrix), TOLLMA_PRODUCT_CAPABILITY_AUDIT.md, TOLLMA_POSITIONING_AND_MESSAGING.md, LANDING_PAGE_CONTENT_PLAN.md. Conflicts resolved code-wins (package tollms not tollma; site.ts guardrail constants vs guardrail.py; README section list stale).
+- BUILD (general lane, landing/** only): truth fix (site.ts deterministic/warn/global-provider-key), per-section verified copy, localhost /v1 curl example, extended keywords, OG image → /icon-512.png, robots.txt + sitemap.xml, lint script next-lint→tsc (Next 16). No new deps, design preserved, placeholders kept with on-page honesty note.
+- Fix round: 5 reviewer minors (icon.svg entry dropped, ledger label reworded, five-families count, ToLLma casing, capability-ticker label) + skip-link escalation ACCEPTED (href="#top" + main#top already satisfies intent).
+- Closeout (general lane): LANDING_PAGE_CONTENT_CHANGELOG.md + FINAL_LANDING_PAGE_REVAMP_REPORT.md.
+
+### Files Changed
+- Created: docs/market-research/{COMPETITOR_RESEARCH,COMPETITIVE_GAP_ANALYSIS,TOLLMA_PRODUCT_CAPABILITY_AUDIT,TOLLMA_POSITIONING_AND_MESSAGING,LANDING_PAGE_CONTENT_PLAN,LANDING_PAGE_CONTENT_CHANGELOG,FINAL_LANDING_PAGE_REVAMP_REPORT}.md.
+- Modified (landing/**, staged per lane, uncommitted): lib/site.ts, sections/{hero,marquee,what-we-do,outcomes,platform,solutions,knowledge,get-started,closing}.tsx, app/layout.tsx, package.json; new public/robots.txt + public/sitemap.xml.
+
+### Testing Performed
+- landing npm run lint exit 0 + npm run build exit 0 (static export, /icon.svg route live).
+- Tester browser QA: static serve 200s (/, robots.txt, sitemap.xml), 10/10 sections render desktop + 390px mobile, metadata/OG correct, zero page-attributable console errors, zero 404s, placeholder policy disclosed — PASS.
+- Reviewer: APPROVED (5 minors) → re-check 6/6 CONFIRMED incl. skip-link ACCEPT → final APPROVED, zero outstanding.
+
+### Architecture Notes
+- landing/** is prompt-scoped general ownership (frontend agent owns frontend/** only); static-export contract preserved (output export, basePath).
+- Code-wins rule held throughout: site.ts constants corrected to backend guardrail.py; Rust edge never positioned as live; gateway key mandate and 4-adapter scope stated honestly.
+
+## 2026-12-03 - Landing what-we-do animated SVG enhancement COMPLETE (uncommitted)
+
+### Requirement
+Transform the three static vignettes in the Introduction to Gateway Management section (#what-we-do) into premium animated interactive SVG pipelines (Secure auth, Govern policy engine, Observe monitoring). Scope strictly single-file; preserve all copy/composition; rest of page untouched.
+
+### Implementation Summary
+- DISCOVER (explore lane): section identity verified (what-we-do.tsx:211-215, 297 lines); 4 inline SVG components (Glyph + 3 static 200x92 vignettes); motion via CSS hover + anime.js shared lib; no framer-motion; scope boundary (tokens/globals/lib/page/nav/neighbors must NOT be touched).
+- BUILD (general lane, what-we-do.tsx ONLY): SecureVisual (248x100: client→key→auth checkpoint w/ ring pulse→hash→policy→gateway→isolated vault, accept 5.2s + coral reject 15.6s packets, 6-stage click cycle); GovernVisual (248x104: request→budget abstract bar→guardrail→diamond→allow/warn/block 6.3s staggered packets, click Allow→Warn→Block); ObserveVisual (248x108: feed dots→pipeline→6 scaleY bars + 2-path sparkline crossfade + 3 capped ledger rows + trunk packet, click Requests→Usage→Cost). Pure CSS offset-path + transform/opacity keyframes, desynced loops; click state via useState only (no per-frame setState, no timers); aria-hidden decoratives, role=button + Enter/Space + aria-live + text tips (never color-only); reduced-motion kill-switch (full static, packets hidden); palette via currentColor + mint/coral/warm vars; dot-grid bg + min() widths kept.
+- FIX (general lane): reviewer minor — 6 packet fallback cx/cy 0,0 → actual path starts (Secure 20,50; Govern 16,48; Observe 14,48).
+
+### Files Changed
+- landing/src/components/sections/what-we-do.tsx ONLY (vignettes + inline <style> + useState; copy/grid/Parallax/reveal/Glyph/COLS/site.ts untouched). Uncommitted per standing rule.
+
+### Testing Performed
+- landing npm run lint exit 0 + npm run build exit 0 (pre- and post-fix).
+- Tester browser QA (static out/ serve): 200s; 3/3 state cycles + wrap + tips; hover tips never cover art; Enter/Space keyboard; reduced-motion complete static zero-motion; 1440 3-up / 768 / 390 stacked, no overflow/collisions; copy intact; zero page console errors — PASS, zero defects.
+- Reviewer: APPROVED (scope/SVG/technique/reduced-motion/a11y/no-claims/no-deps all PASS) → minor fixed → no re-review requested (cosmetic coordinate-only change, build-green).
+
+### Architecture Notes
+- One technique (CSS offset-path) across all three; SSR/no-JS base fully composed; single-file containment preserved shared tokens/globals; no new dependencies.
+
+## 2026-12-03 - Landing hero section reverted (user request), compat fix, build green
+
+### Requirement
+Revert hero section changes ONLY; keep all other landing work (Dec-03 what-we-do animated SVGs, Dec-02 content revamp) intact.
+
+### Implementation Summary
+- Baseline (general lane, read-only git first): branch rust-dev; 14 modified unstaged files; hero attribution = landing/src/components/sections/hero.tsx ONLY (658 changed lines; no hero-scene/gateway/HERO_PROGRESS paths dirty). Ruling: UNCOMMITTED → checkout-from-HEAD applied to hero.tsx only, zero hand edits.
+- Post-revert: hero.tsx clean; other 13 modified files (incl. what-we-do.tsx) + untracked docs/robots/sitemap unchanged. No commits/pushes/resets.
+- Compat break exposed by revert: restored HEAD hero.tsx:44 compared scope against '"api_key"' while site.ts POLICY_SCOPE is '"global" | "provider" | "key"' (Dec-02 truth fix) → TS2367, lint exit 2 / build exit 1. Fix (general lane, one line): "api_key" → "key" (per-key display intent verified from :50, matches site.ts:105). No other files touched.
+
+### Testing Performed
+- landing npm run lint exit 0 + npm run build exit 0 post-fix (Next 16.3.5, 4/4 static pages).
+
+### Architecture Notes
+- Revert was checkout-only (no re-authoring); compat fix preserves runtime meaning against current site.ts truth. site.ts truth fix intentionally kept (what-we-do Govern copy depends on it).
+
+## 2026-12-03 - Provider contrast + Select rewrite + personal-budgets removal COMPLETE (verified, uncommitted)
+
+### Requirement
+User-directed triple fix: (1) unreadable text on selected Add-Provider card; (2) delete + rewrite shared dropdown so content renders under its input; (3) remove personal-workspace Budgets module, keep org budgets intact.
+
+### Implementation Summary
+- DISCOVER (explore lane): wizard contrast owners (:947 desc, :957 pills; pink hue = user theme override, fix in classes); Select is the shared component (17 caller files) vs one-off DropdownMenu/SelectField/CommandPalette (left alone); budgets removal boundary frontend-only (backend api/budgets also serves org/key pools — untouched).
+- BUILD (3 parallel frontend lanes, disjoint files): contrast → white-based selected text (text-white/80, bg-white/25 pills); Select.tsx full rewrite (no portals; absolute listbox in relative wrapper + flip-up measure; contract preserved); rm -rf frontend/src/app/budgets/** + PERSONAL_NAV + cmd-nav-budgets removals (org path, services/budgets.ts, types kept).
+- FIX (frontend lane): reviewer CHANGES_REQUIRED on Select (search-input focus invisible + 4 minors) → all fixed; re-check 5/5 CONFIRMED → final APPROVED. WS1 contrast + WS3 budgets APPROVED first pass.
+- TEST (tester lane, browser QA): wizard readable light+dark (screenshots); Select anchored under trigger in 3 contexts + keyboard/search/Escape; personal /budgets → 404; org ?section=budgets intact (cap/allocate/edit/403); budgets.spec.ts retargeted to org surface 6/6; organizations.spec.ts 14/14; tsc/eslint/vitest green on mission files. Non-mission notes: navigation long-test flakes (chronic env), auth.spec tsc details-arg (fixed in perf mission via test.slow()).
+
+### Files Changed
+- frontend/src/app/providers/components/ProviderWizardModal.tsx (:947/:957)
+- frontend/src/components/ui/Select.tsx (rewrite + 5 review fixes)
+- Deleted frontend/src/app/budgets/** (6 files); SidebarNavigation.tsx; CommandPalette.tsx
+- frontend/e2e/budgets.spec.ts (retargeted, tester-owned). Uncommitted; backend/** untouched.
+
+### Testing Performed
+- tsc 0 + eslint 0 + vitest green; Playwright mission-qa 6/6 (scratch, deleted); budgets.spec 6/6; organizations 14/14; reviewer final APPROVED, zero outstanding.
+
+## 2026-12-03 - E2E email decontamination COMPLETE (no live email in tests, reviewed, green)
+
+### Requirement
+Performance-mission mandate: Playwright + Python tests must never send actual email; use outbox/DB-token/inbox-UI/mocked branches. Fix the 3 e2e specs with live Gmail/SMTP dependence (platform-qa, org-validation, auth) + extend backend no-touch guard.
+
+### Implementation Summary
+- Baseline: backend already outbox-clean (route_email suppression + outbox); live hits were platform-qa.spec (Gmail waits, 600s budget), org-validation.spec (SMTP-timed waits + header contradiction), auth.spec (env-conditional SMTP branches).
+- Patches (scribe lanes, tester sessions hold no write tool — documented exception): DIALOG_TIMEOUT=20000 replacing 90s EMAIL_TIMEOUT; outbox/inbox/DB-token patterns; new SMTP-down mock test; _Boom guard extended to invite/resend/request-approved kinds; quarantine comments on 3 delenv sites.
+- Fix loop (debugger-diagnosed, all TEST-GAP, zero product changes): mock shape gaps (session cookie, /auth/me, 7 fan-out stubs incl. notifications exact-path — glob * doesn't cross / — + refresh stub); storageState leak + missing age-check in scenario 3 (→ clearCookies + age-confirm + identity assert); wrong-page invite checks (→ public /invite/[token] + inbox route); unconfirmed reject dialog (→ confirm click); row-locator span→row scoping (3 sites); drawer-first Assign-sets pattern (+ confirms + reopen); overlay-safe clicks via clickCoveredButton.
+- New checked-in helper backend/scripts/mint_verify.py (production token path minus email send; no-send proven) replacing lost /tmp artifact; spec rewired to scripts/ path.
+- Verification: test_email_routing.py 6/6; auth.spec 8/8; org-validation.spec 10/10; platform-qa.spec 15/15; tsc clean; grep zero EMAIL_TIMEOUT; reviewer APPROVED (no live path, no weakened coverage, test-only scope; 2 minors + 1 info noted, non-blocking).
+
+### Files Changed (test-only + 1 helper, uncommitted)
+- frontend/e2e/{auth,org-validation,platform-qa}.spec.ts; backend/tests/test_email_routing.py; NEW backend/scripts/mint_verify.py.
+
+### Architecture Notes
+- Tester subagents in this environment hold no file-write tool (evidenced twice) → scribe-via-general pattern with verbatim hunks + independent tester runs + reviewer gate. Watch for Playwright glob `*` not crossing `/`; dev-overlay hit-test interference on bottom-left rail (use clickCoveredButton); same-document goto doesn't refetch (reload or remount needed).
+
+## 2026-12-03 - Performance mission: baselines + audits COMPLETE (optimizations in flight, tests deferred)
+
+### Requirement
+Mission Phase 1-4: environment baseline, module inventory, email decontamination (done above), DB/backend/rust/frontend performance audits, then optimize → verify loop.
+
+### Implementation Summary
+- Env baseline (general lane): branch rust-dev (dirty worktree, untouched); 9/9 services Up; :8000/:3000 readiness 200; .venv/.env ABSENT (verified); no k6/locust (stdlib harnesses only, no new deps); backend compose service is profile-gated monolith — run pytest via platform-workspace.
+- Inventory (explore lane): 44 frontend routes, 50 backend routers, 9 Rust routes; prior 28-module doc valid except /budgets removal (intentional personal-budgets deletion); email-test hit table drove the decontamination loop.
+- DB baseline (db lane, read-only): 68MB dev DB, single head db02_db11, 100% cache residency, no locks; follow-ups: model_repository full-table scans (4253 seq, 41.7M rows read), sync-job write churn, 425/504 indexes never scanned, 26.3% rollback rate (needs backend log correlation), 27 FKs without indexes incl. hot-path columns; plain EXPLAIN shows index use on hot paths at current scale.
+- Backend audit (backend lane, read-only): 5 P0 (uncached eligible-set loads, sync Valkey bridge ~8-12 RTTs + sleep retry, unbounded repo fallback walk, 3x per-request model resolution, up-to-3 dual-ledger SUMs per request), 8 P1 (sequential guardrail evaluators, LLM escalation cache bypass, prompt-logging ~6 queries/ledger write, serial image fan-out, blocking ffmpeg/disk in async path, compaction LLM in send path, repeated org resolution, usage-totals double scan, 3 extra queries/message insert, O(n) generation lock scan), 4 P2 — all code-evident, NEEDS-PROFILE for sizing.
+- Rust audit (rust lane, read-only): active-path findings (sequential Valkey RTTs ~20 worst-case, post-call reconcile before response, per-op connection acquire, blocking std Mutex, 3-4x body clones, multi-pass regex per policy) mostly mirror the Python P0s; bulk marked DEFERRED-TO-CUTOVER (gateway not serving traffic); parity risks listed (canonical bytes, SSE field order, fail-open polarities, breaker taxonomy).
+- Frontend audit (frontend lane, read-only): 3 P0 (per-token full-store setState + whole-workspace re-render, per-message N× query hooks, full markdown re-parse per chunk incl. KaTeX/highlight), 5 P1 (whole-store subscriptions, analytics 8-query fan-out, KeyAnalytics duplicate groupings + refetch storm, post-stream 6-key invalidation storm, unbound lists), 7 P2 (palette/search/sidebar per-render work, interval polling, timer leak after settle, bundle weight) + explicitly-checked no-finding list.
+- Optimizations implemented (tests DEFERRED to serialized gate to avoid pytest cross-talk): backend lane 1 (eligible-set cache 60s TTL + resolve-once memo + bounded LIKE fallback ≤50 rows); backend lane 2 (Valkey batch pipelines 8-12→3 RTTs + sleep removal; combined postgres aggregate 3→1; getdel atomic pop) with polarity-preservation checklist + tester mock-seam notes (test_limits mocks need _incr_many/_read_many under live Valkey).
+- Wave A UI: logged-out lane GREEN zero defects; authed lane CREDENTIAL_BLOCKED (TOLLMA_TEST_PASSWORD absent from all subagent envs + old session; user opted to create .venv/.env — awaiting file, then re-dispatch).
+
+### Files Changed
+None by audits (read-only). Optimization edits (uncommitted, tests deferred): services/model_repository/lookup.py, api/gateway/_shared.py, services/gateway/limits.py, services/gateway/key_policy.py.
+
+### Testing Performed
+- Baselines: compose ps 9/9, readiness 200s, SELECT-only DB stats, no writes anywhere.
+- No pytest runs yet (serialized VERIFY gate pending backend lane-1 completion + credential-independent).
+
+## 2026-12-08 - Inference migration (EMBD→TEI, OCR tuned) COMPLETE
+
+### Requirement
+Replace Python inference in embd/ocr with optimized engines chosen by benchmark: reduce latency, CPU, memory, startup, overhead; preserve accuracy, API compatibility, reliability.
+
+### Implementation Summary
+- Discovery (3 lanes): embd = FastAPI + sentence-transformers/torch, bge-small-en-v1.5 (rev 5c38ec7c…, 384d, 512 ctx, CLS+L2, cosine); ocr = FastAPI + PaddleOCR 3.7.0 PP-OCRv5 mobile det+rec; hardware CPU-only (Ryzen 7 5700U 8C/16T Zen2 AVX2, no AVX-512, no NVIDIA GPU, no Docker GPU passthrough, ~4.3GiB RAM avail, 152G disk).
+- Audit doc written (docs/architecture/inference/INFERENCE_ENGINE_MIGRATION_AUDIT.md) + fixed benchmark fixtures/harness under /tmp/inference-bench (self-authored synthetic, no sensitive data) + baseline measurements.
+- Research lane (official sources): TEI supports bge-small (BERT, /v1/embeddings, dynamic batching, /health /metrics, CPU ORT backend); bge ships a 133MB ONNX graph; RapidOCR carries the same PP-OCRv5 weights; PaddleOCR 3.x HPI still needs Paddle; Triton not justified; VLM OCR not viable on RAM.
+- Benchmark lanes (2cpu/2g caps): TEI cpu-1.10.1 singles p50 21-25ms (8x), batch32 1270-1434ms (4x), conc2 52-61ms (15x), identical vectors (cosine 1.0, max diff 1.5e-7), same retrieval metrics, 269MiB RSS, 940MB image, 0.75s startup. ORT fp32 parity singles/better conc2/worse batch32; ORT int8 REJECTED (recall 0.9→0.8, min cosine 0.9461). RapidOCR NO_MEANINGFUL_IMPROVEMENT (2.6-10x slower, worse fidelity, more memory). PaddleOCR tuning: threads=2 gives 37-49% lower p50, CER/WER identical; MKLDNN=true crashes (oneDNN kernel gap).
+- Selection: embd → TEI behind the embd compatibility adapter; ocr → retain PaddleOCR + OCR_CPU_THREADS=2; PDF path unchanged (backend pypdfium2).
+- Build (compose sole owner): tei service (pinned image+digest, internal only, 2g/2cpu, ro model cache, --auto-truncate, healthcheck), embd TEI routing (config EMBD_TEI_URL/EMBD_TEXT_BACKEND, catalog tei_compatible flag, runtime routing with shared dims guard, bounded semaphore, taxonomy mapping, sticky fallback only on unavailable), OCR thread env. Review loop: CHANGES_REQUIRED (2 Majors: boot deadlock via depends_on; over-length sticky disable + truncation; 6 Minors) → all fixed → re-review APPROVED 9/9, no regressions. Tester wrote hermetic TEI tests (9 new + 34 existing green).
+- 8 mission docs written under docs/architecture/inference/ (audit, benchmarks, architecture, embedding report, OCR report, performance comparison, test results, final report).
+
+### Files Changed (uncommitted)
+- embd/src/embd/engine/{tei.py (new), config.py, catalog.py, runtime.py, manager.py}; embd/tests/test_tei_routing.py (new).
+- docker-compose.yml (tei service + embd env + ocr OCR_CPU_THREADS=2); .env.example (EMBD_TEI_URL, EMBD_TEXT_BACKEND).
+- docs/architecture/inference/*.md (8 files).
+
+### Testing Performed
+- Backend embd contract suites 134 passed / 16 skipped (8 files) + failover matrix 32 passed; embd hermetic 9 new + 34 existing passed; live spot-check 384d unit-norm 41ms; ocr recreated healthy with threads=2; TEI healthy offline from volume; reviewer final APPROVED.
+
+### Architecture Notes
+- platform-workspace → embd API → TEI stays an implementation detail; image/multimodal + non-compatible models remain ST; empty inputs stay ST; no host ports; no new Python deps (httpx reused). Known limitations: warm-only measurements, only bge TEI-compatible, auto fallback sticky until restart, embd image lacks pytest (tests run ephemerally), tei healthcheck curl unverified offline.

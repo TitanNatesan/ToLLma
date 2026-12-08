@@ -47,7 +47,6 @@ Fail-open / fail-closed policy (deliberate):
 """
 
 import logging
-import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -218,27 +217,22 @@ async def _client_incr(key: str, amount: int, ttl: int | None) -> Any:
 
 
 def _cache_call(factory: Any, default: Any = None) -> Any:
-    """Run a cache coroutine through the sync bridge, warming it up once.
+    """Run a cache coroutine through the sync bridge (single attempt, no sleep).
 
-    The shared bridge starts its loop lazily; early calls can race that
-    start-up and come back empty even with a healthy Valkey. Until the first
-    warm-up cycle completes, retry a couple of times with a short pause so the
-    loop can come up. Once checked, an empty result is a genuine cache
-    miss/failure and is returned without further delay.
+    The request path must never block the event-loop thread on retry sleeps:
+    one bounded bridge call, then the caller's fail-open/fail-closed default.
+    An empty result is a genuine cache miss/failure. Polarity is unchanged —
+    every caller treats ``None`` exactly as before.
     """
     global _bridge_checked
-    attempts = 1 if _bridge_checked else 3
-    for attempt in range(attempts):
-        try:
-            value = call_sync(factory(), default=None)
-        except Exception:
-            logger.warning("limits: cache call failed", exc_info=True)
-            value = None
-        if value is not None:
-            _bridge_checked = True
-            return value
-        if attempt + 1 < attempts:
-            time.sleep(0.05)  # let the lazily started bridge loop come up
+    try:
+        value = call_sync(factory(), default=None)
+    except Exception:
+        logger.warning("limits: cache call failed", exc_info=True)
+        value = None
+    if value is not None:
+        _bridge_checked = True
+        return value
     _bridge_checked = True
     return default
 
@@ -279,6 +273,107 @@ async def _client_set_zero(key: str) -> Any:
 
 def _set_counter_zero(key: str) -> None:
     _cache_call(lambda: _client_set_zero(key))
+
+
+# --- batched fast path (one bridge round-trip per op set) --------------------
+# The request path previously crossed the sync bridge once per counter (8-12
+# sequential Valkey round-trips per chat setup, each blocking the event-loop
+# thread inside manager.call_sync). These helpers pack one op set into a
+# single pipeline executed through a single bridge call. Anything unavailable
+# (``None``) falls back to the legacy per-key helpers below, which stay the
+# reference implementation — and the degraded path — unchanged.
+
+
+async def _client_incr_many(items: list[tuple[str, int, int | None]]) -> list[int] | None:
+    """One MULTI/EXEC round-trip for many INCRBY (+EXPIRE nx). None = no client."""
+    client = await get_manager().resolved_client()
+    if client is None:
+        return None
+    pipe = client.pipeline(transaction=True)
+    for key, amount, ttl in items:
+        pipe.incrby(key, amount)
+        if ttl is not None:
+            pipe.expire(key, ttl, nx=True)
+    results = await pipe.execute()
+    out: list[int] = []
+    idx = 0
+    for _, _, ttl in items:
+        out.append(int(results[idx]))
+        idx += 1 + (1 if ttl is not None else 0)
+    return out
+
+
+def _incr_many(items: list[tuple[str, int, int | None]]) -> list[int | None] | None:
+    """Batched counter increments; None = cache unavailable (fail open)."""
+    if not items:
+        return []
+    values = _cache_call(lambda: _client_incr_many(items))
+    if values is None:
+        logger.warning(
+            "limits: batched counter increment unavailable (%d keys); failing open", len(items)
+        )
+        return None
+    return list(values)
+
+
+def _rollback_many(items: list[tuple[str, int]]) -> None:
+    """Undo a batch reservation in one round-trip; per-key fallback on failure."""
+    if not items:
+        return
+    values = _incr_many([(key, -amount, None) for key, amount in items])
+    if values is None:
+        for key, amount in items:
+            try:
+                _incr_counter(key, -amount)
+            except Exception:
+                logger.warning("limits: rollback failed for %s", key, exc_info=True)
+
+
+async def _client_mget_raw(keys: list[str]) -> Any:
+    """Raw MGET for INCRBY counters (no payload decoding). None = no client."""
+    client = await get_manager().resolved_client()
+    if client is None:
+        return None
+    return await client.mget(keys)
+
+
+def _read_many(keys: list[str]) -> list[int | None] | None:
+    """One MGET round-trip for raw counters. None = transport unavailable."""
+    if not keys:
+        return []
+    raw = _cache_call(lambda: _client_mget_raw(keys))
+    if raw is None:
+        return None
+    out: list[int | None] = []
+    for key, value in zip(keys, raw):
+        if value is None:
+            out.append(None)  # missing key, same as _read_counter
+            continue
+        try:
+            out.append(int(value))
+        except (TypeError, ValueError):
+            logger.warning("limits: unparsable counter %r at %s; treating as unknown", value, key)
+            out.append(None)
+    return out
+
+
+async def _client_set_many_zero(keys: list[str]) -> Any:
+    """One round-trip to clamp several over-refunded counters to zero."""
+    client = await get_manager().resolved_client()
+    if client is None:
+        return None
+    pipe = client.pipeline(transaction=True)
+    for key in keys:
+        pipe.set(key, 0, keepttl=True)
+    return await pipe.execute()
+
+
+def _set_many_zero(keys: list[str]) -> None:
+    if not keys:
+        return
+    if _cache_call(lambda: _client_set_many_zero(keys)) is None:
+        for key in keys:
+            _set_counter_zero(key)
 
 
 class _Applied:
@@ -373,7 +468,203 @@ def _check_money(
     return None
 
 
+@dataclass
+class _Spec:
+    """One ordered limit dimension: window (rate) or money (budget) reserve."""
+
+    kind: str  # "window" | "money"
+    reason: str
+    key: str
+    limit: Any  # int | Decimal | None
+    amount: int  # window add / cost micros
+    window: int | None  # rate window seconds (windows only)
+    retry_after: int | None  # money caps only; windows derive it from epoch
+
+
+def _build_specs(
+    ctx: KeyContext,
+    now: datetime,
+    provider_id: Any,
+    model_id: Any,
+    provider: uuid.UUID | None,
+    model: uuid.UUID | None,
+    tokens: int,
+    cost_micros: int,
+    org_max_spend_usd: Decimal | None = None,
+) -> tuple[list[_Spec], int]:
+    """Ordered spec list mirroring the legacy `_evaluate_sequential` dimensions."""
+    policy = ctx.policy
+    epoch = int(now.timestamp())
+    specs: list[_Spec] = []
+    for reason in ("rpm", "rph", "rpd"):
+        window = _WINDOW_SECONDS[reason]
+        key = _window_key(ctx.key_id, reason, epoch, window)
+        specs.append(_Spec("window", reason, key, getattr(policy, reason), 1, window, None))
+    for reason in ("tpm", "tpd"):
+        window = _WINDOW_SECONDS[reason]
+        key = _window_key(ctx.key_id, reason, epoch, window)
+        specs.append(_Spec("window", reason, key, getattr(policy, reason), tokens, window, None))
+    override = None
+    if provider is not None or model is not None:
+        override = ctx.model_override(provider, model)  # type: ignore[arg-type]
+    if override is not None:
+        scope = _model_scope(provider_id, model_id)
+        for reason, amount in (("model_rpm", 1), ("model_tpm", tokens)):
+            base = reason.removeprefix("model_")
+            window = _WINDOW_SECONDS[base]
+            key = _window_key(ctx.key_id, base, epoch, window, scope=scope)
+            specs.append(
+                _Spec("window", reason, key, getattr(override, base), amount, window, None)
+            )
+    specs.append(
+        _Spec(
+            "money", "daily_spend", _daily_spend_key(ctx, now), policy.daily_spend_limit,
+            cost_micros, None, _seconds_until_utc_day_end(now),
+        )
+    )
+    specs.append(
+        _Spec(
+            "money", "monthly_spend", _monthly_spend_key(ctx, now), policy.monthly_spend_limit,
+            cost_micros, None, _seconds_until_utc_month_end(now),
+        )
+    )
+    specs.append(
+        _Spec("money", "budget", _spend_key(ctx, now), policy.max_budget_usd, cost_micros, None, None)
+    )
+    if override is not None and override.max_budget is not None:
+        specs.append(
+            _Spec(
+                "money", "model_budget", _model_spend_key(ctx, provider_id, model_id, now),
+                override.max_budget, cost_micros, None, None,
+            )
+        )
+    elif ctx.org_id is not None:
+        specs.append(
+            _Spec(
+                "money", "org_budget", _org_spend_key(ctx.org_id),
+                org_max_spend_usd, cost_micros, None, None,
+            )
+        )
+    return specs, epoch
+
+
+def _window_denial(spec: _Spec, epoch: int) -> LimitsDecision:
+    return LimitsDecision(
+        allowed=False, reason=spec.reason, retry_after=_retry_after(epoch, spec.window or 60)
+    )
+
+
+def _money_denial(spec: _Spec) -> LimitsDecision:
+    return LimitsDecision(
+        allowed=False, reason=spec.reason, retry_after=spec.retry_after, status_code=403
+    )
+
+
+def _evaluate_fast(specs: list[_Spec], epoch: int) -> tuple[bool, LimitsDecision | None]:
+    """Batched evaluation: one INCR pipeline (+ one MGET for zero-cost spends).
+
+    Returns ``(handled, decision)``. ``handled=False`` means the batch bridge
+    call found no cache — nothing was reserved — and the caller must run the
+    legacy sequential path. Comparisons, reasons, retry timings, and the
+    fail-open polarity mirror `_check_window` / `_reserve_money` exactly.
+    """
+    wanted = [spec for spec in specs if spec.limit is not None and spec.limit > 0 and spec.amount > 0]
+    values = _incr_many(
+        [(spec.key, spec.amount, spec.window if spec.kind == "window" else None) for spec in wanted]
+    )
+    if values is None:
+        return False, None
+    by_key = {spec.key: value for spec, value in zip(wanted, values)}
+    zero_money = [
+        spec
+        for spec in specs
+        if spec.kind == "money" and spec.limit is not None and spec.limit > 0 and spec.amount <= 0
+    ]
+    zero_vals = _read_many([spec.key for spec in zero_money]) if zero_money else []
+    if zero_vals is None:
+        logger.warning("limits: spend pre-read unavailable; failing open")
+        zero_vals = [None] * len(zero_money)
+    by_zero = {spec.key: value for spec, value in zip(zero_money, zero_vals)}
+    applied = [(spec.key, spec.amount) for spec in wanted]
+    try:
+        for spec in specs:
+            if spec.limit is None:
+                continue
+            if spec.limit <= 0:
+                # Denies before any cache touch, same as the legacy order.
+                _rollback_many(applied)
+                return True, (
+                    _window_denial(spec, epoch) if spec.kind == "window" else _money_denial(spec)
+                )
+            if spec.kind == "window":
+                if spec.amount == 0:
+                    continue  # nothing to add; mirrors _check_window
+                value = by_key.get(spec.key)
+                if value is None:
+                    logger.warning("limits: %s counter unavailable; failing open", spec.reason)
+                    continue
+                if value > spec.limit:
+                    _rollback_many(applied)
+                    return True, _window_denial(spec, epoch)
+            else:
+                micros = _to_micros(spec.limit)
+                if spec.amount <= 0:
+                    current = by_zero.get(spec.key)
+                    if current is None:
+                        logger.warning(
+                            "limits: spend counter %s unreadable; failing open", spec.key
+                        )
+                        continue
+                    if current > micros:
+                        _rollback_many(applied)
+                        return True, _money_denial(spec)
+                    continue
+                value = by_key.get(spec.key)
+                if value is None:
+                    logger.warning(
+                        "limits: spend counter %s unreadable; failing open", spec.key
+                    )
+                    continue
+                if value > micros:
+                    _rollback_many(applied)
+                    return True, _money_denial(spec)
+    except Exception:
+        _rollback_many(applied)
+        raise
+    return True, None
+
+
 def _evaluate(
+    ctx: KeyContext,
+    now: datetime,
+    provider_id: Any,
+    model_id: Any,
+    provider: uuid.UUID | None,
+    model: uuid.UUID | None,
+    tokens: int,
+    cost_micros: int,
+    applied: _Applied,
+    org_max_spend_usd: Decimal | None = None,
+) -> LimitsDecision | None:
+    """Run every dimension in order; return the first denial or None when allowed.
+
+    Fast path first (single batched round-trip); legacy sequential path when
+    the cache is unreachable — identical dimensions, order, and polarity.
+    """
+    specs, epoch = _build_specs(
+        ctx, now, provider_id, model_id, provider, model, tokens, cost_micros,
+        org_max_spend_usd=org_max_spend_usd,
+    )
+    handled, decision = _evaluate_fast(specs, epoch)
+    if handled:
+        return decision
+    return _evaluate_sequential(
+        ctx, now, provider_id, model_id, provider, model, tokens, cost_micros, applied,
+        org_max_spend_usd=org_max_spend_usd,
+    )
+
+
+def _evaluate_sequential(
     ctx: KeyContext,
     now: datetime,
     provider_id: Any,
@@ -492,9 +783,13 @@ def _stash_reservation(
 def _pop_reservation(
     ctx: KeyContext, provider_id: Any, model_id: Any, request_id: str | None = None
 ) -> tuple[int, int]:
+    """Atomic fetch-and-delete via GETDEL: one bridge round-trip, not two.
+
+    Same payload decoding as the old get+delete pair, same (0, 0) on a miss
+    or cache failure; atomicity additionally closes the double-pop race.
+    """
     key = _reservation_key(ctx, provider_id, model_id, request_id)
-    data = _cache_call(lambda: get_manager().get(key))
-    _cache_call(lambda: get_manager().delete(key))
+    data = _cache_call(lambda: get_manager().getdel(key))
     if isinstance(data, dict):
         return _as_int(data.get("tokens")), _as_int(data.get("cost_micros"))
     return 0, 0
@@ -547,10 +842,20 @@ def _post_call_budget_check(
         candidates.append(
             ("model_budget", _model_spend_key(ctx, provider_id, model_id, now), override.max_budget)
         )
-    for reason, key, limit in candidates:
-        if limit is None:
-            continue
-        current = _read_counter(key)
+    wanted = [(reason, key, limit) for reason, key, limit in candidates if limit is not None]
+    if not wanted:
+        return
+    currents = _read_many([key for _, key, _ in wanted])
+    if currents is None:
+        for reason, key, limit in wanted:  # degraded path: identical per-key reads
+            current = _read_counter(key)
+            if current is None:
+                continue  # unreadable counter: nothing to enforce against (fail open)
+            if current > _to_micros(limit):
+                _flag_overbudget(ctx, reason, now)
+                return
+        return
+    for (reason, _key, limit), current in zip(wanted, currents):
         if current is None:
             continue  # unreadable counter: nothing to enforce against (fail open)
         if current > _to_micros(limit):
@@ -634,29 +939,49 @@ def record_usage(
         delta_micros = actual_micros - reserved_micros
         policy = ctx.policy
         epoch = int(now.timestamp())
+        # One pipeline for every reconciliation delta (was one bridge call per
+        # counter). Negative deltas carry no TTL, mirroring `_apply_delta`.
+        items: list[tuple[str, int, int | None]] = []
+
+        def _add(key: str, delta: int, ttl: int | None) -> None:
+            items.append((key, delta, ttl if delta > 0 else None))
+
         if delta_tokens:
             if policy.tpm is not None:
-                _apply_delta(_window_key(ctx.key_id, "tpm", epoch, 60), delta_tokens, 60)
+                _add(_window_key(ctx.key_id, "tpm", epoch, 60), delta_tokens, 60)
             if policy.tpd is not None:
-                _apply_delta(_window_key(ctx.key_id, "tpd", epoch, 86400), delta_tokens, 86400)
+                _add(_window_key(ctx.key_id, "tpd", epoch, 86400), delta_tokens, 86400)
         override = None
         if provider is not None or model is not None:
             override = ctx.model_override(provider, model)  # type: ignore[arg-type]
         if override is not None and delta_tokens and override.tpm is not None:
             scope = _model_scope(provider_id, model_id)
-            _apply_delta(_window_key(ctx.key_id, "tpm", epoch, 60, scope=scope), delta_tokens, 60)
+            _add(_window_key(ctx.key_id, "tpm", epoch, 60, scope=scope), delta_tokens, 60)
         if delta_micros:
             period_ttl = _period_ttl(policy.budget_reset_days)
             if policy.max_budget_usd is not None:
-                _apply_delta(_spend_key(ctx, now), delta_micros, period_ttl)
+                _add(_spend_key(ctx, now), delta_micros, period_ttl)
             if policy.daily_spend_limit is not None:
-                _apply_delta(_daily_spend_key(ctx, now), delta_micros, _DAILY_TTL)
+                _add(_daily_spend_key(ctx, now), delta_micros, _DAILY_TTL)
             if policy.monthly_spend_limit is not None:
-                _apply_delta(_monthly_spend_key(ctx, now), delta_micros, _MONTHLY_TTL)
+                _add(_monthly_spend_key(ctx, now), delta_micros, _MONTHLY_TTL)
             if override is not None and override.max_budget is not None:
-                _apply_delta(_model_spend_key(ctx, provider_id, model_id, now), delta_micros, period_ttl)
+                _add(_model_spend_key(ctx, provider_id, model_id, now), delta_micros, period_ttl)
             if ctx.org_id is not None:
-                _apply_delta(_org_spend_key(ctx.org_id), delta_micros, None)
+                _add(_org_spend_key(ctx.org_id), delta_micros, None)
+        if items:
+            results = _incr_many(items)
+            if results is None:
+                for key, delta, ttl in items:  # degraded path: identical per-key deltas
+                    _apply_delta(key, delta, ttl)
+            else:
+                _set_many_zero(
+                    [
+                        key
+                        for (key, delta, _), value in zip(items, results)
+                        if delta < 0 and value is not None and value < 0
+                    ]
+                )
         _post_call_budget_check(ctx, now, provider_id, model_id, override, org_max_spend_usd)
     except Exception:
         logger.warning("limits: usage reconciliation failed for key %s", ctx.key_id, exc_info=True)

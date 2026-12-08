@@ -158,7 +158,7 @@ const CARDS = [
   {
     topic: "Governance",
     title: "Guardrails that block before spend",
-    summary: `${GUARDRAIL_CATEGORIES.length} guardrail categories checked by ${EVALUATORS.length} evaluators, enforced in monitor or block mode.`,
+    summary: `${GUARDRAIL_CATEGORIES.length} categories checked by ${EVALUATORS.length} evaluator engines — monitor, warn, or block, pre- and post-provider.`,
     base: "#e8b1a2",
     steps: ["#d89a8b", "#f2c6bc", "#d89a8b", "#f2c6bc", "#d89a8b", "#f2c6bc", "#d89a8b", "#f2c6bc", "#f2c6bc", "#d89a8b", "#f2c6bc", "#d89a8b", "#f2c6bc", "#d89a8b", "#f2c6bc", "#d89a8b", "#d89a8b", "#f2c6bc", "#d89a8b", "#f2c6bc", "#d89a8b", "#f2c6bc", "#d89a8b", "#f2c6bc"],
     Icon: CheckIcon,
@@ -259,6 +259,18 @@ export default function Knowledge() {
             </div>
           ))}
         </div>
+
+        <figure data-reveal className="mx-auto mt-10 max-w-5xl overflow-hidden rounded-2xl border border-night-line bg-night">
+          <figcaption className="border-b border-night-line px-6 py-3 font-mono text-xs uppercase tracking-widest text-cream/50">
+            Same shape for every provider — self-hosted
+          </figcaption>
+          <pre className="overflow-x-auto px-6 py-5 font-mono text-[0.85rem] leading-relaxed text-cream/85"><code>{`curl http://localhost/v1/chat/completions \\
+  -H "Authorization: Bearer $TOLLMA_KEY" \\
+  -d '{"model": "any-registered-model", "messages": [{"role": "user", "content": "hi"}]}'
+
+# Also: POST /v1/responses · POST /v1/messages
+#       GET  /v1/models    · GET  /v1/me`}</code></pre>
+        </figure>
 
         <div data-reveal className="mx-auto mt-10 flex max-w-5xl items-center gap-6">
           <span aria-hidden="true" className="h-px flex-1 bg-night-line" />
