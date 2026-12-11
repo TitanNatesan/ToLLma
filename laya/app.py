@@ -7,7 +7,8 @@ into the backend's {verdict, confidence, matched_categories} envelope.
 
 Contract (unchanged for the ToLLma backend):
 - GET  /health   -> {status, model_loaded, model_version, checkpoint,
-                     device, uptime_s, ...}              (never runs inference)
+                     device, uptime_s, ...}              (never runs inference;
+                     503 "unavailable" while the model failed/not loaded)
 - GET  /ready    -> {ready, model_loaded, model_version} (true only after a
                      successful warmup inference)
 - POST /evaluate {text, categories[]} -> {verdict, confidence,
@@ -69,13 +70,19 @@ def _engine(request: Request) -> ModelEngine:
 
 
 @app.get("/health")
-def health(request: Request) -> dict:
-    """Liveness + model info. The backend caches this for 30s; no inference."""
+def health(request: Request) -> JSONResponse:
+    """Liveness + model info. The backend caches this for 30s; no inference.
+
+    IF-05: 503 while the checkpoint failed or never loaded (same body
+    shape), so health gates treat a dead model as down. /ready stays the
+    strict readiness probe used by the compose healthcheck.
+    """
     settings = getattr(request.app.state, "settings", None) or get_settings()
     engine = getattr(request.app.state, "engine", None)
+    loaded = bool(engine and engine.loaded)
     body = {
-        "status": "ok",
-        "model_loaded": bool(engine and engine.loaded),
+        "status": "ok" if loaded else "unavailable",
+        "model_loaded": loaded,
         "model_version": settings.model_version,
         "checkpoint": (engine.checkpoint if engine else settings.model),
         "device": (engine.device_actual if engine else settings.device),
@@ -85,7 +92,7 @@ def health(request: Request) -> dict:
         body["load_ms"] = round(engine.load_ms, 1)
         if engine.load_error:
             body["load_error"] = engine.load_error[:300]
-    return body
+    return JSONResponse(status_code=200 if loaded else 503, content=body)
 
 
 @app.get("/ready")

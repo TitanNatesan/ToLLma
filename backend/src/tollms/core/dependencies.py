@@ -20,7 +20,7 @@ from tollms.core.sessions import (
     session_bounds_error,
     touch_session_throttled,
 )
-from tollms.db.session import SessionLocal
+from tollms.db.session import SessionLocal, run_db_sync
 
 if TYPE_CHECKING:
     from tollms.models.user import User
@@ -78,7 +78,10 @@ async def get_current_user(request: Request, db: Session = Depends(get_db)):
         user_id = uuid.UUID(str(payload["sub"]))
     except ValueError:
         raise AuthenticationError("invalid token subject") from None
-    user = db.get(User, user_id)
+    # Sync SQLAlchemy blocks the event loop: offload the single user
+    # lookup to a worker thread (BE-05). Same query, same result —
+    # auth semantics and the 404-oracle below are unchanged.
+    user = await run_db_sync(db.get, User, user_id)
     if user is None or user.is_deleted or not user.is_active:
         raise AuthenticationError("account unavailable")
     # Session-activity write-behind: keeps "last seen" useful for the sessions

@@ -73,8 +73,13 @@ CONVERSATION_LIMIT = 10
 # delegates so existing imports keep working with identical outputs.
 _TZ_ALIASES = aggregations._TZ_ALIASES
 
-# Per-process memo of names PostgreSQL accepted (or rejected -> UTC).
-_sql_tz_cache: dict[str, str] = {}
+# BE-07: canonical TZ/bucket/cache logic lives in
+# ``services/analytics/aggregations.py`` (single live impl — the helpers below
+# delegate to it verbatim). ``_sql_tz_cache`` is a dead shim from the
+# pre-consolidation memo path: ``sql_timezone`` delegates to
+# ``aggregations.sql_timezone`` and never consults this dict. Isolated here
+# for the BE-08 deletion round — do NOT repopulate, do NOT delete yet.
+_sql_tz_cache: dict[str, str] = {}  # BE-08: dead, slated for removal
 
 
 def _canonical_tz(name: str) -> str:

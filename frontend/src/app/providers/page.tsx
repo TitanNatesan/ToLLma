@@ -35,6 +35,7 @@ import {
   useOrgs,
 } from "@/hooks/useOrgs";
 import { useChatStore } from "@/store/chat";
+import { useShallow } from "zustand/react/shallow";
 import { useOrgStore } from "@/store/org";
 import { ProviderWizardModal } from "./components/ProviderWizardModal";
 import { ModelDetailDrawer } from "./components/ModelDetailDrawer";
@@ -168,7 +169,20 @@ function ProvidersPageInner() {
     setCatalogPrefill,
     leftSidebarOpen,
     setLeftSidebar,
-  } = useChatStore();
+  } = useChatStore(
+    useShallow((s) => ({
+      selectedProviderId: s.selectedProviderId,
+      setSelectedProviderId: s.setSelectedProviderId,
+      addProviderOpen: s.addProviderOpen,
+      setAddProviderOpen: s.setAddProviderOpen,
+      catalogOpen: s.catalogOpen,
+      setCatalogOpen: s.setCatalogOpen,
+      catalogPrefill: s.catalogPrefill,
+      setCatalogPrefill: s.setCatalogPrefill,
+      leftSidebarOpen: s.leftSidebarOpen,
+      setLeftSidebar: s.setLeftSidebar,
+    })),
+  );
 
   const [editingProvider, setEditingProvider] = useState<Provider | null>(null);
   const [discoverMsg, setDiscoverMsg] = useState<Record<string, string>>({});

@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ModelList",
+  "type": "object",
+  "description": "S4->S1 POST /internal/v1/model-list 200 response (ModelListResponse, api/repository/internal.py:410-412): the owner-scoped active catalog; allow-list filtering stays gateway-side. Request ModelListRequest (internal.py:388-396): user_id uuid required, org_ids array<uuid>|null. Non-empty org_ids = org-scoped key, selecting exactly those orgs (Provider.org_id IN org_ids); null, omitted or [] = personal key (Provider.org_id IS NULL AND Provider.user_id = user_id). Provider and model rows must both be live (is_deleted=false, is_active=true). Ordering (provider_name, model_id) ascending - the Python GET /v1/models order, re-sorted by the gateway on the same pair (service.py:204-251). created_at is unix seconds (int(model.created_at.timestamp()), 0 when null; service.py:248), the unit /v1/models renders and rust CatalogModel.created_at (Option<i64>, rust/gateway/src/providers.rs:246-248) parses. 422: missing/invalid user_id (including org_ids without user_id), missing/blank X-Request-ID (internal.py:428-429). Auth require_internal_auth (Bearer or X-Internal-Token; 401, 503 when INTERNAL_SERVICE_TOKEN unset, api/internal_auth.py:28-37).",
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "provider_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "provider_name": {
+            "type": "string"
+          },
+          "model_row_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "AIModel row id - the allow-list comparison key."
+          },
+          "model_id": {
+            "type": "string",
+            "description": "Model label (not a uuid), e.g. gpt-4o."
+          },
+          "name": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "integer",
+            "description": "Unix seconds; matches Python GET /v1/models int(timestamp) and rust CatalogModel Option<i64> (0 when the row timestamp is null)."
+          }
+        },
+        "required": [
+          "provider_id",
+          "provider_name",
+          "model_row_id",
+          "model_id",
+          "name",
+          "created_at"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "items"
+  ],
+  "additionalProperties": false
+}

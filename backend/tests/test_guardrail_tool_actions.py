@@ -300,7 +300,7 @@ def test_live_messages_cc_request_allowed_with_blocking_tool_policy(
     """End-to-end CC regression: blocking tool policy + Bash tool definition
     carrying rm -rf/sudo + benign user text -> 200, provider reached.
     Same policy + user text requesting rm -rf -> 403 guardrail_blocked."""
-    from tollms.api.public_gateway import service as pg_service
+    from tollms.api.public_gateway import _shared as pg_shared
     from tollms.services.gateway.adapters.base import ChatResult
 
     provider = provider_factory("CCRegress")
@@ -316,7 +316,7 @@ def test_live_messages_cc_request_allowed_with_blocking_tool_policy(
         async def chat_stream(self, messages, tools=None, tool_choice=None):
             raise NotImplementedError
 
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: _FakeChat())
+    monkeypatch.setattr(pg_shared, "build_adapter", lambda *a, **k: _FakeChat())
     pid = client.post("/api/v1/guardrails", json={
         "name": "CCToolBlock", "severity": "medium", "enforcement": "block",
         "stage": "both", "is_enabled": True,

@@ -10,10 +10,13 @@ the former monolithic service module.
 from __future__ import annotations
 
 import logging
+import os
+import threading
+import time
 import uuid
 from typing import Any, Awaitable, Callable
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 import tollms.api.kb.jobs as _jobs
@@ -27,6 +30,7 @@ from tollms.models.embedding_mappings import KbChunkEmbedding
 from tollms.models.embedding_models import EmbeddingModel
 from tollms.models.kb import (
     DOC_PURGED,
+    JOB_FAILED,
     KbChunk,
     KbDocument,
     KbIngestJob,
@@ -206,3 +210,238 @@ def run_ingest_job(
                       user_id=user_id)
     return _jobs.advance_job(db, job.id, "done",
                              user_id=user_id)
+
+
+# --- production consumer: drives queued KbIngestJob rows ----------------------
+# Single-owner rule: started only by the platform-workspace lifespan
+# (api/lifespan.start_background_pipelines) - never by gateway/runtime or the
+# opt-in monolith, so no two deployables consume the queue concurrently. The
+# Valkey lock is crash-recovery dedup with a TTL, not leader election: deploy a
+# single active replica. Even if the lock expires mid-job the SQL claim below is
+# atomic (UPDATE ... FOR UPDATE SKIP LOCKED), so one job never runs twice.
+
+INGEST_POLL_SECONDS = 2.0
+# A live job refreshes updated_at at every stage transition and the longest
+# capped step is 600s, so 1h untouched means orphaned.
+INGEST_RECOVERY_AFTER_S = 3600
+INGEST_RECOVERY_INTERVAL_S = 600
+_IN_FLIGHT_STAGES = ("upload", "extract", "chunk", "embed", "index")
+
+# Accepted residuals (documented, not fixed):
+# - Shutdown budget: stop() joins at most 30s. A job still running at the
+#   deadline is abandoned with the daemon thread; its row is recovered at the
+#   next startup when the ingest lock is free, otherwise by the periodic sweep
+#   after the stale window.
+# - Lock stall: LOCK_KB_INGEST (1800s) is not refreshed mid-job, so a crashed
+#   holder can delay takeover up to 30 min. Row-level claims stay atomic, so
+#   an expired lock never double-runs one job.
+# - Recovery race: the periodic sweep could fail a job whose single stage ran
+#   past the stale window (needs a wedged process; capped steps are 600s).
+#   Accepted: the claim still prevents double execution.
+# - start/stop interplay: start is idempotent and clears a previous stop,
+#   stop is a bounded join; both are no-ops under pytest.
+
+_start_lock = threading.Lock()
+_stop_event = threading.Event()
+_thread: threading.Thread | None = None
+
+
+def claim_next_job(db: Session) -> uuid.UUID | None:
+    """Atomically claim one queued job: queued -> upload (attempt + 1).
+
+    Single UPDATE ... RETURNING; the inner ``FOR UPDATE SKIP LOCKED`` never
+    queues behind another claimer and the outer stage guard re-checks after the
+    row lock, so concurrent workers never take the same row (same claim shape
+    as the eval worker). ``run_ingest_job`` then re-enters at ``upload``
+    (``advance_job`` is a no-op transition for the stage it already holds).
+
+    Boundary note (kept in ``api/``, deliberately): ``run_ingest_job`` - the
+    pipeline driver this claim feeds - is api-owned, and the layering rule is
+    api -> services, so the queue primitive lives with its consumer.
+    ``services/kb`` is the ORM-agnostic engine (chunking/indexing/retrieval),
+    not job state, and splitting claim from run across layers would be worse.
+    Raw SQL in api is already the norm for worker stores
+    (``api/evals/service.py``, ``api/request_logs/internal.py``).
+    """
+    job_id = db.execute(text(
+        "UPDATE kb_ingest_jobs SET stage = 'upload', attempt = attempt + 1, "
+        "updated_at = now() WHERE id = ("
+        "  SELECT id FROM kb_ingest_jobs WHERE stage = 'queued'"
+        "  ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED"
+        ") AND stage = 'queued' RETURNING id")).scalar()
+    db.commit()
+    return job_id
+
+
+def recover_stale_jobs(
+    db: Session, *, now: Any = None,
+    older_than_s: int = INGEST_RECOVERY_AFTER_S,
+) -> int:
+    """Recovery pass: in-flight jobs untouched past the window are dead.
+
+    Runs at startup (immediately when no other worker holds the ingest lock,
+    see ``_recover(force=True)``), then every ``INGEST_RECOVERY_INTERVAL_S``
+    from the loop. Mirrors the generation sweep (mark FAILED, never leave rows
+    mid-pipeline forever). Not requeued: ``attempt`` counts stage transitions,
+    not runs, so no durable retry counter bounds a requeue loop against a
+    poison document; the document surfaces ``failed`` and a reindex mints a
+    fresh job. Idempotent: a second pass finds no stale rows.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    moment = now or datetime.now(timezone.utc)
+    cutoff = moment - timedelta(seconds=max(0, older_than_s))
+    stale = list(db.scalars(select(KbIngestJob.id).where(
+        KbIngestJob.stage.in_(_IN_FLIGHT_STAGES),
+        KbIngestJob.updated_at < cutoff)))
+    recovered = 0
+    for job_id in stale:
+        try:
+            _jobs.advance_job(
+                db, job_id, JOB_FAILED,
+                error="worker restart recovery; reindex to retry")
+            recovered += 1
+        except Exception:
+            db.rollback()
+            logger.warning("kb ingest recovery failed for job %s", job_id,
+                           exc_info=True)
+    if recovered:
+        logger.info(
+            "kb ingest recovered %d stale jobs (failed; reindex to retry)",
+            recovered)
+    return recovered
+
+
+def _process_one() -> bool:
+    """Claim + run one job under the consumer lock. True when a job ran."""
+    from tollms.db.session import SessionLocal
+    from tollms.services.cache import constants as cache_ttl
+    from tollms.services.cache import keys as cache_keys
+    from tollms.services.cache.locks import locked_sync
+
+    with locked_sync(cache_keys.LOCK_KB_INGEST,
+                     cache_ttl.LOCK_KB_INGEST * 1000) as acquired:
+        if not acquired:
+            return False
+        db = SessionLocal()
+        try:
+            job_id = claim_next_job(db)
+            if job_id is None:
+                return False
+            try:
+                run_ingest_job(db, job_id)
+            except Exception as exc:
+                # Pre-stage failures (missing doc/kb, purged doc) raise out of
+                # run_ingest_job; fail the job so it never sits in-flight.
+                logger.warning("kb ingest job %s crashed", job_id, exc_info=True)
+                try:
+                    _jobs.advance_job(
+                        db, job_id, JOB_FAILED,
+                        error=f"{type(exc).__name__}: {exc}"[:500])
+                except Exception:
+                    db.rollback()
+                    logger.warning("kb ingest job %s could not be failed",
+                                   job_id, exc_info=True)
+            return True
+        finally:
+            db.close()
+
+
+def _recover(*, force: bool = False) -> int:
+    """One recovery pass.
+
+    ``force=True`` (startup): only runs while holding the ingest lock - if it
+    is free no worker is live anywhere, so every in-flight row is orphaned and
+    the stale cutoff drops to 0: a job interrupted by a graceful restart is
+    recovered immediately instead of waiting out the stale window.
+    The periodic pass keeps the 1h cutoff and runs outside the lock (a live
+    job refreshes updated_at per stage, so it never looks stale).
+    """
+    from tollms.db.session import SessionLocal
+
+    if force:
+        from tollms.services.cache import constants as cache_ttl
+        from tollms.services.cache import keys as cache_keys
+        from tollms.services.cache.locks import locked_sync
+
+        with locked_sync(cache_keys.LOCK_KB_INGEST,
+                         cache_ttl.LOCK_KB_INGEST * 1000) as acquired:
+            if not acquired:
+                return 0
+            db = SessionLocal()
+            try:
+                return recover_stale_jobs(db, older_than_s=0)
+            finally:
+                db.close()
+    db = SessionLocal()
+    try:
+        return recover_stale_jobs(db)
+    finally:
+        db.close()
+
+
+def _loop() -> None:
+    try:
+        _recover(force=True)
+    except Exception:
+        logger.exception("kb ingest worker recovery crashed")
+    next_recovery = time.monotonic() + INGEST_RECOVERY_INTERVAL_S
+    while not _stop_event.is_set():
+        if time.monotonic() >= next_recovery:
+            try:
+                _recover()
+            except Exception:
+                logger.exception("kb ingest worker periodic recovery crashed")
+            next_recovery = time.monotonic() + INGEST_RECOVERY_INTERVAL_S
+        try:
+            worked = _process_one()
+        except Exception:
+            logger.exception("kb ingest worker pass crashed")
+            worked = False
+        if not worked:
+            _stop_event.wait(INGEST_POLL_SECONDS)
+
+
+def start() -> None:
+    """Start the ingest consumer thread. Idempotent; skipped under pytest."""
+    global _thread
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return
+    with _start_lock:
+        if _thread is not None and _thread.is_alive():
+            return
+        _stop_event.clear()
+        _thread = threading.Thread(
+            target=_loop, name="kb-ingest-worker", daemon=True)
+        _thread.start()
+    from tollms.services.cache import keys as cache_keys
+
+    logger.info(
+        "kb ingest worker started: poll=%ss, single-consumer lock=%s, "
+        "stale recovery every %ss after %ss",
+        INGEST_POLL_SECONDS, cache_keys.LOCK_KB_INGEST,
+        INGEST_RECOVERY_INTERVAL_S, INGEST_RECOVERY_AFTER_S)
+
+
+def stop(timeout_s: float = 30.0) -> None:
+    """Signal and join (bounded).
+
+    A job still running at the deadline is abandoned with the daemon thread;
+    its row is recovered at the next startup when the ingest lock is free
+    (immediate), otherwise by the 10-minute periodic sweep once it is older
+    than the 1h stale window.
+    """
+    global _thread
+    with _start_lock:
+        thread = _thread
+    if thread is None:
+        return
+    _stop_event.set()
+    thread.join(timeout_s if timeout_s > 0 else None)
+    with _start_lock:
+        if not thread.is_alive():
+            _thread = None
+    if thread.is_alive():
+        logger.warning(
+            "kb ingest worker still running after %.0fs; in-flight job "
+            "recovers on next startup", timeout_s)

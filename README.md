@@ -3,7 +3,7 @@
 <!-- TODO(org/repo): replace ORG/REPO below with the canonical GitHub org/repo
      to activate the CI and Pages status badges. -->
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![CI](https://github.com/ORG/REPO/actions/workflows/ci.yml/badge.svg)](https://github.com/ORG/REPO/actions)
+[![CI](https://github.com/ORG/REPO/actions/workflows/ci.yml/badge.svg)](https://github.com/ORG/REPO/actions/workflows/ci.yml)
 [![Pages](https://github.com/ORG/REPO/actions/workflows/deploy-pages.yml/badge.svg)](https://github.com/ORG/REPO/actions/workflows/deploy-pages.yml)
 
 > **Toll to your Large Language Models & Agents**
@@ -75,7 +75,7 @@ Any OpenAI-compatible base URL works as `CUSTOM` (LiteLLM, Ollama, vLLM, OpenWeb
 
 ## Installation
 
-Requirements: Docker Engine (Linux native daemon), ports 3000 / 8000 / 5432 / 6379 free.
+Requirements: Docker Engine (Linux native daemon), host ports 3000 (UI), 8000 (platform API), 8101 (gateway), 8102 (provider runtime), 8001 (Laya), 5432 (Postgres), 6379 (Valkey) free — plus 8103 only with the shadow Rust gateway profile.
 
 ```bash
 cp .env.example .env
@@ -102,7 +102,7 @@ See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for the full workflow.
 
 ## Docker Setup
 
-Services: `postgres` (PostgreSQL 17), `backend` (FastAPI), `valkey` (Valkey 8 cache), `frontend` (Next.js). Key rules:
+Services (default profile): `postgres` (PostgreSQL 17), `valkey` (Valkey 8 cache), `qdrant` (vectors), `embd`/`tei`/`ocr`/`laya` (local inference), `migrate` (one-shot schema), `gateway-python-legacy` (edge :8101), `provider-runtime` (:8102), `platform-workspace` (:8000). Profile-gated: `backend` + `frontend` (monolith rollback), `gateway-rs` (Rust shadow :8103). Key rules:
 
 - Container-to-container traffic uses service names (e.g. `BACKEND_URL=http://backend:8000`).
 - Browser-to-backend uses host-mapped ports (e.g. `NEXT_PUBLIC_API_URL=http://localhost:8000`).
@@ -118,7 +118,7 @@ Services: `postgres` (PostgreSQL 17), `backend` (FastAPI), `valkey` (Valkey 8 ca
 | Postgres | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT` |
 | Cache | `VALKEY_*`, `CACHE_ENABLED` |
 | Auth | JWT/session settings, `GOOGLE_*` OAuth, `FRONTEND_URL`, `SMTP_*` email, password-reset and verification knobs |
-| Storage | `LOCAL_STORAGE_PATH`, upload size limits |
+| Storage | `STORAGE_DIR` (`LOCAL_STORAGE_PATH` remains an alias), upload size limits |
 
 The backend refuses to start with missing required secrets and prints exactly which variables are absent. See `.env.example` for the complete, authoritative list.
 

@@ -174,3 +174,9 @@
 
 ## 2026-11-29 — Lifespan schema guards landed
 - Lifespan schema guards landed: sweep + sync skip cleanly on empty DB; 31/31 green; review APPROVED; wipe-rebuild loop LOOP-GREEN (0 tracebacks fresh boot, catalog 10132 post-recovery)
+
+## 2026-12-08 — Production-readiness transformation mission (PR-2026-12-08) started
+- Repo state re-verified: branch rust-dev @ f15414f, clean tree (checkpoint's dirty-tree state was stale); 10-service stack running; .venv/.env absent.
+- DISCOVER: 7 read-only lanes dispatched in parallel (backend inventory, frontend inventory, Rust gateway inventory, DB inventory via postgres MCP SELECT-only, infra/CI inventory, inference/workers inventory, existing-docs synthesis). All completed 2026-12-08.
+- Requirement inventory recorded in docs/quality/REQUIREMENT_TRACKER.md Part 9 (~80 rows across W1 Rust parity, W2 backend, W3 DB, W4 infra, W5 frontend, W6 inference, W7 docs, W8 perf/testing, WX external blockers).
+- Batch 1 dispatched (2026-12-08): BE-01 serialized full pytest money gate (tester); RW-05/06/07/08/11/12 Rust parity batch 1 (rust); FE-01 logout query-cache leak (frontend); DC-01/DC-02 architecture audit + target docs (general scribe); DC-02 ownership trio SERVICE_OWNERSHIP/DATA_OWNERSHIP/API_CONTRACTS (general scribe).

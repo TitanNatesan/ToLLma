@@ -105,7 +105,16 @@ export type ConversationContentProps = ComponentProps<typeof StickToBottom.Conte
 
 export const ConversationContent = ({ className, ...props }: ConversationContentProps) => (
   <StickToBottom.Content
-    className={cn("flex flex-col gap-4 p-4", className)}
+    className={cn(
+      "flex flex-col gap-4 p-4",
+      // Browser-level virtualization for long message lists (content-visibility):
+      // off-screen messages skip layout/paint but stay mounted, so scroll
+      // position, keyboard tab order, text selection, and find-in-page keep
+      // working with no visual change.
+      "[&>*]:[content-visibility:auto]",
+      "[&>*]:[contain-intrinsic-size:auto_320px]",
+      className,
+    )}
     {...props}
   />
 );

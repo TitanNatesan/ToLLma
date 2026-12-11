@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, type ComponentType, type ReactNode } from "react";
+import type { ComponentType, ReactNode } from "react";
+import type { DataTableColumn } from "@/components/ui/DataTable";
 import type { TooltipContentProps } from "recharts";
 import { fmtDateTime as fmtDateTimeCanonical, fmtRelative as fmtRelativeCanonical } from "@/lib/format";
 import { cn, fmtCost, fmtTokens } from "@/lib/utils";
@@ -306,122 +307,9 @@ export function ShareBar({
   );
 }
 
-export interface TableColumn<T> {
-  key: string;
-  header: string;
-  align?: "left" | "right";
-  render: (row: T) => ReactNode;
-  /** Enables header-click sorting; return the comparable value. */
-  sortValue?: (row: T) => number | string;
-  className?: string;
-}
-
-/** Compact data table with optional client-side sorting. */
-export function DataTable<T>({
-  columns,
-  rows,
-  rowKey,
-  testId,
-  initialSortKey,
-  defaultSortDir = "desc",
-  emptyLabel = "No data in range",
-}: {
-  columns: Array<TableColumn<T>>;
-  rows: T[];
-  rowKey: (row: T) => string;
-  testId?: string;
-  initialSortKey?: string;
-  defaultSortDir?: "asc" | "desc";
-  emptyLabel?: string;
-}) {
-  const [sort, setSort] = useState<SortState | null>(
-    initialSortKey ? { key: initialSortKey, dir: defaultSortDir } : null,
-  );
-  const sorted = sortRows(rows, columns, sort);
-  if (rows.length === 0) {
-    return <EmptyHint label={emptyLabel} testId={testId ? `${testId}-empty` : undefined} />;
-  }
-  return (
-    <div className="min-w-0 overflow-x-auto" data-testid={testId}>
-      <table className="w-full min-w-full text-left text-xs">
-        <thead>
-          <tr className="border-b border-zinc-200 text-[10px] uppercase tracking-wider text-zinc-400 dark:border-zinc-800">
-            {columns.map((column) => {
-              const active = sort?.key === column.key;
-              return (
-                <th
-                  key={column.key}
-                  scope="col"
-                  className={cn(
-                    "whitespace-nowrap px-2 py-1.5 font-medium",
-                    column.align === "right" ? "text-right" : "text-left",
-                    column.sortValue && "cursor-pointer select-none hover:text-zinc-600 dark:hover:text-zinc-200",
-                  )}
-                  onClick={
-                    column.sortValue
-                      ? () =>
-                          setSort((current) =>
-                            current?.key === column.key
-                              ? { key: column.key, dir: current.dir === "asc" ? "desc" : "asc" }
-                              : { key: column.key, dir: "desc" },
-                          )
-                      : undefined
-                  }
-                >
-                  {column.header}
-                  {active && <span className="ml-1">{sort?.dir === "asc" ? "↑" : "↓"}</span>}
-                </th>
-              );
-            })}
-          </tr>
-        </thead>
-        <tbody>
-          {sorted.map((row) => (
-            <tr
-              key={rowKey(row)}
-              className="border-b border-zinc-100 transition-colors last:border-0 hover:bg-zinc-50/70 dark:border-zinc-900 dark:hover:bg-zinc-900/40"
-            >
-              {columns.map((column) => (
-                <td
-                  key={column.key}
-                  className={cn(
-                    "px-2 py-1.5 align-middle",
-                    column.align === "right" ? "text-right" : "text-left",
-                    column.className,
-                  )}
-                >
-                  {column.render(row)}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-interface SortState {
-  key: string;
-  dir: "asc" | "desc";
-}
-
-function sortRows<T>(
-  rows: T[],
-  columns: Array<TableColumn<T>>,
-  sort: SortState | null,
-): T[] {
-  if (!sort) return rows;
-  const column = columns.find((candidate) => candidate.key === sort.key);
-  if (!column?.sortValue) return rows;
-  const getValue = column.sortValue;
-  return [...rows].sort((a, b) => {
-    const av = getValue(a);
-    const bv = getValue(b);
-    const cmp =
-      typeof av === "number" && typeof bv === "number"
-        ? av - bv
-        : String(av).localeCompare(String(bv));
-    return sort.dir === "asc" ? cmp : -cmp;
-  });
-}
+/**
+ * Analytics table column: alias of the single shared shell's column type in
+ * `@/components/ui/DataTable`. Tables here render with that shell's `compact`
+ * density plus `initialSortKey`/`defaultSortDir` for header-click sorting.
+ */
+export type TableColumn<T> = DataTableColumn<T>;

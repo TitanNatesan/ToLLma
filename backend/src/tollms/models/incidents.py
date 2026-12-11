@@ -119,6 +119,7 @@ class Incident(SoftDeleteMixin, TimestampedModel):
         Index("ix_incidents_status", "status"),
         Index("ix_incidents_severity", "severity"),
         Index("ix_incidents_created", "created_at"),
+        Index("ix_incidents_reporter_user_id", "reporter_user_id"),
         Index("ix_incidents_owner", "owner_admin_id"),
     )
 
@@ -160,6 +161,8 @@ class LegalRequest(SoftDeleteMixin, TimestampedModel):
         Index("ix_legal_requests_status", "status"),
         Index("ix_legal_requests_created", "created_at"),
         Index("ix_legal_requests_incident", "related_incident_id"),
+        Index("ix_legal_requests_fulfilled_by", "fulfilled_by"),
+        Index("ix_legal_requests_verified_by", "verified_by"),
     )
 
     request_type: Mapped[str] = mapped_column(
@@ -198,6 +201,7 @@ class VulnerabilityReport(SoftDeleteMixin, TimestampedModel):
         Index("ix_vuln_reports_severity", "severity"),
         Index("ix_vuln_reports_created", "created_at"),
         Index("ix_vuln_reports_incident", "related_incident_id"),
+        Index("ix_vulnerability_reports_reporter_user_id", "reporter_user_id"),
     )
 
     title: Mapped[str] = mapped_column(Text, nullable=False)
@@ -225,6 +229,7 @@ class Complaint(SoftDeleteMixin, TimestampedModel):
         Index("ix_complaints_status", "status"),
         Index("ix_complaints_created", "created_at"),
         Index("ix_complaints_incident", "related_incident_id"),
+        Index("ix_complaints_reporter_user_id", "reporter_user_id"),
     )
 
     subject: Mapped[str] = mapped_column(Text, nullable=False)

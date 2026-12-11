@@ -161,39 +161,26 @@ def _send_deletion_notices(db, now: datetime) -> None:
 def _drop_qdrant_points(by_collection: dict[str, list[str]], label: str) -> int:
     """Best-effort per-collection Qdrant point drops (account-purge path).
 
-    Same grouped ``{collection: [point_id]}`` shape as
-    services.memory_expiry._drop_grouped, kept local so the purge stays
-    services-layer (services must never import tollms.api, so the
-    api.kb.purge point seam is off-limits). Unreachable Qdrant drops 0 and
-    only logs — PG hard deletes stay authoritative, and orphan points fail
-    closed at read time (their KB rows / memory scopes are gone, so
-    retrieval drops them).
+    Single-impl delegate (IF-03): ``services.memory_expiry._drop_grouped``
+    owns the grouped ``{collection: [point_id]}`` drop loop; this stays a
+    thin services-layer wrapper (services must never import tollms.api, so
+    the api.kb.purge point seam stays off-limits). Same retention semantics:
+    unreachable Qdrant drops 0 and only logs — PG hard deletes stay
+    authoritative, and orphan points fail closed at read time (their KB rows
+    / memory scopes are gone, so retrieval drops them).
     """
+    from tollms.services import memory_expiry as _memory_engine
+
     if not by_collection:
         return 0
-    try:
-        from tollms.services.kb.qdrant_store import HttpQdrantStore
-
-        store = HttpQdrantStore()
-    except Exception:
+    store = _memory_engine._resolve_store(None)
+    if store is None:
         logger.warning(
             "account purge: qdrant unavailable, %s points left for read-time drop",
             label, exc_info=True,
         )
         return 0
-    dropped = 0
-    for collection, point_ids in by_collection.items():
-        try:
-            asyncio.run(store.delete_points(collection, point_ids))
-            dropped += len(point_ids)
-        except Exception:
-            logger.warning(
-                "account purge: qdrant drop failed (%s, %d points)",
-                collection, len(point_ids), exc_info=True,
-            )
-    if dropped:
-        logger.info("account purge dropped %d %s vector points", dropped, label)
-    return dropped
+    return _memory_engine._drop_grouped(store, by_collection, f"account purge {label}")
 
 
 def _delete_kb_object(uri: str) -> None:

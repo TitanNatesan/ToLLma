@@ -122,6 +122,7 @@ class AgentVersion(Base):
             name="ck_agent_versions_status",
         ),
         Index("ix_agent_versions_agent_status", "agent_id", "status"),
+        Index("ix_agent_versions_created_by", "created_by"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -425,6 +426,9 @@ class AgentGrant(TimestampedModel):
             "uq_agent_grants_team", "agent_id", "grantee_team_id", unique=True,
             postgresql_where=text("grantee_team_id IS NOT NULL"),
         ),
+        Index("ix_agent_grants_agent_id", "agent_id"),
+        Index("ix_agent_grants_grantee_team_id", "grantee_team_id"),
+        Index("ix_agent_grants_grantee_user_id", "grantee_user_id"),
     )
 
     agent_id: Mapped[uuid.UUID] = mapped_column(

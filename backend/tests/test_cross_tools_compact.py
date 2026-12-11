@@ -386,7 +386,9 @@ class _FakeToolAdapter:
 
 
 def _bind(monkeypatch: Any, calls: list) -> None:
-    monkeypatch.setattr(gateway_service, "build_adapter",
+    from tollms.api.public_gateway import _shared as _pg_shared
+
+    monkeypatch.setattr(_pg_shared, "build_adapter",
                         lambda *a, **k: _FakeToolAdapter(calls))
 
 
@@ -452,7 +454,9 @@ def test_failed_tool_call_logs_failed_and_persists_nothing(
         monkeypatch: Any) -> None:
     provider = provider_factory("OAIFail")
     model_factory(provider["id"], model_id="tool-model", supports_tool_calling=True)
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _FakeFailAdapter())
+    from tollms.api.public_gateway import _shared as _pg_shared
+
+    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: _FakeFailAdapter())
     raw = _make_key(client)
     response = client.post("/v1/chat/completions", json={
         "model": "OAIFail/tool-model", "tools": OAI_TOOLS[:1],
@@ -498,9 +502,11 @@ def test_cancelled_tool_stream_logs_cancelled(monkeypatch: Any) -> None:
         async for _ in gateway_service._stream_chat(_prepared(_CancelAdapter()), None):
             pass
 
-    monkeypatch.setattr(gateway_service, "find_for_model", lambda *a, **k: None)
-    monkeypatch.setattr(gateway_service, "record_usage", lambda *a, **k: None)
-    monkeypatch.setattr(gateway_service, "log_request",
+    from tollms.api.public_gateway import _shared as _pg_shared
+
+    monkeypatch.setattr(_pg_shared, "find_for_model", lambda *a, **k: None)
+    monkeypatch.setattr(_pg_shared, "record_usage", lambda *a, **k: None)
+    monkeypatch.setattr(_pg_shared, "log_request",
                         lambda db, entry: logged.append(entry))
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(_collect())

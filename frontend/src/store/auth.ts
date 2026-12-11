@@ -1,43 +1,47 @@
 "use client";
 
 import { create } from "zustand";
+import { useChatKeyStore } from "@/app/components/chat/chatKeyStore";
+import { getQueryClient } from "@/lib/query";
+import { useChatStore } from "@/store/chat";
 import { useGlassStore } from "@/store/glass";
+import { SESSION_COOKIE, SESSION_COOKIE_VALUE } from "@/lib/public-paths";
 import type { User } from "@/types";
 
-const TOKEN_KEY = "tollma_access_token";
+/**
+ * Cookie-only session (FE-02): the access/refresh pair lives in httpOnly
+ * cookies and rides `credentials: "include"` on every fetch. No session
+ * token is kept in JS-readable storage — the readable presence marker
+ * (`tollma_session=1`, non-HttpOnly by design per BE-17 R2) is the only
+ * client-visible signal. A legacy `tollma_access_token` left in an existing
+ * browser is inert (never read) and swept by `clearAuthAndCredentialCache`
+ * on logout/reset/session-gate via the `tollma*` prefix sweep below.
+ */
 
+/** Cookie-only auth: always null. Kept so existing service imports compile. */
 export function getAccessToken(): string | null {
-  if (typeof window === "undefined") return null;
-  try {
-    return localStorage.getItem(TOKEN_KEY);
-  } catch {
-    return null;
-  }
+  return null;
 }
 
-export function setStoredAccessToken(token: string | null): void {
-  if (typeof window === "undefined") return;
-  try {
-    if (token) {
-      localStorage.setItem(TOKEN_KEY, token);
-    } else {
-      localStorage.removeItem(TOKEN_KEY);
-    }
-  } catch {
-    // storage unavailable
-  }
+/**
+ * Cookie-only auth: no-op. Kept so existing callers compile; legacy stored
+ * tokens are purged by `clearAuthAndCredentialCache`, never re-written.
+ */
+export function setStoredAccessToken(_token: string | null): void {
+  // Intentionally empty: session tokens must never touch JS-readable storage.
 }
 
 export function clearAuthAndCredentialCache(): void {
   if (typeof window === "undefined") return;
   try {
-    // Explicitly delete tokens and provider credentials
-    localStorage.removeItem(TOKEN_KEY);
+    // Explicitly delete provider credentials and wizard drafts.
     localStorage.removeItem("tollma-wizard-draft");
     localStorage.removeItem("tollma_provider_draft");
 
     // Clear any other auth tokens and provider credentials from localStorage
     // (preserving UI preferences: theme, accent palette, chat settings).
+    // The legacy session-token key matches the `tollma*` prefix and is swept
+    // here too — it is never written anymore.
     const KEEP = ["theme", "tollma-accent", "tollma-accent-vars", "tollma-animations", "tollma-settings"];
     const keysToRemove: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
@@ -61,8 +65,10 @@ export function clearAuthAndCredentialCache(): void {
     // storage unavailable
   }
   try {
-    // Wizard drafts (session-scoped creds) live in sessionStorage.
+    // Wizard drafts (session-scoped creds) and the pending invite token live
+    // in sessionStorage.
     sessionStorage.removeItem("tollma-wizard-draft");
+    sessionStorage.removeItem("tollma_invite_token");
   } catch {
     // storage unavailable
   }
@@ -70,6 +76,7 @@ export function clearAuthAndCredentialCache(): void {
 
 interface AuthState {
   user: User | null;
+  /** Last session token, memory-only: never persisted, never sent (cookies carry the session). */
   accessToken: string | null;
   checked: boolean; // session bootstrap finished
   setUser: (user: User | null) => void;
@@ -78,32 +85,59 @@ interface AuthState {
   reset: () => void;
 }
 
-export const useAuthStore = create<AuthState>()((set) => ({
+export const useAuthStore = create<AuthState>()((set, get) => ({
   user: null,
-  accessToken: getAccessToken(),
+  accessToken: null,
   checked: false,
   setUser: (user) => {
+    const prevId = get().user?.id ?? null;
+    const nextId = user?.id ?? null;
+    const identityChanged = prevId !== nextId;
+    if (identityChanged) {
+      // Identity change (login, logout, account switch): cached queries are
+      // user-scoped and must never survive it.
+      getQueryClient().clear();
+    }
+    // Persisted chat state carries its owner id: after a reload the in-memory
+    // prev id is null, so the stamp is the only way to detect an account
+    // switch. Keep the draft when the stamp matches (same-user reload).
+    const chatOwner = useChatStore.getState().ownerId;
+    if (nextId === null || (chatOwner !== null && chatOwner !== nextId)) {
+      useChatStore.setState({ ...useChatStore.getInitialState(), ownerId: nextId }, true);
+    } else if (chatOwner !== nextId) {
+      useChatStore.setState({ ownerId: nextId });
+    }
+    if (identityChanged) {
+      // Selected chat key is user-scoped too: reset so B's requests can never
+      // be attributed to A's key.
+      useChatKeyStore.setState(useChatKeyStore.getInitialState(), true);
+    }
     set({ user });
     // Per-user theme scoping: switching accounts restores that user's glass
     // config (or defaults); logout clears back to defaults.
-    useGlassStore.getState().setUser(user?.id ?? null);
+    useGlassStore.getState().setUser(nextId);
   },
   setAccessToken: (accessToken) => {
-    setStoredAccessToken(accessToken);
     set({ accessToken });
   },
   setChecked: () => set({ checked: true }),
   reset: () => {
     clearAuthAndCredentialCache();
     if (typeof document !== "undefined") {
-      document.cookie = "tollma_session=; path=/; max-age=0";
+      document.cookie = `${SESSION_COOKIE}=; path=/; max-age=0`;
     }
     set({ user: null, accessToken: null, checked: true });
     useGlassStore.getState().setUser(null);
+    getQueryClient().clear();
+    useChatStore.setState(useChatStore.getInitialState(), true);
+    useChatKeyStore.setState(useChatKeyStore.getInitialState(), true);
   },
 }));
 
 export function hasSessionCookie(): boolean {
   if (typeof document === "undefined") return false;
-  return document.cookie.split(";").some((c) => c.trim().startsWith("tollma_session="));
+  return document.cookie.split(";").some((c) => {
+    const [name, value] = c.trim().split("=");
+    return name === SESSION_COOKIE && value === SESSION_COOKIE_VALUE;
+  });
 }

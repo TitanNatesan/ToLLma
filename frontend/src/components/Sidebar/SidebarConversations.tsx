@@ -8,10 +8,19 @@ import { LoadingState } from "@/components/ui/LoadingState";
 import { SearchInput } from "@/components/ui/SearchInput";
 import { useConversationMutations, useConversationsInfinite } from "@/hooks/useChat";
 import { useChatStore } from "@/store/chat";
+import { useShallow } from "zustand/react/shallow";
 import { toastApiError } from "@/lib/errors";
 import { ConfirmDialog } from "@/app/api-keys/components/ConfirmDialog";
 import type { Conversation } from "@/types";
 import { cn } from "@/lib/utils";
+
+/** Windowing for long conversation lists. Rows are uniform single-line
+ *  items, so a fixed-pitch window with spacer divs preserves scroll height.
+ *  Lists at or under the threshold render fully (today's behavior). */
+const RECENT_WINDOW_THRESHOLD = 60;
+const RECENT_OVERSCAN_ROWS = 10;
+const RECENT_FALLBACK_ROW_H = 32;
+const RECENT_ROW_GAP = 2; // matches space-y-0.5
 
 function ConvItem({
   conv,
@@ -126,13 +135,24 @@ function ConvItem({
 /** Chat context: new chat, conversation search, pinned + recent lists. */
 export function SidebarConversations() {
   const router = useRouter();
-  const { activeConversationId, sidebarSearch, setConversation, setSearch } = useChatStore();
+  const { activeConversationId, sidebarSearch, setConversation, setSearch } = useChatStore(
+    useShallow((s) => ({
+      activeConversationId: s.activeConversationId,
+      sidebarSearch: s.sidebarSearch,
+      setConversation: s.setConversation,
+      setSearch: s.setSearch,
+    })),
+  );
   const streaming = useChatStore((s) => s.streaming);
   const feed = useConversationsInfinite(sidebarSearch);
   const mutations = useConversationMutations();
   const searchRef = useRef<HTMLInputElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
   const [deleteTarget, setDeleteTarget] = useState<Conversation | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const recentWrapRef = useRef<HTMLDivElement>(null);
+  const [viewport, setViewport] = useState({ top: 0, height: 640 });
+  const [rowH, setRowH] = useState(RECENT_FALLBACK_ROW_H);
 
   // Flatten pages, dedupe by id (search refetch races can overlap).
   const convs = (() => {
@@ -165,6 +185,40 @@ export function SidebarConversations() {
     return () => io.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [feed.hasNextPage, feed.isFetchingNextPage, feed.data]);
+
+  // Calibrate the uniform row height from the first rendered recent row.
+  const measureRowRef = useCallback((el: HTMLDivElement | null) => {
+    if (!el) return;
+    const h = el.offsetHeight;
+    if (h > 0) {
+      setRowH((prev) => (Math.abs(prev - h) > 1 ? h : prev));
+    }
+  }, []);
+
+  // Track the scroll position of the conversation list (rAF-throttled,
+  // passive) so the recent-section window follows the viewport. The offset
+  // is measured wrap-relative, so the pinned section above needs no math.
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    let raf = 0;
+    const update = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        const wrap = recentWrapRef.current;
+        const rel = wrap
+          ? wrap.getBoundingClientRect().top - el.getBoundingClientRect().top
+          : 0;
+        setViewport({ top: Math.max(0, -rel), height: el.clientHeight });
+      });
+    };
+    update();
+    el.addEventListener("scroll", update, { passive: true });
+    return () => {
+      cancelAnimationFrame(raf);
+      el.removeEventListener("scroll", update);
+    };
+  }, []);
 
   // New chat is a draft: no database row until the first message is sent.
   // The store is cleared synchronously so a send fired immediately after the
@@ -210,6 +264,36 @@ export function SidebarConversations() {
   const pinnedConvs = visibleConvs.filter((c) => c.is_pinned);
   const recentConvs = visibleConvs.filter((c) => !c.is_pinned);
 
+  // Window the recent section only when it is long; the pinned section is
+  // small and always renders fully. Spacers stand in for unmounted rows so
+  // scroll height, the sentinel, and keyboard/focus order are preserved.
+  const recentWindowed = recentConvs.length > RECENT_WINDOW_THRESHOLD;
+  const recentPitch = rowH + RECENT_ROW_GAP;
+  const winStart = recentWindowed
+    ? Math.max(0, Math.floor(viewport.top / recentPitch) - RECENT_OVERSCAN_ROWS)
+    : 0;
+  const winEnd = recentWindowed
+    ? Math.min(
+        recentConvs.length,
+        Math.ceil((viewport.top + viewport.height) / recentPitch) + RECENT_OVERSCAN_ROWS,
+      )
+    : recentConvs.length;
+
+  const renderRecentConv = (c: Conversation) => (
+    <ConvItem
+      key={c.id}
+      conv={c}
+      active={activeConversationId === c.id}
+      deleteDisabled={streaming}
+      onSelect={() => select(c.id)}
+      onRename={(t) => mutations.rename.mutate({ id: c.id, title: t })}
+      onPin={() =>
+        mutations.pin.mutate({ id: c.id, pinned: !c.is_pinned })
+      }
+      onDelete={() => setDeleteTarget(c)}
+    />
+  );
+
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden" aria-label="Conversations">
       {/* New Chat Button */}
@@ -238,7 +322,7 @@ export function SidebarConversations() {
       </div>
 
       {/* Conversation List */}
-      <div className="flex-1 overflow-y-auto px-2 py-2 pt-0 space-y-0.5">
+      <div ref={listRef} className="flex-1 overflow-y-auto px-2 py-2 pt-0 space-y-0.5">
         {/* Pinned section */}
         <AnimatePresence>
           {pinnedConvs.length > 0 && (
@@ -278,22 +362,27 @@ export function SidebarConversations() {
                 Recent
               </p>
             )}
-            <div className="space-y-0.5">
+            <div className="space-y-0.5" ref={recentWrapRef}>
               <AnimatePresence>
-                {recentConvs.map((c) => (
-                  <ConvItem
-                    key={c.id}
-                    conv={c}
-                    active={activeConversationId === c.id}
-                    deleteDisabled={streaming}
-                    onSelect={() => select(c.id)}
-                    onRename={(t) => mutations.rename.mutate({ id: c.id, title: t })}
-                    onPin={() =>
-                      mutations.pin.mutate({ id: c.id, pinned: !c.is_pinned })
-                    }
-                    onDelete={() => setDeleteTarget(c)}
+                {recentWindowed && winStart > 0 && (
+                  <div key="recent-win-top" aria-hidden style={{ height: winStart * recentPitch }} />
+                )}
+                {recentWindowed
+                  ? recentConvs
+                      .slice(winStart, winEnd)
+                      .map((c, i) => (
+                        <div key={c.id} ref={i === 0 ? measureRowRef : undefined}>
+                          {renderRecentConv(c)}
+                        </div>
+                      ))
+                  : recentConvs.map((c) => renderRecentConv(c))}
+                {recentWindowed && winEnd < recentConvs.length && (
+                  <div
+                    key="recent-win-bottom"
+                    aria-hidden
+                    style={{ height: (recentConvs.length - winEnd) * recentPitch }}
                   />
-                ))}
+                )}
               </AnimatePresence>
             </div>
           </div>

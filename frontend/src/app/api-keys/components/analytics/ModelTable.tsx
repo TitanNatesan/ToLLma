@@ -1,7 +1,8 @@
 "use client";
 
 import { fmtCompactTokens, fmtCost, fmtTokens } from "@/lib/utils";
-import { DataTable, fmtMs, num, pct, rate, type TableColumn } from "./shared";
+import { DataTable } from "@/components/ui/DataTable";
+import { fmtMs, num, pct, rate, type TableColumn } from "./shared";
 import type { AnalyticsModelRow, ApiKeyAnalyticsSummary } from "@/types/apiKeys";
 
 const columns: Array<TableColumn<AnalyticsModelRow>> = [
@@ -69,10 +70,12 @@ const columns: Array<TableColumn<AnalyticsModelRow>> = [
 export function ModelTable({ summary }: { summary: ApiKeyAnalyticsSummary }) {
   return (
     <DataTable
+      compact
       columns={columns}
       rows={summary.models ?? []}
       rowKey={(row) => `${row.provider ?? ""}:${row.model ?? ""}`}
       testId="key-model-table"
+      emptyLabel="No data in range"
       initialSortKey="requests"
       defaultSortDir="desc"
     />

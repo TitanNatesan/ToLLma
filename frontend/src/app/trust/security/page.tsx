@@ -4,6 +4,8 @@ import { useQuery } from "@tanstack/react-query";
 import { ShieldCheck } from "lucide-react";
 import { Badge, Card, CardContent, DataTable, EmptyState, ErrorState, LoadingState, PageContainer, PageHeader, SectionHeader, type DataTableColumn } from "@/components/ui";
 import { isNotBuiltError, listProviderPolicies } from "@/services/trust";
+import { parseApiError } from "@/lib/errors";
+import { useAuthStore } from "@/store/auth";
 import type { ProviderPolicy } from "@/types/trust";
 
 const POLICY_COLUMNS: Array<DataTableColumn<ProviderPolicy>> = [
@@ -34,13 +36,21 @@ const POLICY_COLUMNS: Array<DataTableColumn<ProviderPolicy>> = [
  * EmptyState on backend-absent (404/501), and ErrorState+retry otherwise.
  */
 export default function TrustSecurityPage() {
+  // The commitments are public; the policy registry is authenticated. Never
+  // fire the query anonymously: a 401 would attempt a refresh and then reset
+  // the global auth store and query cache from a public page visit.
+  const authed = useAuthStore((s) => s.user) !== null;
   const policies = useQuery({
     queryKey: ["trust", "provider-policies"],
     queryFn: listProviderPolicies,
     retry: false,
     staleTime: 5 * 60 * 1000,
+    enabled: authed,
   });
   const rows = policies.data ?? [];
+  const authFailed =
+    policies.isError && [401, 403].includes(parseApiError(policies.error).status);
+  const needsSignIn = !authed || authFailed;
 
   return (
     <PageContainer
@@ -73,7 +83,14 @@ export default function TrustSecurityPage() {
             badge={<Badge variant="outline">advisory</Badge>}
           />
           <div className="mt-2" data-testid="trust-policies">
-            {policies.isPending ? (
+            {needsSignIn ? (
+              <EmptyState
+                icon={ShieldCheck}
+                title="Sign in to view the policy registry"
+                description="Provider policies are visible to signed-in users. The commitments above apply to everyone."
+                testId="trust-policies-signin"
+              />
+            ) : policies.isPending ? (
               <LoadingState message="Loading provider policies…" />
             ) : policies.isError && isNotBuiltError(policies.error) ? (
               <EmptyState

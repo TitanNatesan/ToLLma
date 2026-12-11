@@ -65,8 +65,10 @@ class FakeAdapter(BaseProviderAdapter):
 
 @pytest.fixture()
 def fake(monkeypatch):
+    from tollms.api.gateway import tree_service
+
     adapter = FakeAdapter()
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(tree_service, "build_adapter", lambda *a, **k: adapter)
     return adapter
 
 
@@ -523,7 +525,9 @@ def test_retry_idempotency_no_dup_usage(db: Session, provider_factory, model_fac
 
     import unittest.mock as mock
 
-    with mock.patch.object(gateway_service, "build_adapter", lambda *a, **k: QuickAdapter(credentials={}, model_id="q")):
+    from tollms.api.gateway import stream_service
+
+    with mock.patch.object(stream_service, "build_adapter", lambda *a, **k: QuickAdapter(credentials={}, model_id="q")):
         async def _main():
             from sqlalchemy.orm import sessionmaker
 
@@ -564,7 +568,9 @@ def test_cancelled_generation_accounting(db: Session, provider_factory, model_fa
                 await _aio.sleep(0.02)
                 yield StreamChunk(delta=f"word{i} ")
 
-    with mock.patch.object(gateway_service, "build_adapter", lambda *a, **k: SlowAdapter(credentials={}, model_id="s")):
+    from tollms.api.gateway import stream_service
+
+    with mock.patch.object(stream_service, "build_adapter", lambda *a, **k: SlowAdapter(credentials={}, model_id="s")):
         async def _main():
             from sqlalchemy.orm import sessionmaker
 
@@ -715,7 +721,9 @@ def test_in_app_chat_sends_no_tool_definitions(fake):
     fake.chat_stream = _rec  # type: ignore[method-assign]
     import unittest.mock as mock
 
-    with mock.patch.object(gateway_service, "build_adapter", lambda *a, **k: fake):
+    from tollms.api.gateway import chat_service
+
+    with mock.patch.object(chat_service, "build_adapter", lambda *a, **k: fake):
         p_uid, m_uid = uuid.uuid4(), uuid.uuid4()
         import datetime as _dt
 

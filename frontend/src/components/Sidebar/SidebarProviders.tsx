@@ -9,6 +9,7 @@ import { useModels, useProviders } from "@/hooks/useProviders";
 import { useOrgProviders, useOrgs } from "@/hooks/useOrgs";
 import { logoForProviderType } from "@/services/catalog";
 import { useChatStore } from "@/store/chat";
+import { useShallow } from "zustand/react/shallow";
 import { useOrgStore } from "@/store/org";
 import { PROVIDER_TYPES, providerTypeLabel } from "@/app/providers/fields";
 import type { ProviderType } from "@/types";
@@ -27,7 +28,18 @@ export function SidebarProviders() {
     setSelectedProviderId,
     setAddProviderOpen,
     setCatalogOpen,
-  } = useChatStore();
+  } = useChatStore(
+    useShallow((s) => ({
+      providerSearch: s.providerSearch,
+      providerTypeFilter: s.providerTypeFilter,
+      selectedProviderId: s.selectedProviderId,
+      setProviderSearch: s.setProviderSearch,
+      setProviderTypeFilter: s.setProviderTypeFilter,
+      setSelectedProviderId: s.setSelectedProviderId,
+      setAddProviderOpen: s.setAddProviderOpen,
+      setCatalogOpen: s.setCatalogOpen,
+    })),
+  );
 
   const context = useOrgStore((s) => s.context);
   const isOrg = context.type === "org";

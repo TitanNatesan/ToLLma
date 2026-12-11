@@ -89,7 +89,6 @@ function AuthBrandPanel() {
 export function AuthCard({ initialMode = "login" }: AuthCardProps) {
   const router = useRouter();
   const setUser = useAuthStore((s) => s.setUser);
-  const setAccessToken = useAuthStore((s) => s.setAccessToken);
 
   const [mode, setMode] = useState<"login" | "signup">(initialMode);
 
@@ -253,10 +252,8 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
     setLoginBusy(true);
     try {
       const res = await login(loginEmail.trim(), loginPassword);
+      // Cookie-only: the session rides httpOnly cookies set by the backend.
       setUser(res.user);
-      if (res.access_token) {
-        setAccessToken(res.access_token);
-      }
       afterAuth();
     } catch (err) {
       setLoginError(
@@ -286,9 +283,6 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
         true,
       );
       setUser(res.user);
-      if (res.access_token) {
-        setAccessToken(res.access_token);
-      }
       // Email verification gate: 2xx with verification_sent !== false
       // (absent on old backends, whose signup always initiates) means a
       // verification mail went out — toast and land on the login form,

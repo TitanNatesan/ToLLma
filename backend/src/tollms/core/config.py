@@ -159,6 +159,31 @@ class Settings(BaseSettings):
     postgres_host: str
     postgres_port: int
 
+    # SQLAlchemy pool (BE-13): explicit QueuePool sizing, env-honored per
+    # deployable (DB_POOL_SIZE / DB_MAX_OVERFLOW / DB_POOL_TIMEOUT_S /
+    # DB_POOL_RECYCLE_S). Defaults equal the prior implicit QueuePool
+    # behavior (5 / 10 / 30s / no recycle), so normal load is unchanged;
+    # pool_pre_ping stays the stale-connection guard.
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
+    db_pool_timeout_s: int = 30
+    db_pool_recycle_s: int = -1
+
+    @field_validator("db_pool_size", "db_pool_timeout_s")
+    @classmethod
+    def _db_pool_positive(cls, v: int, info) -> int:
+        if v <= 0:
+            raise ValueError(f"{info.field_name} must be > 0 (got {v})")
+        return v
+
+    @field_validator("db_max_overflow", "db_pool_recycle_s")
+    @classmethod
+    def _db_pool_floor(cls, v: int, info) -> int:
+        floor = -1 if info.field_name == "db_pool_recycle_s" else 0
+        if v < floor:
+            raise ValueError(f"{info.field_name} must be >= {floor} (got {v})")
+        return v
+
     # Valkey cache (optional: graceful bypass when unreachable/disabled)
     valkey_host: str = "localhost"
     valkey_port: int = 6379
@@ -301,6 +326,34 @@ class Settings(BaseSettings):
     @property
     def cors_origins(self) -> list[str]:
         return [o.strip() for o in self.backend_cors_origins.split(",") if o.strip()]
+
+
+def normalize_origin(origin: str) -> str:
+    """Single origin normalizer for the CORS allowlist and the CSRF check.
+
+    Strips whitespace and trailing slashes so ``http://app:3000/`` and
+    ``http://app:3000`` compare equal on both paths.
+    """
+    return origin.strip().rstrip("/")
+
+
+def effective_allowed_origins(settings: Settings) -> list[str]:
+    """Browser-facing origin allowlist: CORS setting plus local-dev extras.
+
+    Single source for ``CORSMiddleware`` (every app entrypoint) and the CSRF
+    Origin/Referer check, so localhost dev behavior cannot drift between the
+    two. Order-preserving and de-duplicated.
+    """
+    seen: list[str] = []
+    for raw in list(settings.cors_origins):
+        origin = normalize_origin(raw)
+        if origin and origin not in seen:
+            seen.append(origin)
+    if settings.environment == "local":
+        for origin in ("http://127.0.0.1:3000", "http://172.17.0.1:3000"):
+            if origin not in seen:
+                seen.append(origin)
+    return seen
 
 
 logger = logging.getLogger(__name__)

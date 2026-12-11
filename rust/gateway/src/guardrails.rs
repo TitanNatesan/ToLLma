@@ -2,7 +2,7 @@
 //! + evaluation order / `effective_action` / resolution pure parts).
 //!
 //! Rule eval order: deterministic scan first (sync, cheap), then remote
-//! evaluators (behind [`RemoteEvaluator`], never ported), then optional LLM
+//! evaluators (behind [`RemoteEvaluator`], HTTP at cutover), then optional LLM
 //! escalation. Worst verdict wins; evaluator failure degrades per
 //! `failure_action`. Monitor is log-only. Streaming delivery can never be
 //! withheld — blocked post verdicts are recorded, never downgraded.
@@ -488,24 +488,180 @@ pub fn evaluate_deterministic(
     }
 }
 
-/// Remote evaluator seam — NOT ported (Laya/moderation/JEV/LLM stay remote).
-/// Implementations call the catalog `POST /internal/v1/guardrail-eval`.
-#[async_trait]
-pub trait RemoteEvaluator: Clone + Send + Sync + 'static {
-    async fn evaluate(
-        &self,
-        text: &str,
-        categories: &[String],
-        timeout_ms: u64,
-    ) -> Result<GuardrailEval, String>;
+// --- remote evaluator seam (`POST /internal/v1/guardrail-eval`, §12) --------
+
+/// One enforcement-level eval call. Field set mirrors `GuardrailEvalRequest`
+/// (`api/evals/internal.py:43-67`) as the Python edge fills it
+/// (`services/clients/workspace.py:155-173`): ids are UUID strings, `source`
+/// and `endpoint` describe the ingress, `stage` is pre or post.
+#[derive(Debug, Clone, Default)]
+pub struct GuardrailCall {
+    pub stage: String, // pre | post
+    pub text: String,
+    pub action_text: Option<String>,
+    pub user_id: Option<String>,
+    pub org_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub api_key_id: Option<String>,
+    pub source: String, // external | internal
+    pub endpoint: Option<String>,
+    pub request_id: Option<String>,
+    pub generation_id: Option<String>,
+    pub allow_block: bool,
+    pub deadline_ms: Option<u64>,
 }
 
+impl GuardrailCall {
+    /// Body `_http_guardrail` sends: `stage` always, every other field only
+    /// when present. `allow_block` rides only the post stage (the Python
+    /// client passes it there and omits it for pre). Ids stay strings;
+    /// `allow_block` is the contract's JSON boolean.
+    pub fn payload(&self) -> serde_json::Value {
+        let mut body = serde_json::Map::new();
+        body.insert("stage".into(), self.stage.clone().into());
+        body.insert("text".into(), self.text.clone().into());
+        if let Some(v) = &self.action_text {
+            body.insert("action_text".into(), v.clone().into());
+        }
+        for (key, value) in [
+            ("user_id", &self.user_id),
+            ("org_id", &self.org_id),
+            ("provider_id", &self.provider_id),
+            ("model_id", &self.model_id),
+            ("api_key_id", &self.api_key_id),
+            ("endpoint", &self.endpoint),
+            ("request_id", &self.request_id),
+            ("generation_id", &self.generation_id),
+        ] {
+            if let Some(v) = value {
+                body.insert(key.into(), v.clone().into());
+            }
+        }
+        if !self.source.is_empty() {
+            body.insert("source".into(), self.source.clone().into());
+        }
+        if self.stage == "post" {
+            body.insert("allow_block".into(), self.allow_block.into());
+        }
+        serde_json::Value::Object(body)
+    }
+}
+
+/// One policy's verdict (`GuardrailVerdict`, `guardrail_verdict.schema.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GuardrailVerdict {
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub failure_action: String,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub evaluator_type: Option<String>,
+    #[serde(default)]
+    pub failure_kind: Option<String>,
+    #[serde(default)]
+    pub latency_ms: Option<f64>,
+    #[serde(default)]
+    pub positive: bool,
+    #[serde(default)]
+    pub policy_id: String,
+    #[serde(default)]
+    pub policy_name: String,
+    #[serde(default)]
+    pub enforcement: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub input_excerpt: Option<String>,
+    #[serde(default)]
+    pub output_excerpt: Option<String>,
+}
+
+/// `GuardrailEvalResponse` (`api/evals/internal.py:91-94`): worst action and
+/// the per-policy verdicts (the latter only when a `policy_id` narrowed the
+/// call; the hot path sends none).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemoteEvalOutcome {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub verdicts: Vec<GuardrailVerdict>,
+}
+
+impl RemoteEvalOutcome {
+    /// Contract action, open enum: unknown variants coerce to `allowed`
+    /// (§2 backward-compat rule), never crash.
+    pub fn action(&self) -> &str {
+        match self.action.as_str() {
+            "warned" | "blocked" | "fallback_continued" => self.action.as_str(),
+            _ => "allowed",
+        }
+    }
+
+    /// 403 message: `guardrail_blocked: <policy>: <category>` (category only,
+    /// never a reason or raw text) when a narrowed verdict names the blocker,
+    /// else the bare prefix (`enforcement.py:87-92`).
+    pub fn blocked_message(&self) -> String {
+        match self.verdicts.iter().find(|v| v.action == "blocked") {
+            Some(v) => format!(
+                "guardrail_blocked: {}: {}",
+                v.policy_name,
+                v.categories
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("blocked")
+            ),
+            None => "guardrail_blocked".into(),
+        }
+    }
+
+    /// Warn notice, capped at 500 (`check_pre` parity); None without a
+    /// narrowed verdict to name.
+    pub fn warned_notice(&self) -> Option<String> {
+        let notices: Vec<String> = self
+            .verdicts
+            .iter()
+            .filter(|v| v.action == "warned")
+            .map(|v| {
+                format!(
+                    "guardrail {}: {}",
+                    v.policy_name,
+                    v.categories.first().map(String::as_str).unwrap_or("warn")
+                )
+            })
+            .collect();
+        if notices.is_empty() {
+            return None;
+        }
+        Some(notices.join("; ").chars().take(500).collect())
+    }
+}
+
+/// Remote evaluator seam: S4 owns policy resolution + evaluation (Laya,
+/// moderation, JEV, LLM and the deterministic scan all stay there).
+/// `Err` is a transport/protocol failure, never a verdict.
+#[async_trait]
+pub trait RemoteEvaluator: Clone + Send + Sync + 'static {
+    async fn evaluate(&self, call: &GuardrailCall) -> Result<RemoteEvalOutcome, String>;
+}
+
+/// No evaluator wired: every call fails (callers degrade per polarity).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoRemoteEvaluator;
 #[async_trait]
 impl RemoteEvaluator for NoRemoteEvaluator {
-    async fn evaluate(&self, _t: &str, _c: &[String], _tmo: u64) -> Result<GuardrailEval, String> {
-        Err("no remote evaluators configured (stub)".into())
+    async fn evaluate(&self, _call: &GuardrailCall) -> Result<RemoteEvalOutcome, String> {
+        Err("no remote evaluator configured (stub)".into())
     }
 }
 

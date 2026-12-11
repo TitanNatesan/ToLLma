@@ -1,4 +1,4 @@
-"""CONTRACTS cell: 15 versioned JSON Schemas vs fixtures vs live models.
+"""CONTRACTS cell: 18 versioned JSON Schemas vs fixtures vs live models.
 
 Repeat of the INTER_SERVICE_CONTRACTS §16 validation on the settled tree.
 No jsonschema dependency (stdlib + pydantic only): asserts every schema
@@ -14,10 +14,19 @@ from tollms.api.budgets.internal import (
     BudgetRefundIn,
     BudgetReservationIn,
     BudgetSettlementIn,
+    PoolCheckIn,
 )
 from tollms.api.evals.internal import GuardrailVerdict
-from tollms.api.repository.internal import ModelEntryResponse, PricingSnapshotResponse
-from tollms.api.request_logs.internal import LedgerAppendRequest, _usage_payload
+from tollms.api.repository.internal import (
+    ModelEntryResponse,
+    ModelListResponse,
+    PricingSnapshotResponse,
+)
+from tollms.api.request_logs.internal import (
+    LedgerAppendRequest,
+    PromptLogAppendRequest,
+    _usage_payload,
+)
 from tollms.services.api_keys.keys import KeyContext
 from tollms.services.gateway.api_logs import ApiLogEntry
 from tollms.services.gateway.costing import PriceSet
@@ -62,6 +71,7 @@ FIXMAP = {
     "stream_chunk_sequence.edge.json": "provider_stream_chunk.schema.json",
     "ledger_append.valid.json": "ledger_append.schema.json",
     "ledger_append.edge.json": "ledger_append.schema.json",
+    "pool_check.valid.json": "pool_check.schema.json",
 }
 
 
@@ -73,16 +83,38 @@ def _fixture(name: str):
     return json.loads((FIXTURES / name).read_text())
 
 
-def test_all_fifteen_schemas_present_and_parse():
-    assert len(SCHEMAS) == 15, SCHEMAS
+EXPECTED_SCHEMAS = [
+    "budget_refund.schema.json",
+    "budget_reservation.schema.json",
+    "budget_settlement.schema.json",
+    "generation_lifecycle.schema.json",
+    "guardrail_verdict.schema.json",
+    "key_context.schema.json",
+    "ledger_append.schema.json",
+    "model_entry.schema.json",
+    "model_list.schema.json",
+    "pool_check.schema.json",
+    "pricing_snapshot.schema.json",
+    "prompt_log_append.schema.json",
+    "provider_error.schema.json",
+    "provider_response.schema.json",
+    "provider_stream_chunk.schema.json",
+    "request_context.schema.json",
+    "unified_provider_request.schema.json",
+    "usage_record.schema.json",
+]
+
+
+def test_all_eighteen_schemas_present_and_parse():
+    assert SCHEMAS == EXPECTED_SCHEMAS, SCHEMAS
     for name in SCHEMAS:
         d = _schema(name)
         assert d.get("$schema", "").endswith("2020-12/schema"), name
         assert d.get("title"), name
 
 
-def test_all_ten_fixtures_carry_schema_required_keys():
-    assert len(FIXMAP) == 10
+def test_all_eleven_fixtures_carry_schema_required_keys():
+    assert len(FIXMAP) == 11
     for fx_name, sch_name in FIXMAP.items():
         sch = _schema(sch_name)
         docs = _fixture(fx_name)
@@ -114,15 +146,24 @@ def test_stream_fixtures_parse_live_with_terminal():
 
 def test_key_context_fixtures_parse_live():
     names = {f.name for f in dataclasses.fields(KeyContext)}
-    for name in ("key_context.valid.json", "key_context.edge.json"):
-        d = _fixture(name)
-        KeyContext(**{k: v for k, v in d.items() if k in names})
+    valid = _fixture("key_context.valid.json")
+    assert set(valid) == names | {"org_max_spend_usd"}
+    KeyContext(**{k: v for k, v in valid.items() if k in names})
+    edge = _fixture("key_context.edge.json")
+    assert set(edge) == names - {
+        "owner_is_active", "owner_is_deleted", "owner_pending_deletion",
+    }
+    KeyContext(**{k: v for k, v in edge.items() if k in names})
+
+
+PRICE_FIELDS = {"input", "output", "cache_read", "cache_write", "reasoning"}
 
 
 def test_pricing_fixtures_parse_live():
     for name in ("pricing_snapshot.valid.json", "pricing_snapshot.edge.json"):
         d = _fixture(name)
-        PriceSet(**{k: d[k] for k in ("input", "output", "cache_read", "cache_write", "reasoning") if k in d})
+        assert set(d) == PRICE_FIELDS | {"priced", "pricing_pin"}, name
+        PriceSet(**{k: d[k] for k in PRICE_FIELDS})
 
 
 def test_ledger_valid_row_parses_live():
@@ -147,6 +188,9 @@ def test_schema_required_covered_by_live_models():
         "budget_reservation.schema.json": set(BudgetReservationIn.model_fields),
         "budget_settlement.schema.json": set(BudgetSettlementIn.model_fields),
         "budget_refund.schema.json": set(BudgetRefundIn.model_fields),
+        "pool_check.schema.json": set(PoolCheckIn.model_fields),
+        "model_list.schema.json": set(ModelListResponse.model_fields),
+        "prompt_log_append.schema.json": set(PromptLogAppendRequest.model_fields),
         "ledger_append.schema.json": set(LedgerAppendRequest.model_fields),
         "guardrail_verdict.schema.json": set(GuardrailVerdict.model_fields),
     }
@@ -172,7 +216,9 @@ def test_schema_required_covered_by_live_models():
                         "service_identity": "service_identity"}
             missing = [r for r in req if carriers.get(r) not in set(UnifiedProviderRequest.model_fields)]
         elif name == "generation_lifecycle.schema.json":
-            missing = []  # proposal schema (§18/ADR-12): no required envelope
+            # Proposal schema (§18/ADR-12): no required envelope, pinned.
+            assert (sch.get("required") or []) == []
+            missing = []
         else:
             missing = [r for r in req if r not in live[name]]
         assert not missing, f"{name} missing live fields: {missing}"

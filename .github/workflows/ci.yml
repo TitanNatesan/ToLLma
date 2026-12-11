@@ -1,0 +1,138 @@
+# Continuous integration: compose config, Rust gateway, frontend, backend tests.
+#
+# Docker-only: backend checks run against the compose stack (no second stack,
+# no host Python venv). Gates are "zero failures", never exact counts.
+#
+# Isolation from trust-security.yml / deploy-pages.yml: separate file, workflow
+# name and concurrency group. Least privilege: contents:read only. No secrets
+# (the CI .env is copied from .env.example placeholders), no self-hosted runners.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ["rust-dev", "main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "ci-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  compose-config:
+    name: Compose config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # compose interpolates from .env and services declare env_file: [ .env ];
+      # .env.example holds placeholders only, never real secrets.
+      - name: Prepare placeholder .env
+        run: cp .env.example .env
+      - name: Validate default profile
+        run: docker compose config > /dev/null
+      - name: Validate rust-gateway profile
+        run: docker compose --profile rust-gateway config > /dev/null
+
+  rust-gateway:
+    name: Rust gateway (test, clippy, fmt)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust/gateway
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/gateway/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/gateway/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Test
+        run: cargo test --locked
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Format check
+        run: cargo fmt --check
+
+  frontend:
+    name: Frontend (tsc, lint, vitest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Type check
+        run: npx tsc --noEmit
+      - name: Lint
+        run: npm run lint
+      - name: Unit tests
+        run: npx vitest run
+
+  backend-tests:
+    name: Backend tests (docker compose)
+    needs: compose-config
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare placeholder .env
+        run: cp .env.example .env
+      - name: Start required infra (postgres, valkey only)
+        run: docker compose up -d --no-deps postgres valkey
+      - name: Wait for postgres and valkey to become healthy
+        run: |
+          for i in $(seq 1 60); do
+            unhealthy=0
+            for svc in postgres valkey; do
+              cid=$(docker compose ps -q "$svc")
+              if [ -z "$cid" ] || [ "$(docker inspect -f '{{.State.Health.Status}}' "$cid")" != "healthy" ]; then
+                unhealthy=1
+              fi
+            done
+            if [ "$unhealthy" -eq 0 ]; then
+              echo "postgres and valkey healthy after $i checks"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "postgres/valkey not healthy within 5 minutes" >&2
+          docker compose ps
+          exit 1
+      - name: Run migrations (no dependency resolution)
+        run: docker compose run --rm --no-deps --build migrate
+      - name: Build test container
+        run: docker compose build platform-workspace
+      # qdrant/embd/ocr/laya are intentionally NOT started in CI; tests that
+      # need them SKIP. The gate is the exit code (zero failures), never an
+      # exact passed/skipped count.
+      - name: pytest
+        run: docker compose run --rm -T --no-deps platform-workspace python -m pytest -q
+      - name: Alembic drift check
+        run: docker compose run --rm -T --no-deps platform-workspace alembic check
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --tail 200 postgres valkey
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

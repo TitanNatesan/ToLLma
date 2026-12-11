@@ -72,7 +72,6 @@ function InviteLandingInner() {
   const params = useParams<{ token: string }>();
   const router = useRouter();
   const setUser = useAuthStore((s) => s.setUser);
-  const setAccessToken = useAuthStore((s) => s.setAccessToken);
   const token = Array.isArray(params.token) ? params.token[0] : (params.token ?? "");
   const preview = useInvitePreview(token);
   const acceptNew = useAcceptInviteNew();
@@ -123,11 +122,9 @@ function InviteLandingInner() {
         password,
         email: data.email,
       });
-      // Persist auth exactly like the login handler (AuthCard.handleLogin).
+      // Sync identity exactly like the login handler (AuthCard.handleLogin).
+      // Cookie-only: the session rides httpOnly cookies set by the backend.
       setUser(res.user);
-      if (res.access_token) {
-        setAccessToken(res.access_token);
-      }
       setAcceptOrgId(acceptNewOrgId(res));
       setStep("accepted");
     } catch (err) {

@@ -1,0 +1,4 @@
+# Build artifacts
+target/
+# Integration tests are not needed by the release build
+tests/

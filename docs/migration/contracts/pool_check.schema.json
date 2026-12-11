@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PoolCheck",
+  "type": "object",
+  "description": "S1->S3 POST /internal/v1/pool-check request (PoolCheckIn, api/budgets/internal.py:71). 200 PoolCheckOut (internal.py:78) is {breached: bool, reason: string|null, pool_id: uuid|null}: reason 'pool_limit_exceeded:<scope_type>' on breach, pool_id the breached pool. Polarity is FAIL-OPEN (unreadable pool position -> breached=false; pools.py:228). Auth require_internal_auth (Bearer or X-Internal-Token; 401, 503 when INTERNAL_SERVICE_TOKEN unset); 422 on validation.",
+  "properties": {
+    "key_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "user_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "org_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "estimated_cost_usd": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+        }
+      ],
+      "description": "Decimal >= 0 (Field(ge=0), internal.py:75); JSON number or numeric string. The canonical string pattern alone would admit negatives; the model rejects them."
+    }
+  },
+  "required": [
+    "key_id",
+    "user_id",
+    "estimated_cost_usd"
+  ],
+  "additionalProperties": false
+}

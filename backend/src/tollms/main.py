@@ -53,6 +53,7 @@ from tollms.api.request_logs.router import router as request_logs_router
 from tollms.api.search.router import router as search_router
 from tollms.api.shares.router import router as shares_router
 from tollms.core.config import (
+    effective_allowed_origins,
     ensure_internal_service_token,
     ensure_prod_secrets,
     get_settings,
@@ -70,7 +71,7 @@ from tollms.api.lifespan import (
     stop_schedulers,
     sweep_stale_generations,
 )
-from tollms.api.middleware import add_access_log, add_security_headers
+from tollms.api.middleware import add_access_log, add_csrf_protection, add_security_headers
 from tollms.services import cache as cache_service
 from tollms.services import generation as generation_engine
 from tollms.services.prompt_logging import queue as promptlog_queue
@@ -116,11 +117,7 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     logger = logging.getLogger(__name__)
-    cors_origins = list(settings.cors_origins)
-    if settings.environment == "local":
-        for o in ("http://127.0.0.1:3000", "http://172.17.0.1:3000"):
-            if o not in cors_origins:
-                cors_origins.append(o)
+    cors_origins = effective_allowed_origins(settings)
 
     app.add_middleware(
         CORSMiddleware,
@@ -135,6 +132,9 @@ def create_app() -> FastAPI:
     )
     register_handlers(app)
 
+    # CSRF first (innermost): its 403 denies still pass through the security
+    # headers and the access log on the way out.
+    add_csrf_protection(app)
     add_security_headers(app)
     add_access_log(app, logger=logger)
 

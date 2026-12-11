@@ -8,7 +8,7 @@ from decimal import Decimal
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
 
 from tollms.api.attachments.schemas import AttachmentRead
 from tollms.api.messages.schemas import GenerationRunRead
@@ -141,17 +141,19 @@ def list_conversations(
 def get_conversation_with_messages(
     db: Session, conversation_id: uuid.UUID, user_id: uuid.UUID | None = None
 ) -> Conversation:
-    stmt = (
-        select(Conversation)
-        .where(Conversation.id == conversation_id, Conversation.is_deleted.is_(False))
-        .options(selectinload(Conversation.messages))
+    # Ownership/404 first (PK get — cheap, oracle-preserving), then a bounded
+    # windowed message query (BE-14): same shape as the old unbounded
+    # selectinload, minus the unbounded eager load. Deleted rows filter in SQL.
+    conv = get_conversation(db, conversation_id, user_id)
+    rows = list(
+        db.scalars(
+            select(Message)
+            .where(Message.conversation_id == conversation_id, Message.is_deleted.is_(False))
+            .order_by(Message.created_at, Message.id)
+            .limit(_CONVERSATION_MESSAGES_LIMIT)
+        )
     )
-    conv = db.scalar(stmt)
-    if conv is None:
-        raise NotFoundError(f"conversation {conversation_id} not found")
-    if user_id is not None and conv.user_id != user_id:
-        raise NotFoundError(f"conversation {conversation_id} not found")
-    conv.messages = [m for m in conv.messages if not m.is_deleted]
+    conv.messages = rows
     return conv
 
 
@@ -516,6 +518,16 @@ def client_fingerprint(message: Message | None) -> str | None:
         return None
 
 
+#: Bounded conversation-message window (BE-14): per-conversation loads are
+#: capped at the tree-walk bound so one huge conversation cannot OOM the read
+#: path. Same response shape — every live conversation under the bound returns
+#: byte-identical rows; the query keeps the oldest 10k in document order
+#: (created_at, id), messages beyond the bound are not returned, and no
+#: truncation signal is emitted. Known limitation: newest-keep or an explicit
+#: truncated indicator is a future product/contract decision (out of scope).
+_CONVERSATION_MESSAGES_LIMIT = 10_000
+
+
 def list_messages(
     db: Session, conversation_id: uuid.UUID, user_id: uuid.UUID | None = None
 ) -> list[Message]:
@@ -524,6 +536,7 @@ def list_messages(
         select(Message)
         .where(Message.conversation_id == conversation_id, Message.is_deleted.is_(False))
         .order_by(Message.created_at, Message.id)
+        .limit(_CONVERSATION_MESSAGES_LIMIT)
     )
     return list(db.scalars(stmt))
 

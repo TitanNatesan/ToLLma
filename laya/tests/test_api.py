@@ -41,6 +41,18 @@ def test_health_shape_and_no_inference():
     assert "device" in body and "uptime_s" in body
 
 
+def test_health_503_when_model_not_loaded_same_keys():
+    engine = StubEngine()
+    engine.loaded = False
+    c = _client(engine)
+    r = c.get("/health")
+    assert r.status_code == 503
+    body = r.json()
+    assert body["status"] == "unavailable"
+    assert body["model_loaded"] is False
+    assert set(body) == {"status", "model_loaded", "model_version", "checkpoint", "device", "uptime_s", "load_ms"}
+
+
 def test_ready_true_when_loaded():
     c = _client(StubEngine())
     body = c.get("/ready").json()

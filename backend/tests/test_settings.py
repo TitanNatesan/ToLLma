@@ -225,7 +225,7 @@ def test_revoke_other_sessions(client: TestClient, user_factory) -> None:
 def test_gateway_tags_messages_with_session_id(
     client: TestClient, db: Session, user_factory, provider_factory, model_factory, monkeypatch
 ) -> None:
-    from tollms.api.gateway import service as gateway_service
+    from tollms.api.gateway import chat_service as gateway_service
     from tollms.services.gateway.adapters.base import BaseProviderAdapter, StreamChunk
 
     user_factory("settings-gateway@tollma.ai")

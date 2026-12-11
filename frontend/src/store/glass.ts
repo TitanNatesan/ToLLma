@@ -72,6 +72,7 @@ export const useGlassStore = create<GlassState>()(
       setUser: (id) => {
         if (get().userId === id) return;
         set({ userId: id, config: { ...DEFAULT_GLASS } });
+        writeLegacyTheme(DEFAULT_GLASS.appearance);
       },
       update: (patch) => {
         const config = clampGlass({ ...get().config, ...patch });

@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PromptLogAppend",
+  "type": "object",
+  "description": "S1->S3 POST /internal/v1/prompt-log-append request (PromptLogAppendRequest, api/request_logs/internal.py:418). Response (PromptLogAppendResponse, internal.py:457-463) is {ok: bool, request_id: string, generation_id: string|null, id: string|null, deduped: bool, stored: bool}: a (request_id, generation_id) redelivery adopts the existing row and returns 200 deduped=true with its id (uq_prompt_logs_request_delivery, models/prompt_logging.py:149-162); generation_id null never dedupes (internal chat reuses one request_id across generations, internal.py:411-413). Policy-disabled capture returns 200 stored=false id=null - fail-open, never retry on stored=false (internal.py:414-415). status uses the prompt-log vocabulary (STATUSES, models/prompt_logging.py:24) completed|cancelled|failed|partial, NOT the ledger RequestStatus success|failed|cancelled|regenerated (ledger_append.schema.json $defs): completed~success, cancelled/failed overlap by name, partial and regenerated have no counterpart. request_id persists as String(128) (models/prompt_logging.py:198; capture.py:108 truncates). Auth require_internal_auth (401; 503 when INTERNAL_SERVICE_TOKEN unset, api/internal_auth.py:28-37); 422 on invalid uuid/status/source or missing request_id (internal.py:516-519).",
+  "properties": {
+    "input_text": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "output_text": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "user_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "org_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "api_key_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "key_provenance": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "provider_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "model_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "conversation_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "endpoint": {
+      "type": "string",
+      "default": ""
+    },
+    "source": {
+      "type": "string",
+      "enum": [
+        "internal",
+        "external"
+      ],
+      "default": "internal",
+      "description": "SOURCES (models/prompt_logging.py:25); invalid -> 422 (internal.py:518-519)."
+    },
+    "request_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Required. Persisted as String(128) (models/prompt_logging.py:198); capture truncates (capture.py:108) - the API does not reject longer ids."
+    },
+    "generation_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "cancelled",
+        "failed",
+        "partial"
+      ],
+      "default": "completed",
+      "description": "STATUSES (models/prompt_logging.py:24); invalid -> 422 (internal.py:516-517). Not the ledger RequestStatus."
+    },
+    "tokens": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "type": "integer"
+      }
+    },
+    "latency_ms": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "error_code": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "allow_store": {
+      "type": "boolean",
+      "default": true
+    },
+    "trace_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "session_key": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "estimated": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "full_tokens": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "type": "integer"
+      }
+    },
+    "cost": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "currency": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "pricing_version": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "finish_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "model_params": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "level": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "status_message": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "request_id"
+  ],
+  "additionalProperties": false
+}

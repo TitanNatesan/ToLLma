@@ -267,11 +267,36 @@ def get_manager() -> CacheManager:
 # --- sync bridge -----------------------------------------------------------
 # Sync service code (SQLAlchemy sessions, threadpool endpoints, APScheduler
 # jobs) cannot await. A dedicated daemon loop runs cache coroutines for
-# them — safe from any thread, even one with a running event loop.
+# them. Async code must NEVER use this bridge — `await` the manager
+# (`resolved_client()` is loop-correct) instead. A sync function invoked
+# from an async handler still runs on the event-loop thread, so the bridge
+# blocks the whole loop until Valkey answers (BE-05 residual, warned once
+# below); such paths need async-ifying at the call site, not here.
 
 _bridge_lock = threading.RLock()
 _bridge_loop: asyncio.AbstractEventLoop | None = None
 _bridge_starting = False
+_loop_thread_warned = False
+
+
+def _note_loop_thread() -> None:
+    """Warn once when the sync bridge blocks an event-loop thread (BE-05).
+
+    Same return values — the call still blocks and returns; the line only
+    marks the residual sync-from-async path for follow-up.
+    """
+    global _loop_thread_warned
+    if _loop_thread_warned:
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _loop_thread_warned = True
+    logger.warning(
+        "cache sync bridge called from event-loop thread; the loop blocks "
+        "until Valkey answers (BE-05 residual: async callers must await the manager)"
+    )
 
 
 def _bridge() -> asyncio.AbstractEventLoop | None:
@@ -310,6 +335,8 @@ def _bridge() -> asyncio.AbstractEventLoop | None:
 def call_sync(coro: Coroutine[Any, Any, Any], *, timeout: float = 5.0, default: Any = None) -> Any:
     """Run a cache coroutine from sync code. Never raises; default on failure."""
 
+    _note_loop_thread()
+
     async def _scoped() -> Any:
         token = _client_mod._bridge_mode.set(True)
         try:
@@ -343,6 +370,7 @@ def call_sync_strict(coro: Coroutine[Any, Any, Any], *, timeout: float = 5.0) ->
 
     from tollms.core.exceptions import ApplicationException, ServiceUnavailableError
 
+    _note_loop_thread()
     try:
         loop = _bridge()
         if loop is None:

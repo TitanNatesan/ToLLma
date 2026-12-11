@@ -25,7 +25,6 @@ import pytest
 
 from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter/limits.record_usage/workspace.find_model/platform.log)
 from tollms.api.public_gateway import service
-from tollms.api.public_gateway import execution as pg_execution  # PY-02 split 3: finalize lookup home
 from tollms.core.exceptions import (
     AuthenticationError,
     ErrorCode,

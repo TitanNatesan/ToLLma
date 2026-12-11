@@ -82,9 +82,14 @@ class KeyContextOut(BaseModel):
     owner_is_active: bool = True
     owner_is_deleted: bool = False
     owner_pending_deletion: bool = False
+    org_max_spend_usd: Decimal | None = None
 
 
-def _serialize(ctx: key_engine.KeyContext) -> KeyContextOut:
+def _serialize(ctx: key_engine.KeyContext, db: Session) -> KeyContextOut:
+    # Live org spend cap, read per request exactly like `key_policy.org_cap_usd`
+    # (None for personal keys or uncapped orgs; fail-open on lookup error).
+    from tollms.services.gateway.key_policy import org_cap_usd
+
     return KeyContextOut(
         key_id=ctx.key_id,
         user_id=ctx.user_id,
@@ -121,6 +126,7 @@ def _serialize(ctx: key_engine.KeyContext) -> KeyContextOut:
         owner_is_active=ctx.owner_is_active,
         owner_is_deleted=ctx.owner_is_deleted,
         owner_pending_deletion=ctx.owner_pending_deletion,
+        org_max_spend_usd=org_cap_usd(db, ctx),
     )
 
 
@@ -138,7 +144,7 @@ def read_key_context(
         # 404-oracle: unknown, revoked (tombstoned) and org-lapsed keys are
         # indistinguishable here, exactly as on the public paths.
         raise NotFoundError("unknown key")
-    return _serialize(ctx)
+    return _serialize(ctx, db)
 
 
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -179,7 +185,7 @@ def read_key_context_by_hash(
                 db, ctx.org_id, ctx.user_id
             ):
                 return None
-            return _serialize(ctx)
+            return _serialize(ctx, db)
     key = db.scalar(
         select(ApiKey)
         .where(ApiKey.key_hash == key_hash, ApiKey.is_deleted.is_(False))
@@ -207,7 +213,7 @@ def read_key_context_by_hash(
         )
     except Exception:
         logger.warning("internal key-context cache write failed", exc_info=True)
-    return _serialize(ctx)
+    return _serialize(ctx, db)
 
 
 # --- Credential broker mint (ADR-11, APPROVED 2026-11-26) -------------------
@@ -265,6 +271,25 @@ async def consume_credential_ref(ref: str, *, manager=None) -> dict | None:
     return entry if isinstance(entry, dict) else None
 
 
+def read_provider_material(db: Session, provider_id: uuid.UUID) -> tuple[dict, str]:
+    """Platform-owned provider-row read + canonical decrypt (BE-09 seam).
+
+    The providers table is platform-owned: provider-runtime same-process
+    callers pass their session in, but the row read and the decrypt live
+    here, never in ``apps/runtime_app``. HTTP callers use
+    ``POST /internal/v1/credential/resolve`` (``provider:<uuid>`` refs) or
+    ``/credential/redeem`` (broker refs) instead. Unknown/deleted provider
+    -> NotFoundError (404-oracle); never logs material.
+    """
+    from tollms.models.provider import Provider
+    from tollms.services.provider_health import decrypted_credentials
+
+    provider = db.get(Provider, provider_id)
+    if provider is None or provider.is_deleted:
+        raise NotFoundError(f"provider {provider_id} not found")
+    return dict(decrypted_credentials(provider)), provider.provider_type.value
+
+
 class CredentialMintIn(BaseModel):
     provider_id: uuid.UUID
     request_id: str = Field(min_length=1)
@@ -307,9 +332,6 @@ async def redeem_credential(
     Auth mirrors `/credential-mint` (`require_internal_auth` only; CUTOVER
     adds mTLS + X-Service-Name/Version caller checks per §3).
     """
-    from tollms.models.provider import Provider
-    from tollms.services.provider_health import decrypted_credentials
-
     raw = (body.credential_ref or "").strip()
     entry = await consume_credential_ref(raw)
     if entry is None:
@@ -320,11 +342,7 @@ async def redeem_credential(
         provider_id = uuid.UUID(str(entry.get("provider_id")))
     except ValueError:
         raise ValidationError("malformed credential binding") from None
-    provider = db.get(Provider, provider_id)
-    if provider is None or provider.is_deleted:
-        raise NotFoundError(f"provider {provider_id} not found")
-    credentials = decrypted_credentials(provider)
-    provider_type = provider.provider_type.value
+    credentials, provider_type = read_provider_material(db, provider_id)
     logger.info(
         "credential.redeem request_id=%s purpose=%s provider_type=%s",
         body.request_id, body.purpose, provider_type,
@@ -333,4 +351,46 @@ async def redeem_credential(
         credentials=credentials,
         provider_type=provider_type,
         provider_id=str(provider_id),
+    )
+
+
+class CredentialResolveIn(BaseModel):
+    """Platform resolve request (mirrors the runtime HTTP client payload)."""
+
+    provider_id: uuid.UUID
+    request_id: str = Field(min_length=1)
+    purpose: str = Field(min_length=1)
+
+
+class CredentialResolveOut(BaseModel):
+    """Resolved material + provider identity (runtime maps 404/410 to NotFound)."""
+
+    credentials: dict
+    provider_type: str
+    provider_id: str
+
+
+@internal_router.post("/credential/resolve", response_model=CredentialResolveOut)
+def resolve_credential(
+    body: CredentialResolveIn,
+    _: None = Depends(require_internal_auth),
+    db: Session = Depends(get_db),
+) -> CredentialResolveOut:
+    """Resolve one ``provider:<uuid>`` ref to material server-side (BE-09 seam).
+
+    Lets provider-runtime stop reading the providers table directly: the row
+    read and canonical decrypt run here, platform-side. Unknown/deleted
+    provider -> 404; purpose-only audit log (never material, never args).
+    Auth mirrors `/credential-mint` (`require_internal_auth` only; CUTOVER
+    adds mTLS + X-Service-Name/Version caller checks per §3).
+    """
+    credentials, provider_type = read_provider_material(db, body.provider_id)
+    logger.info(
+        "credential.resolve request_id=%s purpose=%s provider_type=%s",
+        body.request_id, body.purpose, provider_type,
+    )
+    return CredentialResolveOut(
+        credentials=credentials,
+        provider_type=provider_type,
+        provider_id=str(body.provider_id),
     )

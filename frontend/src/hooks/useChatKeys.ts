@@ -32,24 +32,26 @@ export interface KeyModelsEntry {
  */
 export function useAllChatKeyModels(keys: ChatKey[] | undefined) {
   const list = useMemo(() => keys ?? [], [keys]);
-  const results = useQueries({
+  // `combine` runs through the observer's replaceEqualDeep, so the entries
+  // array keeps its identity while no key's models change. That stability is
+  // what lets one hoisted query feed memoized consumers (message rows).
+  const entries = useQueries({
     queries: list.map((k) => ({
       queryKey: ["chat-key-models", k.id],
       queryFn: () => listChatKeyModels(k.id),
       staleTime: 30_000,
       refetchOnWindowFocus: true,
     })),
+    combine: (results): KeyModelsEntry[] =>
+      results.map((r, i) => ({
+        key: list[i],
+        models: r.data,
+        pending: r.isPending,
+        error: r.isError,
+      })),
   });
-  return useMemo(() => {
-    const entries: KeyModelsEntry[] = list.map((key, i) => {
-      const r = results[i];
-      return {
-        key,
-        models: r?.data,
-        pending: r?.isPending ?? false,
-        error: r?.isError ?? false,
-      };
-    });
-    return { entries, isPending: entries.some((e) => e.pending) };
-  }, [list, results]);
+  return useMemo(
+    () => ({ entries, isPending: entries.some((e) => e.pending) }),
+    [entries],
+  );
 }

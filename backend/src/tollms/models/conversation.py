@@ -26,6 +26,9 @@ class Conversation(SoftDeleteMixin, TimestampedModel):
         # Newest-first per-user listing (created_at desc, id desc).
         Index("ix_conversations_user_created", "user_id", "created_at"),
         Index("ix_conversations_active_leaf", "active_leaf_message_id"),
+        Index("ix_conversations_branch_from_message_id", "branch_from_message_id"),
+        Index("ix_conversations_model_id", "model_id"),
+        Index("ix_conversations_provider_id", "provider_id"),
     )
 
     user_id: Mapped[uuid.UUID | None] = mapped_column(

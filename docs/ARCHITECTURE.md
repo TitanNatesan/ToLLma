@@ -1,3 +1,9 @@
+> **SUPERSEDED / HISTORICAL as of 2026-12-08.**
+>
+> Stale: describes the V1 monolith only — no split deployables, no Rust gateway, and the jobs diagram is out of date.
+>
+> Current canonical docs: `docs/architecture/FINAL_CODEBASE_ARCHITECTURE_AUDIT.md`, `docs/architecture/TOLLMA_TARGET_ARCHITECTURE.md`, `docs/quality/FINAL_RELEASE_READINESS_REPORT.md`; inference: `docs/architecture/inference/`.
+
 # ToLLma Architecture
 
 > The Open Source AI Gateway for Models and Agents.

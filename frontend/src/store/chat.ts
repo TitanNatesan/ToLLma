@@ -19,6 +19,8 @@ export interface ActiveGenerationRef {
 }
 
 interface ChatState {
+  /** User id that owns the persisted state (null when unowned). */
+  ownerId: string | null;
   providerId: string | null;
   modelId: string | null;
   activeConversationId: string | null;
@@ -74,6 +76,7 @@ interface ChatState {
 export const useChatStore = create<ChatState>()(
   persist(
     (set) => ({
+      ownerId: null,
       providerId: null,
       modelId: null,
       activeConversationId: null,
@@ -162,6 +165,7 @@ export const useChatStore = create<ChatState>()(
       // defaults each load. Draft is user-typed prompt text (same sensitivity
       // as persisted conversation content) — never secrets or tokens.
       partialize: (s) => ({
+        ownerId: s.ownerId,
         providerId: s.providerId,
         modelId: s.modelId,
         activeConversationId: s.activeConversationId,

@@ -35,3 +35,13 @@ REPOSITORY_MODEL = 86400
 LOCK_REPO_SYNC = 600
 LOCK_PROVIDER_REFRESH = 120
 LOCK_SCHEDULER = 300
+# Outbox relay: no refresh API, so the TTL covers the worst batch -
+# 100 rows x 5s bridge timeout = 500s, plus query/commit overhead -> 600s.
+# A crashed holder delays the other replica's publishing at most this long;
+# row-level claims stay atomic regardless, so an expired lock never
+# double-runs a row.
+LOCK_OUTBOX_RELAY = 600
+# KB ingest: held for one whole ingest job (each capped step is 600s), so
+# generous; a crashed worker delays takeover at most this long (row-level
+# claims stay atomic regardless, so an expired lock never double-runs a job).
+LOCK_KB_INGEST = 1800

@@ -33,6 +33,7 @@ import {
 import { useChatKeyStore } from "@/app/components/chat/chatKeyStore";
 import { perfDelta, perfDone, perfSend, perfSnapshot } from "@/lib/perf";
 import { useChatStore } from "@/store/chat";
+import { useShallow } from "zustand/react/shallow";
 import { useSettingsStore } from "@/store/settings";
 import { SearchModal } from "@/components/ui/SearchModal";
 import {
@@ -171,7 +172,22 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
     removeOptimistic,
     clearOptimistic,
     setActiveGeneration,
-  } = useChatStore();
+  } = useChatStore(
+    useShallow((s) => ({
+      providerId: s.providerId,
+      modelId: s.modelId,
+      streaming: s.streaming,
+      optimisticMessages: s.optimisticMessages,
+      setConversation: s.setConversation,
+      setStreaming: s.setStreaming,
+      addOptimistic: s.addOptimistic,
+      updateOptimisticStreaming: s.updateOptimisticStreaming,
+      setOptimisticContent: s.setOptimisticContent,
+      removeOptimistic: s.removeOptimistic,
+      clearOptimistic: s.clearOptimistic,
+      setActiveGeneration: s.setActiveGeneration,
+    })),
+  );
 
   const {
     data: conversation,
@@ -814,7 +830,11 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
 
   const { data: chatKeys = [], isPending: keysPending } = useChatKeys();
   const { data: registryModels = [] } = useModels();
-  const { entries: keyEntries } = useAllChatKeyModels(chatKeys);
+  // One key->models fan-out for the whole workspace: message rows, composer
+  // and intelligence panel consume this instead of each opening their own
+  // useQueries observer set (was O(messages x keys)).
+  const keyModels = useAllChatKeyModels(chatKeys);
+  const { entries: keyEntries } = keyModels;
   // Scope-correct union (mirrors the composer): personal registry rows plus
   // every key's eligible models, so org-key selections resolve for the
   // threshold usage-vs-window copy.
@@ -1305,6 +1325,7 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
             <MessageView
               key={m.id}
               message={m}
+              keyEntries={keyEntries}
               isStreaming={isStreaming}
               sources={sourcesByMessage.get(m.id)}
               onActivateGeneration={handleActivateGeneration}
@@ -1342,7 +1363,7 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
             </Conversation>
           ) : (
             <div className="flex flex-1 flex-col overflow-y-auto" data-testid="message-list">
-              <div className="mx-auto flex min-h-full w-full max-w-[960px] flex-col gap-4 px-4 py-6">
+              <div className="mx-auto flex min-h-full w-full max-w-[960px] flex-col gap-4 px-4 py-6 [&>*]:[content-visibility:auto] [&>*]:[contain-intrinsic-size:auto_320px]">
                 {messageList}
               </div>
             </div>
@@ -1366,6 +1387,8 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
         )}
         <ChatComposer
           streaming={streaming}
+          keyEntries={keyEntries}
+          keyEntriesPending={keyModels.isPending}
           continuityKind={continuityKind}
           compacting={compacting}
           onSend={(t) => send(t, routeIdRef.current ?? activeId)}
@@ -1376,7 +1399,7 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
       </main>
 
       {/* Right Intelligence Panel */}
-      <IntelligencePanel />
+      <IntelligencePanel keyEntries={keyEntries} />
 
       <SearchModal onOpenChange={setSearchOpen} onSelect={handleSearchSelect} open={searchOpen} />
     </div>

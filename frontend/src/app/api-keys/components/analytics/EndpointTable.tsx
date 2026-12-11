@@ -2,7 +2,8 @@
 
 import { MessageSquare } from "lucide-react";
 import { fmtCost, fmtTokens } from "@/lib/utils";
-import { CHAT_ENDPOINT, DataTable, ShareBar, endpointLabel, num, type TableColumn } from "./shared";
+import { DataTable } from "@/components/ui/DataTable";
+import { CHAT_ENDPOINT, ShareBar, endpointLabel, num, type TableColumn } from "./shared";
 import type { AnalyticsEndpointRow, ApiKeyAnalyticsSummary } from "@/types/apiKeys";
 
 /** Per-endpoint traffic, spend and share of requests. */
@@ -61,10 +62,12 @@ export function EndpointTable({ summary }: { summary: ApiKeyAnalyticsSummary }) 
 
   return (
     <DataTable
+      compact
       columns={columns}
       rows={rows}
       rowKey={(row) => row.endpoint ?? "unknown"}
       testId="key-endpoint-table"
+      emptyLabel="No data in range"
       initialSortKey="requests"
       defaultSortDir="desc"
     />

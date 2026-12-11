@@ -1,3 +1,9 @@
+> **SUPERSEDED / HISTORICAL as of 2026-12-08.**
+>
+> Stale: 2026-11-08 snapshot superseded by later audits; its negative greps (no Qdrant, embeddings, agents) no longer hold.
+>
+> Current canonical docs: `docs/architecture/FINAL_CODEBASE_ARCHITECTURE_AUDIT.md`, `docs/architecture/TOLLMA_TARGET_ARCHITECTURE.md`, `docs/quality/FINAL_RELEASE_READINESS_REPORT.md`; inference: `docs/architecture/inference/`.
+
 # ToLLma Codebase Discovery Report
 
 **Type:** read-only architecture discovery. No code, schema, or config was modified.

@@ -481,7 +481,7 @@ def test_idempotency_replay_scoped_and_key_shape() -> None:
 def test_idempotency_gateway_replay_no_double_spend(client: TestClient, user_factory, monkeypatch) -> None:
     import httpx
 
-    from tollms.api.public_gateway import service as gw_service
+    from tollms.api.public_gateway import _shared as gw_service
 
     user_factory(_email("idemgw"))
     p = client.post("/api/v1/providers", json={"name": "IdemP", "provider_type": "CUSTOM",

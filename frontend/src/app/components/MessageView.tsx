@@ -51,7 +51,7 @@ import type { OptimisticMessage } from "@/store/chat";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { isGuardrailBlockError } from "@/services/api";
 import { useModels, useProviders } from "@/hooks/useProviders";
-import { useAllChatKeyModels, useChatKeys } from "@/hooks/useChatKeys";
+import type { KeyModelsEntry } from "@/hooks/useChatKeys";
 import { Badge, Button, Textarea } from "@/components/ui/primitives";
 import { getSummaryTrigger } from "./chat/compact";
 import { fmtCost, stripTrailingZeros } from "@/lib/utils";
@@ -274,6 +274,8 @@ function AssistantContent({
 export interface ChatMessageProps {
   message: MessageLike;
   isStreaming?: boolean;
+  /** Workspace-hoisted key->models entries (one query fan-out for all rows). */
+  keyEntries: KeyModelsEntry[];
   /** Real sources for this reply (derived from the turn's attachments). */
   sources?: CitationSource[];
   onRegenerate?: (messageId: string) => void;
@@ -415,6 +417,7 @@ function MessageViewInner({
   message,
   isStreaming,
   sources: messageSources,
+  keyEntries,
   onRegenerate,
   onEdit,
   onBranch,
@@ -445,8 +448,6 @@ function MessageViewInner({
   const latencyStr = formatLatency(msg.latency_ms ?? null);
   const { data: models } = useModels(undefined, undefined, { enabled: !isUser });
   const { data: providers } = useProviders();
-  const { data: chatKeys } = useChatKeys();
-  const { entries: keyEntries } = useAllChatKeyModels(chatKeys);
   const modelById = useMemo(() => {
     const byId = new Map((models ?? []).map((m) => [m.id, m]));
     for (const entry of keyEntries) {
@@ -984,6 +985,7 @@ export const MessageView = memo(MessageViewInner, (prev, next) => (
   prev.message === next.message &&
   prev.isStreaming === next.isStreaming &&
   prev.sources === next.sources &&
+  prev.keyEntries === next.keyEntries &&
   !!prev.onRegenerate === !!next.onRegenerate &&
   !!prev.onEdit === !!next.onEdit &&
   !!prev.onBranch === !!next.onBranch &&

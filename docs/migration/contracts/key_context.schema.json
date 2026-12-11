@@ -219,7 +219,7 @@
       "type": "object"
     }
   },
-  "description": "S3->S1 GET /internal/v1/key-context body. Verbatim KeyContext/KeyPolicy/ModelPermission (api_keys/keys.py:57,67,81). Cache TTL 30s (keys.py:27); tombstone 90s (keys.py:30).",
+  "description": "S3->S1 GET /internal/v1/key-context body. Verbatim KeyContext/KeyPolicy/ModelPermission (api_keys/keys.py:57,67,81). Cache TTL 30s (keys.py:27); tombstone 90s (keys.py:30). org_max_spend_usd is the additive KeyContextOut-only field (api/keys/internal.py:85,129): Organization.max_spend for an org-scoped key; null for personal keys, missing/soft-deleted orgs, or lookup errors (org_cap_usd fail-open).",
   "properties": {
     "key_id": {
       "format": "uuid",
@@ -306,6 +306,22 @@
       "default": false,
       "title": "Owner Pending Deletion",
       "type": "boolean"
+    },
+    "org_max_spend_usd": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Org Max Spend Usd"
     }
   },
   "required": [

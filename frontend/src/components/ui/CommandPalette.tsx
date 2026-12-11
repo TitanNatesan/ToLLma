@@ -9,6 +9,7 @@ import { useAuthStore } from "@/store/auth";
 import { Dialog, DialogContent } from "./primitives";
 import { ThemeStudio } from "../theme/ThemeStudio";
 import { useChatStore } from "@/store/chat";
+import { useShallow } from "zustand/react/shallow";
 import { useConversations } from "@/hooks/useChat";
 import { useProviders } from "@/hooks/useProviders";
 import { providerTypeLabel } from "@/app/providers/fields";
@@ -114,7 +115,14 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
     setSearch,
     setLeftSidebar,
     setAddProviderOpen,
-  } = useChatStore();
+  } = useChatStore(
+    useShallow((s) => ({
+      setConversation: s.setConversation,
+      setSearch: s.setSearch,
+      setLeftSidebar: s.setLeftSidebar,
+      setAddProviderOpen: s.setAddProviderOpen,
+    })),
+  );
   const reset = useAuthStore((s) => s.reset);
 
   // Mirrors SidebarNavigation SidebarLogoutNav: logout, then reset the auth

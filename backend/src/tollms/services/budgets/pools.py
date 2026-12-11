@@ -218,6 +218,24 @@ def check_pools_closed(
     return None
 
 
+def check_pools_for_request(
+    db: Session, *, key_id=None, user_id=None, org_id=None,
+    estimated_cost: Decimal = Decimal(0),
+) -> tuple[str, uuid.UUID] | None:
+    """Fail-open pool check by scope ids for context-free callers (internal seam).
+
+    Thin adapter over :func:`check_pools`: builds the same scope view a
+    ``KeyContext`` carries (key + user + org), so ``/internal/v1/pool-check``
+    reports exactly the gateway gate's verdict. Polarity is unchanged:
+    FAIL-OPEN (a DB failure reads as "no breach" because the Valkey limits stay
+    the live gate). New session-billed paths use :func:`check_pools_closed`.
+    """
+    from types import SimpleNamespace
+
+    ctx = SimpleNamespace(key_id=key_id, user_id=user_id, org_id=org_id)
+    return check_pools(db, ctx, estimated_cost)
+
+
 def record_reset(db: Session, pool_id: uuid.UUID) -> BudgetEvent:
     """Append a `reset` event (window rollover marker)."""
     event = BudgetEvent(pool_id=pool_id, kind="reset")

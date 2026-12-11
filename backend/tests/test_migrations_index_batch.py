@@ -69,6 +69,8 @@ def test_all_15_indexes_are_plain_nonunique_btree(db: Session) -> None:
 def test_head_chain_single_head_parent_db05() -> None:
     cfg = Config(str(Path(__file__).resolve().parent.parent / "alembic.ini"))
     script = ScriptDirectory.from_config(cfg)
-    assert tuple(script.get_heads()) == ("db02_db11_missing_fk_indexes",)
+    assert tuple(script.get_heads()) == ("db12_index_debt_close",)
+    rev = script.get_revision("db12_index_debt_close")
+    assert rev is not None and rev.down_revision == "db02_db11_missing_fk_indexes"
     rev = script.get_revision("db02_db11_missing_fk_indexes")
     assert rev is not None and rev.down_revision == "db05_budget_hold_request_id"

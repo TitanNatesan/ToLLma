@@ -200,6 +200,7 @@ class ApiKeyModelPermission(TimestampedModel):
     __table_args__ = (
         Index("ix_api_key_model_perms_key", "api_key_id"),
         Index("ix_api_key_model_perms_model", "model_id"),
+        Index("ix_api_key_model_permissions_provider_id", "provider_id"),
         UniqueConstraint("api_key_id", "provider_id", "model_id", name="uq_api_key_model_scope"),
     )
 

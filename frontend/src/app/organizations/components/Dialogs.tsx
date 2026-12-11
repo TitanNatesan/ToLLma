@@ -1,8 +1,9 @@
 "use client";
 
 import { useState } from "react";
-import { AlertTriangle, Loader2 } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogTitle, Input } from "@/components/ui";
+import { ConfirmDialog as SharedConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { parseApiError } from "@/lib/errors";
 import type { PermissionSet } from "@/types/orgs";
 
@@ -16,7 +17,7 @@ function ErrorNote({ error }: { error: string | null }) {
 }
 
 /** Danger/confirm dialog. Never a browser alert. */
-export function ConfirmDialog({ open, title, description, confirmLabel, destructive, busy: busyProp, onConfirm, onClose, testId }: {
+export function ConfirmDialog({ open, title, description, confirmLabel, destructive, busy: busyProp, onConfirm, onClose, testId = "org-confirm-dialog" }: {
   open: boolean;
   title: string;
   description: React.ReactNode;
@@ -27,49 +28,23 @@ export function ConfirmDialog({ open, title, description, confirmLabel, destruct
   onClose: () => void;
   testId?: string;
 }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  async function confirm() {
-    setBusy(true);
-    setError(null);
-    try {
-      await onConfirm();
-      onClose();
-    } catch (e) {
-      setError(parseApiError(e).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const working = busy || !!busyProp;
+  // Thin legacy wrapper: pins the historical `org-confirm-*` test ids and the
+  // inherited-title styling, delegating to the single shared implementation in
+  // `@/components/ui/ConfirmDialog`. Auto-closes on successful confirm.
   return (
-    <Dialog open={open} onOpenChange={(n) => { if (!n && !working) { setError(null); onClose(); } }}>
-      <DialogContent className="max-w-md p-4" data-testid={testId ?? "org-confirm-dialog"}>
-        <div className="flex items-start gap-3">
-          {destructive && (
-            <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-red-100 text-red-600 dark:bg-red-950/60 dark:text-red-400">
-              <AlertTriangle className="size-4" aria-hidden />
-            </span>
-          )}
-          <div className="min-w-0 flex-1">
-            <DialogTitle className="text-sm font-semibold">{title}</DialogTitle>
-            <DialogDescription asChild>
-              <div className="mt-1.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">{description}</div>
-            </DialogDescription>
-            <div className="mt-3"><ErrorNote error={error} /></div>
-            <div className="mt-4 flex justify-end gap-2">
-              <Button variant="outline" size="sm" onClick={onClose} disabled={working}>Cancel</Button>
-              <Button variant={destructive ? "destructive" : "default"} size="sm"
-                onClick={() => void confirm()} disabled={working} data-testid="org-confirm-action">
-                {working && <Loader2 className="size-3.5 animate-spin" aria-hidden />}{confirmLabel}
-              </Button>
-            </div>
-          </div>
-        </div>
-      </DialogContent>
-    </Dialog>
+    <SharedConfirmDialog
+      open={open}
+      title={title}
+      description={description}
+      confirmLabel={confirmLabel}
+      destructive={destructive}
+      busy={busyProp}
+      onConfirm={onConfirm}
+      onClose={onClose}
+      testId={testId}
+      confirmTestId={testId === "org-confirm-dialog" ? "org-confirm-action" : `${testId}-action`}
+      titleClassName="text-sm font-semibold"
+    />
   );
 }
 

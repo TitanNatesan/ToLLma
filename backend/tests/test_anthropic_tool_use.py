@@ -8,7 +8,7 @@ import json
 import httpx
 from fastapi.testclient import TestClient
 
-from tollms.api.public_gateway import service as gateway_service
+from tollms.api.public_gateway import _shared as gateway_shared
 from tollms.services.gateway import translators
 from tollms.services.gateway.adapters.anthropic import AnthropicAdapter
 from tollms.services.gateway.adapters.base import ChatResult
@@ -54,8 +54,10 @@ class _FakeToolAdapter:
 
 
 def _bind(monkeypatch, calls: list) -> None:
+    # The /v1/messages preparation resolves build_adapter at _shared's module
+    # scope (service re-exports it only for the legacy patch surface).
     monkeypatch.setattr(
-        gateway_service, "build_adapter", lambda *a, **k: _FakeToolAdapter(calls)
+        gateway_shared, "build_adapter", lambda *a, **k: _FakeToolAdapter(calls)
     )
 
 

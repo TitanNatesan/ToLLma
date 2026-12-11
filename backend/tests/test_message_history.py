@@ -27,8 +27,11 @@ class FakeAdapter(BaseProviderAdapter):
 
 @pytest.fixture()
 def fake(monkeypatch):
+    from tollms.api.gateway import stream_service, tree_service
+
     adapter = FakeAdapter()
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(tree_service, "build_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(stream_service, "build_adapter", lambda *a, **k: adapter)
     return adapter
 
 

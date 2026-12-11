@@ -1,9 +1,10 @@
 """Runtime owns no tables: no writes, no migrations, no model definitions.
 
-Stage-1 same-process credential resolution deliberately keeps ONE read-only
-lookup (``LocalCredentialProvider``: ``db.get`` + close, no add/commit) via
-the canonical decrypt path. This test pins that boundary: if runtime ever gains a
-write, a migration, or a table definition, it fails.
+Stage-1 boundary (BE-09): the providers-table read and canonical decrypt
+live platform-side (``tollms.api.keys.internal.read_provider_material``);
+provider-runtime holds only session plumbing. This test pins that boundary:
+if runtime ever gains a write, a migration, a table definition, a providers
+model import, or a direct row read, it fails.
 """
 
 from pathlib import Path
@@ -15,8 +16,6 @@ WRITE_MARKERS = (
     "mapped_column", "alembic", "op.create_table", "create_all",
     "Base.metadata",
 )
-# Read-only lookup pinned to credentials.py; nowhere else may touch the DB.
-DB_TOUCH_ALLOWLIST = {"credentials.py"}
 
 
 def _sources() -> dict[str, str]:
@@ -39,12 +38,45 @@ def test_no_migrations_or_models_package():
     assert not (APP_DIR / "models").exists()
 
 
-def test_db_touch_confined_to_credential_seam():
+def test_no_provider_table_touch_runtime_side():
+    """BE-09 invariant: no providers-model import and no direct row read.
+
+    The row read + canonical decrypt live platform-side; runtime holds only
+    session plumbing. ``SessionLocal`` plumbing (lazy default factory +
+    ``db.close()`` in ``credentials.py``) is exempted until CUTOVER removes
+    the same-process fallbacks entirely.
+    """
     sources = _sources()
-    # Model *class* imports (transient shims, enums) perform no I/O and are
-    # fine anywhere; session/connection access is the confined part.
-    touching = [name for name, text in sources.items()
-                if "SessionLocal" in text or "tollms.db" in text]
-    assert set(touching) <= DB_TOUCH_ALLOWLIST, f"DB touch leaked: {touching}"
-    seam = sources["credentials.py"]
-    assert "db.get(" in seam and "db.close()" in seam  # read-only pincers
+    model_imports = [name for name, text in sources.items()
+                     if "tollms.models.provider" in text]
+    # Adjudicated residual (reviewer BE-09 APPROVED, Info 2): wiring.py's
+    # import is transient-only (in-memory adapter shim, zero I/O) and must
+    # die at CUTOVER with the same-process fallbacks. Pinned, not blessed
+    # blindly: the shim file itself must stay free of any table touch.
+    assert set(model_imports) <= {"wiring.py"}, (
+        f"provider model import runtime-side: {model_imports}"
+    )
+    if "wiring.py" in model_imports:
+        shim = sources["wiring.py"]
+        assert "db.get(" not in shim, "wiring.py shim performs a row read"
+        assert "decrypted_credentials(" not in shim, (
+            "wiring.py shim touches the canonical decrypt path"
+        )
+        assert "SessionLocal" not in shim, (
+            "wiring.py shim creates a session (must die at CUTOVER)"
+        )
+    direct_gets = [name for name, text in sources.items() if "db.get(" in text]
+    assert not direct_gets, f"direct db.get runtime-side: {direct_gets}"
+
+
+def test_credential_seam_has_no_platform_imports():
+    """WEAK-2: the seam must call through ``read_provider_material``.
+
+    BE-09: the providers row model and the canonical decrypt live
+    platform-side. ``credentials.py`` must import neither ``Provider``
+    (tollms.models.provider) nor ``decrypted_credentials`` itself.
+    """
+    seam = (APP_DIR / "credentials.py").read_text()
+    assert "tollms.models.provider" not in seam
+    assert "decrypted_credentials" not in seam
+    assert "read_provider_material" in seam

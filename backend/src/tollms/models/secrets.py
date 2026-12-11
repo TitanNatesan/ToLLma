@@ -55,6 +55,7 @@ class Secret(SoftDeleteMixin, TimestampedModel):
         Index("ix_secrets_user", "owner_user_id"),
         Index("ix_secrets_org", "owner_org_id"),
         Index("ix_secrets_created", "created_at"),
+        Index("ix_secrets_created_by", "created_by"),
     )
 
     owner_user_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -93,6 +94,7 @@ class SecretVersion(Base):
         UniqueConstraint("secret_id", "version_no",
                          name="uq_secret_versions_no"),
         Index("ix_secret_versions_secret", "secret_id"),
+        Index("ix_secret_versions_created_by", "created_by"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -127,6 +129,7 @@ class SecretAccessEvent(Base):
     __table_args__ = (
         Index("ix_secret_access_events_secret_created",
               "secret_id", "created_at"),
+        Index("ix_secret_access_events_actor_user_id", "actor_user_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

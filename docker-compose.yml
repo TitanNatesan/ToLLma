@@ -1,15 +1,35 @@
+# ToLLma compose stack (dev-grade; production cutover NOT AUTHORIZED).
+# IN-11 port map (all host ports loopback-bound 127.0.0.1; container ports fixed):
+#   3000  frontend (compose, profile `monolith`; day-to-day UI is host `next dev :3000`)
+#   8000  platform-workspace AND backend (double-claimed by design; profile-gated,
+#         stop one before starting the other) / gateway-python-legacy container port
+#   8101  gateway-python-legacy (GATEWAY_PORT)   8102  provider-runtime (RUNTIME_PORT)
+#   8103  gateway-rs shadow (RUST_GATEWAY_PORT; profile `rust-gateway`)
+#   8001  laya (fixed, loopback debugging affordance)   5432  postgres   6379  valkey
+# Internal-only (no host port): qdrant :6333, embd :8002, tei :80, ocr :8003.
+# IN-08 networks: `edge` (host-facing entrypoints) / `app-data` (postgres,
+# valkey, qdrant + their app clients) / `ml` (embd, tei, ocr, laya + their app
+# clients). Every service joins ONLY the networks it needs; all previously
+# working DNS paths are preserved (verified via `docker compose config`).
 services:
   postgres:
-    image: postgres:17
+    image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
     container_name: tollms-postgres
     restart: unless-stopped
-    env_file: [ .env ]
+    # IN-08: no env_file (the postgres image reads only POSTGRES_* below;
+    # dropping the shared file removes 100+ unrelated vars, zero behavior change).
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     ports: [ "127.0.0.1:${POSTGRES_PORT}:5432" ]
     volumes: [ postgres_data:/var/lib/postgresql/data ]
+    networks: [ app-data ]  # IN-08: data stores are not on `edge`
+    # Measured 2026-12-09 (`docker compose stats --no-stream`): 130.4 MiB RSS,
+    # 0.11% CPU. 2g / 2cpu backstop (~15x observed) leaves room for shared
+    # buffers, connections and vacuum; lower only with p95 evidence.
+    mem_limit: 2g
+    cpus: 2.0
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     healthcheck:
       test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}" ]
@@ -20,9 +40,10 @@ services:
 
   backend:
     profiles: ["monolith"]
-    build: { context: ./backend }
+    build: { context: ./backend, target: dev }  # IN-03: pin dev target (prod via --target prod)
     container_name: tollms-backend
-    env_file: [ .env ]
+    env_file: [ .env ]  # IN-08: broad by design for now (Settings reads ~40 vars; full split needs a boot-matrix proof)
+    networks: [ edge, app-data, ml ]  # IN-08: entrypoint + data + sidecars
     extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
@@ -36,8 +57,8 @@ services:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
       qdrant: { condition: service_started }
-      embd: { condition: service_healthy }
-      ocr: { condition: service_healthy }
+      embd: { condition: service_started }
+      ocr: { condition: service_started }
     volumes: [ "./backend:/app" ]
     healthcheck:
       # Functional readiness (SELECT 1 on Postgres; 503 when degraded),
@@ -68,19 +89,26 @@ services:
   # image/env as platform-workspace; runs `alembic upgrade heads` (verbatim
   # backend/Dockerfile CMD form, plural) then exits. No ports.
   migrate:
-    build: { context: ./backend }
+    build: { context: ./backend, target: dev }  # IN-03: pin dev target (prod via --target prod)
     container_name: tollms-migrate
-    env_file: [ .env ]
+    env_file: [ .env ]  # IN-08: broad (Settings + alembic read DB/auth vars; split needs boot proof)
+    networks: [ app-data ]  # IN-08: postgres only
     restart: "no"
     command: [ "alembic", "upgrade", "heads" ]
+    # IN-10 backstop (estimated 2026-12-10, no measured RSS yet): same image
+    # as backend; 2g / 1cpu so a runaway migration can never OOM the host.
+    # No healthcheck by design: one-shot (restart "no"), completion is gated
+    # via service_completed_successfully. Lower only with measured evidence.
+    mem_limit: 2g
+    cpus: 1.0
     depends_on:
       postgres: { condition: service_healthy }
     volumes: [ "./backend:/app", "./docs:/docs:ro" ]
 
   gateway-python-legacy:
-    build: { context: ./backend }
+    build: { context: ./backend, target: dev }  # IN-03: pin dev target (prod via --target prod)
     container_name: tollms-gateway-python-legacy
-    env_file: [ .env ]
+    env_file: [ .env ]  # IN-08: broad by design for now (same Settings surface as backend)
     extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
@@ -97,13 +125,15 @@ services:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
       qdrant: { condition: service_started }
-      embd: { condition: service_healthy }
-      ocr: { condition: service_healthy }
+      embd: { condition: service_started }
+      ocr: { condition: service_started }
       migrate: { condition: service_completed_successfully }
     volumes: [ "./backend:/app" ]
     networks:
-      default:
+      edge:
         aliases: [ gateway-py ]
+      app-data: {}
+      ml: {}
     healthcheck:
       test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)\"" ]
       interval: 10s
@@ -111,10 +141,56 @@ services:
       retries: 5
       start_period: 2s
 
+  # SHADOW Rust edge gateway (rust/gateway, production Dockerfile). It does
+  # NOT receive production traffic and does NOT replace gateway-python-legacy
+  # (still the production gateway): profile-gated so a bare `up -d` never
+  # starts it. Opt in explicitly:
+  #   docker compose --profile rust-gateway up -d gateway-rs
+  # Loopback-only host port (8103) so it can never take public traffic and
+  # never collides with gateway-python-legacy (8101), provider-runtime
+  # (8102) or platform-workspace (8000). SERVICE_JWT_SECRET comes from .env
+  # (shared env_file) and is required at boot (fail-closed, main.rs:24-29).
+  gateway-rs:
+    profiles: ["rust-gateway"]
+    build: { context: ./rust/gateway }
+    container_name: tollms-gateway-rs
+    env_file: [ .env ]  # IN-08: broad (SERVICE_JWT_SECRET + VALKEY_* + upstream URLs; split needs boot proof)
+    networks: [ edge, app-data ]  # IN-08: entrypoint + data (no sidecar access)
+    restart: unless-stopped
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+    ports: [ "127.0.0.1:${RUST_GATEWAY_PORT:-8103}:8000" ]
+    mem_limit: 2g
+    cpus: 2.0
+    stop_grace_period: 30s
+    environment:
+      # Explicit mapping for parity with the Python deployables (same .env
+      # value); the gateway must not get the internal token via env_file only.
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
+      BIND_ADDR: 0.0.0.0:8000
+      PLATFORM_BASE_URL: http://platform-workspace:8000
+      WORKSPACE_BASE_URL: http://platform-workspace:8000
+      PROVIDER_RUNTIME_BASE_URL: http://provider-runtime:8000
+      VALKEY_HOST: valkey
+      VALKEY_PORT: "6379"
+    depends_on:
+      postgres: { condition: service_healthy }
+      valkey: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+      platform-workspace: { condition: service_healthy }
+      provider-runtime: { condition: service_healthy }
+    # Probe curl lands in the image via the parallel Dockerfile patch; both
+    # inert until the same future rebuild + recreate (container port 8000).
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health/live"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
   provider-runtime:
-    build: { context: ./backend }
+    build: { context: ./backend, target: dev }  # IN-03: pin dev target (prod via --target prod)
     container_name: tollms-provider-runtime
-    env_file: [ .env ]
+    env_file: [ .env ]  # IN-08: broad by design for now (same Settings surface as backend)
     extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
@@ -131,12 +207,17 @@ services:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
       qdrant: { condition: service_started }
-      embd: { condition: service_healthy }
-      ocr: { condition: service_healthy }
+      embd: { condition: service_started }
+      ocr: { condition: service_started }
+      # Same schema gate as gateway-python-legacy/platform-workspace: this
+      # service must never boot against an unmigrated database.
+      migrate: { condition: service_completed_successfully }
     volumes: [ "./backend:/app" ]
     networks:
-      default:
+      edge:
         aliases: [ runtime-py ]
+      app-data: {}
+      ml: {}
     healthcheck:
       test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)\"" ]
       interval: 10s
@@ -145,9 +226,9 @@ services:
       start_period: 2s
 
   platform-workspace:
-    build: { context: ./backend }
+    build: { context: ./backend, target: dev }  # IN-03: pin dev target (prod via --target prod)
     container_name: tollms-platform-workspace
-    env_file: [ .env ]
+    env_file: [ .env ]  # IN-08: broad by design for now (same Settings surface as backend)
     extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
@@ -168,13 +249,15 @@ services:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
       qdrant: { condition: service_started }
-      embd: { condition: service_healthy }
-      ocr: { condition: service_healthy }
+      embd: { condition: service_started }
+      ocr: { condition: service_started }
       migrate: { condition: service_completed_successfully }
     volumes: [ "./backend:/app", "./docs:/docs:ro" ]
     networks:
-      default:
+      edge:
         aliases: [ platform-py ]
+      app-data: {}
+      ml: {}
     healthcheck:
       test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)\"" ]
       interval: 10s
@@ -183,7 +266,7 @@ services:
       start_period: 2s
 
   qdrant:
-    image: qdrant/qdrant:v1.12.4
+    image: qdrant/qdrant:v1.12.4@sha256:241edb9d7778327516ef218f8c74e1bd61b5ea42cd4f193cb8d0896199705636
     container_name: tollms-qdrant
     restart: unless-stopped
     stop_grace_period: 30s
@@ -200,11 +283,13 @@ services:
     # Functional probe (from tollms-backend net): GET http://qdrant:6333/collections -> 200.
     healthcheck:
       test: [ "NONE" ]
+    networks: [ app-data ]  # IN-08: reachable only from app clients, never `edge`
 
   embd:
     build: { context: ./embd }
     container_name: tollms-embd
-    env_file: [ .env ]
+    env_file: [ .env ]  # IN-08: broad (EMBD_* + HF_TOKEN + INTERNAL_EMBED_TOKEN; split needs boot proof)
+    networks: [ ml ]  # IN-08: internal-only; reached via app clients on `ml`
     restart: unless-stopped
     stop_grace_period: 30s
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
@@ -237,6 +322,15 @@ services:
       EMBD_TEXT_BACKEND: ${EMBD_TEXT_BACKEND:-auto}
       HF_TOKEN: ${HF_TOKEN:-}
     volumes: [ embd_model_cache:/models ]
+    # IF-02 gate scope: the 4 python dependents (backend,
+    # gateway-python-legacy, provider-runtime, platform-workspace) order on
+    # service_started (process up ~= /health liveness), NOT on this probe.
+    # /ready is 503 through the first model download + load, so a
+    # service_healthy gate would wedge the whole stack behind it. This probe
+    # stays on /ready as the steady-state readiness signal (operators /
+    # monitoring); dependents fail closed per-request until it passes
+    # (embedding calls 503 MODEL_UNAVAILABLE; boot never consults embd).
+    # Same pattern as ocr (service_started + graceful degradation).
     healthcheck:
       # Cheap verdict probe: /ready reads the loaded flag + last-validate
       # timestamp (NO inference inside the probe); /health is liveness only.
@@ -253,6 +347,11 @@ services:
   tei:
     image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.10.1@sha256:65757d88b73e0a897d63716e4069116e90789b3dd7524dab420133f175e3718f
     container_name: tollms-tei
+    # Fresh-volume self-heal: the model snapshot lives in embd_model_cache,
+    # which `embd` populates. On a brand-new volume TEI cannot find the model
+    # path, exits, and this restart policy crash-loops it until embd finishes
+    # the download. That loop is expected; no start-order dependency on embd
+    # is declared because TEI recovers on its own once the cache exists.
     restart: unless-stopped
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     # Direct snapshot path (pinned revision from the embd catalog): TEI loads
@@ -267,6 +366,7 @@ services:
       - --auto-truncate
     mem_limit: 2g
     cpus: 2.0
+    networks: [ ml ]  # IN-08: internal-only; reached by embd at http://tei:80
     volumes: [ embd_model_cache:/data:ro ]
     healthcheck:
       test: [ "CMD-SHELL", "curl -fsS http://localhost:80/health || exit 1" ]
@@ -278,7 +378,8 @@ services:
   ocr:
     build: { context: ./ocr }
     container_name: tollms-ocr
-    env_file: [ .env ]
+    env_file: [ .env ]  # IN-08: broad (OCR_* + INTERNAL_OCR_TOKEN; split needs boot proof)
+    networks: [ ml ]  # IN-08: internal-only; reached via app clients on `ml`
     restart: unless-stopped
     stop_grace_period: 30s
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
@@ -300,6 +401,12 @@ services:
     healthcheck:
       # Functional readiness: /ready is 503 until warmup extraction succeeds
       # AND OCR_CAPABILITY_CONFIRMED=true (open minimal verdict, no secret).
+      # Dependents order on service_started, NOT on this probe: /ready stays
+      # 503 until OCR_CAPABILITY_CONFIRMED=true (ships false in .env.example),
+      # so service_healthy would block the whole stack on a fresh deploy.
+      # The backend degrades gracefully: boot and /health/ready never consult
+      # OCR, and KB ingest jobs needing OCR fail individually (job -> failed).
+      # Operator: set OCR_CAPABILITY_CONFIRMED=true once extraction is verified.
       test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8003/ready', timeout=3)\"" ]
       interval: 10s
       timeout: 3s
@@ -309,6 +416,7 @@ services:
   laya:
     build: { context: ./laya }
     container_name: tollms-laya
+    networks: [ ml ]  # IN-08: internal-only (already had no env_file); reached at http://laya:8001
     restart: unless-stopped
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     # Backend reaches Laya over the compose network; the host port is only a
@@ -317,12 +425,26 @@ services:
     # Checkpoint cache persisted across restarts (mirrors embd_model_cache
     # pattern; HF_HUB_CACHE=/app/.cache/huggingface in the image).
     volumes: [ laya_model_cache:/app/.cache ]
+    # Measured 2026-12-09 via `docker compose stats --no-stream`: reload RSS
+    # settles at 1.716 GiB (the 17.1 MiB reading after 34h idle was not a safe
+    # basis for a cap - page reclaim hides the real working set). 4g / 2cpu
+    # matches the house cap for heavy services and keeps ~2x headroom above
+    # measured RSS; lower only with p95 RSS evidence.
+    mem_limit: 4g
+    cpus: 2.0
+    # No env_file on purpose: avoids injecting every .env secret into the
+    # model server; it runs correctly with image defaults. Add explicit vars
+    # only when the container actually needs one.
     healthcheck:
-      test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=3)\"" ]
+      # /ready reports model_loaded (a failed checkpoint load must not read
+      # healthy); /health is liveness only. A cold load can take minutes, so a
+      # long start_period avoids flapping during warmup (nothing depends on
+      # this probe; the restart policy never restarts an unhealthy container).
+      test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8001/ready', timeout=3)\"" ]
       interval: 10s
       timeout: 3s
       retries: 5
-      start_period: 2s
+      start_period: 120s
 
   valkey:
     image: valkey/valkey:8@sha256:3fbd2e3e4b6e85e046c1e7c215e8f79087bc0357789184305806664e320996f3
@@ -331,7 +453,13 @@ services:
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     ports: [ "127.0.0.1:${VALKEY_PORT}:6379" ]
     volumes: [ valkey_data:/data ]
+    networks: [ app-data ]  # IN-08: data plane; never on `edge`
     command: [ valkey-server, --appendonly, "yes" ]
+    # Measured 2026-12-09: 9.5 MiB RSS, 0.41% CPU. 512m / 1cpu backstop
+    # (~50x observed); the appendonly dataset grows into the cap rather than
+    # competing with the rest of the host.
+    mem_limit: 512m
+    cpus: 1.0
     healthcheck:
       test: [ "CMD", "valkey-cli", "ping" ]
       interval: 5s
@@ -341,15 +469,27 @@ services:
 
   frontend:
     profiles: ["monolith"]  # compose UI superseded by host `next dev`; rollback together with backend
-    build: { context: ./frontend }
+    build: { context: ./frontend, target: dev }  # IN-03: pin dev target (prod via --target prod)
     container_name: tollms-frontend
     restart: unless-stopped
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
-    env_file: [ .env ]
+    # IN-08: scoped env (was broad `env_file: [.env]`). The frontend reads only
+    # BACKEND_URL (server components) + NEXT_PUBLIC_* (browser bundle, inlined
+    # at build/dev-load); it must never receive SECRET_KEY/JWT/DB credentials.
+    # Values default to today's `.env.example` entries, so dev behavior is unchanged.
     environment:
       # INF-02: in-profile pairing — compose frontend (profiles: ["monolith"]) targets monolith backend; mixed-profile with platform-workspace must use http://platform-workspace:8000.
       BACKEND_URL: http://backend:8000
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+      NEXT_PUBLIC_APP_NAME: ${NEXT_PUBLIC_APP_NAME:-ToLLma}
+      NEXT_PUBLIC_APP_DESCRIPTION: ${NEXT_PUBLIC_APP_DESCRIPTION:-Toll to your Large Language Models & Agents}
+    networks: [ edge ]  # IN-08: reaches only edge services (backend:8000)
     ports: [ "127.0.0.1:${FRONTEND_PORT}:3000" ]
+    # IN-10 backstop (estimated 2026-12-10, no measured RSS yet): 2g / 2cpu
+    # headroom cap so the dev server can never OOM the host; lower only with
+    # measured RSS/p95 evidence, never pre-emptively.
+    mem_limit: 2g
+    cpus: 2.0
     depends_on:
       backend: { condition: service_healthy }
     volumes:
@@ -357,6 +497,15 @@ services:
       - "frontend_node_modules:/app/node_modules"
       # Host-owned .next breaks Turbopack writes through Desktop file sharing.
       - "frontend_next:/app/.next"
+    healthcheck:
+      # wget ships with node:22-alpine (busybox); / is the cheapest 200.
+      # 60s start_period covers the first Turbopack compile. No dependents,
+      # so this probe is informational only (never gates the stack).
+      test: [ "CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:3000/ || exit 1" ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 60s
 
 volumes:
   postgres_data:
@@ -367,3 +516,22 @@ volumes:
   laya_model_cache:
   frontend_node_modules:
   frontend_next:
+
+# IN-08 network isolation (all previously working DNS paths preserved):
+# `edge` = host-facing entrypoints; `app-data` = postgres/valkey/qdrant +
+# their app clients; `ml` = embd/tei/ocr/laya + their app clients.
+networks:
+  edge: {}
+  app-data: {}
+  ml: {}
+
+# IN-09 fail-open observability wiring (OFF by default; no collector exists).
+# Nothing references this anchor yet — to opt a service in, merge it into that
+# service's `environment:` (all values empty = log-only, today's behavior).
+# JSON logs (json-file, 10m x3 per service) remain the only sink; see
+# docs/quality/METRICS_TRACING_PLAN.md. No new external services.
+x-observability:
+  otel-off: &otel-off
+    OTEL_SDK_DISABLED: "true"
+    OTEL_EXPORTER_OTLP_ENDPOINT: ""
+    OTEL_SERVICE_NAME: ""

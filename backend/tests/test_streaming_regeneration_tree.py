@@ -115,7 +115,9 @@ def test_streaming_regeneration_creates_sibling_and_streams_chunks(
     user_id = uuid.UUID(client.get("/auth/me").json()["id"])
     conv, key_id, prompt, first = _seed_thread(db, user_id, provider["id"], model["id"])
     chunks = ["alpha ", "beta ", "gamma ", "delta "]
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _ChunkAdapter(chunks))
+    from tollms.api.gateway import tree_service
+
+    monkeypatch.setattr(tree_service, "build_adapter", lambda *a, **k: _ChunkAdapter(chunks))
 
     async def _main():
         result = await gateway_service.start_regeneration(
@@ -156,8 +158,10 @@ def test_streaming_regeneration_failed_sibling_retry_persists_tree(
     model = model_factory(provider["id"])
     user_id = uuid.UUID(client.get("/auth/me").json()["id"])
     conv, key_id, prompt, first = _seed_thread(db, user_id, provider["id"], model["id"])
+    from tollms.api.gateway import tree_service
+
     monkeypatch.setattr(
-        gateway_service, "build_adapter",
+        tree_service, "build_adapter",
         lambda *a, **k: _BoomAdapter(["keep ", "this ", "unseen "], fail_after=2),
     )
 
@@ -177,8 +181,10 @@ def test_streaming_regeneration_failed_sibling_retry_persists_tree(
     assert failed.content == "keep this "
     assert conv_service.get_message(db, first.id).content == "first answer"
 
+    from tollms.api.gateway import tree_service
+
     monkeypatch.setattr(
-        gateway_service, "build_adapter", lambda *a, **k: _ChunkAdapter(["recovered "])
+        tree_service, "build_adapter", lambda *a, **k: _ChunkAdapter(["recovered "])
     )
 
     async def _retry():
@@ -220,8 +226,10 @@ def test_streaming_regeneration_cancel_preserved_and_sweep_marks_stale(
     model = model_factory(provider["id"])
     user_id = uuid.UUID(client.get("/auth/me").json()["id"])
     conv, key_id, prompt, first = _seed_thread(db, user_id, provider["id"], model["id"])
+    from tollms.api.gateway import tree_service
+
     monkeypatch.setattr(
-        gateway_service, "build_adapter",
+        tree_service, "build_adapter",
         lambda *a, **k: _ChunkAdapter([f"word{i} " for i in range(30)], delay=0.02),
     )
 

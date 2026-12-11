@@ -3,10 +3,11 @@
 import { useEffect, useId, useMemo, useRef, useState, type ComponentType } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { useModels, useProviders } from "@/hooks/useProviders";
-import { useAllChatKeyModels, useChatKeys } from "@/hooks/useChatKeys";
+import type { KeyModelsEntry } from "@/hooks/useChatKeys";
 import { useOrgProviders } from "@/hooks/useOrgs";
 import { useConversation, useUsage } from "@/hooks/useChat";
 import { useChatStore } from "@/store/chat";
+import { useShallow } from "zustand/react/shallow";
 import { Badge, Button, Tooltip } from "@/components/ui";
 import {
   Brain,
@@ -138,7 +139,7 @@ function SupportValue({ on }: { on: boolean }) {
   );
 }
 
-export function IntelligencePanel() {
+export function IntelligencePanel({ keyEntries }: { keyEntries: KeyModelsEntry[] }) {
   const {
     modelId,
     activeConversationId,
@@ -146,12 +147,19 @@ export function IntelligencePanel() {
     rightSidebarWidth,
     setRightSidebar,
     setRightSidebarWidth,
-  } = useChatStore();
+  } = useChatStore(
+    useShallow((s) => ({
+      modelId: s.modelId,
+      activeConversationId: s.activeConversationId,
+      rightSidebarOpen: s.rightSidebarOpen,
+      rightSidebarWidth: s.rightSidebarWidth,
+      setRightSidebar: s.setRightSidebar,
+      setRightSidebarWidth: s.setRightSidebarWidth,
+    })),
+  );
 
   const { data: providers = [] } = useProviders();
   const { data: models = [] } = useModels();
-  const { data: chatKeys } = useChatKeys();
-  const { entries: keyEntries } = useAllChatKeyModels(chatKeys);
   const { data: usage } = useUsage(activeConversationId);
   const { data: conv } = useConversation(activeConversationId);
 

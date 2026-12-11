@@ -17,7 +17,7 @@ from tollms.models.organization import AuditLog, Invitation
 from tollms.models.provider import Provider
 from tollms.models.request_log import RequestLog
 from tollms.services.api_keys import keys as key_engine
-from tollms.api.public_gateway import service as gateway_service
+from tollms.api.public_gateway import _shared as _pg_shared
 
 ORG = "/api/v1/orgs"
 
@@ -374,7 +374,7 @@ def _bind_mock(monkeypatch) -> None:
     def fake_build_adapter(provider, model, credentials):
         return real_build(provider, model, credentials, transport)
 
-    monkeypatch.setattr(gateway_service, "build_adapter", fake_build_adapter)
+    monkeypatch.setattr(_pg_shared, "build_adapter", fake_build_adapter)
 
 
 def test_gateway_org_attribution(client: TestClient, db, user_factory, provider_factory,

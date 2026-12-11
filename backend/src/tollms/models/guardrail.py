@@ -228,6 +228,7 @@ class GuardrailTrigger(TimestampedModel):
         Index("ix_guardrail_triggers_severity", "severity"),
         Index("ix_guardrail_triggers_provider", "provider_id"),
         Index("ix_guardrail_triggers_key", "api_key_id"),
+        Index("ix_guardrail_triggers_model_id", "model_id"),
     )
 
     policy_id: Mapped[uuid.UUID] = mapped_column(

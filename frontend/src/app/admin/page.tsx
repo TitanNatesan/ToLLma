@@ -63,6 +63,9 @@ function useDebounced<T>(value: T, delay = 300): T {
 }
 
 function adminQueryKey(endpoint: string, params: AdminQueryParams): readonly unknown[] {
+  // Health is platform-wide (extra params ignored) — a stable key keeps a
+  // preset/search change from refetching identical data.
+  if (endpoint === "health") return ["admin", "health"];
   return [
     "admin",
     endpoint,
@@ -74,7 +77,7 @@ function adminQueryKey(endpoint: string, params: AdminQueryParams): readonly unk
   ];
 }
 
-/** Range-scoped admin query; every section loads in parallel on mount. */
+/** Range-scoped admin query; callers enable it only while its section is visible. */
 function useAdminQuery<T>(
   endpoint: string,
   params: AdminQueryParams,
@@ -85,6 +88,7 @@ function useAdminQuery<T>(
     queryKey: adminQueryKey(endpoint, params),
     queryFn: () => fetcher(params),
     enabled,
+    staleTime: 30_000,
   });
 }
 
@@ -180,19 +184,29 @@ export default function AdminPage() {
     [params, debouncedUserSearch],
   );
 
+  // The URL hash is the single source of truth for which section renders
+  // (declared above the queries so inactive sections stay disabled).
+  // Deep links (`/admin#tokens`) and sidebar clicks both drive it.
+  const ALL_SECTION_IDS: readonly string[] = [...ADMIN_SECTION_IDS, ...COMPLIANCE_SECTION_IDS];
+  const activeId = useHashSection(ALL_SECTION_IDS, "overview");
+
   const enabled = isAdmin;
+  // Dashboard stays always-on: the header range label + footer snapshot need
+  // it. Every other section fetches only while visible — one section mounts
+  // at a time, so the other 11 queries never fire.
+  const visible = (id: AdminSectionId) => enabled && activeId === id;
   const dashboard = useAdminQuery("dashboard", params, getAdminDashboard, enabled);
-  const usage = useAdminQuery("usage", params, getAdminUsage, enabled);
-  const costs = useAdminQuery("costs", params, getAdminCosts, enabled);
-  const tokens = useAdminQuery("tokens", params, getAdminTokens, enabled);
-  const providers = useAdminQuery("providers", params, getAdminProviders, enabled);
-  const models = useAdminQuery("models", modelParams, getAdminModels, enabled);
-  const users = useAdminQuery("users", userParams, getAdminUsers, enabled);
-  const media = useAdminQuery("media", params, getAdminMedia, enabled);
-  const cache = useAdminQuery("cache", params, getAdminCache, enabled);
-  const errors = useAdminQuery("errors", params, getAdminErrors, enabled);
-  const health = useAdminQuery("health", params, getAdminHealth, enabled);
-  const apiKeys = useAdminQuery("api-keys", params, getAdminApiKeys, enabled);
+  const usage = useAdminQuery("usage", params, getAdminUsage, visible("usage"));
+  const costs = useAdminQuery("costs", params, getAdminCosts, visible("costs"));
+  const tokens = useAdminQuery("tokens", params, getAdminTokens, visible("tokens"));
+  const providers = useAdminQuery("providers", params, getAdminProviders, visible("providers"));
+  const models = useAdminQuery("models", modelParams, getAdminModels, visible("models"));
+  const users = useAdminQuery("users", userParams, getAdminUsers, visible("users"));
+  const media = useAdminQuery("media", params, getAdminMedia, visible("media"));
+  const cache = useAdminQuery("cache", params, getAdminCache, visible("cache"));
+  const errors = useAdminQuery("errors", params, getAdminErrors, visible("errors"));
+  const health = useAdminQuery("health", params, () => getAdminHealth(), visible("health"));
+  const apiKeys = useAdminQuery("api-keys", params, getAdminApiKeys, visible("api-keys"));
 
   const queries = [
     dashboard,
@@ -222,13 +236,9 @@ export default function AdminPage() {
     void Promise.allSettled(failedQueries.map((query) => query.refetch()));
   };
 
-  // The URL hash is the single source of truth for which section renders.
-  // Deep links (`/admin#tokens`) and sidebar clicks both drive it.
   // Compliance sections (Agent E, Wave 3) append after the 13 telemetry
   // sections. Sidebar entries stay orchestrator-owned; ComplianceNav below
   // links the six hashes until the sidebar diff lands.
-  const ALL_SECTION_IDS: readonly string[] = [...ADMIN_SECTION_IDS, ...COMPLIANCE_SECTION_IDS];
-  const activeId = useHashSection(ALL_SECTION_IDS, "overview");
 
   // One section mounts at a time, so scroll to it after each switch —
   // the sidebar click target unmounts before the new section exists.

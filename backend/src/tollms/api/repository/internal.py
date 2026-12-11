@@ -29,8 +29,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from tollms.api.internal_auth import require_internal_auth
+from tollms.api.repository import service
 from tollms.core.deps import get_db
-from tollms.core.exceptions import ValidationError
+from tollms.core.exceptions import NotFoundError, ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -90,15 +91,52 @@ def _prompt_caching(db: Session, model_id: str, provider_type: str | None) -> bo
     return False
 
 
-def model_entry(db: Session, *, model_id: str, provider_type: str | None = None) -> dict[str, Any]:
-    """In-process ModelEntry. Never raises on repository miss (fail-open)."""
-    from tollms.models.registered_model import AIModel
-    from tollms.services.gateway.costing import is_priced, prices_for_model, pricing_pin
-    from tollms.services.model_repository.lookup import find_for_model, suggest_payload
+def _owner_scope(provider: Any) -> str:
+    """Wire label of the owner that can see a row: ``org:<id>``,
+    ``user:<id>`` (personal) or ``system`` when it carries neither."""
+    org_id = getattr(provider, "org_id", None)
+    if org_id is not None:
+        return f"org:{org_id}"
+    user_id = getattr(provider, "user_id", None)
+    if user_id is not None:
+        return f"user:{user_id}"
+    return "system"
 
-    text = (model_id or "").strip()
-    if not text:
-        raise ValidationError("model_id is required")
+
+def _resolve_registered_model(
+    db: Session,
+    *,
+    text: str,
+    provider_type: str | None,
+    user_id: uuid.UUID | None = None,
+    org_ids: list[uuid.UUID] | None = None,
+) -> Any | None:
+    """AIModel for one label; None when nothing matches.
+
+    Unscoped (``user_id`` None) is the historical global lookup verbatim.
+    Scoped reuses the public gateway's owner visibility
+    (``model_resolution.resolve_model`` / ``_row_visible``): a key resolves
+    only models its owner can see, and an out-of-scope row is a 404 oracle
+    exactly like the public edge (never falls back to a global row).
+    """
+    from tollms.models.registered_model import AIModel
+
+    if user_id is not None:
+        from tollms.services.gateway.model_resolution import _row_visible, resolve_model
+
+        try:
+            row_id = uuid.UUID(text)
+        except (ValueError, AttributeError):
+            row_id = None
+        if row_id is not None:
+            model = db.get(AIModel, row_id)
+            if model is not None:
+                provider = getattr(model, "provider", None)
+                if provider is None or not _row_visible(provider, model, user_id, org_ids or None):
+                    raise NotFoundError(f"model not found: {text}")
+                return model
+        return resolve_model(db, text, user_id, org_ids=org_ids or None).model
+
     model: AIModel | None = None
     try:
         model = db.get(AIModel, uuid.UUID(text))
@@ -124,6 +162,29 @@ def model_entry(db: Session, *, model_id: str, provider_type: str | None = None)
                 model = db.scalar(
                     select(AIModel).join(AIModel.provider).where(AIModel.model_id == tail).limit(1)
                 )
+    return model
+
+
+def model_entry(
+    db: Session, *, model_id: str, provider_type: str | None = None,
+    user_id: uuid.UUID | None = None,
+    org_ids: list[uuid.UUID] | None = None,
+) -> dict[str, Any]:
+    """In-process ModelEntry. Never raises on repository miss (fail-open).
+
+    Optional ``user_id``/``org_ids`` switch the row lookup to the public
+    gateway's owner scope (see ``_resolve_registered_model``); absent, this
+    is the historical global lookup unchanged.
+    """
+    from tollms.services.gateway.costing import is_priced, prices_for_model, pricing_pin
+    from tollms.services.model_repository.lookup import find_for_model, suggest_payload
+
+    text = (model_id or "").strip()
+    if not text:
+        raise ValidationError("model_id is required")
+    model = _resolve_registered_model(
+        db, text=text, provider_type=provider_type, user_id=user_id, org_ids=org_ids,
+    )
     repo = None
     try:
         repo = find_for_model(db, provider_type, text)
@@ -131,6 +192,9 @@ def model_entry(db: Session, *, model_id: str, provider_type: str | None = None)
         logger.warning("model-entry repository lookup failed", exc_info=True)
         repo = None
     if model is None:
+        if user_id is not None:
+            # Scoped resolution never falls back to an ownerless catalog row.
+            raise NotFoundError(f"model not found: {text}")
         if repo is None:
             raise ValidationError(f"unknown model: {text!r}")
         # Repository-only fallback: suggest_payload already merges per-token
@@ -144,6 +208,8 @@ def model_entry(db: Session, *, model_id: str, provider_type: str | None = None)
             "output_price": payload["output_price"],
             "priced": priced,
             "provider_id": None,
+            "model_row_id": None,
+            "owner_scope": "system",
             "provider_type": provider_type,
             "primary_endpoint": payload.get("primary_endpoint"),
             "supported_endpoints": list(payload.get("supported_endpoints") or []),
@@ -170,6 +236,8 @@ def model_entry(db: Session, *, model_id: str, provider_type: str | None = None)
         "output_price": _q(prices.output),
         "priced": priced,
         "provider_id": str(model.provider_id),
+        "model_row_id": str(model.id),
+        "owner_scope": _owner_scope(provider),
         "provider_type": (getattr(getattr(provider, "provider_type", None), "value", None)
                           or str(getattr(provider, "provider_type", "") or "") or provider_type),
         "primary_endpoint": getattr(model, "primary_endpoint", None),
@@ -191,15 +259,31 @@ def model_entry(db: Session, *, model_id: str, provider_type: str | None = None)
     }
 
 
-def pricing_snapshot(db: Session, *, model_id: str, provider_type: str | None = None) -> dict[str, Any]:
-    """In-process PricingSnapshot for the same lookup."""
-    from tollms.models.registered_model import AIModel
+def pricing_snapshot(
+    db: Session, *, model_id: str, provider_type: str | None = None,
+    user_id: uuid.UUID | None = None,
+    org_ids: list[uuid.UUID] | None = None,
+) -> dict[str, Any]:
+    """In-process PricingSnapshot for the same lookup (same optional scope)."""
     from tollms.services.gateway.costing import is_priced, prices_for_model, pricing_pin
     from tollms.services.model_repository.lookup import find_for_model
 
-    entry = model_entry(db, model_id=model_id, provider_type=provider_type)
+    entry = model_entry(
+        db, model_id=model_id, provider_type=provider_type,
+        user_id=user_id, org_ids=org_ids,
+    )
     # Re-derive the PriceSet so the snapshot matches the cost engine exactly.
-    model = db.scalar(select(AIModel).where(AIModel.model_id == entry["model_id"]).limit(1))
+    if user_id is None:
+        from tollms.models.registered_model import AIModel
+
+        model = db.scalar(select(AIModel).where(AIModel.model_id == entry["model_id"]).limit(1))
+    else:
+        # Scoped: resolve the same label the entry used, never a global row
+        # from another owner.
+        model = _resolve_registered_model(
+            db, text=model_id.strip(), provider_type=provider_type,
+            user_id=user_id, org_ids=org_ids,
+        )
     repo = None
     try:
         repo = find_for_model(db, provider_type, model_id)
@@ -243,6 +327,11 @@ class ModelEntryPostRequest(BaseModel):
     provider_type: str | None = None
     model: str | None = None
     model_id: str | None = None
+    # Owner scope (optional, additive): the key owner's user id + its ACTIVE
+    # org ids. Supplied -> the public gateway's visibility rules apply
+    # (model_resolution); absent -> the historical global lookup unchanged.
+    user_id: uuid.UUID | None = None
+    org_ids: list[uuid.UUID] | None = None
 
 
 @internal_router.post("/model-entry")
@@ -257,8 +346,16 @@ def post_model_entry(
     label = data.model or data.model_id
     if not label or not label.strip():
         raise ValidationError("model (or model_id) is required")
-    entry = model_entry(db, model_id=label.strip(), provider_type=data.provider_type)
-    snap = pricing_snapshot(db, model_id=label.strip(), provider_type=data.provider_type)
+    if data.org_ids is not None and data.user_id is None:
+        raise ValidationError("user_id is required when org_ids is supplied")
+    entry = model_entry(
+        db, model_id=label.strip(), provider_type=data.provider_type,
+        user_id=data.user_id, org_ids=data.org_ids,
+    )
+    snap = pricing_snapshot(
+        db, model_id=label.strip(), provider_type=data.provider_type,
+        user_id=data.user_id, org_ids=data.org_ids,
+    )
     # Flat contract fields + the nested envelope the gateway client reads
     # (.get("pricing"), .get("pricing_pin")). Additive on this POST route
     # only; the GET route stays byte-exact to model_entry.schema.json.
@@ -286,3 +383,50 @@ def get_pricing_snapshot(
     if not x_request_id or not x_request_id.strip():
         raise ValidationError("X-Request-ID header is required")
     return PricingSnapshotResponse(**pricing_snapshot(db, model_id=model_id, provider_type=provider_type))
+
+
+class ModelListRequest(BaseModel):
+    """Owner scope the gateway sends for ``POST /internal/v1/model-list``.
+
+    ``user_id`` is the key owner. Non-empty ``org_ids`` = org-scoped key
+    (exactly those orgs); null or empty = personal key.
+    """
+
+    user_id: uuid.UUID
+    org_ids: list[uuid.UUID] | None = None
+
+
+class ModelListItem(BaseModel):
+    provider_id: uuid.UUID
+    provider_name: str
+    model_row_id: uuid.UUID
+    model_id: str
+    name: str
+    # Unix seconds, the unit /v1/models renders (`int(model.created_at.timestamp())`)
+    # and rust CatalogModel.created_at (Option<i64>) parses.
+    created_at: int
+
+
+class ModelListResponse(BaseModel):
+    items: list[ModelListItem]
+
+
+@internal_router.post("/model-list", response_model=ModelListResponse)
+def post_model_list(
+    data: ModelListRequest,
+    _: None = Depends(require_internal_auth),
+    db: Session = Depends(get_db),
+    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
+) -> ModelListResponse:
+    """Active provider/model rows the key owner can see (allow-list stays at the edge).
+
+    Ordering: ``(provider_name, model_id)`` ascending -- the same order the
+    Python ``GET /v1/models`` query uses; the gateway filters the key's
+    allow-list and re-sorts on the same pair. A request missing ``user_id``
+    (including ``org_ids`` without one) is a 422.
+    """
+    if not x_request_id or not x_request_id.strip():
+        raise ValidationError("X-Request-ID header is required")
+    return ModelListResponse(
+        items=service.list_owner_models(db, user_id=data.user_id, org_ids=data.org_ids)
+    )

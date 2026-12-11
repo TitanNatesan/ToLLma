@@ -1,8 +1,11 @@
 """Gateway API-key auth dependency. Canonical home (PY-01).
 
-``api_key_required`` authenticates ``Authorization: Bearer`` / ``x-api-key``
-into a ``KeyContext``. Routers depend on it from here so no router imports
-auth from another feature service.
+``finish_key_context`` is the single gate implementation (fail-closed +
+404-oracle); the ``api_key_required`` Depends wrappers here and in
+``api.public_gateway.service`` only resolve (header parse, client IP) and
+delegate. Each wrapper consults its own module-level ``policy_client_ip``
+seam so the long-standing test patch surface
+(``pg_service.policy_client_ip``) stays effective.
 """
 
 from fastapi import Depends, Request
@@ -50,13 +53,22 @@ def _deny_event(
     incr_counter("gateway.denied", {"reason": reason})
 
 
-def api_key_required(request: Request, db: Session = Depends(get_db)) -> KeyContext:
-    """Authenticate `Authorization: Bearer` / `x-api-key` into a KeyContext."""
-    raw = parse_bearer(request.headers.get("authorization"), request.headers.get("x-api-key"))
+def finish_key_context(
+    ctx: KeyContext | None, raw: str | None, resolve_ip,
+) -> KeyContext:
+    """Shared tail of the key gate (single implementation, plain function).
+
+    ``ctx`` is the ``keys.authenticate`` result (None when the raw key is
+    missing/unknown); ``resolve_ip`` is a zero-arg callable so the client IP
+    resolves LAZY and LAST — after missing/invalid/owner/disabled/expired —
+    exactly like the historical sequence (expiry is checked BEFORE IP, and a
+    401 never pays for IP resolution). Both Depends wrappers share this;
+    they differ only in which module seam resolves
+    parse/authenticate/client-IP.
+    """
     if not raw:
         _deny_event(reason="auth", status_code=401)
         raise AuthenticationError("missing API key")
-    ctx = authenticate(db, raw)
     if ctx is None:
         _deny_event(reason="auth", status_code=401)
         raise AuthenticationError("invalid API key")
@@ -72,7 +84,15 @@ def api_key_required(request: Request, db: Session = Depends(get_db)) -> KeyCont
     if ctx.is_expired():
         _deny_event(reason="expired", key_prefix=ctx.key_prefix, status_code=403)
         raise ForbiddenError("API key is expired")
-    if not _ip_allowed(ctx, policy_client_ip(request)):
+    if not _ip_allowed(ctx, resolve_ip()):
         _deny_event(reason="ip", key_prefix=ctx.key_prefix, status_code=403)
         raise ForbiddenError("request blocked by API key IP rules")
     return ctx
+
+
+def api_key_required(request: Request, db: Session = Depends(get_db)) -> KeyContext:
+    """Authenticate `Authorization: Bearer` / `x-api-key` into a KeyContext."""
+    raw = parse_bearer(request.headers.get("authorization"), request.headers.get("x-api-key"))
+    return finish_key_context(
+        authenticate(db, raw) if raw else None, raw, lambda: policy_client_ip(request),
+    )

@@ -46,15 +46,13 @@ test("analytics and network tabs render rich observability for the smoke key", a
   await page.getByTestId("key-tab-analytics").click();
   await expect(page.getByTestId("key-analytics-body")).toBeVisible({ timeout: 45_000 });
 
-  // Four metric groups with their tiles.
-  await expect(page.getByTestId("key-analytics-metrics")).toBeVisible();
-  for (const group of ["requests", "performance", "cost", "tokens"]) {
-    await expect(page.getByTestId(`key-metrics-${group}`)).toBeVisible();
-  }
+  // Headline usage + health sections (current equivalents of the deleted
+  // metrics grid; key-analytics-metrics / key-metrics-* no longer exist).
+  await expect(page.getByTestId("key-usage-overview")).toBeVisible();
+  await expect(page.getByTestId("key-health")).toBeVisible();
 
-  // Insights panel and the cache-savings card.
+  // Insights panel (key-cache-savings was deleted with the old metrics grid).
   await expect(page.getByTestId("key-insights")).toBeVisible();
-  await expect(page.getByTestId("key-cache-savings")).toBeVisible();
 
   // At least three Recharts containers (volume, cost/tokens, usage, latency, donuts…).
   const recharts = panel.locator(".recharts-responsive-container");

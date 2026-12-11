@@ -177,12 +177,12 @@ class _FakeAdapter:
 
 @pytest.fixture()
 def _fake_provider(monkeypatch):
-    from tollms.api.gateway import service as gateway_service
+    from tollms.api.gateway import tree_service
 
     def _factory(*args, **kwargs):
         return _FakeAdapter()
 
-    monkeypatch.setattr(gateway_service, "build_adapter", _factory)
+    monkeypatch.setattr(tree_service, "build_adapter", _factory)
 
 
 def test_prompt_test_and_compare_billed(

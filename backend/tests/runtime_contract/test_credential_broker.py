@@ -32,7 +32,7 @@ from tollms.core.exceptions import (
 )
 from tollms.services.cache.manager import CacheManager
 
-import apps.runtime_app.credentials as cred_mod
+import tollms.services.provider_health as provider_health_mod
 from apps.runtime_app.credentials import BrokerCredentialProvider, ResolvedCredentials
 from apps.runtime_app.main import create_app
 from apps.runtime_app.schemas import CredentialRef
@@ -174,7 +174,8 @@ def test_redeem_once_then_denied(fake_manager, monkeypatch):
     import asyncio
 
     monkeypatch.setattr(
-        cred_mod, "_canonical_decrypt", lambda provider: {"api_key": "canned"}
+        provider_health_mod, "decrypted_credentials",
+        lambda provider: {"api_key": "canned"},
     )
     broker = _broker(manager=fake_manager)
     ref, _ = asyncio.run(_mint(fake_manager))
@@ -192,7 +193,8 @@ def test_redeem_once_then_denied(fake_manager, monkeypatch):
 def test_double_redeem_via_invoke_is_404(mint_client, fake_manager, monkeypatch, auth_headers):
     """Full platform->gateway->runtime wire: mint, invoke 200, replay same ref 404 (never twice)."""
     monkeypatch.setattr(
-        cred_mod, "_canonical_decrypt", lambda provider: {"api_key": "canned"}
+        provider_health_mod, "decrypted_credentials",
+        lambda provider: {"api_key": "canned"},
     )
     seen: list = []
     app = create_app(
@@ -285,7 +287,8 @@ def test_no_material_in_logs(mint_client, fake_manager, monkeypatch, caplog):
     import asyncio
 
     monkeypatch.setattr(
-        cred_mod, "_canonical_decrypt", lambda provider: {"api_key": SECRET_SENTINEL}
+        provider_health_mod, "decrypted_credentials",
+        lambda provider: {"api_key": SECRET_SENTINEL},
     )
     broker = _broker(manager=fake_manager)
     ref, _ = asyncio.run(_mint(fake_manager, request_id="req-log"))

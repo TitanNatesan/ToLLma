@@ -3,16 +3,18 @@
 //! - provider bytes → provider-runtime `POST /internal/v1/invoke` (`ReqwestUpstream`)
 //! - counters/claims → Valkey (`ValkeyCache`, fail-open on outage)
 //!
-//! STAGED (m7): guardrail resolution is catalog-owned at cutover; `policies()`
-//! returns `vec![]` until the catalog `POST /internal/v1/guardrail-eval` wiring
-//! lands. Remote evaluator failures therefore degrade per `failure_action`
-//! (fail-open unless a blocking policy demands `block`).
+//! Guardrails: resolution stays catalog-owned (`policies()` returns `vec![]`),
+//! so the enforcement-level `POST /internal/v1/guardrail-eval` seam below is
+//! the live path (one call per stage, never doubled with the local engine).
+//! A remote failure stays fail-open unless an applied blocking pre policy
+//! demands `failure_action == block` (`enforcement.py:361-412`).
 //!
-//! Probe parity note: invalid/unknown credentials yield 401
-//! UNAUTHENTICATED on every path — fresh-miss (platform-workspace 404/5xx/unreachable) and
-//! cached-hit alike. Cached entries are ≤30s-old *valid* contexts (§8), so a
-//! "cache-hit 200" means the key was valid ≤30s ago; it is not a bypass.
-//! There is no 502-on-invalid-creds path by construction.
+//! Probe parity note: invalid/unknown credentials yield 401 UNAUTHENTICATED
+//! (fresh miss: 200 null or a platform-workspace 4xx; cached-hit alike).
+//! Dependency failures are NOT credential failures: transport errors and 5xx
+//! from platform-workspace surface as 503 DATABASE_ERROR, never a masked 401.
+//! Cached entries are ≤30s-old *valid* contexts (§8), so a "cache-hit 200"
+//! means the key was valid ≤30s ago; it is not a bypass.
 //!
 //! BUG-2 audit: EVERY internal call below sends `X-Request-ID` (platform-workspace 422s
 //! without it), split `X-Service-Name` / `X-Service-Version`
@@ -23,27 +25,28 @@
 use crate::{
     error::{AppError, ErrorCode},
     guardrails::PolicyView,
-    providers::{KeyContext, LedgerSink, LedgerTarget, ModelCatalog, ModelEntry, SpendProvider},
+    providers::{
+        CatalogModel, KeyContext, LedgerSink, LedgerTarget, ModelCatalog, ModelEntry,
+        ModelEntryScope, PoolChecker, PoolVerdict, PromptLogSink, SpendProvider,
+    },
     routes::PolicySource,
+    service_auth::ServiceTokenSource,
     store::{Cache, MemoryCache},
     upstream::{split_service_identity, CredentialRef, ReqwestUpstream},
 };
 use async_trait::async_trait;
 use rust_decimal::Decimal;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 /// Bound for the in-process key-context cache (m12: anti-DoS on distinct
 /// bearer hashes; MemoryCache has no TTL-gated eviction by size).
 pub const KEY_CACHE_CAP: usize = 10_000;
 
-/// Unary internal-call SLO in milliseconds (contract §3: 50ms for gateway→platform-workspace
-/// reads/appends). Cold-start note: the first call after deploy pays
-/// TCP/TLS setup and may exceed this budget — that failure is fail-closed
-/// by design (auth/spend/ledger deny or degrade per polarity), never a
-/// silent bypass. `/health/ready` already warms these connections, so
-/// route readiness-gated traffic behind it at cutover rather than raising
-/// this SLO.
-pub const INTERNAL_SLO_MS: u64 = 50;
+/// Default unary internal-call timeout (ms), owned by
+/// [`crate::config`]: 50 s like the Python transport, overridable via
+/// `INTERNAL_TIMEOUT_MS`, clamped by the request deadline when known.
+pub use crate::config::DEFAULT_INTERNAL_TIMEOUT_MS;
 
 /// Where spend figures come from (M5). `BrokerSnapshot` is used when
 /// `SPEND_SNAPSHOT_URL` is configured; otherwise the edge falls back to a
@@ -57,7 +60,7 @@ pub enum SpendSource {
     ValkeyFallback { cache: crate::store::ValkeyCache },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpPorts {
     pub client: reqwest::Client,
     pub broker: String,
@@ -66,15 +69,16 @@ pub struct HttpPorts {
     pub key_cache: MemoryCache,
     pub spend_source: SpendSource,
     pub service_identity: String,
-    /// Held for cutover service-token signing; required at startup
-    /// (fail-closed) even though no signer consumes it yet. Never logged.
-    #[allow(dead_code)]
-    pub service_secret: String,
+    /// Default unary internal-call timeout (ms); request deadline clamps it.
+    pub internal_timeout_ms: u64,
+    /// Short-lived service-JWT minter for internal calls (cached ≤30s of
+    /// its 60s TTL); unconfigured ⇒ the shared token below is the bearer.
+    pub service_tokens: ServiceTokenSource,
     pub internal_token: String,
 }
 
 /// Constructor bundle (clippy::too_many_arguments: 8 params do not fit).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpPortsConfig {
     pub invoke: String,
     pub broker: String,
@@ -84,6 +88,40 @@ pub struct HttpPortsConfig {
     pub service_identity: String,
     pub service_secret: String,
     pub internal_token: String,
+    pub internal_timeout_ms: u64,
+}
+
+impl std::fmt::Debug for HttpPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Secret material (JWT/secret/shared token) is never Debug-printed.
+        f.debug_struct("HttpPorts")
+            .field("client", &self.client)
+            .field("broker", &self.broker)
+            .field("catalog", &self.catalog)
+            .field("invoke", &self.invoke)
+            .field("key_cache", &self.key_cache)
+            .field("spend_source", &self.spend_source)
+            .field("service_identity", &self.service_identity)
+            .field("internal_timeout_ms", &self.internal_timeout_ms)
+            .field("service_tokens", &self.service_tokens)
+            .field("internal_token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for HttpPortsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpPortsConfig")
+            .field("invoke", &self.invoke)
+            .field("broker", &self.broker)
+            .field("catalog", &self.catalog)
+            .field("spend_snapshot_url", &self.spend_snapshot_url)
+            .field("service_identity", &self.service_identity)
+            .field("service_secret", &"<redacted>")
+            .field("internal_token", &"<redacted>")
+            .field("internal_timeout_ms", &self.internal_timeout_ms)
+            .finish()
+    }
 }
 
 impl HttpPorts {
@@ -97,7 +135,9 @@ impl HttpPorts {
             service_identity,
             service_secret,
             internal_token,
+            internal_timeout_ms,
         } = cfg;
+        let service_tokens = ServiceTokenSource::new(&service_secret);
         let spend_source = match spend_snapshot_url {
             Some(url) if !url.is_empty() => {
                 tracing::info!(url = %url, "spend source: platform-workspace snapshot endpoint");
@@ -116,33 +156,48 @@ impl HttpPorts {
             client: reqwest::Client::new(),
             broker: broker.trim_end_matches('/').into(),
             catalog: catalog.trim_end_matches('/').into(),
-            invoke: ReqwestUpstream::new(&invoke, &internal_token),
+            invoke: ReqwestUpstream::new(&invoke, &internal_token)
+                .with_service_tokens(service_tokens.clone()),
             key_cache: MemoryCache::new(),
             spend_source,
             service_identity,
-            service_secret,
+            internal_timeout_ms,
+            service_tokens,
             internal_token,
         }
     }
 
+    /// Unary internal-call timeout: 50s default, clamped by the request
+    /// deadline when the caller knows it.
+    fn call_timeout(&self, request_deadline_ms: Option<u64>) -> std::time::Duration {
+        crate::config::clamp_internal_timeout(self.internal_timeout_ms, request_deadline_ms)
+    }
+
     /// §3 headers for every internal call (BUG-2): request id always present,
-    /// split service name/version, internal bearer. Never secrets or key
-    /// material — `service_headers` parity with `clients/transport.py`.
-    fn headers(&self, request_id: &str, deadline_ms: Option<u64>) -> Vec<(String, String)> {
+    /// split service name/version. The bearer is the short-lived service JWT
+    /// when `SERVICE_JWT_SECRET` is configured, else the shared internal token
+    /// (no regression) — `service_headers` parity with `clients/transport.py`.
+    /// Never secrets or key material in logs or errors.
+    fn headers(
+        &self,
+        request_id: &str,
+        deadline_ms: Option<u64>,
+    ) -> Result<Vec<(String, String)>, AppError> {
         let (name, version) = split_service_identity(&self.service_identity);
+        let authorization = match self.service_tokens.bearer(&self.service_identity)? {
+            Some(jwt) => format!("Bearer {jwt}"),
+            None => format!("Bearer {}", self.internal_token.trim()),
+        };
         let mut out = vec![
             ("X-Request-ID".into(), request_id.to_string()),
             ("X-Service-Name".into(), name),
             ("X-Service-Version".into(), version),
-            (
-                "Authorization".into(),
-                format!("Bearer {}", self.internal_token.trim()),
-            ),
+            ("Authorization".into(), authorization),
         ];
         if let Some(ms) = deadline_ms {
             out.push(("X-Deadline-Ms".into(), ms.max(1).to_string()));
         }
-        out
+        Ok(out)
     }
 
     fn apply_headers(
@@ -150,12 +205,12 @@ impl HttpPorts {
         builder: reqwest::RequestBuilder,
         request_id: &str,
         deadline_ms: Option<u64>,
-    ) -> reqwest::RequestBuilder {
+    ) -> Result<reqwest::RequestBuilder, AppError> {
         let mut b = builder;
-        for (k, v) in self.headers(request_id, deadline_ms) {
+        for (k, v) in self.headers(request_id, deadline_ms)? {
             b = b.header(k, v);
         }
-        b
+        Ok(b)
     }
 
     /// BUG-1: cache key is `sha256(bearer)` hex — never the raw bearer, and
@@ -195,7 +250,12 @@ fn key_hash(bearer: &str) -> String {
 
 #[async_trait]
 impl crate::providers::KeyContextProvider for HttpPorts {
-    async fn key_context(&self, bearer: &str, request_id: &str) -> Result<KeyContext, AppError> {
+    async fn key_context(
+        &self,
+        bearer: &str,
+        request_id: &str,
+        deadline_ms: Option<u64>,
+    ) -> Result<KeyContext, AppError> {
         if bearer.is_empty() {
             return Err(AppError::unauthenticated("missing bearer token"));
         }
@@ -212,23 +272,34 @@ impl crate::providers::KeyContextProvider for HttpPorts {
             .apply_headers(
                 self.client
                     .post(format!("{}/internal/v1/key-context", self.broker))
-                    .timeout(std::time::Duration::from_millis(INTERNAL_SLO_MS)),
+                    .timeout(self.call_timeout(deadline_ms)),
                 request_id,
-                Some(50),
-            )
+                deadline_ms,
+            )?
             .json(&serde_json::json!({"key_hash": key_hash(bearer)}))
             .send()
             .await
-            .map_err(|_| AppError::unauthenticated("key resolution unavailable"))?;
+            .map_err(|_| {
+                // Transport/timeout: dependency unavailable, NOT bad credentials.
+                AppError::new(ErrorCode::DatabaseError, 503, "key resolution unavailable")
+            })?;
+        if resp.status().is_server_error() {
+            // platform-workspace outage: 503, never masked as a 401.
+            return Err(AppError::new(
+                ErrorCode::DatabaseError,
+                503,
+                "key resolution unavailable",
+            ));
+        }
         if !resp.status().is_success() {
-            // Miss ⇒ 200 null → 401 upstream; platform-workspace 4xx/5xx ⇒ 401 (never 404:
-            // key existence must not leak past authentication).
+            // Miss ⇒ 200 null → 401 upstream; platform-workspace 4xx ⇒ 401 (never 404:
+            // key existence must not leak past authentication). Invalid
+            // credentials stay 401.
             return Err(AppError::unauthenticated("api key not found"));
         }
-        let ctx: Option<KeyContext> = resp
-            .json()
-            .await
-            .map_err(|_| AppError::unauthenticated("key resolution unavailable"))?;
+        let ctx: Option<KeyContext> = resp.json().await.map_err(|_| {
+            AppError::new(ErrorCode::DatabaseError, 503, "key resolution unavailable")
+        })?;
         let ctx = ctx.ok_or_else(|| AppError::unauthenticated("api key not found"))?;
         self.cache_insert(&cache_key, &ctx).await;
         Ok(ctx)
@@ -237,7 +308,12 @@ impl crate::providers::KeyContextProvider for HttpPorts {
 
 #[async_trait]
 impl SpendProvider for HttpPorts {
-    async fn spend_since(&self, ctx: &KeyContext, request_id: &str) -> Result<Decimal, AppError> {
+    async fn spend_since(
+        &self,
+        ctx: &KeyContext,
+        request_id: &str,
+        deadline_ms: Option<u64>,
+    ) -> Result<Decimal, AppError> {
         match &self.spend_source {
             SpendSource::BrokerSnapshot { url } => {
                 // platform-workspace `GET /internal/v1/spend-snapshot?scope_type=key&scope_id=…`
@@ -246,11 +322,11 @@ impl SpendProvider for HttpPorts {
                     .apply_headers(
                         self.client
                             .get(url.clone())
-                            .timeout(std::time::Duration::from_millis(INTERNAL_SLO_MS))
+                            .timeout(self.call_timeout(deadline_ms))
                             .query(&[("scope_type", "key"), ("scope_id", &ctx.key_id)]),
                         request_id,
-                        Some(50),
-                    )
+                        deadline_ms,
+                    )?
                     .send()
                     .await
                     .map_err(|_| {
@@ -295,21 +371,77 @@ impl SpendProvider for HttpPorts {
             }
         }
     }
-    async fn org_cap_usd(&self, _ctx: &KeyContext) -> Result<Option<Decimal>, AppError> {
-        Ok(None)
+    async fn org_cap_usd(&self, ctx: &KeyContext) -> Result<Option<Decimal>, AppError> {
+        // `KeyContextOut.org_max_spend_usd` is resolved by platform-workspace
+        // per request (live cap, fail-open there) - the edge never reads PG.
+        Ok(ctx.org_max_spend_usd)
     }
+}
+
+#[async_trait]
+impl PoolChecker for HttpPorts {
+    async fn check_pools(
+        &self,
+        key_id: &str,
+        user_id: &str,
+        org_id: Option<&str>,
+        estimated_cost_usd: Decimal,
+        request_id: &str,
+        deadline_ms: Option<u64>,
+    ) -> Result<PoolVerdict, AppError> {
+        let fail = || AppError::new(ErrorCode::DatabaseError, 503, "pool check unavailable");
+        // Empty org id is "no org scope", never a malformed UUID on the wire.
+        let org_id = org_id.filter(|s| !s.trim().is_empty());
+        let resp = self
+            .apply_headers(
+                self.client
+                    .post(format!("{}/internal/v1/pool-check", self.broker))
+                    .timeout(self.call_timeout(deadline_ms)),
+                request_id,
+                deadline_ms,
+            )?
+            .json(&serde_json::json!({
+                "key_id": key_id,
+                "user_id": user_id,
+                "org_id": org_id,
+                // DECIMAL STRING, never a JSON number: a float round-trip can
+                // shift the estimate by 1 micro and over-deny (reviewer note).
+                "estimated_cost_usd": estimated_cost_usd.to_string(),
+            }))
+            .send()
+            .await
+            .map_err(|_| fail())?;
+        if !resp.status().is_success() {
+            return Err(fail());
+        }
+        resp.json::<PoolVerdict>().await.map_err(|_| fail())
+    }
+}
+
+/// `POST /internal/v1/model-list` 200 reply (`model_list.schema.json`): the
+/// owner-scoped active catalog. Allow-list filtering stays gateway-side.
+#[derive(Debug, Deserialize)]
+struct ModelListResponse {
+    items: Vec<CatalogModel>,
 }
 
 #[async_trait]
 impl ModelCatalog for HttpPorts {
     async fn model_entry(
         &self,
-        provider_type: &str,
+        provider_type: Option<&str>,
         model_identifier: &str,
+        scope: &ModelEntryScope,
+        deadline_ms: Option<u64>,
     ) -> Result<ModelEntry, AppError> {
         // Best-effort (§9, `services/clients/workspace.py::_http_model_entry`): POST
-        // {provider_type, model} with §3 headers; miss ⇒ registered-model
-        // prices, never blocks. m11: every miss path pins `registered-model`.
+        // {provider_type?, model, user_id, org_ids} with §3 headers; a
+        // transport miss ⇒ registered-model prices, never blocks. m11: every
+        // miss path pins `registered-model`.
+        //
+        // Owner scope is always sent (CALLER RULE): the key owner + the key's
+        // OWN org only. `provider_type` is omitted when the identifier hint is
+        // not a known ProviderType spelling — never a bare family label.
         let fallback = || ModelEntry {
             model_id: model_identifier.into(),
             name: model_identifier.into(),
@@ -317,15 +449,23 @@ impl ModelCatalog for HttpPorts {
             pricing_pin: Some("registered-model".into()),
             ..Default::default()
         };
+        let mut body = serde_json::json!({
+            "model": model_identifier,
+            "user_id": scope.user_id,
+            "org_ids": scope.org_ids,
+        });
+        if let Some(provider_type) = provider_type {
+            body["provider_type"] = serde_json::Value::String(provider_type.to_string());
+        }
         let resp = self
             .apply_headers(
                 self.client
                     .post(format!("{}/internal/v1/model-entry", self.catalog))
-                    .timeout(std::time::Duration::from_millis(INTERNAL_SLO_MS)),
+                    .timeout(self.call_timeout(deadline_ms)),
                 &format!("model-entry:{model_identifier}"),
-                Some(50),
-            )
-            .json(&serde_json::json!({"provider_type": provider_type, "model": model_identifier}))
+                deadline_ms,
+            )?
+            .json(&body)
             .send()
             .await;
         match resp {
@@ -339,8 +479,53 @@ impl ModelCatalog for HttpPorts {
                     Ok(fallback())
                 }
             },
+            // Scoped resolution: an out-of-scope/unknown row is a 404 oracle
+            // (API_CONTRACTS scoped model-entry) and must DENY, never fall
+            // back to a global row.
+            Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => Err(AppError::not_found(
+                format!("model not found: {model_identifier}"),
+            )),
             _ => Ok(fallback()),
         }
+    }
+
+    async fn list_models(
+        &self,
+        scope: &ModelEntryScope,
+        deadline_ms: Option<u64>,
+    ) -> Result<Vec<CatalogModel>, AppError> {
+        // `POST /internal/v1/model-list` (`model_list.schema.json`): owner
+        // scope only - the endpoint applies the org-only / personal filter
+        // (never widened here) plus the liveness predicates. §3 headers +
+        // deadline; any failure is Err, never a fabricated empty list.
+        let fail = || {
+            AppError::new(
+                ErrorCode::ModelUnavailable,
+                503,
+                "model listing unavailable",
+            )
+        };
+        let resp = self
+            .apply_headers(
+                self.client
+                    .post(format!("{}/internal/v1/model-list", self.catalog))
+                    .timeout(self.call_timeout(deadline_ms)),
+                "model-list",
+                deadline_ms,
+            )
+            .map_err(|_| fail())?
+            .json(&serde_json::json!({
+                "user_id": scope.user_id,
+                "org_ids": scope.org_ids,
+            }))
+            .send()
+            .await
+            .map_err(|_| fail())?;
+        if !resp.status().is_success() {
+            return Err(fail());
+        }
+        let body: ModelListResponse = resp.json().await.map_err(|_| fail())?;
+        Ok(body.items)
     }
 }
 
@@ -350,6 +535,7 @@ impl crate::providers::CredentialBroker for HttpPorts {
         &self,
         provider_id: &str,
         request_id: &str,
+        deadline_ms: Option<u64>,
     ) -> Result<CredentialRef, AppError> {
         // BUG-1: broker `POST /internal/v1/credential-mint`
         // {provider_id, request_id, purpose} with §3 headers + internal
@@ -365,10 +551,10 @@ impl crate::providers::CredentialBroker for HttpPorts {
             .apply_headers(
                 self.client
                     .post(format!("{}/internal/v1/credential-mint", self.broker))
-                    .timeout(std::time::Duration::from_millis(INTERNAL_SLO_MS)),
+                    .timeout(self.call_timeout(deadline_ms)),
                 request_id,
-                Some(50),
-            )
+                deadline_ms,
+            )?
             .json(&serde_json::json!({
                 "provider_id": provider_id,
                 "request_id": request_id,
@@ -404,9 +590,11 @@ impl LedgerSink for HttpPorts {
         target: LedgerTarget,
         request_id: &str,
         row: &serde_json::Value,
+        deadline_ms: Option<u64>,
     ) -> Result<(), AppError> {
         let owner = match target {
             LedgerTarget::ApiRequestLogs => &self.broker,
+            LedgerTarget::RequestLogs => &self.catalog,
         };
         // BUG-2/BUG-3: X-Request-ID is REQUIRED and the envelope request_id
         // must match it (`request_logs/internal.py:367-369`); without the
@@ -415,10 +603,10 @@ impl LedgerSink for HttpPorts {
             .apply_headers(
                 self.client
                     .post(format!("{owner}/internal/v1/ledger-append"))
-                    .timeout(std::time::Duration::from_millis(INTERNAL_SLO_MS)),
+                    .timeout(self.call_timeout(deadline_ms)),
                 request_id,
-                Some(50),
-            )
+                deadline_ms,
+            )?
             .json(&serde_json::json!({"target": target.as_str(), "request_id": request_id, "row": row}))
             .send()
             .await
@@ -435,10 +623,81 @@ impl LedgerSink for HttpPorts {
 }
 
 #[async_trait]
+impl PromptLogSink for HttpPorts {
+    async fn prompt_log_append(
+        &self,
+        request_id: &str,
+        payload: &serde_json::Value,
+        deadline_ms: Option<u64>,
+    ) -> Result<(), AppError> {
+        // The workspace owner owns policy + persistence
+        // (`api/request_logs/internal.py:508-542`); the gateway only ships the
+        // capture payload. Callers treat Err as a warning (fail-open), but the
+        // port itself reports dependency failure honestly, never Ok.
+        let resp = self
+            .apply_headers(
+                self.client
+                    .post(format!("{}/internal/v1/prompt-log-append", self.catalog))
+                    .timeout(self.call_timeout(deadline_ms)),
+                request_id,
+                deadline_ms,
+            )?
+            .json(payload)
+            .send()
+            .await
+            .map_err(|_| AppError::new(ErrorCode::DatabaseError, 503, "prompt log unreachable"))?;
+        if !resp.status().is_success() {
+            return Err(AppError::new(
+                ErrorCode::DatabaseError,
+                503,
+                "prompt log unreachable",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
 impl PolicySource for HttpPorts {
     async fn policies(&self, _stage: &str) -> Vec<PolicyView> {
-        // STAGED (m7): catalog-owned resolution; empty until `guardrail-eval` wiring.
+        // Catalog-owned resolution: the enforcement-level guardrail-eval
+        // seam decides; resolving here too would double-evaluate.
         vec![]
+    }
+}
+
+#[async_trait]
+impl crate::guardrails::RemoteEvaluator for HttpPorts {
+    async fn evaluate(
+        &self,
+        call: &crate::guardrails::GuardrailCall,
+    ) -> Result<crate::guardrails::RemoteEvalOutcome, String> {
+        // S4 owns resolution + evaluation (§12): one POST per stage with the
+        // §3 headers (X-Request-ID is REQUIRED by the endpoint) and the
+        // request deadline clamped against the internal timeout.
+        let request_id = call.request_id.as_deref().unwrap_or("guardrail");
+        let resp = self
+            .apply_headers(
+                self.client
+                    .post(format!("{}/internal/v1/guardrail-eval", self.catalog))
+                    .timeout(self.call_timeout(call.deadline_ms)),
+                request_id,
+                call.deadline_ms,
+            )
+            .map_err(|e| e.to_string())?
+            .json(&call.payload())
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "guardrail evaluator HTTP {}",
+                resp.status().as_u16()
+            ));
+        }
+        resp.json::<crate::guardrails::RemoteEvalOutcome>()
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -463,12 +722,12 @@ impl crate::upstream::StreamUpstream for HttpPorts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::{CredentialBroker, KeyContextProvider, ModelCatalog};
+    use crate::providers::{CredentialBroker, KeyContextProvider, ModelCatalog, PoolChecker};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    fn ports() -> HttpPorts {
-        HttpPorts::new(HttpPortsConfig {
+    fn ports_config() -> HttpPortsConfig {
+        HttpPortsConfig {
             invoke: "http://invoke".into(),
             broker: "http://broker".into(),
             catalog: "http://catalog".into(),
@@ -477,7 +736,12 @@ mod tests {
             service_identity: "gateway/0.1.0".into(),
             service_secret: "test-secret".into(),
             internal_token: "internal-test-token".into(),
-        })
+            internal_timeout_ms: DEFAULT_INTERNAL_TIMEOUT_MS,
+        }
+    }
+
+    fn ports() -> HttpPorts {
+        HttpPorts::new(ports_config())
     }
 
     #[test]
@@ -527,7 +791,11 @@ mod tests {
         let h_mint = cap.hits.clone();
         let h_entry = cap.hits.clone();
         let h_ledger = cap.hits.clone();
+        let h_plog = cap.hits.clone();
         let h_spend = cap.hits.clone();
+        let h_pool = cap.hits.clone();
+        let h_grd = cap.hits.clone();
+        let h_mlist = cap.hits.clone();
         let app = axum::Router::new()
             .route(
                 "/internal/v1/key-context",
@@ -556,6 +824,8 @@ mod tests {
                     axum::Json(serde_json::json!({
                         "model_id": "m", "name": "m", "priced": false,
                         "pricing_pin": "registered-model",
+                        "model_row_id": "55555555-5555-4555-8555-555555555555",
+                        "owner_scope": "org:33333333-3333-4333-8333-333333333333",
                     }))
                 }),
             )
@@ -570,12 +840,79 @@ mod tests {
                 }),
             )
             .route(
+                "/internal/v1/prompt-log-append",
+                axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::Json<serde_json::Value>| async move {
+                    record(&h_plog, "prompt-log-append", &headers, &body);
+                    axum::Json(serde_json::json!({
+                        "ok": true, "request_id": "req-1",
+                        "generation_id": null, "id": null,
+                        "deduped": false, "stored": true,
+                    }))
+                }),
+            )
+            .route(
                 "/internal/v1/spend-snapshot",
                 axum::routing::get(move |headers: axum::http::HeaderMap, query: axum::extract::Query<
                     HashMap<String, String>,
                 >| async move {
                     record_query(&h_spend, "spend-snapshot", &headers, &query.0);
                     axum::Json(serde_json::json!({"spent_usd": "1.25"}))
+                }),
+            )
+            .route(
+                "/internal/v1/guardrail-eval",
+                axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::Json<serde_json::Value>| async move {
+                    record(&h_grd, "guardrail-eval", &headers, &body);
+                    axum::Json(serde_json::json!({
+                        "action": "blocked",
+                        "request_id": "req-1",
+                        "verdicts": [{
+                            "verdict": "block", "action": "blocked",
+                            "failure_action": "allow", "confidence": 0.9,
+                            "categories": ["pii"], "reason": "",
+                            "positive": true,
+                            "policy_id": "11111111-1111-4111-8111-111111111111",
+                            "policy_name": "pii-block", "enforcement": "block",
+                            "stage": "pre",
+                        }],
+                    }))
+                }),
+            )
+            .route(
+                "/internal/v1/model-list",
+                axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::Json<serde_json::Value>| async move {
+                    record(&h_mlist, "model-list", &headers, &body);
+                    axum::Json(serde_json::json!({
+                        "items": [
+                            {
+                                "provider_id": "11111111-1111-4111-8111-111111111111",
+                                "provider_name": "Zeta",
+                                "model_row_id": "22222222-2222-4222-8222-222222222222",
+                                "model_id": "z-model",
+                                "name": "Zed",
+                                "created_at": 1_700_000_000,
+                            },
+                            {
+                                "provider_id": "33333333-3333-4333-8333-333333333333",
+                                "provider_name": "Alpha",
+                                "model_row_id": "44444444-4444-4444-8444-444444444444",
+                                "model_id": "a-model",
+                                "name": "Aye",
+                                "created_at": 0,
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/internal/v1/pool-check",
+                axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::Json<serde_json::Value>| async move {
+                    record(&h_pool, "pool-check", &headers, &body);
+                    axum::Json(serde_json::json!({
+                        "breached": true,
+                        "reason": "pool_limit_exceeded:key",
+                        "pool_id": "11111111-1111-4111-8111-111111111111",
+                    }))
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -635,18 +972,33 @@ mod tests {
             url: format!("{base}/internal/v1/spend-snapshot"),
         };
 
-        p.key_context("tok", "req-1").await.unwrap();
-        p.model_entry("openai", "openai/m").await.unwrap();
-        p.mint_credential_ref("11111111-1111-4111-8111-111111111111", "req-1")
+        p.key_context("tok", "req-1", Some(1234)).await.unwrap();
+        p.model_entry(
+            Some("OPENAI"),
+            "openai/m",
+            &ModelEntryScope {
+                user_id: "22222222-2222-4222-8222-222222222222".into(),
+                org_ids: vec!["33333333-3333-4333-8333-333333333333".into()],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        p.mint_credential_ref("11111111-1111-4111-8111-111111111111", "req-1", None)
             .await
             .unwrap();
         p.ledger_append(
             LedgerTarget::ApiRequestLogs,
             "req-1",
             &serde_json::json!({"a": 1}),
+            None,
         )
         .await
         .unwrap();
+        let plog = serde_json::json!({"request_id": "req-1", "allow_store": true});
+        p.prompt_log_append("req-1", &plog, Some(1234))
+            .await
+            .unwrap();
         let spent = p
             .spend_since(
                 &KeyContext {
@@ -655,24 +1007,50 @@ mod tests {
                     ..Default::default()
                 },
                 "req-1",
+                None,
             )
             .await
             .unwrap();
         assert_eq!(spent, Decimal::from_str_exact("1.25").unwrap());
+        p.list_models(
+            &ModelEntryScope {
+                user_id: "22222222-2222-4222-8222-222222222222".into(),
+                org_ids: vec!["33333333-3333-4333-8333-333333333333".into()],
+            },
+            Some(1234),
+        )
+        .await
+        .unwrap();
+        let pool = p
+            .check_pools(
+                "k1",
+                "u1",
+                None,
+                Decimal::from_str_exact("0.0000025").unwrap(),
+                "req-1",
+                Some(1234),
+            )
+            .await
+            .unwrap();
+        assert!(pool.breached);
+        assert_eq!(pool.reason.as_deref(), Some("pool_limit_exceeded:key"));
 
         for path in [
             "key-context",
             "model-entry",
             "credential-mint",
             "ledger-append",
+            "prompt-log-append",
             "spend-snapshot",
+            "model-list",
+            "pool-check",
         ] {
             let h = headers_of(&cap, path);
             // BUG-2: X-Request-ID present on every internal call. Model-entry
             // synthesizes its own id (Python parity:
-            // `request_id=f"model-entry:{model_label}"`); the rest propagate
-            // the ingress id.
-            if path == "model-entry" {
+            // `request_id=f"model-entry:{model_label}"`); model-list has no
+            // ingress id to propagate either; the rest propagate it.
+            if path == "model-entry" || path == "model-list" {
                 assert!(
                     h.get("x-request-id")
                         .map(|s| !s.is_empty())
@@ -696,12 +1074,63 @@ mod tests {
                 Some("0.1.0"),
                 "BUG-2: {path}"
             );
-            assert_eq!(
-                h.get("authorization").map(String::as_str),
-                Some("Bearer internal-test-token"),
-                "BUG-2: {path} missing internal bearer"
-            );
+            // Batch 3h: SERVICE_JWT_SECRET configured ⇒ the bearer is the
+            // short-lived service JWT, not the shared token.
+            let bearer = h
+                .get("authorization")
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .unwrap_or_else(|| panic!("BUG-2: {path} missing bearer"));
+            let claims = crate::service_auth::verify_service_token(bearer, "test-secret")
+                .unwrap_or_else(|_| panic!("{path}: bearer is not a valid service JWT"));
+            assert_eq!(claims.sub, "gateway/0.1.0", "{path}");
         }
+        // RW-08: the request deadline is propagated as-is, never a hardcoded 50ms.
+        assert_eq!(
+            headers_of(&cap, "key-context")
+                .get("x-deadline-ms")
+                .map(String::as_str),
+            Some("1234")
+        );
+        assert_eq!(
+            headers_of(&cap, "pool-check")
+                .get("x-deadline-ms")
+                .map(String::as_str),
+            Some("1234")
+        );
+        assert_eq!(
+            headers_of(&cap, "prompt-log-append")
+                .get("x-deadline-ms")
+                .map(String::as_str),
+            Some("1234")
+        );
+        // The capture payload rides verbatim (owner validates the vocabulary).
+        let plog_body = cap
+            .hits
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _, _)| p == "prompt-log-append")
+            .map(|(_, _, b)| b.clone())
+            .unwrap();
+        assert_eq!(plog_body, plog);
+        // Pool-check body: scope ids, null org, and the estimate as a DECIMAL
+        // STRING (a JSON number can over-deny by 1 micro via float conversion).
+        let pool_body = cap
+            .hits
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _, _)| p == "pool-check")
+            .map(|(_, _, b)| b.clone())
+            .unwrap();
+        assert_eq!(pool_body["key_id"], "k1");
+        assert_eq!(pool_body["user_id"], "u1");
+        assert_eq!(pool_body["org_id"], serde_json::Value::Null);
+        assert!(pool_body["estimated_cost_usd"].is_string());
+        assert_eq!(
+            pool_body["estimated_cost_usd"],
+            serde_json::json!("0.0000025")
+        );
         // Broker key-hash form: raw bearer never on the wire.
         let body = cap
             .hits
@@ -717,6 +1146,444 @@ mod tests {
             .map(|s| s.len() == 64)
             .unwrap_or(false));
         assert!(!body.to_string().contains("tok\""));
+    }
+
+    /// Batch 3h: one JWT per margin window - two internal calls reuse the
+    /// cached token (≤30s of its 60s TTL), and exp never exceeds now+60.
+    #[tokio::test]
+    async fn service_jwt_is_reused_across_internal_calls() {
+        let (base, cap) = mock_internal().await;
+        let mut p = ports();
+        p.broker = base;
+        // Distinct API keys force two server hits (the key-context cache
+        // would otherwise absorb the second call).
+        p.key_context("tok-1", "req-1", None).await.unwrap();
+        p.key_context("tok-2", "req-2", None).await.unwrap();
+        let auths: Vec<String> = cap
+            .hits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _, _)| path == "key-context")
+            .map(|(_, h, _)| h.get("authorization").cloned().unwrap())
+            .collect();
+        assert_eq!(auths.len(), 2);
+        assert_eq!(auths[0], auths[1], "cached JWT reused within the margin");
+        let claims = crate::service_auth::verify_service_token(
+            auths[0].strip_prefix("Bearer ").unwrap(),
+            "test-secret",
+        )
+        .unwrap();
+        assert_eq!(claims.sub, "gateway/0.1.0");
+        assert!(claims.exp as i64 <= chrono::Utc::now().timestamp() + 60);
+    }
+
+    /// Batch 3h regression: no `SERVICE_JWT_SECRET` ⇒ the shared
+    /// `INTERNAL_SERVICE_TOKEN` bearer is unchanged.
+    #[tokio::test]
+    async fn shared_token_fallback_when_service_secret_absent() {
+        let (base, cap) = mock_internal().await;
+        let mut p = ports();
+        p.broker = base;
+        p.service_tokens = crate::service_auth::ServiceTokenSource::new("");
+        p.key_context("tok", "req-1", None).await.unwrap();
+        assert_eq!(
+            headers_of(&cap, "key-context")
+                .get("authorization")
+                .map(String::as_str),
+            Some("Bearer internal-test-token")
+        );
+    }
+
+    /// Batch 3h: secret material never reaches `Debug` output.
+    #[test]
+    fn debug_never_leaks_service_secrets() {
+        let dbg = format!("{:?}", ports());
+        assert!(!dbg.contains("test-secret"), "service secret leaked: {dbg}");
+        assert!(
+            !dbg.contains("internal-test-token"),
+            "shared token leaked: {dbg}"
+        );
+        let cfg = format!("{:?}", ports_config());
+        assert!(!cfg.contains("test-secret"), "service secret leaked: {cfg}");
+        assert!(
+            !cfg.contains("internal-test-token"),
+            "shared token leaked: {cfg}"
+        );
+    }
+
+    /// CALLER RULE: the catalog POST carries the key owner's `user_id` and
+    /// exactly the key's own org in `org_ids` (empty for personal keys), and
+    /// `provider_type` only when the hint maps to a ProviderType.
+    #[tokio::test]
+    async fn model_entry_posts_owner_scope_pinned_to_the_key_org() {
+        let (base, cap) = mock_internal().await;
+        let mut p = ports();
+        p.catalog = base;
+        p.model_entry(
+            Some("OPENAI"),
+            "openai/m",
+            &ModelEntryScope {
+                user_id: "22222222-2222-4222-8222-222222222222".into(),
+                org_ids: vec!["33333333-3333-4333-8333-333333333333".into()],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        p.model_entry(
+            None,
+            "m",
+            &ModelEntryScope {
+                user_id: "22222222-2222-4222-8222-222222222222".into(),
+                org_ids: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let hits = cap.hits.lock().unwrap();
+        let bodies: Vec<serde_json::Value> = hits
+            .iter()
+            .filter(|(path, _, _)| path == "model-entry")
+            .map(|(_, _, body)| body.clone())
+            .collect();
+        assert_eq!(
+            bodies[0],
+            serde_json::json!({
+                "provider_type": "OPENAI",
+                "model": "openai/m",
+                "user_id": "22222222-2222-4222-8222-222222222222",
+                "org_ids": ["33333333-3333-4333-8333-333333333333"],
+            })
+        );
+        // Personal key: no org pin, and an unknown hint omits provider_type
+        // instead of sending a bare label.
+        assert_eq!(
+            bodies[1],
+            serde_json::json!({
+                "model": "m",
+                "user_id": "22222222-2222-4222-8222-222222222222",
+                "org_ids": [],
+            })
+        );
+        assert!(bodies[1].get("provider_type").is_none());
+    }
+
+    /// A scoped 404 is a denial oracle, not a catalog miss: no global
+    /// fallback entry. Other failures stay best-effort.
+    #[tokio::test]
+    async fn model_entry_404_denies_instead_of_falling_back() {
+        let app = axum::Router::new().route(
+            "/internal/v1/model-entry",
+            axum::routing::post(|| async { axum::http::StatusCode::NOT_FOUND }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut p = ports();
+        p.catalog = format!("http://{addr}");
+        let scope = ModelEntryScope {
+            user_id: "22222222-2222-4222-8222-222222222222".into(),
+            org_ids: vec![],
+        };
+        let err = p
+            .model_entry(Some("OPENAI"), "openai/m", &scope, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert_eq!(err.status, 404);
+        assert!(err.message.contains("model not found"));
+        // Transport failure keeps the registered-model fallback (never blocks).
+        p.catalog = "http://127.0.0.1:1".into();
+        let fallback = p
+            .model_entry(Some("OPENAI"), "openai/m", &scope, None)
+            .await
+            .unwrap();
+        assert!(!fallback.priced);
+        assert_eq!(fallback.pricing_pin.as_deref(), Some("registered-model"));
+    }
+
+    /// Batch 3i: the listing port posts the key owner scope to
+    /// `POST /internal/v1/model-list` (`[org_id]` for an org key, `[]` for a
+    /// personal one) with §3 headers + deadline, and parses `items` into
+    /// `CatalogModel` (`created_at` stays unix seconds).
+    #[tokio::test]
+    async fn model_list_posts_owner_scope_and_parses_items() {
+        let (base, cap) = mock_internal().await;
+        let mut p = ports();
+        p.catalog = base;
+        let org = p
+            .list_models(
+                &ModelEntryScope {
+                    user_id: "22222222-2222-4222-8222-222222222222".into(),
+                    org_ids: vec!["33333333-3333-4333-8333-333333333333".into()],
+                },
+                Some(1234),
+            )
+            .await
+            .unwrap();
+        let personal = p
+            .list_models(
+                &ModelEntryScope {
+                    user_id: "22222222-2222-4222-8222-222222222222".into(),
+                    org_ids: vec![],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Exact wire body: user_id + org_ids only - the endpoint owns the
+        // org-only filter, the gateway never widens the scope.
+        let hits = cap.hits.lock().unwrap();
+        let bodies: Vec<serde_json::Value> = hits
+            .iter()
+            .filter(|(path, _, _)| path == "model-list")
+            .map(|(_, _, body)| body.clone())
+            .collect();
+        assert_eq!(
+            bodies[0],
+            serde_json::json!({
+                "user_id": "22222222-2222-4222-8222-222222222222",
+                "org_ids": ["33333333-3333-4333-8333-333333333333"],
+            })
+        );
+        assert_eq!(
+            bodies[1],
+            serde_json::json!({
+                "user_id": "22222222-2222-4222-8222-222222222222",
+                "org_ids": [],
+            })
+        );
+
+        // §3 headers + deadline on the listing call.
+        drop(hits);
+        let h = headers_of(&cap, "model-list");
+        assert!(h
+            .get("x-request-id")
+            .map(|s| !s.is_empty())
+            .unwrap_or(false));
+        assert_eq!(h.get("x-service-name").map(String::as_str), Some("gateway"));
+        assert_eq!(
+            h.get("x-service-version").map(String::as_str),
+            Some("0.1.0")
+        );
+        assert_eq!(h.get("x-deadline-ms").map(String::as_str), Some("1234"));
+        assert!(h
+            .get("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some());
+
+        // Response parsed field-for-field; created_at is unix seconds.
+        assert_eq!(org.len(), 2);
+        assert_eq!(org[0].provider_id, "11111111-1111-4111-8111-111111111111");
+        assert_eq!(org[0].provider_name, "Zeta");
+        assert_eq!(org[0].model_row_id, "22222222-2222-4222-8222-222222222222");
+        assert_eq!(org[0].model_id, "z-model");
+        assert_eq!(org[0].name, "Zed");
+        assert_eq!(org[0].created_at, Some(1_700_000_000));
+        assert_eq!(org[1].provider_name, "Alpha");
+        assert_eq!(org[1].created_at, Some(0));
+        assert_eq!(personal.len(), 2);
+    }
+
+    /// Listing failures are Err (503 MODEL_UNAVAILABLE): `/v1/models` surfaces
+    /// the 503 and `/v1/me` omits the fields - never a fabricated empty list.
+    #[tokio::test]
+    async fn model_list_failures_are_errors_never_empty_lists() {
+        let app = axum::Router::new().route(
+            "/internal/v1/model-list",
+            axum::routing::post(|| async {
+                (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut p = ports();
+        p.catalog = format!("http://{addr}");
+        let scope = ModelEntryScope {
+            user_id: "22222222-2222-4222-8222-222222222222".into(),
+            org_ids: vec![],
+        };
+        let err = p.list_models(&scope, None).await.unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, ErrorCode::ModelUnavailable);
+        // Transport failure is the same Err, never Ok(vec![]).
+        p.catalog = "http://127.0.0.1:1".into();
+        assert!(p.list_models(&scope, None).await.is_err());
+    }
+
+    fn guardrail_call(stage: &str) -> crate::guardrails::GuardrailCall {
+        crate::guardrails::GuardrailCall {
+            stage: stage.into(),
+            text: "scan me".into(),
+            action_text: Some("tool_call:run".into()),
+            user_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            provider_id: Some("22222222-2222-4222-8222-222222222222".into()),
+            model_id: Some("33333333-3333-4333-8333-333333333333".into()),
+            api_key_id: Some("44444444-4444-4444-8444-444444444444".into()),
+            source: "external".into(),
+            endpoint: Some("chat".into()),
+            request_id: Some("req-1".into()),
+            allow_block: true,
+            deadline_ms: Some(1234),
+            ..Default::default()
+        }
+    }
+
+    fn guardrail_body(cap: &Capture) -> serde_json::Value {
+        cap.hits
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _, _)| p == "guardrail-eval")
+            .map(|(_, _, b)| b.clone())
+            .unwrap()
+    }
+
+    /// S4 guardrail-eval seam: §3 headers (X-Request-ID required by the
+    /// endpoint), deadline clamp, and the GuardrailEvalRequest metadata.
+    #[tokio::test]
+    async fn guardrail_eval_carries_contract_metadata_and_section3_headers() {
+        use crate::guardrails::RemoteEvaluator;
+        let (base, cap) = mock_internal().await;
+        let mut p = ports();
+        p.catalog = base;
+
+        let out = p.evaluate(&guardrail_call("pre")).await.unwrap();
+        assert_eq!(out.action(), "blocked");
+        assert_eq!(out.blocked_message(), "guardrail_blocked: pii-block: pii");
+
+        let h = headers_of(&cap, "guardrail-eval");
+        assert_eq!(h.get("x-request-id").map(String::as_str), Some("req-1"));
+        assert_eq!(h.get("x-deadline-ms").map(String::as_str), Some("1234"));
+        assert_eq!(h.get("x-service-name").map(String::as_str), Some("gateway"));
+        assert_eq!(
+            h.get("x-service-version").map(String::as_str),
+            Some("0.1.0")
+        );
+        let bearer = h
+            .get("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .expect("guardrail bearer");
+        assert_eq!(
+            crate::service_auth::verify_service_token(bearer, "test-secret")
+                .unwrap()
+                .sub,
+            "gateway/0.1.0"
+        );
+
+        let body = guardrail_body(&cap);
+        assert_eq!(body["stage"], "pre");
+        assert_eq!(body["text"], "scan me");
+        assert_eq!(body["action_text"], "tool_call:run");
+        assert_eq!(body["user_id"], "11111111-1111-4111-8111-111111111111");
+        assert_eq!(body["provider_id"], "22222222-2222-4222-8222-222222222222");
+        assert_eq!(body["model_id"], "33333333-3333-4333-8333-333333333333");
+        assert_eq!(body["api_key_id"], "44444444-4444-4444-8444-444444444444");
+        assert_eq!(body["source"], "external");
+        assert_eq!(body["endpoint"], "chat");
+        assert_eq!(body["request_id"], "req-1");
+        // Pre omits allow_block (`_http_guardrail` only passes it post).
+        assert!(body.get("allow_block").is_none());
+    }
+
+    #[tokio::test]
+    async fn guardrail_eval_post_carries_allow_block() {
+        use crate::guardrails::RemoteEvaluator;
+        let (base, cap) = mock_internal().await;
+        let mut p = ports();
+        p.catalog = base;
+        p.evaluate(&guardrail_call("post")).await.unwrap();
+        let body = guardrail_body(&cap);
+        assert_eq!(body["stage"], "post");
+        assert_eq!(body["allow_block"], true);
+    }
+
+    #[tokio::test]
+    async fn guardrail_eval_failures_are_errors_never_fake_verdicts() {
+        use crate::guardrails::RemoteEvaluator;
+        let app = axum::Router::new().route(
+            "/internal/v1/guardrail-eval",
+            axum::routing::post(|| async {
+                (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut p = ports();
+        p.catalog = format!("http://{addr}");
+        assert!(p.evaluate(&guardrail_call("pre")).await.is_err());
+        p.catalog = "http://127.0.0.1:1".into();
+        assert!(p.evaluate(&guardrail_call("pre")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn prompt_log_failures_are_errors_never_silent_success() {
+        // Fail-open lives at the CALLER; the port must report 5xx/transport
+        // as Err so the warning is truthful (never a fabricated Ok).
+        let app = axum::Router::new().route(
+            "/internal/v1/prompt-log-append",
+            axum::routing::post(|| async {
+                (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut p = ports();
+        p.catalog = format!("http://{addr}");
+        let err = p
+            .prompt_log_append("req-1", &serde_json::json!({"request_id": "req-1"}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, ErrorCode::DatabaseError);
+        // Transport failure is the same Err, never a panic.
+        p.catalog = "http://127.0.0.1:1".into();
+        assert!(p
+            .prompt_log_append("req-1", &serde_json::json!({"request_id": "req-1"}), None)
+            .await
+            .is_err());
+    }
+
+    /// Fan-out routing: each target goes to its owner's base URL, and the
+    /// envelope carries the matching `target` string. The other owner is dead,
+    /// so a mis-route fails the call instead of passing silently.
+    #[tokio::test]
+    async fn ledger_targets_route_to_their_owner() {
+        let (base, cap) = mock_internal().await;
+        let mut p = ports();
+        p.broker = base.clone();
+        p.catalog = "http://127.0.0.1:1".into();
+        p.ledger_append(
+            LedgerTarget::ApiRequestLogs,
+            "req-a",
+            &serde_json::json!({}),
+            None,
+        )
+        .await
+        .unwrap();
+        p.broker = "http://127.0.0.1:1".into();
+        p.catalog = base;
+        p.ledger_append(
+            LedgerTarget::RequestLogs,
+            "req-b",
+            &serde_json::json!({}),
+            None,
+        )
+        .await
+        .unwrap();
+        let hits = cap.hits.lock().unwrap();
+        let targets: Vec<&str> = hits
+            .iter()
+            .filter(|(path, _, _)| path == "ledger-append")
+            .filter_map(|(_, _, body)| body.get("target").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(targets, ["api_request_logs", "request_logs"]);
     }
 
     #[tokio::test]
@@ -736,7 +1603,12 @@ mod tests {
         let mut p = ports();
         p.broker = format!("http://{addr}");
         let err = p
-            .ledger_append(LedgerTarget::ApiRequestLogs, "r1", &serde_json::json!({}))
+            .ledger_append(
+                LedgerTarget::ApiRequestLogs,
+                "r1",
+                &serde_json::json!({}),
+                None,
+            )
             .await
             .unwrap_err();
         assert_eq!(err.status, 503);
@@ -745,10 +1617,157 @@ mod tests {
         // Mint against unreachable broker → 503 (fail closed, never unbacked).
         p.broker = "http://127.0.0.1:1".into();
         let err = p
-            .mint_credential_ref("11111111-1111-4111-8111-111111111111", "r1")
+            .mint_credential_ref("11111111-1111-4111-8111-111111111111", "r1", None)
             .await
             .unwrap_err();
         assert_eq!(err.status, 503);
         let _ = base;
+    }
+
+    #[tokio::test]
+    async fn pool_check_failures_are_errors_never_faked_breaches() {
+        // 5xx and transport failures surface as Err; the gate maps Err to
+        // "no breach" (fail-open), so the port itself must never invent one.
+        let app = axum::Router::new().route(
+            "/internal/v1/pool-check",
+            axum::routing::post(|| async {
+                (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut p = ports();
+        p.broker = format!("http://{addr}");
+        let err = p
+            .check_pools("k", "u", None, Decimal::ZERO, "r", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, ErrorCode::DatabaseError);
+        p.broker = "http://127.0.0.1:1".into();
+        let err = p
+            .check_pools("k", "u", None, Decimal::ZERO, "r", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+    }
+
+    #[tokio::test]
+    async fn org_cap_comes_from_the_key_context() {
+        let p = ports();
+        let capped = KeyContext {
+            org_id: Some("o1".into()),
+            org_max_spend_usd: Some(Decimal::from_str_exact("25.5").unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(
+            p.org_cap_usd(&capped).await.unwrap(),
+            Some(Decimal::from_str_exact("25.5").unwrap())
+        );
+        // Personal key: platform-workspace sends null -> no cap.
+        assert_eq!(p.org_cap_usd(&KeyContext::default()).await.unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod timeout_and_masking_tests {
+    use super::*;
+    use crate::providers::KeyContextProvider;
+    use axum::http::StatusCode;
+
+    async fn mock_status(status: StatusCode, body: &'static str) -> String {
+        let app = axum::Router::new().route(
+            "/internal/v1/key-context",
+            axum::routing::post(move || async move { (status, body) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        format!("http://{addr}")
+    }
+
+    fn ports_at(broker: String) -> HttpPorts {
+        HttpPorts::new(HttpPortsConfig {
+            invoke: "http://invoke".into(),
+            broker,
+            catalog: "http://catalog".into(),
+            valkey: crate::store::ValkeyCache::new("redis://127.0.0.1:1/0", false).unwrap(),
+            spend_snapshot_url: None,
+            service_identity: "gateway/0.1.0".into(),
+            service_secret: "s".into(),
+            internal_token: "tok".into(),
+            internal_timeout_ms: DEFAULT_INTERNAL_TIMEOUT_MS,
+        })
+    }
+
+    #[tokio::test]
+    async fn key_context_masks_only_invalid_credentials() {
+        // Valid context → Ok.
+        let p = ports_at(
+            mock_status(
+                StatusCode::OK,
+                r#"{"key_id":"k1","user_id":"u1","enabled":true}"#,
+            )
+            .await,
+        );
+        assert_eq!(p.key_context("tok", "r", None).await.unwrap().key_id, "k1");
+        // Miss (200 null) → 401.
+        let p = ports_at(mock_status(StatusCode::OK, "null").await);
+        assert_eq!(
+            p.key_context("tok", "r", None).await.unwrap_err().status,
+            401
+        );
+        // 404 → 401: key existence never leaks past authentication.
+        let p = ports_at(mock_status(StatusCode::NOT_FOUND, "{}").await);
+        assert_eq!(
+            p.key_context("tok", "r", None).await.unwrap_err().status,
+            401
+        );
+        // 5xx → 503, never masked as an invalid key.
+        let p = ports_at(mock_status(StatusCode::INTERNAL_SERVER_ERROR, "boom").await);
+        assert_eq!(
+            p.key_context("tok", "r", None).await.unwrap_err().status,
+            503
+        );
+        // Transport failure → 503.
+        let p = ports_at("http://127.0.0.1:1".into());
+        assert_eq!(
+            p.key_context("tok", "r", None).await.unwrap_err().status,
+            503
+        );
+    }
+
+    #[tokio::test]
+    async fn internal_call_deadline_clamps_the_50s_default() {
+        // Accepts the connection, never answers: only the clamped deadline
+        // can end this quickly.
+        let app = axum::Router::new().route(
+            "/internal/v1/key-context",
+            axum::routing::post(|| async {
+                futures::future::pending::<()>().await;
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let p = ports_at(format!("http://{addr}"));
+        let started = std::time::Instant::now();
+        let err = p.key_context("tok", "r", Some(100)).await.unwrap_err();
+        assert_eq!(err.status, 503);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "deadline clamps the 50s default (elapsed {:?})",
+            started.elapsed()
+        );
+        // No deadline → the 50s default applies; the clamp helper proves it.
+        assert_eq!(
+            p.call_timeout(None),
+            std::time::Duration::from_millis(DEFAULT_INTERNAL_TIMEOUT_MS)
+        );
+        assert_eq!(
+            p.call_timeout(Some(100)),
+            std::time::Duration::from_millis(100)
+        );
     }
 }

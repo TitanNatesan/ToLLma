@@ -48,6 +48,19 @@ LIFECYCLES = ("UNCONFIGURED", "CONFIGURED", "DOWNLOADING", "LOADING",
 
 _TEST_INPUTS = ["manager readiness probe", "second probe input"]
 
+# TEI sidecar identity (mirrors the hardcoded --model-id snapshot path in
+# the docker-compose.yml `tei` service): TEI serves exactly this snapshot
+# offline from the read-only cache mount. Text routed to TEI MUST match it —
+# a same-dims foreign model/revision would otherwise serve silently wrong
+# vectors (_check_dims pins width only, never identity).
+TEI_PINNED_MODEL_ID = "BAAI/bge-small-en-v1.5"
+TEI_PINNED_REVISION = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
+
+
+def _normalize_model_id(model_id: str) -> str:
+    """HF repo id for identity comparison (case/whitespace-insensitive)."""
+    return model_id.strip().strip("/").lower()
+
 
 def sanitize_error(exc: BaseException, limit: int = 300) -> str:
     """Last-error text safe for /v1/status: truncated + secret-redacted."""
@@ -253,6 +266,21 @@ class ModelManager:
             tei = None
             if (spec is not None and spec.tei_compatible
                     and self._config.text_backend != "st"):
+                if (_normalize_model_id(model_id)
+                        != _normalize_model_id(TEI_PINNED_MODEL_ID)
+                        or revision.strip() != TEI_PINNED_REVISION):
+                    logger.error(
+                        "TEI identity mismatch: configured %s@%s != TEI "
+                        "sidecar %s@%s (compose `tei` --model-id); refusing "
+                        "the TEI route (align EMBD_MODEL_ID/REVISION or set "
+                        "EMBD_TEXT_BACKEND=st)",
+                        model_id, revision,
+                        TEI_PINNED_MODEL_ID, TEI_PINNED_REVISION)
+                    raise InvalidConfigurationError(
+                        f"configured model {model_id!r} diverges from the TEI "
+                        f"sidecar snapshot ({TEI_PINNED_MODEL_ID!r}); refusing "
+                        f"to serve via TEI (align EMBD_MODEL_ID/REVISION or "
+                        f"set EMBD_TEXT_BACKEND=st)")
                 from embd.engine.tei import TeiClient
 
                 tei = TeiClient(self._config.tei_url)

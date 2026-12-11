@@ -68,6 +68,30 @@ class BudgetRefundIn(BaseModel):
     reason: str = Field(pattern="^(cancel|fail|timeout|duplicate)$")
 
 
+class PoolCheckIn(BaseModel):
+    key_id: uuid.UUID
+    user_id: uuid.UUID
+    org_id: uuid.UUID | None = None
+    estimated_cost_usd: Decimal = Field(ge=0)
+
+
+class PoolCheckOut(BaseModel):
+    """Pool gate verdict for one request.
+
+    Polarity: FAIL-OPEN, matching the live gateway gate
+    (``key_policy.enforce_chat_policy`` -> ``_deny_over_pools`` -> ``check_pools``):
+    an unreadable pool position reports ``breached=False`` because the Valkey
+    rate/spend limits remain the live gate downstream. ``check_pools_closed``
+    (fail-closed) is reserved for NEW session-billed paths, not this one.
+    ``reason`` is ``pool_limit_exceeded:<scope_type>`` on a breach and
+    ``pool_id`` is the breached pool.
+    """
+
+    breached: bool
+    reason: str | None = None
+    pool_id: uuid.UUID | None = None
+
+
 class BudgetHoldOut(BaseModel):
     hold_id: uuid.UUID
     scope_type: str | None = None
@@ -236,3 +260,26 @@ def refund_budget(
         "request_id": body.request_id,
     }])
     return _hold_out(hold)
+
+
+@internal_router.post("/pool-check", response_model=PoolCheckOut)
+def check_pool(
+    body: PoolCheckIn,
+    db: Session = Depends(get_db),
+    _: None = Depends(require_internal_auth),
+) -> PoolCheckOut:
+    """Pool gate verdict for one request (delegates to the pools engine).
+
+    Breach appends one ``threshold_exceeded`` event (existing engine behavior).
+    """
+    hit = pool_service.check_pools_for_request(
+        db,
+        key_id=body.key_id,
+        user_id=body.user_id,
+        org_id=body.org_id,
+        estimated_cost=body.estimated_cost_usd,
+    )
+    if hit is None:
+        return PoolCheckOut(breached=False)
+    reason, pool_id = hit
+    return PoolCheckOut(breached=True, reason=reason, pool_id=pool_id)

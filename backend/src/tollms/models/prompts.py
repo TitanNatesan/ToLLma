@@ -57,6 +57,7 @@ class PromptTemplate(SoftDeleteMixin, TimestampedModel):
         Index("ix_prompt_templates_user", "owner_user_id"),
         Index("ix_prompt_templates_org", "owner_org_id"),
         Index("ix_prompt_templates_created", "created_at"),
+        Index("ix_prompt_templates_current_version_id", "current_version_id"),
     )
 
     owner_user_id: Mapped[uuid.UUID | None] = mapped_column(

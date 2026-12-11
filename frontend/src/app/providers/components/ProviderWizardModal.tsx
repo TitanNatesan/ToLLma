@@ -427,7 +427,7 @@ export function ProviderWizardModal({
   const { data: providers = [] } = useProviders();
   const pm = useProviderMutations();
   const queryClient = useQueryClient();
-  const { setSelectedProviderId } = useChatStore();
+  const setSelectedProviderId = useChatStore((s) => s.setSelectedProviderId);
   const isEditing = !!editingProvider;
   // Org runs never touch the personal draft (shared sessionStorage key) or the
   // personal provider list — scope switches transport + names only.

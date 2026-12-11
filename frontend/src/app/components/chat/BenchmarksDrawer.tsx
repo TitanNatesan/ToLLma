@@ -12,7 +12,7 @@ import {
   ErrorState,
   LoadingState,
 } from "@/components/ui";
-import { BarList } from "@/components/charts";
+import { BarList } from "@/components/charts/BarChart";
 import { useOrgStore } from "@/store/org";
 import { useBenchmarkRuns } from "@/hooks/useBenchmarks";
 import { isBenchmarkStatus, type BenchmarkRun } from "@/services/benchmarks";

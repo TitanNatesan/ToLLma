@@ -5717,3 +5717,32 @@ Replace Python inference in embd/ocr with optimized engines chosen by benchmark:
 
 ### Architecture Notes
 - platform-workspace → embd API → TEI stays an implementation detail; image/multimodal + non-compatible models remain ST; empty inputs stay ST; no host ports; no new Python deps (httpx reused). Known limitations: warm-only measurements, only bge TEI-compatible, auto fallback sticky until restart, embd image lacks pytest (tests run ephemerally), tei healthcheck curl unverified offline.
+
+## 2026-12-09 - Production-readiness transformation mission (PR-2026-12-08) COMPLETE (conditional, cutover NO-GO)
+
+### Requirement
+Transform the whole ToLLma codebase into a production-ready system: correct microservices architecture, complete Rust gateway migration, eliminate redundant implementations, clear service/data ownership, remove dead code, optimize communication/DB/inference, verify via UI+integration tests, load/stress test, define deployment+rollback, and continue the autonomous requirement loop until no safe repo-level work remains.
+
+### Implementation Summary
+- Repo state re-verified (checkpoint state was stale): rust-dev @ f15414f, clean tree, 10-service stack. 7 read-only discovery lanes (backend, frontend, Rust, DB via postgres MCP, infra/CI, inference/workers, docs synthesis) fed a ~80-row requirement inventory in docs/quality/REQUIREMENT_TRACKER.md Part 9.
+- Full backend suite green: 2930 passed / 98 skipped / 0 failed (23m08s), alembic clean. Both initial failure classes were test-suite defects, not product regressions: 2 batched-seam mocks retargeted, 39 inert build_adapter patches across 18 files retargeted (301/301).
+- Backend: outbox relay started (single consumer, bounded MAXLEN stream, poison-safe), KB ingest consumer started (atomic claim, periodic stale recovery), internal service-JWT receiver + runtime stub consolidated, org cap on key-context, pool-check, owner-scoped model resolve, prompt-log append, model-list endpoints. DECOMP-SELF-001 verified fixed (defect register corrected).
+- DB: db12_index_debt_close migration (31 indexes: 29 missing FK supports incl. 2 partial-index cases + security_audit actor columns; 1 redundant index dropped); 0 unindexed FKs after; round-trip verified; schema-per-service feasibility analyzed and deferred (SCHEMA_SPLIT_PLAN.md).
+- Rust gateway: ten parity batches (idempotency claim-first, cache pricing, media bytes, timeout parity, readiness/masking, org cap, budget pools, guardrail pre/post, scoped model UUID identity, prompt-log append, x-api-key//v1/me//v1/models, service-JWT sender, model-list consumption, atomic GETDEL/MULTI ops). 179 tests, clippy 0, fmt clean. Dockerfile (129MB, non-root) + profile-gated shadow compose gateway-rs (:8103) healthy on all health endpoints. Never served traffic.
+- Frontend: identity query-cache clearing (owner-stamped chat, refresh resync, SSR-safe client), root error boundaries, all 27 route segments bounded, render-perf (10 selector migrations, markdown memo, hoisted key-model query), dead-code/deps cleanup with lockfile regen, shared public-path module + cookie rule, ES2021 target, /trust/security public with auth-gated registry card. vitest 542/542.
+- Infra: CI workflow (compose-config, Rust, frontend, backend jobs); compose hardening (measured caps, laya /ready + 4g, provider-runtime migrate gate, OCR dependency changed to service_started with rationale, gateway-rs token mapping).
+- Docs: architecture audit, target architecture, service/data ownership, API contracts, schema split plan, 4 deployment docs, 4 performance docs, security acceptance, final architecture verification, final production readiness report; stale V2/discovery/roadmap docs bannered as superseded.
+
+### Files Changed (uncommitted)
+- backend/src/tollms/{api/{keys,budgets,repository,request_logs}/internal.py, api/internal_auth.py, api/lifespan.py, api/kb/ingest_worker.py, services/{clients/transport.py,budgets/pools.py,outbox/relay.py,cache/*}, models/* (index metadata)}; backend/apps/{platform_app/main.py,runtime_app/auth.py}; backend/alembic/versions/db12_index_debt_close.py
+- rust/gateway/src/{routes,live,providers,limits,store,costing,config,guardrails,service_auth,upstream,translate,main}.rs + tests; rust/gateway/{Dockerfile,.dockerignore}
+- frontend/src/** (auth/query/chat stores, error boundaries ×28, perf components, public-paths), frontend/package.json + package-lock.json
+- docker-compose.yml; .env.example
+- docs/architecture/*, docs/quality/*, docs/deployment/*, docs/development/RUST_CUTOVER.md, docs/migration/contracts/*, root stale-doc banners
+
+### Testing Performed
+- Backend pytest full suite green; rust 179 tests + clippy + fmt; frontend tsc/lint/vitest 542; contract tests 16 schemas/11 fixtures; stress 370 requests 0 errors (saturation at c=8); transport optimization measured 21.1→13.4 ms p50; inference migration previously 8x/4x/15x TEI and OCR 37-49%.
+- Every lane independently reviewed: Rust 10 batches APPROVED; backend/frontend/infra lanes APPROVED after fix loops.
+
+### Architecture Notes
+- Boundaries unchanged by design (strangler): Python legacy edge serves traffic; Rust shadow only. Production cutover NOT authorized; OSS release conditional. External blockers: cutover, credential rotation, owner sign-offs, broker flip, authed UI credential (.venv/.env absent), production target. Eval executor blocked on undefined product semantics. Schema-per-service split deferred with plan. Known residuals: FE-02 token storage, BE-17 CSRF, IN-08 network isolation, IN-09 metrics/tracing, BE-05 sync-in-async, JWT replay window, Valkey maxmemory.

@@ -149,6 +149,24 @@ mod tests {
             .any(|(k, v)| k == "x-service-version" && v == "0.1.0"));
         assert!(!dh.iter().any(|(_, v)| v == "gateway/0.1.0"));
     }
+    #[tokio::test]
+    async fn remaining_recomputes_over_time_never_a_snapshot() {
+        // F2: later internal calls must see the REDUCED budget; a snapshot
+        // taken once at ingress would keep reporting 1000.
+        let mut h = HeaderMap::new();
+        h.insert(HDR_DEADLINE_MS, HeaderValue::from_static("1000"));
+        let ctx = from_headers(&h, "gateway/0.1.0", 120_000);
+        assert_eq!(ctx.remaining_ms(), 1000);
+        let clone = ctx.clone();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let later = ctx.remaining_ms();
+        assert!(
+            later <= 1000 - 30,
+            "remaining_ms must recompute from the absolute deadline, got {later}"
+        );
+        // Clones share the same absolute deadline (owned clone for streams).
+        assert!(clone.remaining_ms() <= later);
+    }
     #[test]
     fn bad_deadline_falls_back_to_default() {
         let mut h = HeaderMap::new();

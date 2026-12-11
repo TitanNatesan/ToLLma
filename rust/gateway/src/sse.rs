@@ -143,24 +143,35 @@ pub fn chat_completion_payload(
     let finish_reason = if tool_calls.is_empty() {
         "stop"
     } else {
-        let calls: Vec<serde_json::Value> = tool_calls.iter().enumerate().map(|(pos, call)| {
-            let args = call.get("arguments");
-            let text_args = match args {
-                Some(serde_json::Value::String(s)) => s.clone(),
-                Some(v) => serde_json::to_string(v).unwrap_or_default(),
-                None => String::new(),
-            };
-            serde_json::json!({
-                "id": call.get("id").and_then(|v| v.as_str()).unwrap_or(""),
-                "type": "function",
-                "function": {
-                    "name": call.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-                    "arguments": if text_args.is_empty() && call.get("id").and_then(|v| v.as_str()).map(|s| s.is_empty()).unwrap_or(true) {
-                        format!("call_{pos}")
-                    } else { text_args },
-                }
+        // `_chat_completion_payload` parity (`public_gateway/router.py:85-94`):
+        // a missing/blank id falls back to `call_{pos}`; arguments travel
+        // verbatim (a non-string is re-serialized with sorted keys, like
+        // Python `json.dumps(sort_keys=True)`), never the fallback.
+        let calls: Vec<serde_json::Value> = tool_calls
+            .iter()
+            .enumerate()
+            .map(|(pos, call)| {
+                let text_args = match call.get("arguments") {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(v) => crate::idempotency::python_canonical(v),
+                    None => String::new(),
+                };
+                let id = call
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("call_{pos}"));
+                serde_json::json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": call.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                        "arguments": text_args,
+                    }
+                })
             })
-        }).collect();
+            .collect();
         message["tool_calls"] = serde_json::Value::Array(calls);
         "tool_calls"
     };
@@ -230,6 +241,57 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(v["usage"]["total_tokens"], 42);
         assert!(v["choices"].as_array().unwrap().is_empty());
+    }
+    #[test]
+    fn chat_payload_missing_id_falls_back_to_call_position() {
+        // `_chat_completion_payload` parity (`public_gateway/router.py:85-94`):
+        // the `call_{pos}` fallback belongs on `id`; arguments stay verbatim.
+        let t = UsageTokens {
+            prompt: 10,
+            completion: 5,
+            ..Default::default()
+        };
+        let payload = chat_completion_payload(
+            "m",
+            "hi",
+            &[serde_json::json!({"name": "f"})],
+            &t,
+            15,
+            1,
+            "chatcmpl-x",
+        );
+        let call = &payload["choices"][0]["message"]["tool_calls"][0];
+        assert_eq!(call["id"], "call_0");
+        assert_eq!(call["function"]["arguments"], "");
+        assert_eq!(call["function"]["name"], "f");
+        assert_eq!(payload["choices"][0]["finish_reason"], "tool_calls");
+        // A blank id falls back too; a present id is kept verbatim.
+        let payload = chat_completion_payload(
+            "m",
+            "hi",
+            &[serde_json::json!({"id": "", "name": "f", "arguments": "{}"})],
+            &t,
+            15,
+            1,
+            "chatcmpl-x",
+        );
+        assert_eq!(
+            payload["choices"][0]["message"]["tool_calls"][0]["id"],
+            "call_0"
+        );
+        let payload = chat_completion_payload(
+            "m",
+            "hi",
+            &[serde_json::json!({"id": "c9", "name": "f", "arguments": "{}"})],
+            &t,
+            15,
+            1,
+            "chatcmpl-x",
+        );
+        assert_eq!(
+            payload["choices"][0]["message"]["tool_calls"][0]["id"],
+            "c9"
+        );
     }
     #[test]
     fn tool_use_normalized_to_tool_calls() {

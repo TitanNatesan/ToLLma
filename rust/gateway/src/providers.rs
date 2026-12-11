@@ -87,10 +87,18 @@ pub struct KeyContext {
     pub owner_is_deleted: bool,
     #[serde(default)]
     pub owner_pending_deletion: bool,
+    /// Additive `KeyContextOut.org_max_spend_usd` (`api/keys/internal.py:85,129`):
+    /// `Organization.max_spend` for an org-scoped key, decimal string on the
+    /// wire; None for personal keys, missing/soft-deleted orgs, or lookup
+    /// errors (Python `org_cap_usd` fail-open). Never a per-key cap.
+    #[serde(default)]
+    pub org_max_spend_usd: Option<Decimal>,
 }
 
 impl KeyContext {
     /// Allow-list: any enabled matching row permits; empty = unrestricted.
+    /// `provider_id`/`model_id` are the canonical row UUIDs (`Provider.id` /
+    /// `AIModel.id`), never display labels.
     pub fn model_allowed(&self, provider_id: &str, model_id: &str) -> bool {
         if self.model_permissions.is_empty() {
             return true;
@@ -160,9 +168,10 @@ fn is_moment_expired(raw: &str, now: &chrono::DateTime<chrono::Utc>) -> bool {
 
 // --- ModelEntry / PricingSnapshot -------------------------------------------
 
-/// m8: per contract §9 the catalog model-entry carries input/output prices only —
-/// there is deliberately NO reasoning rate field. Reasoning tokens price at
-/// the output rate via `costing::calculate` (reasoning-falls-to-output).
+/// Catalog model-entry (`model_entry.schema.json`): input/output plus the
+/// cache read/write rates. There is deliberately NO reasoning rate field:
+/// reasoning tokens price at the output rate via `costing::calculate`
+/// (reasoning-falls-to-output), matching `costing.py::prices_for_model`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelEntry {
     pub model_id: String,
@@ -179,6 +188,10 @@ pub struct ModelEntry {
     #[serde(default)]
     pub output_price: Option<Decimal>,
     #[serde(default)]
+    pub cache_read_price: Option<Decimal>,
+    #[serde(default)]
+    pub cache_write_price: Option<Decimal>,
+    #[serde(default)]
     pub priced: bool,
     #[serde(default)]
     pub pricing_pin: Option<String>,
@@ -186,6 +199,18 @@ pub struct ModelEntry {
     pub context_window: Option<i64>,
     #[serde(default)]
     pub max_output_tokens: Option<i64>,
+    /// Canonical model identity: the `AIModel.id` row UUID (POST
+    /// `/internal/v1/model-entry`, `api/repository/internal.py:238`). This is
+    /// the ONLY value that may feed allow-list comparisons, model-scoped
+    /// limit overrides, `request_logs.model_id` or guardrail `model_id`
+    /// metadata. The `model_id` label above stays display/upstream-only.
+    /// `None` only on the repository-only fallback (unreachable when scoped).
+    #[serde(default)]
+    pub model_row_id: Option<String>,
+    /// Attribution label of the row's owner (`user:<uuid>` / `org:<uuid>` /
+    /// `system`, `internal.py:93-102`). Logging only — never authorization.
+    #[serde(default)]
+    pub owner_scope: Option<String>,
 }
 
 impl ModelEntry {
@@ -193,7 +218,70 @@ impl ModelEntry {
         PriceSet {
             input: self.input_price.unwrap_or(Decimal::ZERO),
             output: self.output_price.unwrap_or(Decimal::ZERO),
+            // RW-06: cache rates are billed, never silently zeroed
+            // (`costing.py:114-119` reads the same model fields).
+            cache_read: self.cache_read_price.unwrap_or(Decimal::ZERO),
+            cache_write: self.cache_write_price.unwrap_or(Decimal::ZERO),
             ..Default::default()
+        }
+    }
+}
+
+/// One active catalog row visible to the key owner (`list_public_models`
+/// parity, `public_gateway/service.py:318-343`). The row UUIDs are the
+/// allow-list comparison keys; the display pair builds `/v1/models` ids and
+/// `/v1/me` model names (`provider.name/model.model_id`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogModel {
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub provider_name: String,
+    #[serde(default)]
+    pub model_row_id: String,
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub name: String,
+    /// Unix seconds (`int(model.created_at.timestamp())`); absent → 0.
+    #[serde(default)]
+    pub created_at: Option<i64>,
+}
+
+/// Recorded model-listing calls (test seam): the owner scope each one sent.
+pub type ModelListCallLog = std::sync::Arc<tokio::sync::Mutex<Vec<ModelEntryScope>>>;
+
+/// Recorded key-context lookups (test seam): the raw credential each one used.
+pub type KeyCallLog = std::sync::Arc<tokio::sync::Mutex<Vec<String>>>;
+
+/// Recorded catalog calls (test seam): provider hint, identifier, scope.
+pub type ModelEntryCallLog =
+    std::sync::Arc<tokio::sync::Mutex<Vec<(Option<String>, String, ModelEntryScope)>>>;
+
+/// Owner scope for catalog model resolution: the key owner's `user_id` plus
+/// the key's OWN org ids. Pinned from [`KeyContext`] as `[org_id]` for an
+/// org-scoped key and `[]` for a personal key — NEVER the assignee's other
+/// active orgs (API_CONTRACTS scoped `model-entry` CALLER RULE;
+/// `api/public_gateway/_shared.py:425-435`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelEntryScope {
+    pub user_id: String,
+    pub org_ids: Vec<String>,
+}
+
+impl ModelEntryScope {
+    /// The key's own scope, nothing wider.
+    pub fn from_key_context(ctx: &KeyContext) -> Self {
+        Self {
+            user_id: ctx.user_id.clone(),
+            // Empty/whitespace org id is "no org scope", never a malformed
+            // UUID on the wire (same filter as pool-check, `live.rs`).
+            org_ids: ctx
+                .org_id
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .collect(),
         }
     }
 }
@@ -206,10 +294,17 @@ impl ModelEntry {
 pub trait KeyContextProvider: Clone + Send + Sync + 'static {
     /// BUG-2: `request_id` is threaded for the §3 `X-Request-ID` header —
     /// platform-workspace rejects headerless internal calls with 422.
-    async fn key_context(&self, bearer: &str, request_id: &str) -> Result<KeyContext, AppError>;
+    /// `deadline_ms` clamps the transport timeout (50s default) to the
+    /// request's remaining budget.
+    async fn key_context(
+        &self,
+        bearer: &str,
+        request_id: &str,
+        deadline_ms: Option<u64>,
+    ) -> Result<KeyContext, AppError>;
 }
 
-/// Postgres spend fallback + pool checks (`key_policy.postgres_deny` parity).
+/// Postgres spend fallback (`key_policy.postgres_deny` parity).
 /// Stubbed: platform-workspace owns the ledger; the gateway fails closed when unreadable.
 #[async_trait]
 pub trait SpendProvider: Clone + Send + Sync + 'static {
@@ -217,19 +312,85 @@ pub trait SpendProvider: Clone + Send + Sync + 'static {
     /// platform-workspace snapshot endpoint takes only scope_type/scope_id
     /// and the Valkey fallback reads a lifetime period counter; callers
     /// reuse the figure across caps, over-denying windowed caps fail-closed).
-    async fn spend_since(&self, ctx: &KeyContext, request_id: &str) -> Result<Decimal, AppError>;
+    async fn spend_since(
+        &self,
+        ctx: &KeyContext,
+        request_id: &str,
+        deadline_ms: Option<u64>,
+    ) -> Result<Decimal, AppError>;
     async fn org_cap_usd(&self, ctx: &KeyContext) -> Result<Option<Decimal>, AppError>;
 }
 
-/// Catalog `GET /internal/v1/model-entry`: best-effort; miss ⇒ registered-model
-/// prices, never blocks. `priced=false` ⇒ money NULL downstream.
+/// Pool gate verdict (`PoolCheckOut`, `api/budgets/internal.py:78-92`).
+/// `reason` is `pool_limit_exceeded:<scope_type>` on a breach, `pool_id` the
+/// breached pool. FAIL-OPEN at the gate: an unreadable position reports no
+/// breach (`pools.py:228`), because the Valkey limits remain the live gate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolVerdict {
+    #[serde(default)]
+    pub breached: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub pool_id: Option<String>,
+}
+
+/// platform-workspace `POST /internal/v1/pool-check` (`pool_check.schema.json`;
+/// `PoolCheckIn`/`PoolCheckOut`). Errors are transport/dependency failures, NOT
+/// breaches: the gate treats Err as no breach (fail-open polarity above); only
+/// `breached: true` denies. `estimated_cost_usd` goes on the wire as a DECIMAL
+/// STRING (a JSON float round-trip can shift it by 1 micro and over-deny).
+#[async_trait]
+pub trait PoolChecker: Clone + Send + Sync + 'static {
+    async fn check_pools(
+        &self,
+        key_id: &str,
+        user_id: &str,
+        org_id: Option<&str>,
+        estimated_cost_usd: Decimal,
+        request_id: &str,
+        deadline_ms: Option<u64>,
+    ) -> Result<PoolVerdict, AppError>;
+}
+
+/// Catalog `POST /internal/v1/model-entry`: best-effort; a transport miss ⇒
+/// registered-model prices, never blocks. `priced=false` ⇒ money NULL
+/// downstream. A scoped 404 (`model not found`) is a denial, not a miss: the
+/// caller must never fall back to an ownerless row.
+///
+/// `provider_type` is the `ProviderType` enum spelling when the identifier
+/// hint maps to one (never a bare label); `scope` is mandatory so the
+/// unscoped historical lookup cannot be reached from the request path.
 #[async_trait]
 pub trait ModelCatalog: Clone + Send + Sync + 'static {
     async fn model_entry(
         &self,
-        provider_type: &str,
+        provider_type: Option<&str>,
         model_identifier: &str,
+        scope: &ModelEntryScope,
+        deadline_ms: Option<u64>,
     ) -> Result<ModelEntry, AppError>;
+
+    /// Owner-scoped listing of active provider/model rows for `GET /v1/models`
+    /// and the `models`/`model_count` fields of `GET /v1/me`
+    /// (`list_public_models` parity). Allow-list filtering stays in the
+    /// gateway: it owns the `KeyContext`, this port only returns rows the
+    /// owner may see.
+    ///
+    /// Wire (`model_list.schema.json`): `POST /internal/v1/model-list` with
+    /// §3 headers, request `{user_id, org_ids}` and reply
+    /// `{items: [{provider_id, provider_name, model_row_id, model_id, name,
+    /// created_at}]}`. The endpoint applies the Python scope filter (org_ids
+    /// non-empty → `Provider.org_id IN org_ids`; else `Provider.org_id IS
+    /// NULL AND Provider.user_id = user_id`) plus the provider/model
+    /// `is_deleted`/`is_active` predicates - the gateway never widens it.
+    /// Any failure is Err: `/v1/models` answers 503 and `/v1/me` omits the
+    /// listing fields, never a fabricated empty list.
+    async fn list_models(
+        &self,
+        scope: &ModelEntryScope,
+        deadline_ms: Option<u64>,
+    ) -> Result<Vec<CatalogModel>, AppError>;
 }
 
 /// BUG-1: platform-workspace credential broker (`POST /internal/v1/credential-mint`,
@@ -242,22 +403,28 @@ pub trait CredentialBroker: Clone + Send + Sync + 'static {
         &self,
         provider_id: &str,
         request_id: &str,
+        deadline_ms: Option<u64>,
     ) -> Result<crate::upstream::CredentialRef, AppError>;
 }
 
 /// Routing rule for ledger fan-out (RS-10): the broker owns `api_request_logs`,
-/// the catalog owns `request_logs` + `messages` (relay-staged — no writer yet).
-/// The enum (not `&str`) keeps routing compiler-checked at every call site.
-/// The gateway never opens PG to owner tables.
+/// the catalog owns `request_logs`. The enum (not `&str`) keeps routing
+/// compiler-checked at every call site. The gateway never opens PG to owner
+/// tables.
+///
+/// `messages` is deliberately absent: it needs the generation lifecycle
+/// (INTER_SERVICE_CONTRACTS §18, still a PROPOSAL) before a writer can exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedgerTarget {
     ApiRequestLogs,
+    RequestLogs,
 }
 
 impl LedgerTarget {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ApiRequestLogs => "api_request_logs",
+            Self::RequestLogs => "request_logs",
         }
     }
 }
@@ -269,6 +436,22 @@ pub trait LedgerSink: Clone + Send + Sync + 'static {
         target: LedgerTarget,
         request_id: &str,
         row: &serde_json::Value,
+        deadline_ms: Option<u64>,
+    ) -> Result<(), AppError>;
+}
+
+/// platform-workspace `POST /internal/v1/prompt-log-append`
+/// (`prompt_log_append.schema.json`, `api/request_logs/internal.py:418-542`):
+/// the workspace owner persists one capture payload through its own policy
+/// engine. FAIL-OPEN by design (`capture.py:1-6`): callers warn and move on;
+/// the response and the ledger outcome never depend on this delivery.
+#[async_trait]
+pub trait PromptLogSink: Clone + Send + Sync + 'static {
+    async fn prompt_log_append(
+        &self,
+        request_id: &str,
+        payload: &serde_json::Value,
+        deadline_ms: Option<u64>,
     ) -> Result<(), AppError>;
 }
 
@@ -278,11 +461,37 @@ pub trait LedgerSink: Clone + Send + Sync + 'static {
 pub struct StubProviders {
     pub ctx: Option<KeyContext>,
     pub entry: Option<ModelEntry>,
+    /// Test seam: force a catalog error through the port (e.g. the scoped
+    /// 404 an out-of-scope row produces).
+    pub entry_error: Option<AppError>,
+    /// Recorded catalog calls: `(provider_type, identifier, owner scope)`.
+    pub entry_calls: ModelEntryCallLog,
     pub spend: Decimal,
     pub credential_ref: Option<crate::upstream::CredentialRef>,
+    /// Test seam: force a key-context error (e.g. 503 outage) through the port.
+    pub key_context_error: Option<AppError>,
     pub fail_ledger: bool,
+    /// Test seam: force a prompt-log delivery failure (HTTP 500/transport
+    /// stand-in). Capture is fail-open, so requests must still succeed.
+    pub fail_prompt_log: bool,
+    /// Recorded prompt-log deliveries: `(request_id, payload)`.
+    pub prompt_logs: std::sync::Arc<tokio::sync::Mutex<Vec<(String, serde_json::Value)>>>,
     pub policies: Vec<crate::guardrails::PolicyView>,
+    /// Remote guardrail evaluator stub (HTTP-cut seam in tests).
+    pub remote_eval: StubRemoteEvaluator,
+    /// Test seam: force a pool verdict (default: no breach).
+    pub pool_verdict: Option<PoolVerdict>,
+    /// Test seam: force a pool-check failure (the gate must fail OPEN).
+    pub pool_error: Option<AppError>,
     pub ledger: std::sync::Arc<tokio::sync::Mutex<Vec<(String, String, serde_json::Value)>>>,
+    /// Rows the listing port returns (owner scoping is the caller's job).
+    pub models: Vec<CatalogModel>,
+    /// Test seam: force a listing error through the port.
+    pub models_error: Option<AppError>,
+    /// Recorded listing calls (owner scope each one sent).
+    pub list_calls: ModelListCallLog,
+    /// Recorded key-context lookups (raw credential each one used).
+    pub key_calls: KeyCallLog,
 }
 
 impl StubProviders {
@@ -296,7 +505,16 @@ impl StubProviders {
 
 #[async_trait]
 impl KeyContextProvider for StubProviders {
-    async fn key_context(&self, bearer: &str, _request_id: &str) -> Result<KeyContext, AppError> {
+    async fn key_context(
+        &self,
+        bearer: &str,
+        _request_id: &str,
+        _deadline_ms: Option<u64>,
+    ) -> Result<KeyContext, AppError> {
+        self.key_calls.lock().await.push(bearer.to_string());
+        if let Some(e) = &self.key_context_error {
+            return Err(e.clone());
+        }
         if bearer.is_empty() {
             return Err(AppError::unauthenticated("missing bearer token"));
         }
@@ -307,20 +525,53 @@ impl KeyContextProvider for StubProviders {
 }
 #[async_trait]
 impl SpendProvider for StubProviders {
-    async fn spend_since(&self, _ctx: &KeyContext, _request_id: &str) -> Result<Decimal, AppError> {
+    async fn spend_since(
+        &self,
+        _ctx: &KeyContext,
+        _request_id: &str,
+        _deadline_ms: Option<u64>,
+    ) -> Result<Decimal, AppError> {
         Ok(self.spend)
     }
-    async fn org_cap_usd(&self, _ctx: &KeyContext) -> Result<Option<Decimal>, AppError> {
-        Ok(None)
+    async fn org_cap_usd(&self, ctx: &KeyContext) -> Result<Option<Decimal>, AppError> {
+        // Same source as the live port: the key-context field (None = no cap).
+        Ok(ctx.org_max_spend_usd)
+    }
+}
+#[async_trait]
+impl PoolChecker for StubProviders {
+    async fn check_pools(
+        &self,
+        _key_id: &str,
+        _user_id: &str,
+        _org_id: Option<&str>,
+        _estimated_cost_usd: Decimal,
+        _request_id: &str,
+        _deadline_ms: Option<u64>,
+    ) -> Result<PoolVerdict, AppError> {
+        if let Some(e) = &self.pool_error {
+            return Err(e.clone());
+        }
+        Ok(self.pool_verdict.clone().unwrap_or_default())
     }
 }
 #[async_trait]
 impl ModelCatalog for StubProviders {
     async fn model_entry(
         &self,
-        _provider_type: &str,
+        provider_type: Option<&str>,
         model_identifier: &str,
+        scope: &ModelEntryScope,
+        _deadline_ms: Option<u64>,
     ) -> Result<ModelEntry, AppError> {
+        self.entry_calls.lock().await.push((
+            provider_type.map(str::to_string),
+            model_identifier.to_string(),
+            scope.clone(),
+        ));
+        if let Some(e) = &self.entry_error {
+            return Err(e.clone());
+        }
         // m11: stub miss pins `registered-model` like every other miss path.
         Ok(self.entry.clone().unwrap_or(ModelEntry {
             model_id: model_identifier.into(),
@@ -330,6 +581,17 @@ impl ModelCatalog for StubProviders {
             ..Default::default()
         }))
     }
+    async fn list_models(
+        &self,
+        scope: &ModelEntryScope,
+        _deadline_ms: Option<u64>,
+    ) -> Result<Vec<CatalogModel>, AppError> {
+        self.list_calls.lock().await.push(scope.clone());
+        if let Some(e) = &self.models_error {
+            return Err(e.clone());
+        }
+        Ok(self.models.clone())
+    }
 }
 #[async_trait]
 impl LedgerSink for StubProviders {
@@ -338,6 +600,7 @@ impl LedgerSink for StubProviders {
         target: LedgerTarget,
         request_id: &str,
         row: &serde_json::Value,
+        _deadline_ms: Option<u64>,
     ) -> Result<(), AppError> {
         // BUG-3 test seam: fail the append to prove fail-closed settle.
         if self.fail_ledger {
@@ -357,11 +620,35 @@ impl LedgerSink for StubProviders {
 }
 
 #[async_trait]
+impl PromptLogSink for StubProviders {
+    async fn prompt_log_append(
+        &self,
+        request_id: &str,
+        payload: &serde_json::Value,
+        _deadline_ms: Option<u64>,
+    ) -> Result<(), AppError> {
+        if self.fail_prompt_log {
+            return Err(AppError::new(
+                crate::error::ErrorCode::DatabaseError,
+                503,
+                "prompt log unreachable",
+            ));
+        }
+        self.prompt_logs
+            .lock()
+            .await
+            .push((request_id.into(), payload.clone()));
+        Ok(())
+    }
+}
+
+#[async_trait]
 impl CredentialBroker for StubProviders {
     async fn mint_credential_ref(
         &self,
         _provider_id: &str,
         _request_id: &str,
+        _deadline_ms: Option<u64>,
     ) -> Result<crate::upstream::CredentialRef, AppError> {
         self.credential_ref.clone().ok_or_else(|| {
             AppError::new(
@@ -380,6 +667,44 @@ impl crate::routes::PolicySource for StubProviders {
     }
 }
 
+/// Stub remote evaluator: per-stage canned results + a recorded call log.
+/// Missing stage falls back to `outcome` (or an allowed outcome), then `error`.
+#[derive(Debug, Clone, Default)]
+pub struct StubRemoteEvaluator {
+    pub by_stage:
+        std::collections::HashMap<String, Result<crate::guardrails::RemoteEvalOutcome, String>>,
+    pub outcome: Option<crate::guardrails::RemoteEvalOutcome>,
+    pub error: Option<String>,
+    pub calls: std::sync::Arc<tokio::sync::Mutex<Vec<crate::guardrails::GuardrailCall>>>,
+}
+
+#[async_trait]
+impl crate::guardrails::RemoteEvaluator for StubRemoteEvaluator {
+    async fn evaluate(
+        &self,
+        call: &crate::guardrails::GuardrailCall,
+    ) -> Result<crate::guardrails::RemoteEvalOutcome, String> {
+        self.calls.lock().await.push(call.clone());
+        if let Some(canned) = self.by_stage.get(&call.stage) {
+            return canned.clone();
+        }
+        if let Some(e) = &self.error {
+            return Err(e.clone());
+        }
+        Ok(self.outcome.clone().unwrap_or_default())
+    }
+}
+
+#[async_trait]
+impl crate::guardrails::RemoteEvaluator for StubProviders {
+    async fn evaluate(
+        &self,
+        call: &crate::guardrails::GuardrailCall,
+    ) -> Result<crate::guardrails::RemoteEvalOutcome, String> {
+        self.remote_eval.evaluate(call).await
+    }
+}
+
 // StubUpstream lives in upstream; TestPorts composes base + upstream stub for the app layer.
 #[derive(Debug, Clone, Default)]
 pub struct TestPorts {
@@ -389,23 +714,71 @@ pub struct TestPorts {
 
 #[async_trait]
 impl crate::providers::KeyContextProvider for TestPorts {
-    async fn key_context(&self, bearer: &str, request_id: &str) -> Result<KeyContext, AppError> {
-        self.base.key_context(bearer, request_id).await
+    async fn key_context(
+        &self,
+        bearer: &str,
+        request_id: &str,
+        deadline_ms: Option<u64>,
+    ) -> Result<KeyContext, AppError> {
+        self.base.key_context(bearer, request_id, deadline_ms).await
     }
 }
 #[async_trait]
 impl SpendProvider for TestPorts {
-    async fn spend_since(&self, ctx: &KeyContext, request_id: &str) -> Result<Decimal, AppError> {
-        self.base.spend_since(ctx, request_id).await
+    async fn spend_since(
+        &self,
+        ctx: &KeyContext,
+        request_id: &str,
+        deadline_ms: Option<u64>,
+    ) -> Result<Decimal, AppError> {
+        self.base.spend_since(ctx, request_id, deadline_ms).await
     }
     async fn org_cap_usd(&self, ctx: &KeyContext) -> Result<Option<Decimal>, AppError> {
         self.base.org_cap_usd(ctx).await
     }
 }
 #[async_trait]
+impl PoolChecker for TestPorts {
+    async fn check_pools(
+        &self,
+        key_id: &str,
+        user_id: &str,
+        org_id: Option<&str>,
+        estimated_cost_usd: Decimal,
+        request_id: &str,
+        deadline_ms: Option<u64>,
+    ) -> Result<PoolVerdict, AppError> {
+        self.base
+            .check_pools(
+                key_id,
+                user_id,
+                org_id,
+                estimated_cost_usd,
+                request_id,
+                deadline_ms,
+            )
+            .await
+    }
+}
+#[async_trait]
 impl ModelCatalog for TestPorts {
-    async fn model_entry(&self, provider_type: &str, id: &str) -> Result<ModelEntry, AppError> {
-        self.base.model_entry(provider_type, id).await
+    async fn model_entry(
+        &self,
+        provider_type: Option<&str>,
+        id: &str,
+        scope: &ModelEntryScope,
+        deadline_ms: Option<u64>,
+    ) -> Result<ModelEntry, AppError> {
+        self.base
+            .model_entry(provider_type, id, scope, deadline_ms)
+            .await
+    }
+    async fn list_models(
+        &self,
+        scope: &ModelEntryScope,
+        deadline_ms: Option<u64>,
+    ) -> Result<Vec<CatalogModel>, AppError> {
+        self.base.list_models(scope, deadline_ms).await
     }
 }
 #[async_trait]
@@ -414,8 +787,11 @@ impl CredentialBroker for TestPorts {
         &self,
         provider_id: &str,
         request_id: &str,
+        deadline_ms: Option<u64>,
     ) -> Result<crate::upstream::CredentialRef, AppError> {
-        self.base.mint_credential_ref(provider_id, request_id).await
+        self.base
+            .mint_credential_ref(provider_id, request_id, deadline_ms)
+            .await
     }
 }
 #[async_trait]
@@ -425,14 +801,37 @@ impl LedgerSink for TestPorts {
         t: LedgerTarget,
         r: &str,
         row: &serde_json::Value,
+        deadline_ms: Option<u64>,
     ) -> Result<(), AppError> {
-        self.base.ledger_append(t, r, row).await
+        self.base.ledger_append(t, r, row, deadline_ms).await
+    }
+}
+#[async_trait]
+impl PromptLogSink for TestPorts {
+    async fn prompt_log_append(
+        &self,
+        request_id: &str,
+        payload: &serde_json::Value,
+        deadline_ms: Option<u64>,
+    ) -> Result<(), AppError> {
+        self.base
+            .prompt_log_append(request_id, payload, deadline_ms)
+            .await
     }
 }
 #[async_trait]
 impl crate::routes::PolicySource for TestPorts {
     async fn policies(&self, stage: &str) -> Vec<crate::guardrails::PolicyView> {
         self.base.policies(stage).await
+    }
+}
+#[async_trait]
+impl crate::guardrails::RemoteEvaluator for TestPorts {
+    async fn evaluate(
+        &self,
+        call: &crate::guardrails::GuardrailCall,
+    ) -> Result<crate::guardrails::RemoteEvalOutcome, String> {
+        self.base.evaluate(call).await
     }
 }
 #[async_trait]
@@ -473,6 +872,7 @@ mod tests {
             owner_is_active: true,
             owner_is_deleted: false,
             owner_pending_deletion: false,
+            org_max_spend_usd: None,
         };
         assert!(ctx.model_allowed("p", "m")); // empty = unrestricted
         ctx.model_permissions = vec![ModelPermission {
@@ -527,6 +927,54 @@ mod tests {
         assert!(!KeyContext::default().is_expired(None));
     }
     #[test]
+    fn model_entry_price_set_keeps_cache_rates() {
+        // RW-06: cache read/write prices from the catalog entry reach billing.
+        let e: ModelEntry = serde_json::from_value(serde_json::json!({
+            "model_id": "m", "name": "m", "priced": true,
+            "input_price": "2.5", "output_price": "10",
+            "cache_read_price": "0.25", "cache_write_price": "0.5",
+        }))
+        .unwrap();
+        let p = e.price_set();
+        assert_eq!(p.input, "2.5".parse::<Decimal>().unwrap());
+        assert_eq!(p.output, "10".parse::<Decimal>().unwrap());
+        assert_eq!(p.cache_read, "0.25".parse::<Decimal>().unwrap());
+        assert_eq!(p.cache_write, "0.5".parse::<Decimal>().unwrap());
+        // A cache-only price still counts as priced (H1 never NULLs it).
+        let cache_only = ModelEntry {
+            cache_read_price: Some("0.25".parse().unwrap()),
+            ..Default::default()
+        };
+        assert!(crate::costing::is_priced(&cache_only.price_set()));
+    }
+    #[test]
+    fn model_entry_scope_filters_blank_org_id() {
+        // F1: a blank org id is "no org scope", never a malformed UUID on
+        // the catalog wire.
+        let blank = KeyContext {
+            user_id: "u".into(),
+            org_id: Some("   ".into()),
+            ..Default::default()
+        };
+        assert!(ModelEntryScope::from_key_context(&blank).org_ids.is_empty());
+        let absent = KeyContext {
+            user_id: "u".into(),
+            ..Default::default()
+        };
+        assert!(ModelEntryScope::from_key_context(&absent)
+            .org_ids
+            .is_empty());
+        let real = KeyContext {
+            user_id: "u".into(),
+            org_id: Some("33333333-3333-4333-8333-333333333333".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            ModelEntryScope::from_key_context(&real).org_ids,
+            vec!["33333333-3333-4333-8333-333333333333".to_string()]
+        );
+    }
+    #[test]
     fn unknown_fields_ignored_forward_compat() {
         let v: KeyContext = serde_json::from_value(serde_json::json!({
             "key_id": "k", "user_id": "u", "future_field": 123,
@@ -535,5 +983,26 @@ mod tests {
         .unwrap();
         assert_eq!(v.key_id, "k");
         assert_eq!(v.policy.rpm, Some(5));
+    }
+    #[test]
+    fn org_max_spend_parses_decimal_string_and_null() {
+        // KeyContextOut.org_max_spend_usd: Pydantic Decimal on the wire (string
+        // or number per the schema); string is the canonical form.
+        let capped: KeyContext = serde_json::from_value(serde_json::json!({
+            "key_id": "k", "user_id": "u", "org_id": "o1",
+            "org_max_spend_usd": "12.50",
+        }))
+        .unwrap();
+        assert_eq!(
+            capped.org_max_spend_usd,
+            Some("12.50".parse::<Decimal>().unwrap())
+        );
+        // Personal key: explicit null and absence both mean no cap.
+        let null: KeyContext = serde_json::from_value(serde_json::json!({
+            "key_id": "k", "user_id": "u", "org_max_spend_usd": null,
+        }))
+        .unwrap();
+        assert_eq!(null.org_max_spend_usd, None);
+        assert_eq!(KeyContext::default().org_max_spend_usd, None);
     }
 }

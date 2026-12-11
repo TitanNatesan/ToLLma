@@ -18,9 +18,9 @@ import { fmtTokens } from "@/lib/utils";
 import { apiKeyErrorMessage, getKeyNetwork, isApiKeyStatus } from "@/services/apiKeys";
 import { DistributionDonut } from "./analytics/DistributionDonut";
 import { DEFAULT_RANGE, RangeSelector, type RangeValue } from "./analytics/RangeSelector";
+import { DataTable } from "@/components/ui/DataTable";
 import {
   ChartSkeleton,
-  DataTable,
   MetricGroup,
   SectionFrame,
   fmtRelative,
@@ -522,9 +522,11 @@ function NetworkBody({ data }: { data: ApiKeyNetwork }) {
         testId="key-network-ips"
       >
         <DataTable
+          compact
           columns={IP_COLUMNS}
           rows={data.ips ?? []}
           rowKey={(row) => row.ip}
+          emptyLabel="No data in range"
           testId="key-network-ip-table"
           initialSortKey="requests"
         />
@@ -551,9 +553,11 @@ function NetworkBody({ data }: { data: ApiKeyNetwork }) {
         >
           {data.locations?.length ? (
             <DataTable
+              compact
               columns={LOCATION_COLUMNS}
               rows={data.locations}
               rowKey={(row) => `${row.country ?? ""}:${row.region ?? ""}:${row.city ?? ""}`}
+              emptyLabel="No data in range"
               initialSortKey="requests"
             />
           ) : (
@@ -600,9 +604,11 @@ function NetworkBody({ data }: { data: ApiKeyNetwork }) {
           testId="key-network-client-groups"
         >
           <DataTable
+            compact
             columns={CLIENT_ROW_COLUMNS}
             rows={clients}
             rowKey={(row) => `${row.group}:${row.client}:${row.sdk ?? ""}`}
+            emptyLabel="No data in range"
             testId="key-network-client-table"
             initialSortKey="requests"
           />
@@ -630,9 +636,11 @@ function NetworkBody({ data }: { data: ApiKeyNetwork }) {
         testId="key-network-devices"
       >
         <DataTable
+          compact
           columns={DEVICE_COLUMNS}
           rows={data.devices ?? []}
           rowKey={(row) => row.user_agent ?? `${row.device_type}:${row.platform}:${row.browser}`}
+          emptyLabel="No data in range"
           testId="key-network-device-table"
           initialSortKey="requests"
         />

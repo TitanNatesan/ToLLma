@@ -1,39 +1,17 @@
-"""Internal service-auth stub (provider-runtime side).
+"""Internal service-auth (provider-runtime side).
 
-Accepts a shared internal token from ``INTERNAL_SERVICE_TOKEN`` via
-``Authorization: Bearer`` or ``X-Internal-Token`` (constant-time compare).
-Unset token => fail CLOSED (503, never open).
-
-Full mTLS / token-rotation decision is later work (see report REQUESTS);
-this stub only proves the seam exists and is enforced on every internal
-route via the ``require_internal_auth`` dependency.
+Credential verification is the canonical
+``tollms.api.internal_auth.require_internal_auth`` (service JWT or shared
+token, fail closed) - re-exported here for this app's routers. This module
+keeps only the caller-identity allow-list for the ``service_identity``
+envelope field.
 """
 
-import hmac
-import os
-
-from fastapi import Request
-
-from tollms.core.exceptions import AuthenticationError, ForbiddenError, ServiceUnavailableError
+from tollms.api.internal_auth import require_internal_auth as require_internal_auth
+from tollms.core.exceptions import ForbiddenError
 
 SERVICE_CALLER_PREFIX = "s1-"  # legacy-for-one-release: drop after gateway rename cutover
 GATEWAY_CALLER_PREFIX = "gateway"
-
-
-def _expected_token() -> str:
-    return os.environ.get("INTERNAL_SERVICE_TOKEN", "")
-
-
-async def require_internal_auth(request: Request) -> None:
-    """Dependency: valid shared internal token, else 401 (or 503 unconfigured)."""
-    expected = _expected_token()
-    if not expected:
-        raise ServiceUnavailableError("internal service auth not configured")
-    auth = request.headers.get("authorization", "")
-    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-    candidate = token or request.headers.get("x-internal-token", "").strip()
-    if not candidate or not hmac.compare_digest(candidate, expected):
-        raise AuthenticationError("invalid internal service token")
 
 
 def require_service_identity(identity: str | None, *, field: str = "service_identity") -> None:

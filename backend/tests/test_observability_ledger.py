@@ -16,10 +16,10 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tollms.api.gateway import service as chat_service
+from tollms.api.gateway import chat_service
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.prompt_logging.settings import decrypt_body
-from tollms.api.public_gateway import service as pg_service
+from tollms.api.public_gateway import _shared as pg_shared
 from tollms.core.exceptions import ProviderError
 from tollms.models.api_key import ApiKey
 from tollms.models.organization import Invitation
@@ -140,7 +140,7 @@ def test_public_plane_columns_and_session_header(
     user_factory()
     p = provider_factory("LedPub")
     model_factory(p["id"])
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: _FakeAdapter([]))
+    monkeypatch.setattr(pg_shared, "build_adapter", lambda *a, **k: _FakeAdapter([]))
     raw, _ = _make_key(client)
     _enable_personal(client)
 
@@ -173,7 +173,7 @@ def test_unpriced_model_plane_rows_null_costs(
     p = provider_factory("LedUnpriced")
     model_factory(p["id"], input_price="0", output_price="0",
                   cache_read_price="0", cache_write_price="0")
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: _FakeAdapter([]))
+    monkeypatch.setattr(pg_shared, "build_adapter", lambda *a, **k: _FakeAdapter([]))
     raw, _ = _make_key(client)
     _enable_personal(client)
 
@@ -200,7 +200,7 @@ def test_public_streaming_terminal_captures_once_with_session(
     user_factory()
     p = provider_factory("LedPubS")
     model_factory(p["id"])
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: _FakeAdapter([]))
+    monkeypatch.setattr(pg_shared, "build_adapter", lambda *a, **k: _FakeAdapter([]))
     raw, _ = _make_key(client)
     _enable_personal(client)
 
@@ -256,7 +256,7 @@ def test_public_failure_records_error_taxonomy(
     user_factory()
     p = provider_factory("LedPubF")
     model_factory(p["id"])
-    monkeypatch.setattr(pg_service, "build_adapter",
+    monkeypatch.setattr(pg_shared, "build_adapter",
                         lambda *a, **k: _FakeAdapter([], error=ProviderError("down")))
     raw, _ = _make_key(client)
     _enable_personal(client)

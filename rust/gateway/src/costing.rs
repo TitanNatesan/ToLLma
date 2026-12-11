@@ -240,6 +240,10 @@ mod tests {
         };
         let b = calculate(&t, &p);
         assert_eq!(b.input_cost, d("60") * d("2.5") / d("1000000"));
+        // Cache lines bill their own rates on the full cache counts (never 0
+        // while the model quotes a cache price).
+        assert_eq!(b.cache_read_cost, d("30") * d("0.25") / d("1000000"));
+        assert_eq!(b.cache_write_cost, d("10") * d("0.5") / d("1000000"));
         assert_eq!(b.reasoning_cost, d("5") * d("10") / d("1000000")); // falls to output
         assert_eq!(
             b.total_cost,

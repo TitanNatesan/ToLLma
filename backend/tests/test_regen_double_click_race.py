@@ -64,7 +64,9 @@ def test_concurrent_double_regenerate_single_winner_loser_adopts(
     model = model_factory(provider["id"])
     user_id = uuid.UUID(client.get("/auth/me").json()["id"])
     conv, key_id, first = _seed(db, user_id, provider["id"], model["id"])
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _SlowAdapter())
+    from tollms.api.gateway import tree_service
+
+    monkeypatch.setattr(tree_service, "build_adapter", lambda *a, **k: _SlowAdapter())
     maker = sessionmaker(bind=db.get_bind())
     barrier = threading.Barrier(2)
     outcomes: dict = {}

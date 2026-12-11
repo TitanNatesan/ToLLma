@@ -285,6 +285,12 @@ def test_gateway_rejects_unsupported_and_transcribes(
     # OpenAI-family audio without native support falls back to transcription.
     po = provider_factory("OA", ptype="OPENAI", creds={"api_key": "k"})
     mo = model_factory(po["id"])
+    # Model creation appends a primary-key allow-list row, but the gateway's
+    # eligible-set cache is TTL-only by design (api/gateway/_shared.py
+    # _ELIGIBLE_TTL_S): drop it so this test's second run sees the grant.
+    from tollms.services.cache.manager import cache_invalidate_sync
+
+    cache_invalidate_sync("tollma:gateway:eligible:*")
     wav = b"RIFF" + b"\x00" * 100
     aa = _upload(client, "note.wav", wav, "audio/wav").json()["attachment_id"]
     captured: list[dict] = []

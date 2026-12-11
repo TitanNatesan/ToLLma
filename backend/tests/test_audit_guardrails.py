@@ -535,7 +535,7 @@ def test_pre_missing_credentials_degrades_loudly(db: Session, user_factory) -> N
 def test_public_pre_block_never_reaches_provider(
         client: TestClient, user_factory, provider_factory, model_factory,
         monkeypatch: pytest.MonkeyPatch) -> None:
-    from tollms.api.public_gateway import service as gateway_service
+    from tollms.api.public_gateway import _shared as _pg_shared
     from tollms.services.gateway.adapters.base import ChatResult
 
     user_factory(email="blockme@tollma.ai")
@@ -552,7 +552,7 @@ def test_public_pre_block_never_reaches_provider(
         async def chat_stream(self, messages, tools=None, tool_choice=None):
             raise NotImplementedError
 
-    monkeypatch.setattr(gateway_service, "build_adapter",
+    monkeypatch.setattr(_pg_shared, "build_adapter",
                         lambda *a, **k: _FakeAdapter())
     raw = client.post("/api/v1/keys", json={"name": "block key"}).json()["raw_key"]
     auth = {"Authorization": f"Bearer {raw}"}
@@ -578,7 +578,7 @@ def test_public_pre_block_never_reaches_provider(
 def test_public_post_block_withholds_nonstreaming_output(
         client: TestClient, user_factory, provider_factory, model_factory,
         monkeypatch: pytest.MonkeyPatch) -> None:
-    from tollms.api.public_gateway import service as gateway_service
+    from tollms.api.public_gateway import _shared as _pg_shared
     from tollms.services.gateway.adapters.base import ChatResult
 
     user_factory(email="withhold@tollma.ai")
@@ -593,7 +593,7 @@ def test_public_post_block_withholds_nonstreaming_output(
         async def chat_stream(self, messages, tools=None, tool_choice=None):
             raise NotImplementedError
 
-    monkeypatch.setattr(gateway_service, "build_adapter",
+    monkeypatch.setattr(_pg_shared, "build_adapter",
                         lambda *a, **k: _UnsafeAdapter())
     raw = client.post("/api/v1/keys", json={"name": "hold key"}).json()["raw_key"]
     auth = {"Authorization": f"Bearer {raw}"}

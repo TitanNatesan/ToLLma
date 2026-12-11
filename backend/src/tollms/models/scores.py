@@ -46,6 +46,7 @@ class Score(TimestampedModel):
         Index("ix_scores_user_created", "user_id", "created_at"),
         Index("ix_scores_name_created", "name", "created_at"),
         Index("ix_scores_trace", "trace_id"),
+        Index("ix_scores_prompt_log_id", "prompt_log_id"),
     )
 
     user_id: Mapped[uuid.UUID | None] = mapped_column(

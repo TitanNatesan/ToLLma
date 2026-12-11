@@ -20,7 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from tollms.api.providers import service as providers_service
-from tollms.api.public_gateway import service as gateway_service
+from tollms.api.public_gateway import _shared as _pg_shared
 from tollms.main import app
 from tollms.models.provider import Provider
 
@@ -143,7 +143,7 @@ def _bind_mock(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_build_adapter(provider, model, credentials):
         return real_build(provider, model, credentials, transport)
 
-    monkeypatch.setattr(gateway_service, "build_adapter", fake_build_adapter)
+    monkeypatch.setattr(_pg_shared, "build_adapter", fake_build_adapter)
 
 
 def _mock() -> httpx.MockTransport:

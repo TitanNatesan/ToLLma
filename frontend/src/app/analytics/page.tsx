@@ -215,16 +215,20 @@ function PersonalAnalyticsView() {
     [preset, timezone, customStart, customEnd],
   );
   const ready = customReady;
-  const queryEnabled = { enabled: ready } as const;
 
-  const summary = useAnalyticsSummary(params);
-  const timeseries = useAnalyticsTimeseries(params, granularity);
-  const breakdown = useAnalyticsBreakdown(params);
-  const models = useAnalyticsModels(params, modelSort);
-  const heatmap = useAnalyticsHeatmap(params);
-  const performance = useAnalyticsPerformance(params);
-  const conversations = useAnalyticsConversations(params);
-  const widgets = useAnalyticsWidgets(params);
+  // Above-fold (summary gates the page; timeseries + breakdown paint the top
+  // charts) stays parallel. Below-fold (models, heatmap, performance,
+  // conversations, widgets) defers until the summary resolves — error/empty
+  // ranges never fan out, success still renders identical data.
+  const summary = useAnalyticsSummary(params, { enabled: ready });
+  const timeseries = useAnalyticsTimeseries(params, granularity, { enabled: ready });
+  const breakdown = useAnalyticsBreakdown(params, { enabled: ready });
+  const summaryReady = ready && summary.isSuccess;
+  const models = useAnalyticsModels(params, modelSort, { enabled: summaryReady });
+  const heatmap = useAnalyticsHeatmap(params, { enabled: summaryReady });
+  const performance = useAnalyticsPerformance(params, { enabled: summaryReady });
+  const conversations = useAnalyticsConversations(params, { enabled: summaryReady });
+  const widgets = useAnalyticsWidgets(params, { enabled: summaryReady });
   const refresh = useAnalyticsRefresh();
 
   const activeGranularity = granularity ?? timeseries.data?.granularity ?? "day";
@@ -645,7 +649,7 @@ function PersonalAnalyticsView() {
                 className="xl:col-span-3"
                 testId="analytics-section-heatmap"
               >
-                {heatmap.isLoading ? (
+                {heatmap.isPending ? (
                   <LoadingState />
                 ) : (
                   <>
@@ -832,7 +836,7 @@ function PersonalAnalyticsView() {
                 </Select>
               }
             >
-              {models.isLoading ? <LoadingState /> : <ModelsTable rows={models.data?.models ?? []} />}
+              {models.isPending ? <LoadingState /> : <ModelsTable rows={models.data?.models ?? []} />}
             </SectionCard>
 
             {/* Providers */}

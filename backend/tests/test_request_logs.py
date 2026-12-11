@@ -14,7 +14,7 @@ def test_non_streaming_chat_writes_request_log(
     provider = provider_factory()
     model = model_factory(provider["id"])
 
-    from tollms.api.gateway import service as gateway_service
+    from tollms.api.gateway import chat_service as gateway_service
     from tollms.services.gateway.adapters.base import BaseProviderAdapter, ChatResult, StreamChunk
 
     class FakeAdapter(BaseProviderAdapter):
@@ -54,7 +54,7 @@ def test_request_log_summary_aggregates(db: Session, client, user_factory, provi
     provider = provider_factory()
     model = model_factory(provider["id"])
 
-    from tollms.api.gateway import service as gateway_service
+    from tollms.api.gateway import chat_service as gateway_service
     from tollms.services.gateway.adapters.base import BaseProviderAdapter, ChatResult
 
     class FakeAdapter(BaseProviderAdapter):
@@ -95,7 +95,7 @@ def test_request_log_filters(client, user_factory, provider_factory, model_facto
     provider = provider_factory()
     model = model_factory(provider["id"])
 
-    from tollms.api.gateway import service as gateway_service
+    from tollms.api.gateway import chat_service as gateway_service
     from tollms.services.gateway.adapters.base import BaseProviderAdapter, ChatResult
 
     class FakeAdapter(BaseProviderAdapter):

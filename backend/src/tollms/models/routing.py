@@ -25,7 +25,6 @@ class KeyRoutingConfig(TimestampedModel):
     __tablename__ = "key_routing_configs"
     __table_args__ = (
         UniqueConstraint("api_key_id", name="uq_key_routing_configs_key"),
-        Index("ix_key_routing_configs_key", "api_key_id"),
         Index("ix_key_routing_configs_created", "created_at"),
     )
 

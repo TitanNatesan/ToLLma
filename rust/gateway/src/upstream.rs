@@ -8,6 +8,7 @@
 use crate::{
     costing::UsageTokens,
     error::{classify_provider_failure, AppError, ErrorCode},
+    service_auth::ServiceTokenSource,
 };
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::{pin::Pin, sync::Arc};
 
 /// Subset of `UnifiedProviderRequest` the edge forwards (§4).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct InvokeRequest {
     pub endpoint: String,
     pub model_identifier: String,
@@ -58,6 +59,36 @@ pub struct InvokeRequest {
     pub response_format: String,
 }
 
+impl std::fmt::Debug for InvokeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `raw` is the full ingress body (data-URL media included): never
+        // printed. Messages redact media through `MediaPart`'s Debug.
+        f.debug_struct("InvokeRequest")
+            .field("endpoint", &self.endpoint)
+            .field("model_identifier", &self.model_identifier)
+            .field("messages", &self.messages)
+            .field("stream", &self.stream)
+            .field("system", &self.system)
+            .field("max_tokens", &self.max_tokens)
+            .field("temperature", &self.temperature)
+            .field("top_p", &self.top_p)
+            .field("stop", &self.stop)
+            .field("tools", &self.tools)
+            .field("tool_choice", &self.tool_choice)
+            .field("reasoning_level", &self.reasoning_level)
+            .field("prompt", &self.prompt)
+            .field("media_options", &self.media_options)
+            .field("raw", &"<redacted>")
+            .field("request_id", &self.request_id)
+            .field("deadline_ms", &self.deadline_ms)
+            .field("credential_ref", &self.credential_ref)
+            .field("service_identity", &self.service_identity)
+            .field("idempotency_key", &self.idempotency_key)
+            .field("response_format", &self.response_format)
+            .finish()
+    }
+}
+
 /// Short-lived single-use broker ref (§17): opaque, bound to request_id,
 /// never the secret, never persisted outside the in-flight span.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -79,12 +110,50 @@ pub struct InvokeMessage {
     /// Wire tool payloads the translators stash here (`adapters/base.py:31-36`).
     #[serde(default = "empty_json_object")]
     pub extra: serde_json::Value,
-    /// Media parts (fingerprint uses kind/mime/len only, never bytes).
+    /// Full media parts: provider-runtime needs `mime_type` + `data_b64`
+    /// (`runtime_app/schemas.py::MediaPartIn`), not a fingerprint.
     #[serde(default)]
-    pub media: Vec<MediaFingerprint>,
+    pub media: Vec<MediaPart>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// One non-text attachment on the invoke contract (§4 `MediaPartIn`).
+/// Serializes the bytes; `Debug` redacts them so they never reach a log line.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct MediaPart {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub data_b64: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub filename: String,
+}
+
+impl std::fmt::Debug for MediaPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redaction contract: kind/mime/length only, never data_b64.
+        f.debug_struct("MediaPart")
+            .field("kind", &self.kind)
+            .field("mime_type", &self.mime_type)
+            .field("len", &self.data_b64.len())
+            .finish()
+    }
+}
+
+impl MediaPart {
+    /// Log/redaction view (`kind`/`mime`/`len`) — what the idempotency
+    /// fingerprint and any log line may carry. Never the bytes.
+    pub fn fingerprint(&self) -> MediaFingerprint {
+        MediaFingerprint {
+            kind: self.kind.clone(),
+            mime: self.mime_type.clone(),
+            len: self.data_b64.len() as i64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaFingerprint {
     #[serde(default)]
     pub kind: String,
@@ -304,10 +373,12 @@ impl StreamUpstream for StubUpstream {
 
 /// Cutover HTTP client: `POST {invoke}/internal/v1/invoke`, SSE `data:` frames.
 ///
-/// BUG-1: every request carries `Authorization: Bearer <INTERNAL_SERVICE_TOKEN>`
-/// (provider-runtime `require_internal_auth`: 401 without it, 503 when unset server-side)
-/// plus the split §3 service headers. An empty token fails closed with 503
-/// locally — provider-runtime is never sent an unauthenticated request.
+/// BUG-1: every request carries `Authorization: Bearer` with the short-lived
+/// service JWT when `SERVICE_JWT_SECRET` is configured, else
+/// `<INTERNAL_SERVICE_TOKEN>` (provider-runtime `require_internal_auth`: 401
+/// without it, 503 when unset server-side) plus the split §3 service headers.
+/// With neither credential the call fails closed with 503 locally —
+/// provider-runtime is never sent an unauthenticated request.
 /// Cap on concurrent provider-runtime calls (RS-04): streaming holds a permit
 /// for the whole stream, not just response headers.
 pub const MAX_INFLIGHT_UPSTREAM: usize = 64;
@@ -325,6 +396,7 @@ const SSE_COMPACT_AFTER: usize = 64 * 1024;
 pub struct ReqwestUpstream {
     pub base_url: String,
     pub internal_token: String,
+    service_tokens: ServiceTokenSource,
     client: reqwest::Client,
     inflight: Arc<tokio::sync::Semaphore>,
 }
@@ -334,6 +406,7 @@ impl std::fmt::Debug for ReqwestUpstream {
         f.debug_struct("ReqwestUpstream")
             .field("base_url", &self.base_url)
             .field("internal_token", &"<redacted>")
+            .field("service_tokens", &self.service_tokens)
             .finish()
     }
 }
@@ -356,9 +429,17 @@ impl ReqwestUpstream {
         Self {
             base_url: base_url.trim_end_matches('/').into(),
             internal_token: internal_token.to_string(),
+            service_tokens: ServiceTokenSource::default(),
             client: reqwest::Client::new(),
             inflight: Arc::new(tokio::sync::Semaphore::new(max_inflight.max(1))),
         }
+    }
+
+    /// Present the cached service JWT on invoke calls (unconfigured keeps the
+    /// shared internal token).
+    pub fn with_service_tokens(mut self, service_tokens: ServiceTokenSource) -> Self {
+        self.service_tokens = service_tokens;
+        self
     }
 
     /// Fail fast (429 + `Retry-After`) when every permit is in flight —
@@ -379,15 +460,22 @@ impl ReqwestUpstream {
         req: &InvokeRequest,
         timeout_secs: f64,
     ) -> Result<reqwest::Response, AppError> {
-        // Fail closed before sending: no token ⇒ 503, never an unauthenticated
+        // Service JWT when configured, else the shared token; fail closed
+        // before sending: no credential ⇒ 503, never an unauthenticated
         // request on the wire.
-        if self.internal_token.trim().is_empty() {
-            return Err(AppError::new(
-                crate::error::ErrorCode::DatabaseError,
-                503,
-                "internal service token not configured",
-            ));
-        }
+        let authorization = match self.service_tokens.bearer(&req.service_identity)? {
+            Some(jwt) => format!("Bearer {jwt}"),
+            None if !self.internal_token.trim().is_empty() => {
+                format!("Bearer {}", self.internal_token.trim())
+            }
+            None => {
+                return Err(AppError::new(
+                    crate::error::ErrorCode::DatabaseError,
+                    503,
+                    "internal service token not configured",
+                ))
+            }
+        };
         let (service_name, service_version) = split_service_identity(&req.service_identity);
         let resp = self
             .client
@@ -397,10 +485,7 @@ impl ReqwestUpstream {
             .header("x-deadline-ms", req.deadline_ms.max(1).to_string())
             .header("x-service-name", service_name)
             .header("x-service-version", service_version)
-            .header(
-                "authorization",
-                format!("Bearer {}", self.internal_token.trim()),
-            )
+            .header("authorization", authorization)
             .json(req)
             .send()
             .await
@@ -647,6 +732,58 @@ mod tests {
         assert_eq!(acc.finish_reason.as_deref(), Some("stop"));
     }
     #[test]
+    fn media_parts_survive_serialization_but_never_log() {
+        let part = MediaPart {
+            kind: "image".into(),
+            mime_type: "image/png".into(),
+            data_b64: "c2VjcmV0LWJ5dGVz".into(),
+            filename: String::new(),
+        };
+        let msg = InvokeMessage {
+            role: "user".into(),
+            content: "hi".into(),
+            media: vec![part.clone()],
+            ..Default::default()
+        };
+        // Bytes ride the upstream body under the contract field names.
+        let wire = serde_json::to_value(&msg).unwrap();
+        assert_eq!(wire["media"][0]["data_b64"], "c2VjcmV0LWJ5dGVz");
+        assert_eq!(wire["media"][0]["mime_type"], "image/png");
+        assert_eq!(wire["media"][0]["kind"], "image");
+        assert!(wire["media"][0].get("filename").is_none());
+        // Debug (the only log view) never contains the payload.
+        let dbg = format!("{:?}", part);
+        assert!(!dbg.contains("c2VjcmV0LWJ5dGVz"), "bytes leaked: {dbg}");
+        assert!(dbg.contains("len"));
+        let fp = part.fingerprint();
+        assert_eq!(fp.mime, "image/png");
+        assert_eq!(fp.len, 16);
+        assert!(!format!("{:?}", fp).contains("c2VjcmV0"));
+    }
+    #[test]
+    fn invoke_request_debug_redacts_raw_and_media_bytes() {
+        let req = InvokeRequest {
+            raw: serde_json::json!({
+                "messages": [{"content": [{"image_url": {"url": "data:image/png;base64,c2VjcmV0LWJ5dGVz"}}]}]
+            }),
+            messages: vec![InvokeMessage {
+                role: "user".into(),
+                media: vec![MediaPart {
+                    kind: "image".into(),
+                    mime_type: "image/png".into(),
+                    data_b64: "c2VjcmV0LWJ5dGVz".into(),
+                    filename: String::new(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("c2VjcmV0LWJ5dGVz"), "bytes leaked: {dbg}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("media_options"));
+    }
+    #[test]
     fn tool_call_fragments_accumulate_by_id() {
         let mut calls = vec![];
         accumulate_tool_call(
@@ -888,6 +1025,33 @@ mod live_shape_tests {
         release.notify_one();
         let ok = first.await.unwrap().unwrap();
         assert_eq!(ok.text, "ok");
+    }
+
+    #[tokio::test]
+    async fn invoke_prefers_service_jwt_and_keeps_the_shared_fallback() {
+        let (base, hits) = mock_upstream().await;
+        // SERVICE_JWT_SECRET configured: the JWT is the bearer even when the
+        // shared token is empty.
+        let upstream = ReqwestUpstream::new(&base, "")
+            .with_service_tokens(ServiceTokenSource::new("svc-secret"));
+        upstream.invoke_once(&invoke(), 5.0).await.unwrap();
+        // Clone out of the lock: holding the guard across the next lock deadlocks.
+        let headers = hits.lock().unwrap()[0].0.clone();
+        let bearer = headers
+            .get("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .expect("service JWT bearer");
+        let claims = crate::service_auth::verify_service_token(bearer, "svc-secret").unwrap();
+        assert_eq!(claims.sub, "gateway/0.1.0");
+        assert!(claims.exp as i64 <= chrono::Utc::now().timestamp() + 60);
+        // Unconfigured: the shared token path is unchanged.
+        let upstream = ReqwestUpstream::new(&base, "internal-test-token");
+        upstream.invoke_once(&invoke(), 5.0).await.unwrap();
+        let headers = hits.lock().unwrap()[1].0.clone();
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer internal-test-token")
+        );
     }
 
     #[tokio::test]

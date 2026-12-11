@@ -14,7 +14,7 @@
  */
 
 import { ApiError, apiUrl, withRefresh } from "@/services/api";
-import { getAccessToken, useAuthStore } from "@/store/auth";
+import { getAccessToken } from "@/store/auth";
 import type { AuthResponse } from "@/types";
 import type {
   AbuseReviewItem,
@@ -85,9 +85,8 @@ export async function signupWithAge(
       const { setStoredAccessToken } = await import("@/store/auth");
       setStoredAccessToken(res.access_token);
     } catch {
-      // storage unavailable (SSR) — the auth store sync below still applies
+      // storage unavailable (SSR) — cookie-only session needs no store sync
     }
-    useAuthStore.getState().setAccessToken(res.access_token);
   }
   return res;
 }

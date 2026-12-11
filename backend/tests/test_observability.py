@@ -349,7 +349,7 @@ def test_ui_provider_failure_emits_code(
     client: TestClient, user_factory, provider_factory, model_factory,
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tollms.api.gateway import service as ui_service
+    from tollms.api.gateway import chat_service as ui_service
     from tollms.services.gateway.adapters.base import BaseProviderAdapter
 
     user_factory("obs-uiperr@tollma.ai")

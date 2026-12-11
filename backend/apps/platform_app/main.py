@@ -5,8 +5,9 @@ Run from ``backend/``::
     ../.venv/bin/uvicorn apps.platform_app.main:app --port 8001
 
 Moved verbatim from `tollms.main`: lifespan owns ALL existing
-schedulers (jobs + repository + prompt-log queue, plus kb purge backends),
-same middleware, same exception handlers, same mount order. No logic changes.
+schedulers (jobs + repository + prompt-log queue), the workspace background
+consumers (outbox relay, KB ingest), and the kb purge backends; same
+middleware, same exception handlers, same mount order.
 
 Mount ownership (same-process split):
 - `# platform-OWNED` — platform side, owned by this task.
@@ -77,6 +78,7 @@ from tollms.api.request_logs.internal import internal_router as ledger_internal_
 from tollms.api.evals.internal import internal_router as guardrail_internal_router  # workspace-OWNED
 from tollms.api.conversations.internal import internal_router as summarize_internal_router  # workspace-OWNED
 from tollms.core.config import (
+    effective_allowed_origins,
     ensure_internal_service_token,
     ensure_prod_secrets,
     get_settings,
@@ -85,11 +87,13 @@ from tollms.core.exceptions import register_handlers
 from tollms.api.lifespan import (
     configure_core_ports,
     register_kb_purge_backends,
+    start_background_pipelines,
     start_schedulers,
+    stop_background_pipelines,
     stop_generation_tasks,
     stop_schedulers,
 )
-from tollms.api.middleware import add_access_log, add_security_headers
+from tollms.api.middleware import add_access_log, add_csrf_protection, add_security_headers
 from tollms.services import cache as cache_service
 from tollms.services import generation as generation_engine
 from tollms.services.prompt_logging import queue as promptlog_queue
@@ -104,9 +108,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # owner — platform lifespan must not sweep stale generations.
     await generation_engine.manager.clear_all_cached_state()
     start_schedulers()
-    promptlog_queue.start()
+    # Purge backends first: the KB ingest thread can call purge.read_object
+    # immediately after it starts.
     register_kb_purge_backends()
+    # Outbox relay + KB ingest consumers: platform-workspace is their single
+    # owner (gateway/runtime/monolith never start them).
+    start_background_pipelines()
+    promptlog_queue.start()
     yield
+    stop_background_pipelines()
     promptlog_queue.stop()
     await _shutdown_generations()
     stop_schedulers()
@@ -137,11 +147,7 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     logger = logging.getLogger(__name__)
-    cors_origins = list(settings.cors_origins)
-    if settings.environment == "local":
-        for o in ("http://127.0.0.1:3000", "http://172.17.0:3000"):
-            if o not in cors_origins:
-                cors_origins.append(o)
+    cors_origins = effective_allowed_origins(settings)
 
     app.add_middleware(
         CORSMiddleware,
@@ -156,6 +162,10 @@ def create_app() -> FastAPI:
     )
     register_handlers(app)
 
+    # CSRF first (innermost): its 403 denies still pass through the security
+    # headers and the access log on the way out. Required: this app mounts
+    # the session-cookie auth surface (auth_router) and cookie-aware routers.
+    add_csrf_protection(app)
     add_security_headers(app)
     add_access_log(app, logger=logger)
 

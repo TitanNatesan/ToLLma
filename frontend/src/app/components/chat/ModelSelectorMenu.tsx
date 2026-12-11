@@ -86,7 +86,8 @@ export function ModelSelectorMenu({
   triggerPlaceholder,
   emptyContent,
 }: ModelSelectorMenuProps) {
-  const { modelId, setAddProviderOpen } = useChatStore();
+  const modelId = useChatStore((s) => s.modelId);
+  const setAddProviderOpen = useChatStore((s) => s.setAddProviderOpen);
   const [search, setSearch] = useState("");
   const router = useRouter();
   const uid = useId();

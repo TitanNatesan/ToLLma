@@ -133,7 +133,9 @@ def test_same_parent_concurrent_regenerations_client_key_adopts_no_duplicate(
     user_factory()
     provider = provider_factory()
     model = model_factory(provider["id"])
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _SlowAdapter(delay=0.02))
+    from tollms.api.gateway import stream_service
+
+    monkeypatch.setattr(stream_service, "build_adapter", lambda *a, **k: _SlowAdapter(delay=0.02))
     key = f"key-{uuid.uuid4().hex}"
 
     def _req(client_key: str) -> ChatRequest:
@@ -170,7 +172,9 @@ def test_same_parent_concurrent_regenerations_running_start_conflicts(
     user_factory()
     provider = provider_factory()
     model = model_factory(provider["id"])
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _SlowAdapter(delay=0.02))
+    from tollms.api.gateway import stream_service
+
+    monkeypatch.setattr(stream_service, "build_adapter", lambda *a, **k: _SlowAdapter(delay=0.02))
 
     def _req(**kw) -> ChatRequest:
         return ChatRequest(

@@ -67,7 +67,9 @@ function analyticsReportFromHash(hash: string): AnalyticsReportId {
  */
 export function Sidebar({ onOpenCommandPalette }: { onOpenCommandPalette?: () => void }) {
   const pathname = usePathname();
-  const { leftSidebarOpen, sidebarWidth, setSidebarWidth } = useChatStore();
+  const leftSidebarOpen = useChatStore((s) => s.leftSidebarOpen);
+  const sidebarWidth = useChatStore((s) => s.sidebarWidth);
+  const setSidebarWidth = useChatStore((s) => s.setSidebarWidth);
   // Bottom-anchored navigation visibility. The footer chevron toggles (pins)
   // it; hovering the chevron while hidden only peeks until pointer + focus
   // leave the chevron/nav area for 1s. The sidebar itself is unaffected.

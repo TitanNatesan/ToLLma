@@ -60,13 +60,7 @@ from tollms.api.public_gateway._shared import (
     _replay_stored,
 )
 from tollms.core.deps import get_db
-from tollms.core.exceptions import (
-    AccountPendingDeletionError,
-    AuthenticationError,
-    ForbiddenError,
-)
 from tollms.core.sessions import client_meta as _request_client_meta
-from tollms.core.sessions import gateway_client_ip
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
 from tollms.services.api_keys.keys import KeyContext, authenticate, parse_bearer
@@ -118,8 +112,10 @@ def client_meta(request: Request) -> ClientMeta:
 
 
 def policy_client_ip(request: Request) -> str | None:
-    """Policy-grade client IP for key checks (XFF only behind a trusted peer)."""
-    return gateway_client_ip(request) or None
+    """Policy-grade client IP — delegate to canonical ``services.gateway.auth`` (BE-06)."""
+    from tollms.services.gateway import auth as _auth
+
+    return _auth.policy_client_ip(request)
 
 
 # --- execution delegates (implementation lives in _shared) ---
@@ -135,9 +131,10 @@ def _denied_result(decision) -> "DeniedResult":
 
 
 def _ip_allowed(ctx: KeyContext, ip_text: str | None) -> bool:
-    """Leave-behind delegate: implementation lives in _shared.py (verbatim, no logic change)."""
-    from tollms.api.public_gateway._shared import _ip_allowed as _impl
-    return _impl(ctx, ip_text)
+    """Delegate to canonical ``services.gateway.auth`` (BE-06; single IP-rule impl)."""
+    from tollms.services.gateway import auth as _auth
+
+    return _auth._ip_allowed(ctx, ip_text)
 
 
 def _deny_event(*,
@@ -146,9 +143,10 @@ def _deny_event(*,
     endpoint: str | None = None,
     retry_after: bool = False,
     status_code: int | None = None,) -> None:
-    """Leave-behind delegate: implementation lives in _shared.py (verbatim, no logic change)."""
-    from tollms.api.public_gateway._shared import _deny_event as _impl
-    return _impl(reason=reason, key_prefix=key_prefix, endpoint=endpoint, retry_after=retry_after, status_code=status_code)
+    """Delegate to canonical ``services.gateway.auth`` (BE-06; single deny-event impl)."""
+    from tollms.services.gateway import auth as _auth
+
+    return _auth._deny_event(reason=reason, key_prefix=key_prefix, endpoint=endpoint, retry_after=retry_after, status_code=status_code)
 
 
 def _provider_error_event(*,
@@ -159,31 +157,33 @@ def _provider_error_event(*,
 
 
 def api_key_required(request: Request, db: Session = Depends(get_db)) -> KeyContext:
-    """Authenticate `Authorization: Bearer` / `x-api-key` into a KeyContext."""
-    raw = parse_bearer(request.headers.get("authorization"), request.headers.get("x-api-key"))
-    if not raw:
-        _deny_event(reason="auth", status_code=401)
-        raise AuthenticationError("missing API key")
-    ctx = authenticate(db, raw)
-    if ctx is None:
-        _deny_event(reason="auth", status_code=401)
-        raise AuthenticationError("invalid API key")
-    if ctx.owner_is_deleted or not ctx.owner_is_active:
-        _deny_event(reason="owner", key_prefix=ctx.key_prefix, status_code=403)
-        raise ForbiddenError("API key owner account is disabled")
-    if ctx.owner_pending_deletion:
-        _deny_event(reason="pending", key_prefix=ctx.key_prefix, status_code=403)
-        raise AccountPendingDeletionError("Account scheduled for deletion.")
-    if not ctx.enabled:
-        _deny_event(reason="disabled", key_prefix=ctx.key_prefix, status_code=403)
-        raise ForbiddenError("API key is disabled")
-    if ctx.is_expired():
-        _deny_event(reason="expired", key_prefix=ctx.key_prefix, status_code=403)
-        raise ForbiddenError("API key is expired")
-    if not _ip_allowed(ctx, policy_client_ip(request)):
-        _deny_event(reason="ip", key_prefix=ctx.key_prefix, status_code=403)
-        raise ForbiddenError("request blocked by API key IP rules")
-    return ctx
+    """Authenticate `Authorization: Bearer` / `x-api-key` into a KeyContext.
+
+    Single-impl delegate (BE-06): the gate lives in
+    ``services.gateway.auth.finish_key_context`` (fail-closed + 404-oracle
+    preserved — unknown keys 401 here, out-of-scope models 404 in
+    ``_prepare``). The client IP resolves through this module's
+    ``policy_client_ip`` seam (default: canonical) so the long-standing
+    ``pg_service.policy_client_ip`` test patch surface stays effective.
+    """
+    from tollms.services.gateway import auth as _auth
+
+    # Module-global seams: tests stub `service.authenticate` /
+    # `service.policy_client_ip`; the gate itself stays single-impl in
+    # `auth.finish_key_context`, with the IP resolving lazy-LAST (a 401 never
+    # pays for IP resolution, matching the historical gate order).
+    raw = parse_bearer(
+        request.headers.get("authorization"), request.headers.get("x-api-key"))
+    return _auth.finish_key_context(
+        authenticate(db, raw) if raw else None, raw, lambda: policy_client_ip(request),
+    )
+
+
+# BE-16 note: the key-authenticated ``/v1`` edge deliberately exposes no
+# attachment endpoints — gateway media/model calls carry inline payload bytes
+# (translators), never attachment rows. Session-authenticated uploads live at
+# ``/api/v1/chat/attachments`` (workspace plane); the gateway deployable
+# mounts that router so chat + uploads stay co-located on the edge.
 
 
 # --- logging / usage helpers ------------------------------------------------------------------

@@ -83,22 +83,30 @@ def test_backend_rag_defaults_are_internal(monkeypatch):
 
 
 def test_url_env_fallbacks(monkeypatch):
-    """Canonical *_BASE_URL wins; legacy *_URL is the fallback; empty is unset."""
+    """Canonical *_BASE_URL wins; legacy *_URL is the fallback; empty canonical
+    means the internal default (config._empty_url_uses_default), never a
+    fallthrough to the legacy alias."""
     from tollms.services.embeddings import client as embd_mod
     from tollms.services.ocr import client as ocr_mod
 
-    monkeypatch.setenv("EMBEDDING_BASE_URL", "http://custom-embd:8002")
-    monkeypatch.setenv("EMBD_URL", "http://legacy-embd:8002")
-    monkeypatch.setenv("OCR_BASE_URL", "http://custom-ocr:8003")
-    monkeypatch.setenv("OCR_URL", "http://legacy-ocr:8003")
-    assert embd_mod._base_url() == "http://custom-embd:8002"
-    assert ocr_mod.OcrClient()._base_url == "http://custom-ocr:8003"
-    monkeypatch.delenv("EMBEDDING_BASE_URL")
-    monkeypatch.delenv("OCR_BASE_URL")
-    assert embd_mod._base_url() == "http://legacy-embd:8002"
-    assert ocr_mod.OcrClient()._base_url == "http://legacy-ocr:8003"
-    monkeypatch.setenv("OCR_BASE_URL", "")
-    assert ocr_mod.OcrClient()._base_url == "http://legacy-ocr:8003"
+    try:
+        monkeypatch.setenv("EMBEDDING_BASE_URL", "http://custom-embd:8002")
+        monkeypatch.setenv("EMBD_URL", "http://legacy-embd:8002")
+        monkeypatch.setenv("OCR_BASE_URL", "http://custom-ocr:8003")
+        monkeypatch.setenv("OCR_URL", "http://legacy-ocr:8003")
+        get_settings.cache_clear()  # Settings is lru_cached: re-read the env
+        assert embd_mod._base_url() == "http://custom-embd:8002"
+        assert ocr_mod.OcrClient()._base_url == "http://custom-ocr:8003"
+        monkeypatch.delenv("EMBEDDING_BASE_URL")
+        monkeypatch.delenv("OCR_BASE_URL")
+        get_settings.cache_clear()
+        assert embd_mod._base_url() == "http://legacy-embd:8002"
+        assert ocr_mod.OcrClient()._base_url == "http://legacy-ocr:8003"
+        monkeypatch.setenv("OCR_BASE_URL", "")
+        get_settings.cache_clear()
+        assert ocr_mod.OcrClient()._base_url == "http://ocr:8003"
+    finally:
+        get_settings.cache_clear()
 
 
 def test_no_legacy_model_strings_in_rag_path():

@@ -4,6 +4,17 @@
 
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+/// Minted JWT lifetime (seconds). The Python receiver
+/// (`tollms/api/internal_auth.py`) applies a matching 60s exp leeway.
+pub const SERVICE_TOKEN_TTL_SECONDS: i64 = 60;
+/// Reuse window for a cached token: half the TTL, so even a token taken at the
+/// margin has ≥30s left when the receiver's clock runs ahead.
+pub const SERVICE_TOKEN_REUSE_SECONDS: u64 = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceClaims {
@@ -16,7 +27,7 @@ pub fn mint_service_token(service: &str, secret: &str) -> Result<String, AppErro
     use jsonwebtoken::{encode, EncodingKey, Header};
     let claims = ServiceClaims {
         sub: service.into(),
-        exp: (chrono::Utc::now().timestamp() + 60) as usize,
+        exp: (chrono::Utc::now().timestamp() + SERVICE_TOKEN_TTL_SECONDS) as usize,
     };
     encode(
         &Header::default(),
@@ -36,9 +47,89 @@ pub fn verify_service_token(token: &str, secret: &str) -> Result<ServiceClaims, 
         .map_err(|_| AppError::unauthenticated("unknown service caller"))
 }
 
+struct CachedToken {
+    token: String,
+    minted_at: Instant,
+}
+
+/// Cached short-lived service JWT for internal calls.
+///
+/// A blank `SERVICE_JWT_SECRET` leaves this unconfigured: callers keep the
+/// shared `INTERNAL_SERVICE_TOKEN` bearer (no regression). The secret and the
+/// minted token never appear in `Debug` output or errors.
+#[derive(Clone, Default)]
+pub struct ServiceTokenSource {
+    secret: Option<String>,
+    cached: Arc<Mutex<Option<CachedToken>>>,
+}
+
+impl std::fmt::Debug for ServiceTokenSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the secret, never the cached token.
+        f.debug_struct("ServiceTokenSource")
+            .field("configured", &self.secret.is_some())
+            .finish()
+    }
+}
+
+impl ServiceTokenSource {
+    pub fn new(secret: &str) -> Self {
+        let secret = secret.trim();
+        Self {
+            secret: (!secret.is_empty()).then(|| secret.to_string()),
+            cached: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.secret.is_some()
+    }
+
+    /// Bearer for one internal call: a cached (≤30s old) or freshly minted
+    /// service JWT when configured, else `None` so the caller falls back to
+    /// the shared internal token.
+    pub fn bearer(&self, service: &str) -> Result<Option<String>, AppError> {
+        self.bearer_at(service, Instant::now())
+    }
+
+    fn bearer_at(&self, service: &str, now: Instant) -> Result<Option<String>, AppError> {
+        let Some(secret) = self.secret.as_deref() else {
+            return Ok(None);
+        };
+        let mut cached = self
+            .cached
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(entry) = cached.as_ref() {
+            if now.saturating_duration_since(entry.minted_at)
+                < std::time::Duration::from_secs(SERVICE_TOKEN_REUSE_SECONDS)
+            {
+                return Ok(Some(entry.token.clone()));
+            }
+        }
+        let token = mint_service_token(service, secret)?;
+        *cached = Some(CachedToken {
+            token: token.clone(),
+            minted_at: now,
+        });
+        Ok(Some(token))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    fn claims_of(token: &str, secret: &str) -> ServiceClaims {
+        use jsonwebtoken::{decode, DecodingKey, Validation};
+        let mut v = Validation::new(jsonwebtoken::Algorithm::HS256);
+        v.validate_exp = false;
+        decode::<ServiceClaims>(token, &DecodingKey::from_secret(secret.as_bytes()), &v)
+            .unwrap()
+            .claims
+    }
+
     #[test]
     fn roundtrip_and_reject_unknown() {
         let t = mint_service_token("gateway/0.1.0", "secret").unwrap();
@@ -46,5 +137,61 @@ mod tests {
         assert_eq!(c.sub, "gateway/0.1.0");
         assert!(verify_service_token(&t, "wrong").is_err());
         assert!(verify_service_token("garbage", "secret").is_err());
+    }
+
+    #[test]
+    fn minted_claims_are_sub_and_exp_within_the_ttl() {
+        let t = mint_service_token("gateway/0.1.0", "secret").unwrap();
+        let c = claims_of(&t, "secret");
+        assert_eq!(c.sub, "gateway/0.1.0");
+        // exp is at most now+60 (the receiver's contract) and still in the future.
+        let now = chrono::Utc::now().timestamp();
+        assert!(c.exp as i64 <= now + SERVICE_TOKEN_TTL_SECONDS);
+        assert!(c.exp as i64 > now);
+        // The receiver's HS256 gate accepts exactly this shape.
+        assert_eq!(verify_service_token(&t, "secret").unwrap().sub, c.sub);
+    }
+
+    #[test]
+    fn cached_token_reuses_within_the_margin_and_remints_at_it() {
+        let src = ServiceTokenSource::new("secret");
+        let t0 = Instant::now();
+        let first = src.bearer_at("gateway/0.1.0", t0).unwrap().unwrap();
+        // Still ≤29s old: reuse the same JWT (no second mint).
+        assert_eq!(
+            src.bearer_at("gateway/0.1.0", t0 + Duration::from_secs(29))
+                .unwrap()
+                .unwrap(),
+            first
+        );
+        // At the 30s margin it must re-mint: a cached token never carries
+        // less than half its TTL.
+        let remint_at = t0 + Duration::from_secs(SERVICE_TOKEN_REUSE_SECONDS);
+        let second = src.bearer_at("gateway/0.1.0", remint_at).unwrap().unwrap();
+        assert_eq!(
+            src.cached.lock().unwrap().as_ref().unwrap().minted_at,
+            remint_at
+        );
+        assert_eq!(claims_of(&second, "secret").sub, "gateway/0.1.0");
+    }
+
+    #[test]
+    fn unconfigured_secret_yields_no_bearer() {
+        for blank in ["", "   "] {
+            let src = ServiceTokenSource::new(blank);
+            assert!(!src.is_configured());
+            assert!(src.bearer("gateway/0.1.0").unwrap().is_none());
+            assert!(src.cached.lock().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn debug_never_leaks_the_secret_or_the_token() {
+        let src = ServiceTokenSource::new("super-secret");
+        let token = src.bearer("gateway/0.1.0").unwrap().unwrap();
+        let dbg = format!("{src:?}");
+        assert!(!dbg.contains("super-secret"), "secret leaked: {dbg}");
+        assert!(!dbg.contains(&token), "token leaked: {dbg}");
+        assert!(dbg.contains("configured"));
     }
 }

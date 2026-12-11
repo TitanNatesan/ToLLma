@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useRef } from "react";
+import React, { memo, useMemo, useState, useRef } from "react";
 import ReactMarkdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import rehypeKatex from "rehype-katex";
@@ -604,7 +604,16 @@ function RichTable({ children }: { children: React.ReactNode }) {
   );
 }
 
-export function ResponseMarkdown({
+// Stable plugin identities: a new array on every render would hand
+// react-markdown fresh inputs even when nothing changed.
+const REMARK_PLUGINS = [remarkGfm, remarkMath];
+
+/**
+ * Memoized on (content, isStreaming, sources): react-markdown re-parses its
+ * whole input on every render, so a parent re-render with unchanged props
+ * must not reach the parser. During streaming only a changed delta re-parses.
+ */
+export const ResponseMarkdown = memo(function ResponseMarkdown({
   content,
   isStreaming,
   sources,
@@ -613,14 +622,23 @@ export function ResponseMarkdown({
   isStreaming?: boolean;
   sources?: CitationSource[];
 }) {
-  const sourceMap = new Map((sources ?? []).map((source) => [source.index, source]));
+  const sourceMap = useMemo(
+    () => new Map((sources ?? []).map((source) => [source.index, source])),
+    [sources],
+  );
   // Models emit \(...\) / \[...\] math; remark-math only parses $...$.
-  const normalized = normalizeMathDelimiters(content);
+  const normalized = useMemo(() => normalizeMathDelimiters(content), [content]);
+  const rehypePlugins = useMemo<
+    React.ComponentProps<typeof ReactMarkdown>["rehypePlugins"]
+  >(
+    () => [rehypeKatex, rehypeHighlight, [rehypeCitations, { maxIndex: sources?.length ?? 0 }]],
+    [sources?.length],
+  );
   return (
     <div className={cn("prose max-w-full break-words text-sm leading-[1.75]", isStreaming && "streaming-cursor")}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[rehypeKatex, rehypeHighlight, [rehypeCitations, { maxIndex: sources?.length ?? 0 }]]}
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={rehypePlugins}
         components={{
           pre: ({ children }) => {
             // Fenced block without a language tag: render a proper cell
@@ -770,4 +788,4 @@ export function ResponseMarkdown({
       </ReactMarkdown>
     </div>
   );
-}
+});

@@ -488,25 +488,33 @@ async fn stash_reservation<C: Cache>(
         .await;
 }
 
+/// Pop the request's reservation. Returns `((tokens, cost_micros), found)`:
+/// `found` distinguishes "nothing reserved" from a legitimately 0/0 slot so
+/// callers can prove a refund happened exactly once (Python returns bare
+/// `(0, 0)` on a miss, `limits.py:783-795`).
 async fn pop_reservation<C: Cache>(
     cache: &C,
     ctx: &KeyContext,
     provider_id: &str,
     model_id: &str,
     request_id: Option<&str>,
-) -> (i64, i64) {
+) -> ((i64, i64), bool) {
     let key = reservation_key(&ctx.key_id, provider_id, model_id, request_id);
+    // Atomic fetch-and-delete (Python `_pop_reservation` GETDEL): one round
+    // trip, so a concurrent settle and refund can never both pop the slot.
     let data: Option<serde_json::Value> = cache
-        .get(&key)
+        .getdel(&key)
         .await
         .and_then(|s| serde_json::from_str(&s).ok());
-    cache.del(&key).await;
     match data {
         Some(v) => (
-            v.get("tokens").and_then(|t| t.as_i64()).unwrap_or(0),
-            v.get("cost_micros").and_then(|t| t.as_i64()).unwrap_or(0),
+            (
+                v.get("tokens").and_then(|t| t.as_i64()).unwrap_or(0),
+                v.get("cost_micros").and_then(|t| t.as_i64()).unwrap_or(0),
+            ),
+            true,
         ),
-        None => (0, 0),
+        None => ((0, 0), false),
     }
 }
 
@@ -571,11 +579,22 @@ async fn post_call_budget_check<C: Cache>(
         org_key = org_spend_key(org_id);
         candidates.push(("org_budget", org_key, org_max_spend));
     }
-    for (reason, key, limit) in candidates {
-        let Some(limit) = limit else { continue };
-        let Some(cur) = read_counter(cache, &key).await else {
-            continue;
-        }; // unreadable: nothing to enforce
+    let wanted: Vec<(&str, String, &Decimal)> = candidates
+        .into_iter()
+        .filter_map(|(reason, key, limit)| limit.map(|l| (reason, key, l)))
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let keys: Vec<String> = wanted.iter().map(|(_, key, _)| key.clone()).collect();
+    let currents = cache.read_many(&keys).await;
+    for (i, (reason, key, limit)) in wanted.iter().enumerate() {
+        // Unreadable counter: nothing to enforce (fail open).
+        let cur = match &currents {
+            Some(values) => values.get(i).copied().flatten(),
+            None => read_counter(cache, key).await, // degraded: identical per-key reads
+        };
+        let Some(cur) = cur else { continue };
         if cur > to_micros(Some(limit)) {
             flag_overbudget(cache, ctx, reason, now).await;
             return;
@@ -639,6 +658,9 @@ pub async fn check_request<C: Cache>(
 }
 
 /// `record_usage`: reconcile the reservation with actuals. Never raises.
+/// Returns whether a reservation was found (and therefore reconciled): the
+/// 0/0 refund path uses it to prove exactly-once release; callers that only
+/// settle normally ignore it.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_usage<C: Cache>(
     cache: &C,
@@ -650,32 +672,36 @@ pub async fn record_usage<C: Cache>(
     request_id: Option<&str>,
     org_max_spend: Option<&Decimal>,
     now: &DateTime<Utc>,
-) {
+) -> bool {
     let actual_tokens = tokens.max(0);
     let actual_micros = to_micros(Some(cost));
-    let (reserved_tokens, reserved_micros) =
+    let ((reserved_tokens, reserved_micros), had_reservation) =
         pop_reservation(cache, ctx, provider_id, model_id, request_id).await;
     let delta_tokens = actual_tokens - reserved_tokens;
     let delta_micros = actual_micros - reserved_micros;
     let epoch = now.timestamp();
+    // One pipeline for every reconciliation delta (Python `record_usage`):
+    // positive deltas carry their window TTL, negative ones never do.
+    let mut items: Vec<(String, i64, Option<u64>)> = vec![];
+    let mut add = |key: String, delta: i64, ttl: Option<u64>| {
+        if delta != 0 {
+            items.push((key, delta, if delta > 0 { ttl } else { None }));
+        }
+    };
     if delta_tokens != 0 {
         if ctx.policy.tpm.is_some() {
-            apply_delta(
-                cache,
-                &window_key(&ctx.key_id, "tpm", epoch, 60, None),
+            add(
+                window_key(&ctx.key_id, "tpm", epoch, 60, None),
                 delta_tokens,
                 Some(60),
-            )
-            .await;
+            );
         }
         if ctx.policy.tpd.is_some() {
-            apply_delta(
-                cache,
-                &window_key(&ctx.key_id, "tpd", epoch, 86400, None),
+            add(
+                window_key(&ctx.key_id, "tpd", epoch, 86400, None),
                 delta_tokens,
                 Some(86400),
-            )
-            .await;
+            );
         }
     }
     let ov = model_override(ctx, provider_id, model_id).cloned();
@@ -683,49 +709,40 @@ pub async fn record_usage<C: Cache>(
         if let Some(o) = &ov {
             if o.tpm.is_some() {
                 let scope = model_scope(provider_id, model_id);
-                apply_delta(
-                    cache,
-                    &window_key(&ctx.key_id, "tpm", epoch, 60, Some(&scope)),
+                add(
+                    window_key(&ctx.key_id, "tpm", epoch, 60, Some(&scope)),
                     delta_tokens,
                     Some(60),
-                )
-                .await;
+                );
             }
         }
     }
     if delta_micros != 0 {
         if ctx.policy.max_budget_usd.is_some() {
-            apply_delta(
-                cache,
-                &spend_key(&ctx.key_id, ctx.policy.budget_reset_days, now),
+            add(
+                spend_key(&ctx.key_id, ctx.policy.budget_reset_days, now),
                 delta_micros,
                 period_ttl(ctx.policy.budget_reset_days),
-            )
-            .await;
+            );
         }
         if ctx.policy.daily_spend_limit.is_some() {
-            apply_delta(
-                cache,
-                &daily_spend_key(&ctx.key_id, now),
+            add(
+                daily_spend_key(&ctx.key_id, now),
                 delta_micros,
                 Some(DAILY_TTL),
-            )
-            .await;
+            );
         }
         if ctx.policy.monthly_spend_limit.is_some() {
-            apply_delta(
-                cache,
-                &monthly_spend_key(&ctx.key_id, now),
+            add(
+                monthly_spend_key(&ctx.key_id, now),
                 delta_micros,
                 Some(MONTHLY_TTL),
-            )
-            .await;
+            );
         }
         if let Some(o) = &ov {
             if o.max_budget.is_some() {
-                apply_delta(
-                    cache,
-                    &model_spend_key(
+                add(
+                    model_spend_key(
                         &ctx.key_id,
                         provider_id,
                         model_id,
@@ -734,12 +751,31 @@ pub async fn record_usage<C: Cache>(
                     ),
                     delta_micros,
                     period_ttl(ctx.policy.budget_reset_days),
-                )
-                .await;
+                );
             }
         }
         if let Some(org_id) = &ctx.org_id {
-            apply_delta(cache, &org_spend_key(org_id), delta_micros, None).await;
+            add(org_spend_key(org_id), delta_micros, None);
+        }
+    }
+    if !items.is_empty() {
+        match cache.incr_many(&items).await {
+            Some(values) => {
+                // One round-trip clamp of counters over-refunded below zero.
+                let zeros: Vec<String> = items
+                    .iter()
+                    .zip(values)
+                    .filter(|((_, delta, _), value)| *delta < 0 && value.is_some_and(|v| v < 0))
+                    .map(|((key, _, _), _)| key.clone())
+                    .collect();
+                cache.set_many_zero(&zeros).await;
+            }
+            None => {
+                // Degraded path: identical per-key deltas (Python fallback).
+                for (key, delta, ttl) in &items {
+                    apply_delta(cache, key, *delta, *ttl).await;
+                }
+            }
         }
     }
     post_call_budget_check(
@@ -752,6 +788,7 @@ pub async fn record_usage<C: Cache>(
         org_max_spend,
     )
     .await;
+    had_reservation
 }
 
 pub async fn current_spend<C: Cache>(cache: &C, ctx: &KeyContext, now: &DateTime<Utc>) -> Decimal {
@@ -761,7 +798,9 @@ pub async fn current_spend<C: Cache>(cache: &C, ctx: &KeyContext, now: &DateTime
     )
     .await
     {
-        Some(micros) => Decimal::from(micros) / Decimal::from(MICROS_PER_USD),
+        // Scale-6 like Python `Decimal(micros) * Decimal("0.000001")`: keeps
+        // `str()` byte-identical for `/v1/me` (`service.py:313`).
+        Some(micros) => Decimal::new(micros, 6),
         None => Decimal::ZERO,
     }
 }
@@ -789,6 +828,7 @@ mod tests {
             owner_is_active: true,
             owner_is_deleted: false,
             owner_pending_deletion: false,
+            org_max_spend_usd: None,
         }
     }
     fn now() -> DateTime<Utc> {
@@ -874,6 +914,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn org_cap_is_strictly_over_the_limit_and_none_never_denies() {
+        let c = MemoryCache::new();
+        let ctx = KeyContext {
+            org_id: Some("o1".into()),
+            ..ctx_with(crate::providers::KeyPolicy::default())
+        };
+        // No cap: a huge estimate never denies on the org dimension.
+        let d = check_request(
+            &c,
+            &ctx,
+            "p",
+            "m",
+            0,
+            &Decimal::from_str("999").unwrap(),
+            Some("r0"),
+            None,
+            &now(),
+        )
+        .await;
+        assert!(d.allowed);
+        // At the limit (spent 0 + estimate == cap) is allowed: the deny is
+        // strictly `spent + estimate > limit`, never `>=`.
+        let cap = Decimal::from_str("10").unwrap();
+        let d = check_request(
+            &c,
+            &ctx,
+            "p",
+            "m",
+            0,
+            &Decimal::from_str("10").unwrap(),
+            Some("r1"),
+            Some(&cap),
+            &now(),
+        )
+        .await;
+        assert!(d.allowed);
+        // One micro over the cap → deny 403 org_budget.
+        let d = check_request(
+            &c,
+            &ctx,
+            "p",
+            "m",
+            0,
+            &Decimal::from_str("0.000001").unwrap(),
+            Some("r2"),
+            Some(&cap),
+            &now(),
+        )
+        .await;
+        assert!(!d.allowed);
+        assert_eq!(d.reason.as_deref(), Some("org_budget"));
+        assert_eq!(d.status_code, 403);
+    }
+
+    #[tokio::test]
+    async fn model_permission_override_keys_on_row_uuid_not_label() {
+        use crate::providers::ModelPermission;
+        let c = MemoryCache::new();
+        let provider = "44444444-4444-4444-8444-444444444444";
+        let model = "55555555-5555-4555-8555-555555555555";
+        let mut ctx = ctx_with(crate::providers::KeyPolicy::default());
+        ctx.model_permissions = vec![ModelPermission {
+            provider_id: Some(provider.into()),
+            model_id: Some(model.into()),
+            enabled: true,
+            rpm: Some(1),
+            ..Default::default()
+        }];
+        // Canonical row UUIDs match the override: second check denies.
+        assert!(
+            check_request(
+                &c,
+                &ctx,
+                provider,
+                model,
+                0,
+                &Decimal::ZERO,
+                Some("r1"),
+                None,
+                &now()
+            )
+            .await
+            .allowed
+        );
+        let d = check_request(
+            &c,
+            &ctx,
+            provider,
+            model,
+            0,
+            &Decimal::ZERO,
+            Some("r2"),
+            None,
+            &now(),
+        )
+        .await;
+        assert!(!d.allowed);
+        assert_eq!(d.reason.as_deref(), Some("model_rpm"));
+        // A display label never matches the UUID-keyed row (separate scope).
+        let d = check_request(
+            &c,
+            &ctx,
+            "default",
+            "m",
+            0,
+            &Decimal::ZERO,
+            Some("r3"),
+            None,
+            &now(),
+        )
+        .await;
+        assert!(d.allowed);
+    }
+
+    #[tokio::test]
     async fn record_usage_reconciles_delta_and_flags_overbudget() {
         let c = MemoryCache::new();
         let ctx = ctx_with(crate::providers::KeyPolicy {
@@ -925,5 +1080,190 @@ mod tests {
         .await;
         assert!(!d2.allowed);
         assert_eq!(d2.status_code, 403);
+    }
+
+    /// Delegating cache that refuses the batch primitives: exercises the
+    /// degraded per-key path (Python fallback) over identical MemoryCache state.
+    #[derive(Clone)]
+    struct NoBatch(MemoryCache);
+
+    #[async_trait::async_trait]
+    impl Cache for NoBatch {
+        async fn get(&self, key: &str) -> Option<String> {
+            self.0.get(key).await
+        }
+        async fn getdel(&self, key: &str) -> Option<String> {
+            self.0.getdel(key).await
+        }
+        async fn incr_by(&self, key: &str, amount: i64, ttl_secs: Option<u64>) -> Option<i64> {
+            self.0.incr_by(key, amount, ttl_secs).await
+        }
+        async fn incr_many(&self, _: &[(String, i64, Option<u64>)]) -> Option<Vec<Option<i64>>> {
+            None
+        }
+        async fn read_many(&self, _: &[String]) -> Option<Vec<Option<i64>>> {
+            None
+        }
+        async fn set_many_zero(&self, keys: &[String]) {
+            for key in keys {
+                self.0.set_keep_ttl(key, "0").await;
+            }
+        }
+        async fn set_nx(&self, key: &str, value: &str, ttl_secs: u64) -> Option<bool> {
+            self.0.set_nx(key, value, ttl_secs).await
+        }
+        async fn set(&self, key: &str, value: &str, ttl_secs: Option<u64>) {
+            self.0.set(key, value, ttl_secs).await
+        }
+        async fn set_keep_ttl(&self, key: &str, value: &str) {
+            self.0.set_keep_ttl(key, value).await
+        }
+        async fn del(&self, key: &str) {
+            self.0.del(key).await
+        }
+        async fn ping(&self) -> bool {
+            self.0.ping().await
+        }
+    }
+
+    /// One reserve+settle flow; returns (budget spend, tpm window, daily spend).
+    async fn reserve_settle<C: Cache>(c: &C) -> (Decimal, Option<i64>, Option<i64>) {
+        let ctx = ctx_with(crate::providers::KeyPolicy {
+            tpm: Some(1000),
+            max_budget_usd: Some(Decimal::from(5)),
+            daily_spend_limit: Some(Decimal::from(10)),
+            ..Default::default()
+        });
+        let now = now();
+        let d = check_request(
+            c,
+            &ctx,
+            "p",
+            "m",
+            100,
+            &Decimal::from(4),
+            Some("r1"),
+            None,
+            &now,
+        )
+        .await;
+        assert!(d.allowed);
+        assert!(
+            record_usage(
+                c,
+                &ctx,
+                50,
+                &Decimal::from(2),
+                "p",
+                "m",
+                Some("r1"),
+                None,
+                &now
+            )
+            .await
+        );
+        let epoch = now.timestamp();
+        (
+            current_spend(c, &ctx, &now).await,
+            read_counter(c, &window_key(&ctx.key_id, "tpm", epoch, 60, None)).await,
+            read_counter(c, &daily_spend_key(&ctx.key_id, &now)).await,
+        )
+    }
+
+    #[tokio::test]
+    async fn reconciliation_batch_matches_per_key_fallback() {
+        let batched = reserve_settle(&MemoryCache::new()).await;
+        let fallback = reserve_settle(&NoBatch(MemoryCache::new())).await;
+        assert_eq!(batched, (Decimal::from(2), Some(50), Some(2_000_000)));
+        assert_eq!(batched, fallback, "pipeline and degraded path must agree");
+    }
+
+    #[tokio::test]
+    async fn over_refund_clamps_at_zero_in_both_paths() {
+        async fn clamp_flow<C: Cache>(c: &C) -> Option<i64> {
+            let ctx = ctx_with(crate::providers::KeyPolicy {
+                max_budget_usd: Some(Decimal::from(10)),
+                ..Default::default()
+            });
+            let now = now();
+            let d = check_request(
+                c,
+                &ctx,
+                "p",
+                "m",
+                0,
+                &Decimal::from(4),
+                Some("r1"),
+                None,
+                &now,
+            )
+            .await;
+            assert!(d.allowed);
+            // Counter dropped below the reservation (another writer): the
+            // refund must clamp at zero, never go negative.
+            let key = spend_key(&ctx.key_id, ctx.policy.budget_reset_days, &now);
+            c.set(&key, "1", None).await;
+            record_usage(c, &ctx, 0, &Decimal::ZERO, "p", "m", Some("r1"), None, &now).await;
+            read_counter(c, &key).await
+        }
+        assert_eq!(clamp_flow(&MemoryCache::new()).await, Some(0));
+        assert_eq!(clamp_flow(&NoBatch(MemoryCache::new())).await, Some(0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_refunds_pop_the_reservation_once() {
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+        let c = MemoryCache::new();
+        let ctx = ctx_with(crate::providers::KeyPolicy {
+            max_budget_usd: Some(Decimal::from(10)),
+            ..Default::default()
+        });
+        let now = now();
+        let d = check_request(
+            &c,
+            &ctx,
+            "p",
+            "m",
+            0,
+            &Decimal::from(5),
+            Some("r1"),
+            None,
+            &now,
+        )
+        .await;
+        assert!(d.allowed);
+        let racers = 8;
+        let barrier = Arc::new(Barrier::new(racers));
+        let mut handles = vec![];
+        for _ in 0..racers {
+            let (c, ctx, now, barrier) = (c.clone(), ctx.clone(), now, barrier.clone());
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                record_usage(
+                    &c,
+                    &ctx,
+                    0,
+                    &Decimal::ZERO,
+                    "p",
+                    "m",
+                    Some("r1"),
+                    None,
+                    &now,
+                )
+                .await
+            }));
+        }
+        let mut wins = 0;
+        for h in handles {
+            wins += usize::from(h.await.unwrap());
+        }
+        // GETDEL hands the slot to exactly one racer: no double refund.
+        assert_eq!(wins, 1, "exactly one racer pops the reservation");
+        assert_eq!(
+            current_spend(&c, &ctx, &now).await,
+            Decimal::ZERO,
+            "spend refunded exactly once"
+        );
     }
 }

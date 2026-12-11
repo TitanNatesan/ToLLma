@@ -48,7 +48,7 @@ import type {
   UserPreferences,
   ValidationResult,
 } from "@/types";
-import { getAccessToken, setStoredAccessToken, useAuthStore } from "@/store/auth";
+import { useAuthStore } from "@/store/auth";
 import { useChatKeyStore } from "@/app/components/chat/chatKeyStore";
 
 // Server components resolve BACKEND_URL (service name); client components use
@@ -84,21 +84,24 @@ export class ApiError extends Error {
   }
 }
 
-/** Token persistence for the shared refresh: "both" (storage + store — the
- *  api/apiKeys/budgets/guardrails contract) vs "store" (auth store only —
- *  the admin/trust contract, which never touches storage directly). */
+/**
+ * Refresh persistence mode. Cookie-only auth (FE-02): the session rotates
+ * via httpOnly `Set-Cookie` on `/auth/refresh`, so the mode is accepted for
+ * call-site compatibility and ignored.
+ */
 export type RefreshPersistMode = "both" | "store";
 
 /**
  * Single silent refresh against `/auth/refresh`. Returns whether the refresh
- * itself succeeded plus the new access token (persisted per `persist`, only
- * when present). No store reset here — callers reset only after their one
- * retry is exhausted, preserving the exact one-retry-then-reset contract.
+ * itself succeeded. The rotated session rides httpOnly cookies — a body
+ * `access_token`, when present, is deliberately ignored and never stored.
+ * No store reset here — callers reset only after their one retry is
+ * exhausted, preserving the exact one-retry-then-reset contract.
  * Never call for `/auth/*` paths (login/signup/refresh itself): `withRefresh`
  * guards those, and the stream path only calls this on gateway routes.
  */
 export async function refreshAccessToken(
-  persist: RefreshPersistMode = "both",
+  _persist: RefreshPersistMode = "both",
 ): Promise<{ ok: boolean; token: string | null }> {
   const refreshed = await fetch(`${apiBase()}/auth/refresh`, {
     method: "POST",
@@ -107,13 +110,14 @@ export async function refreshAccessToken(
     credentials: "include",
   }).catch(() => null);
   if (!refreshed?.ok) return { ok: false, token: null };
-  const data = (await refreshed.json().catch(() => null)) as { access_token?: string } | null;
-  const token = data?.access_token ?? null;
-  if (token) {
-    if (persist === "both") setStoredAccessToken(token);
-    useAuthStore.getState().setAccessToken(token);
+  // The refreshed session may belong to a different account than the one in
+  // memory: resync identity so setUser clears user-scoped caches on change.
+  try {
+    useAuthStore.getState().setUser(await getCurrentUser());
+  } catch {
+    // Profile fetch failure keeps its own 401 reset path.
   }
-  return { ok: true, token };
+  return { ok: true, token: null };
 }
 
 export interface WithRefreshOptions {
@@ -130,7 +134,7 @@ export interface WithRefreshOptions {
  * Shared authenticated fetch with one silent refresh-and-retry on 401. The
  * thin services (admin/apiKeys/budgets/guardrails/trust) delegate here
  * instead of owning a copy of the refresh block; behavior is parametrized,
- * not changed: same base URL, bearer + httpOnly-cookie credentials, one
+ * not changed: same base URL, httpOnly-cookie credentials, one
  * retry, then store reset. 403/verification refetch and Retry-After mapping
  * stay in `req` (api.ts-only behavior).
  */
@@ -147,10 +151,7 @@ export async function withRefresh<T>(
   if (init?.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  const token = getAccessToken();
-  if (token && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
+  // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
   const res = await fetch(`${apiBase()}${path}`, {
     cache: "no-store",
     credentials: "include", // httpOnly session cookies
@@ -181,7 +182,7 @@ export async function withRefresh<T>(
   return res.json() as Promise<T>;
 }
 
-/** Shared low-level request helper (auth headers, refresh-and-retry, envelope errors). */
+/** Shared low-level request helper (cookies, refresh-and-retry, envelope errors). */
 export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   return req<T>(path, init);
 }
@@ -191,10 +192,7 @@ async function req<T>(path: string, init?: RequestInit, retry = true): Promise<T
   if (init?.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  const token = getAccessToken();
-  if (token && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
+  // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
 
   const res = await fetch(`${apiBase()}${path}`, {
     cache: "no-store",
@@ -205,20 +203,8 @@ async function req<T>(path: string, init?: RequestInit, retry = true): Promise<T
   if (res.status === 204) return undefined as T;
   if (res.status === 401 && retry && !path.startsWith("/auth/")) {
     // Access token may have expired mid-session: one silent refresh, then retry.
-    const refreshed = await fetch(`${apiBase()}/auth/refresh`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-      credentials: "include",
-    }).catch(() => null);
-    if (refreshed?.ok) {
-      const data = await refreshed.json().catch(() => null);
-      if (data?.access_token) {
-        setStoredAccessToken(data.access_token);
-        useAuthStore.getState().setAccessToken(data.access_token);
-      }
-      return req<T>(path, init, false);
-    }
+    const refreshed = await refreshAccessToken("both");
+    if (refreshed.ok) return req<T>(path, init, false);
     useAuthStore.getState().reset();
   }
   if (!res.ok) {
@@ -354,13 +340,10 @@ export const listConversationPage = async (
   if (search) q.set("search", search);
   q.set("limit", String(opts?.limit ?? 20));
   if (opts?.cursor) q.set("cursor", opts.cursor);
-  const headers = new Headers();
-  const token = getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
+  // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
   const res = await fetch(apiUrl(`/api/v1/conversations?${q.toString()}`), {
     cache: "no-store",
     credentials: "include",
-    headers,
     signal: opts?.signal,
   });
   const headerCursor = res.headers.get("X-Next-Cursor");
@@ -428,13 +411,11 @@ export function uploadChatAttachment(
   const form = new FormData();
   form.append("file", file, file.name);
   if (conversationId) form.append("conversation_id", conversationId);
-  const token = getAccessToken();
 
   return new Promise<UploadedAttachment>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `${apiBase()}/api/v1/chat/attachments`);
     xhr.withCredentials = true;
-    if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
     xhr.upload.onprogress = (e) => {
       if (onProgress && e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total);
     };
@@ -494,15 +475,10 @@ export async function streamChat(
 
 /** Refresh recovery: reattach to a running generation (snapshot + live). */
 export async function streamGeneration(generationId: string, cb: StreamCallbacks): Promise<void> {
-  const token = getAccessToken();
-  const headers: Record<string, string> = {};
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
-  }
+  // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
   let res: Response;
   try {
     res = await fetch(`${apiBase()}/api/v1/gateway/stream/${generationId}`, {
-      headers,
       signal: cb.signal,
       credentials: "include",
     });
@@ -547,11 +523,8 @@ export async function getGenerationByClientKey(clientKey: string): Promise<Activ
 }
 
 async function postStream(path: string, body: unknown, cb: StreamCallbacks): Promise<void> {
-  const token = getAccessToken();
+  // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
   const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
-  }
 
   let res: Response;
   try {
@@ -570,12 +543,11 @@ async function postStream(path: string, body: unknown, cb: StreamCallbacks): Pro
 
   // Handle 401 session expiration mid-use with silent refresh and a single retry
   if (res.status === 401) {
+    let refreshed = false;
     try {
-      const refreshed = await refreshAccessToken("both");
-      if (refreshed.ok) {
-        if (refreshed.token) {
-          headers["Authorization"] = `Bearer ${refreshed.token}`;
-        }
+      const result = await refreshAccessToken("both");
+      refreshed = result.ok;
+      if (result.ok) {
         res = await fetch(`${apiBase()}${path}`, {
           method: "POST",
           headers,
@@ -587,6 +559,9 @@ async function postStream(path: string, body: unknown, cb: StreamCallbacks): Pro
     } catch {
       // refresh failed; fall through to error handling
     }
+    // Refresh itself failed (not just the retry): session is gone, reset like
+    // req/withRefresh do.
+    if (!refreshed) useAuthStore.getState().reset();
   }
 
   await consumeStream(res, cb);
@@ -644,28 +619,17 @@ async function consumeStream(res: Response, cb: StreamCallbacks): Promise<void> 
 
 export type { ChatMessage };
 
-// --- auth (dual mode: httpOnly session cookies + Bearer token fallback) ---
+// --- auth (cookie-only: httpOnly session cookies + readable presence marker) ---
 
 export async function signup(email: string, password: string, fullName?: string): Promise<AuthResponse> {
-  const res = await post<AuthResponse>("/auth/signup", { email, password, full_name: fullName || null });
-  if (res.access_token) {
-    setStoredAccessToken(res.access_token);
-    useAuthStore.getState().setAccessToken(res.access_token);
-  }
-  return res;
+  return post<AuthResponse>("/auth/signup", { email, password, full_name: fullName || null });
 }
 
 export async function login(email: string, password: string): Promise<AuthResponse> {
-  const res = await post<AuthResponse>("/auth/login", { email, password });
-  if (res.access_token) {
-    setStoredAccessToken(res.access_token);
-    useAuthStore.getState().setAccessToken(res.access_token);
-  }
-  return res;
+  return post<AuthResponse>("/auth/login", { email, password });
 }
 
 export async function logout(): Promise<{ status: string }> {
-  setStoredAccessToken(null);
   useAuthStore.getState().reset();
   return post<{ status: string }>("/auth/logout", {});
 }
@@ -946,10 +910,8 @@ export async function downloadAnalyticsExport(
   format: "csv" | "json" | "xlsx",
 ): Promise<ExportResult> {
   const url = `${apiBase()}/api/v1/analytics/export?${analyticsQuery(params, { dataset, format })}`;
-  const headers: Record<string, string> = {};
-  const token = getAccessToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(url, { headers, credentials: "include", cache: "no-store" });
+  // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
+  const res = await fetch(url, { credentials: "include", cache: "no-store" });
   if (!res.ok) throw new ApiError(res.status, res.statusText, null, `export failed (${res.status})`);
   const blob = await res.blob();
   const disposition = res.headers.get("content-disposition") ?? "";
@@ -981,10 +943,8 @@ export const searchConversations = (
 };
 
 async function downloadFile(path: string, fallbackName: string): Promise<ExportResult> {
-  const headers: Record<string, string> = {};
-  const token = getAccessToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(`${apiBase()}${path}`, { headers, credentials: "include", cache: "no-store" });
+  // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
+  const res = await fetch(`${apiBase()}${path}`, { credentials: "include", cache: "no-store" });
   if (!res.ok) {
     const body = await res.text().catch(() => "");
     let data: unknown = body;
@@ -1018,8 +978,7 @@ export async function exportConversations(payload: {
   format: "md" | "json" | "pdf";
 }): Promise<ExportResult> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
-  const token = getAccessToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
+  // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
   const res = await fetch(`${apiBase()}/api/v1/exports/conversations`, {
     method: "POST",
     headers,

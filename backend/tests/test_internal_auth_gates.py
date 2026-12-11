@@ -23,8 +23,12 @@ Patterns follow ``tests/s1_verify_authz/test_authz_service_tokens.py:32-35``
 route list verified by grep over ``backend/src/tollms/api/**/internal.py``.
 """
 
+import base64
+import json
+import time
 import uuid
 
+import jwt
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -205,3 +209,189 @@ def test_summarize_missing_user_id_422(
                  "X-Request-ID": RID},
     )
     assert r.status_code == 422, (r.status_code, r.text)
+
+
+# ---------------------------------------------------------------------------
+# Service-JWT branch: ``tollms/api/internal_auth.py:69-106`` accepts short-lived
+# HS256 JWTs minted by the Rust edge (``SERVICE_JWT_SECRET``, claims ``{sub,
+# exp}``, 60s TTL, 60s leeway -- parity with ``rust/gateway/src/service_auth.rs``)
+# in addition to the shared token. Every case below is hermetic: test-only
+# secrets via ``monkeypatch.setenv`` and tokens minted with PyJWT.
+# ---------------------------------------------------------------------------
+
+SERVICE_SECRET = "sec01-service-jwt-secret"
+JWT_SUB = "gateway/0.1.0"
+_MISSING = object()
+
+
+def _mint_body() -> dict:
+    return {"provider_id": str(uuid.uuid4()), "request_id": RID,
+            "purpose": "sec01"}
+
+
+def _mint(client: TestClient, headers: dict):
+    return client.post("/internal/v1/credential-mint", json=_mint_body(),
+                       headers=headers)
+
+
+def _service_jwt(
+    secret: str = SERVICE_SECRET,
+    *,
+    alg: str = "HS256",
+    sub: object = JWT_SUB,
+    exp: object = 60,
+) -> str:
+    """Mint the Rust edge's ``{sub, exp}`` service JWT shape for gate tests."""
+    claims: dict = {}
+    if sub is not _MISSING:
+        claims["sub"] = sub
+    if exp is not _MISSING:
+        claims["exp"] = int(time.time()) + exp
+    return jwt.encode(claims, secret, algorithm=alg)
+
+
+def _b64url(part: dict) -> str:
+    raw = json.dumps(part, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def _alg_none_jwt() -> str:
+    """Unsigned token with a non-empty signature part so it stays JWT-shaped
+    (``internal_auth.py:69-71`` requires all three segments non-empty)."""
+    header = _b64url({"alg": "none", "typ": "JWT"})
+    payload = _b64url({"sub": JWT_SUB, "exp": int(time.time()) + 60})
+    return f"{header}.{payload}.unsigned"
+
+
+def test_service_jwt_accepted_bearer_and_x_internal_token(
+    gates_client: TestClient, user_factory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valid HS256 service JWT (sub gateway/0.1.0, exp now+60) passes the gate
+    through both header channels, with no shared token configured."""
+    monkeypatch.setenv("SERVICE_JWT_SECRET", SERVICE_SECRET)
+    monkeypatch.delenv("INTERNAL_SERVICE_TOKEN", raising=False)
+    user_factory()
+    token = _service_jwt()
+    for headers in ({"Authorization": f"Bearer {token}"},
+                    {"X-Internal-Token": token}):
+        r = _mint(gates_client, headers)
+        assert r.status_code == 200, (headers, r.status_code, r.text)
+
+
+def test_service_jwt_exp_leeway(
+    gates_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """exp 120s past -> 401 (beyond leeway); exp 30s past -> 200 (inside the
+    60s skew allowance, ``internal_auth.py:32-34,86``)."""
+    monkeypatch.setenv("SERVICE_JWT_SECRET", SERVICE_SECRET)
+    monkeypatch.delenv("INTERNAL_SERVICE_TOKEN", raising=False)
+    r = _mint(gates_client, {"Authorization": f"Bearer {_service_jwt(exp=-120)}"})
+    assert r.status_code == 401, r.text
+    r = _mint(gates_client, {"Authorization": f"Bearer {_service_jwt(exp=-30)}"})
+    assert r.status_code == 200, r.text
+
+
+def test_service_jwt_wrong_secret_401(
+    gates_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """JWT signed with a different secret -> 401."""
+    monkeypatch.setenv("SERVICE_JWT_SECRET", SERVICE_SECRET)
+    monkeypatch.delenv("INTERNAL_SERVICE_TOKEN", raising=False)
+    token = _service_jwt(secret="not-the-configured-secret")
+    r = _mint(gates_client, {"Authorization": f"Bearer {token}"})
+    assert r.status_code == 401, r.text
+
+
+def test_service_jwt_rejects_alg_none_and_hs512(
+    gates_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only HS256 is allowed: alg none and HS512 -> 401."""
+    monkeypatch.setenv("SERVICE_JWT_SECRET", SERVICE_SECRET)
+    monkeypatch.delenv("INTERNAL_SERVICE_TOKEN", raising=False)
+    for token in (_alg_none_jwt(), _service_jwt(alg="HS512")):
+        r = _mint(gates_client, {"Authorization": f"Bearer {token}"})
+        assert r.status_code == 401, (token, r.status_code, r.text)
+
+
+def test_service_jwt_requires_exp_and_nonempty_sub(
+    gates_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing exp, missing sub, empty sub, whitespace-only sub -> 401."""
+    monkeypatch.setenv("SERVICE_JWT_SECRET", SERVICE_SECRET)
+    monkeypatch.delenv("INTERNAL_SERVICE_TOKEN", raising=False)
+    tokens = (_service_jwt(exp=_MISSING), _service_jwt(sub=_MISSING),
+              _service_jwt(sub=""), _service_jwt(sub="   "))
+    for token in tokens:
+        r = _mint(gates_client, {"Authorization": f"Bearer {token}"})
+        assert r.status_code == 401, (token, r.status_code, r.text)
+
+
+def test_invalid_jwt_never_falls_through_to_shared_token(
+    gates_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A JWT-shaped token that fails JWT verification is 401 even when a
+    shared token is configured - it is never compared as the shared token."""
+    monkeypatch.setenv("SERVICE_JWT_SECRET", SERVICE_SECRET)
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TOKEN)
+    bad = _service_jwt(secret="wrong-secret")
+    r = _mint(gates_client, {"Authorization": f"Bearer {bad}"})
+    assert r.status_code == 401, r.text
+    # Sharpest form: even when the shared token IS the presented JWT string,
+    # the failed JWT branch must not fall through to the shared compare.
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", bad)
+    r = _mint(gates_client, {"Authorization": f"Bearer {bad}"})
+    assert r.status_code == 401, r.text
+
+
+def test_jwt_shaped_token_without_service_secret(
+    gates_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SERVICE_JWT_SECRET unset: JWT-shaped input is only a shared-token
+    candidate -> 401 on mismatch, 503 when no shared token is configured."""
+    monkeypatch.delenv("SERVICE_JWT_SECRET", raising=False)
+    garbage = _alg_none_jwt()
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TOKEN)
+    r = _mint(gates_client, {"Authorization": f"Bearer {garbage}"})
+    assert r.status_code == 401, r.text
+    monkeypatch.delenv("INTERNAL_SERVICE_TOKEN")
+    r = _mint(gates_client, {"Authorization": f"Bearer {garbage}"})
+    assert r.status_code == 503, r.text
+
+
+def test_blank_service_jwt_secret_behaves_as_unset(
+    gates_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blank/whitespace SERVICE_JWT_SECRET is unset (``internal_auth.py:41-44``):
+    a token signed with that literal whitespace secret must NOT verify."""
+    whitespace_secret = "  \t "
+    monkeypatch.setenv("SERVICE_JWT_SECRET", whitespace_secret)
+    token = _service_jwt(secret=whitespace_secret)
+    monkeypatch.delenv("INTERNAL_SERVICE_TOKEN", raising=False)
+    r = _mint(gates_client, {"Authorization": f"Bearer {token}"})
+    assert r.status_code == 503, r.text
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TOKEN)
+    r = _mint(gates_client, {"Authorization": f"Bearer {token}"})
+    assert r.status_code == 401, r.text
+
+
+def test_shared_token_still_accepted_with_service_secret_configured(
+    gates_client: TestClient, user_factory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: the shared token keeps working (both channels) even when
+    SERVICE_JWT_SECRET is configured - it is not JWT-shaped."""
+    monkeypatch.setenv("SERVICE_JWT_SECRET", SERVICE_SECRET)
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TOKEN)
+    user_factory()
+    for headers in ({"Authorization": f"Bearer {TOKEN}"},
+                    {"X-Internal-Token": TOKEN}):
+        r = _mint(gates_client, headers)
+        assert r.status_code == 200, (headers, r.status_code, r.text)
+
+
+def test_runtime_app_reexports_canonical_require_internal_auth() -> None:
+    """``apps/runtime_app/auth.py:10`` re-exports the same function object."""
+    from apps.runtime_app import auth as runtime_auth
+    from tollms.api import internal_auth
+
+    assert (runtime_auth.require_internal_auth
+            is internal_auth.require_internal_auth)

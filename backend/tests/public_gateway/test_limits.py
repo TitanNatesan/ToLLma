@@ -271,11 +271,9 @@ def test_limits_fail_open_on_cache_failure(monkeypatch: pytest.MonkeyPatch) -> N
     ctx = _ctx(KeyPolicy(rpm=1, tpm=1, max_budget_usd=Decimal("0.01")))
     pid, mid = uuid.uuid4(), uuid.uuid4()
 
-    def _boom(*args, **kwargs):
-        raise RuntimeError("valkey down")
-
-    monkeypatch.setattr(limits, "_incr_counter", _boom)
-    monkeypatch.setattr(limits, "_read_counter", lambda key: None)
+    # Cache down for every primitive: the batched fast path bails out and the
+    # legacy per-key path below it sees the same unavailable cache.
+    monkeypatch.setattr(limits, "_cache_call", lambda *args, **kwargs: None)
 
     decision = limits.check_request(
         ctx,
@@ -291,6 +289,7 @@ def test_limits_fail_open_on_cache_failure(monkeypatch: pytest.MonkeyPatch) -> N
 def test_budget_fails_closed_when_spend_counter_readable(monkeypatch: pytest.MonkeyPatch) -> None:
     ctx = _ctx(KeyPolicy(max_budget_usd=Decimal("0.10")))
     pid, mid = uuid.uuid4(), uuid.uuid4()
+    monkeypatch.setattr(limits, "_incr_many", lambda *a, **k: None)  # force the legacy path
     monkeypatch.setattr(limits, "_incr_counter", lambda *a, **k: None)
     monkeypatch.setattr(limits, "_read_counter", lambda key: 50_000)  # $0.05 already spent
 

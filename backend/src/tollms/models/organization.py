@@ -94,6 +94,7 @@ class Membership(SoftDeleteMixin, TimestampedModel):
             postgresql_where=text("is_deleted = false"),
         ),
         Index("ix_memberships_user", "user_id"),
+        Index("ix_memberships_org_id", "org_id"),
         Index("ix_memberships_state", "state"),
     )
 
@@ -112,6 +113,8 @@ class PermissionSet(SoftDeleteMixin, TimestampedModel):
     __table_args__ = (
         Index("uq_permission_sets_org_name", "org_id", "name", unique=True),
         Index("ix_permission_sets_org", "org_id"),
+        Index("ix_permission_sets_created_by", "created_by"),
+        Index("ix_permission_sets_updated_by", "updated_by"),
     )
 
     org_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id"), nullable=True)
@@ -138,7 +141,10 @@ class PermissionSetPermission(TimestampedModel):
 
 class MembershipPermissionSet(TimestampedModel):
     __tablename__ = "membership_permission_sets"
-    __table_args__ = (Index("uq_membership_sets", "membership_id", "set_id", unique=True),)
+    __table_args__ = (
+        Index("uq_membership_sets", "membership_id", "set_id", unique=True),
+        Index("ix_membership_permission_sets_set_id", "set_id"),
+    )
 
     membership_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("memberships.id"), nullable=False)
     set_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("permission_sets.id"), nullable=False)
@@ -218,6 +224,8 @@ class Invitation(SoftDeleteMixin, TimestampedModel):
         Index("uq_invitations_token", "token", unique=True),
         Index("ix_invitations_org_status", "org_id", "status"),
         Index("ix_invitations_email", "email"),
+        Index("ix_invitations_user_id", "user_id"),
+        Index("ix_invitations_invited_by", "invited_by"),
     )
 
     org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id"), nullable=False)
@@ -236,6 +244,7 @@ class AuditLog(TimestampedModel):
     __table_args__ = (
         Index("ix_audit_logs_org_time", "org_id", "created_at"),
         Index("ix_audit_logs_action", "action"),
+        Index("ix_audit_logs_actor_user_id", "actor_user_id"),
     )
 
     org_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id"), nullable=True)

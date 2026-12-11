@@ -137,6 +137,7 @@ class AbuseReport(SoftDeleteMixin, TimestampedModel):
         Index("ix_abuse_reports_org", "org_id"),
         Index("ix_abuse_reports_reporter", "reporter_user_id"),
         Index("ix_abuse_reports_created", "created_at"),
+        Index("ix_abuse_reports_assignee", "assignee"),
     )
 
     reporter_user_id: Mapped[uuid.UUID] = mapped_column(

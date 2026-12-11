@@ -2,12 +2,13 @@
 //! `from_openai_chat` / `from_responses` / `from_anthropic_messages`.
 //!
 //! Validation messages are verbatim (422 parity). `raw` carries the full
-//! body. Media fingerprints are kind/mime/len only — bytes never leave the
-//! adapter path, and the idempotency fingerprint hashes the fingerprint.
+//! body. Media parts carry the full base64 payload for provider-runtime
+//! (`MediaPartIn`); the idempotency fingerprint hashes only the derived
+//! kind/mime/len fingerprint, and `MediaPart`'s Debug redacts the bytes.
 
 use crate::{
     error::AppError,
-    upstream::{InvokeMessage, MediaFingerprint},
+    upstream::{InvokeMessage, MediaPart},
 };
 use serde_json::Value;
 
@@ -222,9 +223,9 @@ fn content_text(content: Option<&Value>, field: &str) -> Result<String, AppError
     }
 }
 
-/// `media_parts_from_openai` parity: data-URL images only; `len` is the
-/// base64 payload length (never the bytes).
-fn media_from_openai(content: Option<&Value>) -> Vec<MediaFingerprint> {
+/// `media_parts_from_openai` parity: data-URL images only. The full base64
+/// payload rides along; `MediaPart::fingerprint` derives kind/mime/len.
+fn media_from_openai(content: Option<&Value>) -> Vec<MediaPart> {
     let mut out = vec![];
     if let Some(Value::Array(blocks)) = content {
         for block in blocks {
@@ -243,14 +244,15 @@ fn media_from_openai(content: Option<&Value>) -> Vec<MediaFingerprint> {
                 if let Some(rest) = u.strip_prefix("data:") {
                     if let Some((header, data)) = rest.split_once(',') {
                         let mime = header.split(';').next().unwrap_or("").to_string();
-                        out.push(MediaFingerprint {
+                        out.push(MediaPart {
                             kind: "image".into(),
-                            mime: if mime.is_empty() {
+                            mime_type: if mime.is_empty() {
                                 "image/png".into()
                             } else {
                                 mime
                             },
-                            len: data.len() as i64,
+                            data_b64: data.to_string(),
+                            filename: String::new(),
                         });
                     }
                 }
@@ -488,19 +490,20 @@ fn anthropic_system(value: Option<&Value>) -> Result<Option<String>, AppError> {
 fn anthropic_image(
     block: &serde_json::Map<String, Value>,
     field: &str,
-) -> Result<Option<MediaFingerprint>, AppError> {
+) -> Result<Option<MediaPart>, AppError> {
     let source = block.get("source");
     match source {
         Some(Value::Object(s)) if s.get("type").and_then(|v| v.as_str()) == Some("base64") => {
             match s.get("data") {
-                Some(Value::String(d)) if !d.is_empty() => Ok(Some(MediaFingerprint {
+                Some(Value::String(d)) if !d.is_empty() => Ok(Some(MediaPart {
                     kind: "image".into(),
-                    mime: s
+                    mime_type: s
                         .get("media_type")
                         .and_then(|v| v.as_str())
                         .unwrap_or("image/png")
                         .to_string(),
-                    len: d.len() as i64,
+                    data_b64: d.clone(),
+                    filename: String::new(),
                 })),
                 _ => Err(AppError::validation(format!(
                     "{field}.source.data is required"
@@ -682,6 +685,26 @@ mod tests {
                 assert!(m.extra.is_object(), "message extra must be a dict");
             }
         }
+    }
+
+    #[test]
+    fn media_parts_carry_bytes_and_fingerprint_the_len() {
+        let data = "aGVsbG8="; // base64 "hello"
+        let body = serde_json::json!({
+            "model": "openai/gpt-4o-mini",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "see"},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{data}")}},
+            ]}],
+        });
+        let t = from_openai_chat(&body).unwrap();
+        let media = &t.messages[0].media;
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].mime_type, "image/png");
+        assert_eq!(media[0].data_b64, data);
+        let fp = media[0].fingerprint();
+        assert_eq!(fp.len, data.len() as i64);
+        assert_eq!(fp.mime, "image/png");
     }
 
     #[test]

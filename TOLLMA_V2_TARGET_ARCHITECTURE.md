@@ -1,3 +1,9 @@
+> **SUPERSEDED / HISTORICAL as of 2026-12-08.**
+>
+> Stale: states "Nothing here is implemented" and treats vector storage and embeddings as design-only, but Qdrant, `embd/`, `ocr/`, agents and knowledge bases have since shipped.
+>
+> Current canonical docs: `docs/architecture/FINAL_CODEBASE_ARCHITECTURE_AUDIT.md`, `docs/architecture/TOLLMA_TARGET_ARCHITECTURE.md`, `docs/quality/FINAL_RELEASE_READINESS_REPORT.md`; inference: `docs/architecture/inference/`.
+
 # ToLLma V2 Target Architecture
 
 > Status: DESIGN-ONLY (PROPOSED). Nothing here is implemented.

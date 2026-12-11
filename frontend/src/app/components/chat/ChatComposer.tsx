@@ -6,11 +6,12 @@ import { toast } from "@/lib/notify";
 import { toastApiError } from "@/lib/errors";
 import { useQueryClient } from "@tanstack/react-query";
 import { useChatStore } from "@/store/chat";
+import { useShallow } from "zustand/react/shallow";
 import { useChatKeyStore } from "./chatKeyStore";
 import { useOrgStore } from "@/store/org";
 import { useSettingsStore } from "@/store/settings";
 import { useModels, useProviders } from "@/hooks/useProviders";
-import { useAllChatKeyModels, useChatKeys, type KeyModelsEntry } from "@/hooks/useChatKeys";
+import { useChatKeys, type KeyModelsEntry } from "@/hooks/useChatKeys";
 import { Button } from "@/components/ui";
 import { isCompactCommand } from "./compact";
 import { ModelSelectorMenu } from "./ModelSelectorMenu";
@@ -63,6 +64,9 @@ export type { ChatSendPayload };
 
 interface ChatComposerProps {
   streaming: boolean;
+  /** Workspace-hoisted key->models entries (one query fan-out for the app). */
+  keyEntries: KeyModelsEntry[];
+  keyEntriesPending: boolean;
   disabled?: boolean;
   /** Kind of media on the conversation's last assistant message (if any).
    *  Informational only: the backend auto-resolves the edit reference, so
@@ -115,7 +119,7 @@ function KeyNotice({
   );
 }
 
-export function ChatComposer({ streaming, disabled = false, continuityKind = null, compacting = false, onSend, onStop, onCompact }: ChatComposerProps) {
+export function ChatComposer({ streaming, keyEntries, keyEntriesPending, disabled = false, continuityKind = null, compacting = false, onSend, onStop, onCompact }: ChatComposerProps) {
   const {
     providerId,
     modelId,
@@ -124,7 +128,17 @@ export function ChatComposer({ streaming, disabled = false, continuityKind = nul
     setProvider,
     setModel,
     activeConversationId,
-  } = useChatStore();
+  } = useChatStore(
+    useShallow((s) => ({
+      providerId: s.providerId,
+      modelId: s.modelId,
+      draft: s.draft,
+      setDraft: s.setDraft,
+      setProvider: s.setProvider,
+      setModel: s.setModel,
+      activeConversationId: s.activeConversationId,
+    })),
+  );
   const { data: providers = [], isPending: providersPending } = useProviders();
   const { data: models = [] , isPending: modelsPending } = useModels();
   // --- BYOK key gating: the model list derives from the selected key.
@@ -133,9 +147,9 @@ export function ChatComposer({ streaming, disabled = false, continuityKind = nul
   const qc = useQueryClient();
   const { data: chatKeys = [], isPending: keysPending } = useChatKeys();
   const { keyId, problem: keyProblem, setKey, clearProblem } = useChatKeyStore();
-  // All keys' models at once: powers the unified key-grouped dropdown and
-  // keyboard cycling. Single-key views below derive from this map.
-  const { entries: keyEntries, isPending: keyEntriesPending } = useAllChatKeyModels(chatKeys);
+  // All keys' models at once (hoisted to the workspace): powers the unified
+  // key-grouped dropdown and keyboard cycling. Single-key views below derive
+  // from this map.
   // Scope-correct model union (shared with the Intelligence panel — see
   // scopedModels.ts): every id lookup below uses this, never the registry
   // alone, so the composer label and validation resolve identically.

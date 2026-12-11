@@ -11,3 +11,9 @@ __pycache__
 htmlcov
 .vscode
 .idea
+# IN-03: never bake local secrets, logs, or host uploads into the image
+# context (prod stage copies from this context; dev uses a bind mount).
+.env
+.env.*
+*.log
+storage/

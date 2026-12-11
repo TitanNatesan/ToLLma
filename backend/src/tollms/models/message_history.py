@@ -72,4 +72,6 @@ class GenerationRun(TimestampedModel):
         UniqueConstraint("message_id", "generation_number", name="uq_generation_runs_message_number"),
         Index("ix_generation_runs_message_active", "message_id", "is_active"),
         Index("ix_generation_runs_api_key", "api_key_id"),
+        Index("ix_generation_runs_model_id", "model_id"),
+        Index("ix_generation_runs_provider_id", "provider_id"),
     )

@@ -177,3 +177,7 @@ def metrics_counter(name: str, labels: dict[str, str] | None = None) -> str:
 # --- distributed locks -----------------------------------------------------
 LOCK_REPO_SYNC = _key("lock", "model_repo_sync")
 LOCK_SCHEDULER = _key("lock", "model_repo_scheduler")
+# Background consumers (platform-workspace-owned threads, not APScheduler
+# jobs): one relay publisher at a time and one KB ingest at a time.
+LOCK_OUTBOX_RELAY = _key("lock", "outbox_relay")
+LOCK_KB_INGEST = _key("lock", "kb_ingest")

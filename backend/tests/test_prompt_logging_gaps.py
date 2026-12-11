@@ -19,7 +19,6 @@ from sqlalchemy.orm import Session
 from tollms.api.gateway import service as chat_service
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.prompt_logging.settings import decrypt_body
-from tollms.api.public_gateway import service as pg_service
 from tollms.models.api_key import ApiKey
 from tollms.models.organization import (
     AuditLog,
@@ -101,7 +100,9 @@ class _FakeChatAdapter:
 
 
 def _bind_public(monkeypatch, adapter) -> list:
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: adapter)
+    from tollms.api.public_gateway import _shared as pg_shared
+
+    monkeypatch.setattr(pg_shared, "build_adapter", lambda *a, **k: adapter)
     return adapter._calls
 
 
@@ -343,7 +344,9 @@ def test_gap_internal_cancel_partial_via_real_driver(
     m = model_factory(p["id"])
     _, kid = _make_key(client)
     full = "".join(f"chunk{i} " for i in range(30))
-    monkeypatch.setattr(chat_service, "build_adapter",
+    from tollms.api.gateway import stream_service
+
+    monkeypatch.setattr(stream_service, "build_adapter",
                         lambda *a, **k: _SlowAdapter([f"chunk{i} " for i in range(30)],
                                                      delay=0.02))
     client.put(f"{PL}/settings", json={"enabled": True, "capture_input": True,

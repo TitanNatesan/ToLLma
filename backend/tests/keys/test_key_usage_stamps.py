@@ -23,7 +23,6 @@ from sqlalchemy.orm import Session
 
 from tollms.api.gateway import service as gateway_service
 from tollms.api.gateway.schemas import ChatRequest
-from tollms.api.public_gateway import service as pg_service
 from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.models.api_key import ApiKey, ApiRequestLog
 from tollms.models.request_log import RequestLog, RequestStatus
@@ -273,7 +272,9 @@ def test_failed_and_cancelled_never_move_stamp(
     created = client.post("/api/v1/keys", json={"name": "gw-fail"})
     assert created.status_code == 201, created.text
     raw, gw_kid = created.json()["raw_key"], created.json()["key"]["id"]
-    monkeypatch.setattr(pg_service, "build_adapter", lambda *a, **k: _BoomAdapter())
+    from tollms.api.public_gateway import _shared as _pg_shared
+
+    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: _BoomAdapter())
     with client.stream(
         "POST", "/v1/chat/completions",
         json={"model": f"{p['name']}/mock-model",
@@ -303,7 +304,9 @@ def test_failed_and_cancelled_never_move_stamp(
         async def chat(self, messages):
             raise RuntimeError("provider blew up")
 
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _ChatBoom())
+    from tollms.api.gateway import chat_service
+
+    monkeypatch.setattr(chat_service, "build_adapter", lambda *a, **k: _ChatBoom())
     with pytest.raises(Exception):
         asyncio.run(gateway_service.run_chat(
             db, _req(p["id"], m["id"], kid), _transport(), user_id=uid))
@@ -330,7 +333,9 @@ def test_failed_and_cancelled_never_move_stamp(
         async def chat(self, messages):  # pragma: no cover
             raise NotImplementedError
 
-    monkeypatch.setattr(gateway_service, "build_adapter", lambda *a, **k: _Slow())
+    from tollms.api.gateway import stream_service
+
+    monkeypatch.setattr(stream_service, "build_adapter", lambda *a, **k: _Slow())
 
     async def _cancel_main():
         started = await gateway_service.start_generation(

@@ -99,10 +99,11 @@ export function useMessageHistory(messageId: string | null) {
   });
 }
 
-export function useAnalyticsWidgets(params: AnalyticsRangeParams) {
+export function useAnalyticsWidgets(params: AnalyticsRangeParams, opts?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ["analytics-widgets", params.preset, params.start ?? "", params.end ?? "", params.tz],
     queryFn: () => getAnalyticsWidgets(params),
+    enabled: opts?.enabled ?? true,
     staleTime: 60_000,
   });
 }

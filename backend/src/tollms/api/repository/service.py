@@ -3,13 +3,17 @@
 Router -> this module -> services.model_repository.* -> tollms.models.*.
 """
 
-from sqlalchemy import func, or_, select
+import uuid
+
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from tollms.api.orgs.common.guards import _escape_like
 from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.models.canonical_model import CanonicalModel
 from tollms.models.model_repository import RepositoryModel, SyncRun
+from tollms.models.provider import Provider
+from tollms.models.registered_model import AIModel
 from tollms.services.model_repository.canonical import canonicalize
 from tollms.services.cache import constants as cache_ttl
 from tollms.services.cache import keys as cache_keys
@@ -32,6 +36,7 @@ __all__ = [
     "get_canonical",
     "get_canonical_offerings",
     "sync_history",
+    "list_owner_models",
 ]
 
 _MODALITY_CAPABILITY = {
@@ -194,3 +199,53 @@ def get_canonical_offerings(db: Session, canonical_id: str) -> list[RepositoryMo
 
 def sync_history(db: Session, limit: int = 20) -> list[SyncRun]:
     return list(db.scalars(select(SyncRun).order_by(SyncRun.created_at.desc()).limit(min(max(limit, 1), 100))))
+
+
+def list_owner_models(
+    db: Session, *, user_id: uuid.UUID, org_ids: list[uuid.UUID] | None = None
+) -> list[dict]:
+    """Active provider/model rows one key owner can see (allow-list excluded).
+
+    Owner scope is the public edge's rule (``list_public_models``,
+    ``api/public_gateway/service.py``): non-empty ``org_ids`` means an
+    org-scoped key and selects exactly those orgs
+    (``Provider.org_id IN org_ids``); otherwise the key is personal
+    (``Provider.org_id IS NULL AND Provider.user_id == user_id``). Provider and
+    model rows must both be live: ``is_deleted = false`` and
+    ``is_active = true``.
+
+    Ordering: ``(Provider.name, AIModel.model_id)`` ascending -- the same order
+    the Python ``GET /v1/models`` query uses, so the gateway's allow-list filter
+    and its re-sort on the same pair see an identical sequence.
+
+    Rows come back as plain dicts for the internal transport models;
+    ``created_at`` is unix seconds (``int(model.created_at.timestamp())``, the
+    unit ``GET /v1/models`` renders and the gateway's ``CatalogModel`` parses).
+    """
+    if org_ids:
+        scope = Provider.org_id.in_(org_ids)
+    else:
+        scope = and_(Provider.org_id.is_(None), Provider.user_id == user_id)
+    rows = db.execute(
+        select(Provider, AIModel)
+        .join(AIModel, AIModel.provider_id == Provider.id)
+        .where(
+            scope,
+            Provider.is_deleted.is_(False),
+            Provider.is_active.is_(True),
+            AIModel.is_deleted.is_(False),
+            AIModel.is_active.is_(True),
+        )
+        .order_by(Provider.name, AIModel.model_id)
+    ).all()
+    return [
+        {
+            "provider_id": provider.id,
+            "provider_name": provider.name,
+            "model_row_id": model.id,
+            "model_id": model.model_id,
+            "name": model.name,
+            "created_at": int(model.created_at.timestamp()) if model.created_at else 0,
+        }
+        for provider, model in rows
+    ]

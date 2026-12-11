@@ -72,6 +72,33 @@ def stop_schedulers() -> None:
     repository_scheduler.shutdown()
 
 
+def start_background_pipelines() -> None:
+    """Start the workspace background consumers (platform-workspace owner).
+
+    Single-owner rule: only the platform-workspace deployable starts these.
+    ``gateway_app``/``runtime_app`` never do, and the opt-in monolith profile
+    does not either, so no two deployables consume the same queue
+    concurrently. Each consumer is lock-guarded (crash-recovery dedup with a
+    TTL, not leader election - deploy one active replica) and claims work with
+    Postgres row locks, so an expired lock can never double-run one item.
+    """
+    from tollms.api.kb import ingest_worker
+    from tollms.services.outbox import relay as outbox_relay
+
+    outbox_relay.start()
+    ingest_worker.start()
+
+
+def stop_background_pipelines() -> None:
+    """Stop the workspace background consumers (bounded joins; in-flight work
+    recovers at next startup)."""
+    from tollms.api.kb import ingest_worker
+    from tollms.services.outbox import relay as outbox_relay
+
+    ingest_worker.stop()
+    outbox_relay.stop()
+
+
 def log_scheduler_ownership() -> None:
     """One startup line naming both schedulers plus the replica policy (single active; locks are crash-recovery dedup, not leader election)."""
     logging.getLogger(__name__).info(

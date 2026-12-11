@@ -75,6 +75,8 @@ class SecurityAuditEvent(Base):
         CheckConstraint(f"outcome IN ({_OUTCOME_VALUES})", name="ck_security_audit_outcome"),
         Index("ix_security_audit_occurred", "occurred_at", "event_id"),
         Index("ix_security_audit_actor", "actor_user_id", "occurred_at"),
+        Index("ix_security_audit_actor_org_id", "actor_org_id"),
+        Index("ix_security_audit_actor_key_id", "actor_key_id"),
         Index("ix_security_audit_target", "target_type", "target_id"),
     )
 

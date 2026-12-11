@@ -171,6 +171,92 @@ fn ledger_append_fixture_row_shape_preserved() {
 }
 
 #[test]
+fn request_logs_row_is_contract_shaped() {
+    // `RequestLogEntry` row (`_request_log_row`,
+    // `services/clients/workspace.py:83-110`) against the ledger contract
+    // (`ledger_append.schema.json:261-548`, `additionalProperties: false`):
+    // exact key set, nulls for absent optionals, money as Decimal strings,
+    // booleans as booleans. Owner reader:
+    // `api/request_logs/internal.py:235-293`.
+    use gateway::routes::{RequestLogEntry, RequestStatus};
+    let entry = RequestLogEntry {
+        user_id: Some("22222222-2222-4222-8222-222222222222".into()),
+        org_id: Some("33333333-3333-4333-8333-333333333333".into()),
+        api_key_id: Some("11111111-1111-4111-8111-111111111111".into()),
+        conversation_id: Some("66666666-6666-4666-8666-666666666666".into()),
+        message_id: Some("77777777-7777-4777-8777-777777777777".into()),
+        provider_id: Some("44444444-4444-4444-8444-444444444444".into()),
+        model_id: Some("55555555-5555-4555-8555-555555555555".into()),
+        request_started_at: Some("2026-12-08T10:00:00+00:00".into()),
+        request_completed_at: Some("2026-12-08T10:00:01+00:00".into()),
+        latency_ms: Some(812.5),
+        prompt_tokens: Some(18),
+        completion_tokens: Some(24),
+        total_tokens: Some(42),
+        cache_read_tokens: Some(1),
+        cache_write_tokens: Some(2),
+        reasoning_tokens: Some(3),
+        input_cost: Some(rust_decimal::Decimal::from_str("0.000054").unwrap()),
+        output_cost: Some(rust_decimal::Decimal::from_str("0.00036").unwrap()),
+        total_cost: Some(rust_decimal::Decimal::from_str("0.000414").unwrap()),
+        status: RequestStatus::Failed,
+        error_code: Some("PROVIDER_ERROR".into()),
+        is_regeneration: true,
+        is_streaming: true,
+        usage_estimated: true,
+    };
+    let row = entry.to_row();
+    let mut keys: Vec<&str> = row
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    let mut want = vec![
+        "api_key_id",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "completion_tokens",
+        "conversation_id",
+        "error_code",
+        "input_cost",
+        "is_regeneration",
+        "is_streaming",
+        "latency_ms",
+        "message_id",
+        "model_id",
+        "org_id",
+        "output_cost",
+        "prompt_tokens",
+        "provider_id",
+        "reasoning_tokens",
+        "request_completed_at",
+        "request_started_at",
+        "status",
+        "total_cost",
+        "total_tokens",
+        "usage_estimated",
+        "user_id",
+    ];
+    want.sort_unstable();
+    assert_eq!(keys, want);
+    // `request_id` rides the envelope, never the row (schema forbids extras).
+    assert!(!row.as_object().unwrap().contains_key("request_id"));
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["input_cost"], "0.000054");
+    assert!(row["is_streaming"].is_boolean() && row["usage_estimated"].is_boolean());
+
+    // Default row: every contract property still present (never skipped),
+    // status defaults to success, booleans to false, money/tokens to null.
+    let empty = RequestLogEntry::default().to_row();
+    assert_eq!(empty.as_object().unwrap().len(), want.len());
+    assert_eq!(empty["status"], "success");
+    assert_eq!(empty["is_regeneration"], false);
+    assert!(empty["input_cost"].is_null() && empty["prompt_tokens"].is_null());
+}
+
+#[test]
 fn guardrail_vectors_match_python_categories() {
     let raw = include_str!("vectors/guardrails.json");
     let vecs: Vec<serde_json::Value> = serde_json::from_str(raw).unwrap();
@@ -223,7 +309,7 @@ fn idempotency_fingerprint_parts_match_python_field_set() {
     // media_options/response_format/messages[]/raw — and a mismatch under
     // the same key must 422 like Python.
     use gateway::routes::idempotency_fingerprint_parts;
-    use gateway::upstream::{InvokeMessage, InvokeRequest, MediaFingerprint};
+    use gateway::upstream::{InvokeMessage, InvokeRequest, MediaPart};
     let invoke = InvokeRequest {
         endpoint: "chat_completions".into(),
         model_identifier: "openai/gpt-4o-mini".into(),
@@ -231,10 +317,11 @@ fn idempotency_fingerprint_parts_match_python_field_set() {
             role: "user".into(),
             content: "hi".into(),
             extra: serde_json::json!({}),
-            media: vec![MediaFingerprint {
+            media: vec![MediaPart {
                 kind: "image".into(),
-                mime: "image/png".into(),
-                len: 12,
+                mime_type: "image/png".into(),
+                data_b64: "aGVsbG8gd29ybGQ=".into(), // 16 chars → fingerprint len below
+                filename: String::new(),
             }],
         }],
         stream: true,
@@ -261,7 +348,7 @@ fn idempotency_fingerprint_parts_match_python_field_set() {
     // Reference computed with backend/.venv/bin/python json.dumps(sort_keys=True):
     let py = gateway::idempotency::python_canonical(&parts);
     assert!(py.contains("\"endpoint\": \"chat_completions\""));
-    assert!(py.contains("\"len\": 12"));
+    assert!(py.contains("\"len\": 16"));
     assert!(py.contains("\"system\": \"sys\""));
     assert!(py.contains("\"top_p\": null"));
     assert_eq!(digest.len(), 64);

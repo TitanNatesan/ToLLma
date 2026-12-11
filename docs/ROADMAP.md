@@ -1,3 +1,9 @@
+> **PARTIALLY STALE as of 2026-12-08.**
+>
+> Stale: orgs, teams, RBAC and agents are listed as planned though implemented; billing remains genuinely planned.
+>
+> Current canonical docs: `docs/architecture/FINAL_CODEBASE_ARCHITECTURE_AUDIT.md`, `docs/architecture/TOLLMA_TARGET_ARCHITECTURE.md`, `docs/quality/FINAL_RELEASE_READINESS_REPORT.md`; inference: `docs/architecture/inference/`.
+
 # ToLLma Roadmap
 
 > No dates. Items move from Planned → Implemented only when shipped and verified. Anything not listed under V1 is not implemented — do not document it as available.

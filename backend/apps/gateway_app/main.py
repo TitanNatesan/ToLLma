@@ -5,6 +5,8 @@ Standalone FastAPI app serving ONLY the gateway surface:
 * ``GET /health*``                         — liveness/readiness
 * ``/v1/*`` (``api.public_gateway``)       — key-authenticated provider API
 * ``/api/v1/gateway/*`` + ``/api/v1/chat/*`` (``api.gateway``) — in-app chat
+* ``/api/v1/chat/attachments`` (``api.attachments``) — session-auth uploads
+  (mounted so the edge chat composer can upload where it generates; BE-16)
 
 Everything else (admin, keys, budgets, agents, kb, ...) stays on the monolith
 until its owning service deploys. Run with::
@@ -25,11 +27,13 @@ from collections.abc import AsyncIterator
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from tollms.api.attachments.router import router as attachments_router
 from tollms.api.gateway.router import chat_router as gateway_chat_router
 from tollms.api.gateway.router import router as gateway_router
 from tollms.api.health.router import router as health_router
 from tollms.api.public_gateway.router import router as public_gateway_router
 from tollms.core.config import (
+    effective_allowed_origins,
     ensure_internal_service_token,
     ensure_prod_secrets,
     get_settings,
@@ -40,6 +44,7 @@ from tollms.api.middleware import (
     GATEWAY_HSTS_VALUE,
     GATEWAY_PERMISSIONS_POLICY,
     add_access_log,
+    add_csrf_protection,
     add_security_headers,
 )
 from tollms.services import cache as cache_service
@@ -106,11 +111,7 @@ def create_gateway_app() -> FastAPI:
         debug=settings.debug,
         lifespan=lifespan,
     )
-    cors_origins = list(settings.cors_origins)
-    if settings.environment == "local":
-        for origin in ("http://127.0.0.1:3000", "http://172.17.0.1:3000"):
-            if origin not in cors_origins:
-                cors_origins.append(origin)
+    cors_origins = effective_allowed_origins(settings)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
@@ -124,6 +125,9 @@ def create_gateway_app() -> FastAPI:
     # Gateway variants preserved, not unified: Permissions-Policy omits the
     # trailing geolocation=(); HSTS spells includeSubdomains; access_log stays
     # log-only (no admin_activity tracking, no admin.read emit).
+    # CSRF first (innermost): gateway chat honors session cookies
+    # (require_active_user), so cookie-bearing writes need the Origin check.
+    add_csrf_protection(app)
     add_security_headers(
         app,
         permissions_policy=GATEWAY_PERMISSIONS_POLICY,
@@ -135,6 +139,7 @@ def create_gateway_app() -> FastAPI:
     app.include_router(public_gateway_router)
     app.include_router(gateway_router)
     app.include_router(gateway_chat_router)
+    app.include_router(attachments_router)
     logger.info("%s gateway starting (env=%s)", settings.project_name, settings.environment)
     return app
 

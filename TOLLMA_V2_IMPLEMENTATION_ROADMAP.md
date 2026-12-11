@@ -1,3 +1,9 @@
+> **SUPERSEDED / HISTORICAL as of 2026-12-08.**
+>
+> Stale: plans features that have already shipped (retrospective); the phases and labels no longer track remaining work.
+>
+> Current canonical docs: `docs/architecture/FINAL_CODEBASE_ARCHITECTURE_AUDIT.md`, `docs/architecture/TOLLMA_TARGET_ARCHITECTURE.md`, `docs/quality/FINAL_RELEASE_READINESS_REPORT.md`; inference: `docs/architecture/inference/`.
+
 # ToLLma V2 Implementation Roadmap (§4.10)
 
 > DESIGN-ONLY. No code changed. Labels: **EXISTS** = verified in tree, **PROPOSED** = to be built.
