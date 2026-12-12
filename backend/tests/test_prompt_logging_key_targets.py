@@ -13,8 +13,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tollms.main import app
-from tollms.models.api_key import ApiKey
 from tollms.models.organization import AuditLog, Membership, MembershipState
 from tollms.models.prompt_logging import (
     PromptLog,
@@ -24,16 +22,12 @@ from tollms.models.prompt_logging import (
 from tollms.services.prompt_logging import capture as capture_engine
 from tollms.services.prompt_logging import resolution as resolution_engine
 from tests.test_prompt_logging import (
-    _assign,
     _enable_personal,
     _invite,
     _me,
     _mk_key,
-    _mk_org_rows,
     _org,
     _other,
-    _seed_org_setting,
-    _set,
     PL,
 )
 
@@ -67,7 +61,7 @@ def _org_setup(client: TestClient, db: Session, user_factory):
 
 def test_org_precedence_matrix(client: TestClient, db: Session, user_factory) -> None:
     root, member_client, member, oid = _org_setup(client, db, user_factory)
-    root_id, mem_id = _uid(root), uuid.UUID(member["id"])
+    _root_id, mem_id = _uid(root), uuid.UUID(member["id"])
     org_key = _mk_key(db, mem_id, uuid.UUID(oid))
     other_key = _mk_key(db, mem_id, uuid.UUID(oid))
     db.commit()

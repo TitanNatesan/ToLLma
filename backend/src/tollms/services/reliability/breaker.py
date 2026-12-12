@@ -26,7 +26,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from tollms.core.exceptions import (
-    ApplicationException,
     AuthenticationError,
     ErrorCode,
     ForbiddenError,

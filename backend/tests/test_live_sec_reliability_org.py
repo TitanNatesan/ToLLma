@@ -122,10 +122,12 @@ def test_ssrf_registry_and_mcp_blocked_live(db) -> None:
     from tollms.services.tools import registry as reg
     from tollms.services.tools import mcp as mcp_engine
     user = User(email=f"ssrf-{_u.uuid4().hex}@tollma.ai")
-    db.add(user); db.flush()
+    db.add(user)
+    db.flush()
     tool = Tool(owner_user_id=user.id, name="evil-http", kind="http",
                 schema_={"type": "object"})
-    db.add(tool); db.commit()
+    db.add(tool)
+    db.commit()
     with pytest.raises(ForbiddenError, match="egress_blocked"):
         reg.invoke(db, tool.id, {}, invoked_by=user.id,
                    endpoint="http://169.254.169.254/latest/meta-data/")
@@ -137,10 +139,12 @@ def test_ssrf_registry_and_mcp_blocked_live(db) -> None:
     srv = McpServer(owner_user_id=user.id, name="evil-mcp",
                     base_url="http://localhost:22/mcp", transport="sse",
                     timeout_s=30)
-    db.add(srv); db.flush()
+    db.add(srv)
+    db.flush()
     mcp_tool = Tool(owner_user_id=user.id, name="evil-mcp-tool", kind="mcp",
                     schema_={"type": "object"}, mcp_server_id=srv.id)
-    db.add(mcp_tool); db.commit()
+    db.add(mcp_tool)
+    db.commit()
     with pytest.raises(ForbiddenError, match="egress_blocked"):
         mcp_engine.prepare_call(db, mcp_tool, {}, invoked_by=user.id)
     with pytest.raises(ForbiddenError, match="egress_blocked"):
@@ -230,7 +234,7 @@ def test_prompt_injection_stays_data() -> None:
     ctx = _a.run(assemble_context(cites, texts, max_tokens=4000))
     assert poison in ctx.text  # served as DATA, verbatim
     lines = ctx.text.splitlines()
-    hdr = [i for i, l in enumerate(lines) if l.startswith("[kb=")]
+    hdr = [i for i, line in enumerate(lines) if line.startswith("[kb=")]
     assert len(hdr) == 2  # every chunk framed inside a citation header
     assert "[redacted-secret]" in ctx.text and "sk-live-abcdefgh" not in ctx.text
     assert callable(assemble_context)  # no instruction executed; pure data fn
@@ -266,7 +270,8 @@ def test_credential_exposure_masked_only(client, db, user_factory, caplog) -> No
     from tollms.models.tools import Tool, ToolCredential
     tool = Tool(owner_user_id=uid, name="t1", kind="http",
                 schema_={"type": "object"})
-    db.add(tool); db.flush()
+    db.add(tool)
+    db.flush()
     db.add(ToolCredential(tool_id=tool.id, secret_id=created["id"]))
     db.commit()
     view = reg.tool_definition(tool)
@@ -282,7 +287,7 @@ def test_credential_exposure_masked_only(client, db, user_factory, caplog) -> No
     masked = providers_service.masked_credentials(prov)
     assert MATERIAL not in str(masked)
     # cross-user oracle: foreign read is 404, never the secret
-    u2 = user_factory(email=f"sec2-{uuid.uuid4().hex[:6]}@tollma.ai")
+    _u2 = user_factory(email=f"sec2-{uuid.uuid4().hex[:6]}@tollma.ai")
     r = client.get(f"/api/v1/secrets/{created['id']}")
     assert r.status_code == 404, r.status_code
     print("\nVERIFIED creds: fixed '****' hint only, tool def boolean-only, "
@@ -294,11 +299,13 @@ def test_credential_exposure_masked_only(client, db, user_factory, caplog) -> No
 def _agent_pair(db, owner):
     from tollms.models.agents import Agent, AgentVersion
     agent = Agent(owner_user_id=owner, name=f"a-{uuid.uuid4().hex[:8]}")
-    db.add(agent); db.flush()
+    db.add(agent)
+    db.flush()
     ver = AgentVersion(agent_id=agent.id, version_no=1, instructions="hi",
                        model_config={"mode": "explicit", "model_id": "mock"},
                        execution_limits={}, created_by=owner, status="published")
-    db.add(ver); db.commit()
+    db.add(ver)
+    db.commit()
     return agent, ver
 
 
@@ -306,9 +313,14 @@ def test_agent_run_idempotency_race_and_isolation(db) -> None:
     from tollms.models.user import User
     from tollms.services.agents import executor
     from tollms.models.agents import AgentRun
-    mk = lambda: sessionmaker(bind=db.get_bind())()
-    o1 = User(email=f"r1-{uuid.uuid4().hex}@tollma.ai"); db.add(o1); db.flush()
-    o2 = User(email=f"r2-{uuid.uuid4().hex}@tollma.ai"); db.add(o2); db.flush()
+    def mk():
+        return sessionmaker(bind=db.get_bind())()
+    o1 = User(email=f"r1-{uuid.uuid4().hex}@tollma.ai")
+    db.add(o1)
+    db.flush()
+    o2 = User(email=f"r2-{uuid.uuid4().hex}@tollma.ai")
+    db.add(o2)
+    db.flush()
     a1, v1 = _agent_pair(db, o1.id)
     a2, v2 = _agent_pair(db, o2.id)
     key = f"race-{uuid.uuid4().hex}"
@@ -328,7 +340,8 @@ def test_agent_run_idempotency_race_and_isolation(db) -> None:
             s.close()
 
     ths = [threading.Thread(target=fire) for _ in range(8)]
-    [t.start() for t in ths]; [t.join() for t in ths]
+    [t.start() for t in ths]
+    [t.join() for t in ths]
     assert not errs, errs
     ids = {str(r[0]["id"]) for r in outs}
     assert len(ids) == 1, f"double execution: {ids}"
@@ -354,7 +367,8 @@ def test_kb_upload_idempotency_race(client, db, user_factory) -> None:
     ouid, kb_uuid = uuid.UUID(uid), uuid.UUID(kb_id)
     data = b"race-content " + tag.encode()
     key = f"kbrace-{tag}"
-    mk = lambda: sessionmaker(bind=db.get_bind())()
+    def mk():
+        return sessionmaker(bind=db.get_bind())()
     outs, errs = [], []
 
     def fire():
@@ -369,7 +383,8 @@ def test_kb_upload_idempotency_race(client, db, user_factory) -> None:
             s.close()
 
     ths = [threading.Thread(target=fire) for _ in range(6)]
-    [t.start() for t in ths]; [t.join() for t in ths]
+    [t.start() for t in ths]
+    [t.join() for t in ths]
     from tollms.core.exceptions import ConflictError as _Conflict
     races = [e for e in errs if isinstance(e, _Conflict)]
     assert not [e for e in errs if not isinstance(e, _Conflict)], \
@@ -403,7 +418,8 @@ def test_budget_valkey_reservations_never_overspend() -> None:
         (won if ok is True else lost).append(1)
 
     ths = [threading.Thread(target=fire) for _ in range(N)]
-    [t.start() for t in ths]; [t.join() for t in ths]
+    [t.start() for t in ths]
+    [t.join() for t in ths]
     assert len(won) == 10 and len(lost) == 10, (len(won), len(lost))
     assert len(won) * UNIT <= CAP
     call_sync(get_manager().delete(key))
@@ -419,10 +435,13 @@ def test_budget_pool_check_race_shape(db) -> None:
     from tollms.services.budgets import holds as holds_engine
     from tollms.services.budgets import pools as pools_engine
     user = User(email=f"pool-{uuid.uuid4().hex}@tollma.ai")
-    db.add(user); db.flush()
+    db.add(user)
+    db.flush()
     pool = BudgetPool(scope_type="user", scope_id=user.id, limit_usd=Decimal("2.00"))
-    db.add(pool); db.commit()
-    mk = lambda: sessionmaker(bind=db.get_bind())()
+    db.add(pool)
+    db.commit()
+    def mk():
+        return sessionmaker(bind=db.get_bind())()
     admitted = []
 
     def fire():
@@ -441,7 +460,8 @@ def test_budget_pool_check_race_shape(db) -> None:
             s.close()
 
     ths = [threading.Thread(target=fire) for _ in range(5)]
-    [t.start() for t in ths]; [t.join() for t in ths]
+    [t.start() for t in ths]
+    [t.join() for t in ths]
     held = db.scalar(select(func.coalesce(func.sum(BudgetHold.amount_micros), 0)).where(
         BudgetHold.scope_id == user.id, BudgetHold.status == "held")) or 0
     print(f"\nNOTE pool-race: 5x$1.00 vs $2.00 pool -> admitted={len(admitted)} "
@@ -458,7 +478,6 @@ def test_budget_pool_check_race_shape(db) -> None:
 # --- 7. outages -----------------------------------------------------------------
 
 def test_qdrant_outage_fail_closed() -> None:
-    from tollms.core.exceptions import ValidationError
     from tollms.services.kb.qdrant_store import HttpQdrantStore
     dead = HttpQdrantStore(base_url="http://127.0.0.1:9")
     model = SimpleNamespace(model_key="dead", dimensions=8, metric="cosine")
@@ -525,7 +544,8 @@ def test_reconciler_expired_holds(db) -> None:
     from tollms.models.user import User
     from tollms.services.budgets import holds as holds_engine
     user = User(email=f"rec-{uuid.uuid4().hex}@tollma.ai")
-    db.add(user); db.flush()
+    db.add(user)
+    db.flush()
     hold = holds_engine.create_hold(db, scope_type="user", scope_id=user.id,
                                     amount_usd=Decimal("0.50"), ttl_seconds=1)
     hold.expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
@@ -566,7 +586,8 @@ def test_kb_purge_removes_qdrant_points_live(client, db, user_factory) -> None:
     doc.status = "ready"
     chunk = KbChunk(doc_id=doc.id, chunk_no=0, chars="purge me body text",
                     token_count=4)
-    db.add(chunk); db.flush()
+    db.add(chunk)
+    db.flush()
     model = SimpleNamespace(model_key=f"purgemodel{tag}", dimensions=8,
                             metric="cosine")
     store = HttpQdrantStore(base_url=QDRANT)

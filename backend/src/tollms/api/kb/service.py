@@ -21,7 +21,9 @@ from tollms.api.kb import jobs as _jobs
 from tollms.api.kb import kbs as _kbs
 from tollms.api.kb import migrations as _migrations
 from tollms.api.kb import retrieval_probe as _retrieval_probe
-from tollms.services.embeddings.client import EmbdClient
+# Seam (see module docstring): tests patch kb.service.EmbdClient; cluster
+# modules resolve it via this facade at call time.
+from tollms.services.embeddings.client import EmbdClient as EmbdClient
 
 # --- shared core (canonical home: kbs) ------------------------------------
 INGEST_STEP_TIMEOUT_S = _kbs.INGEST_STEP_TIMEOUT_S

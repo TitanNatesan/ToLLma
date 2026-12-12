@@ -7,12 +7,11 @@ idempotency rides Valkey, and every spend touch reuses ``limits.py``.
 import asyncio
 import json
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from tollms.api.public_gateway import service as pg_service
@@ -28,7 +27,7 @@ from tollms.services.api_keys import keys as key_engine
 from tollms.services.cache import client as cache_client
 from tollms.services.gateway import dispatch, limits, translators
 from tollms.services.gateway.adapters.base import ChatResult, StreamChunk
-from tollms.services.reliability import breaker, idempotency
+from tollms.services.reliability import breaker
 
 
 def _run(coro):
@@ -466,10 +465,9 @@ def test_internal_gateway_idempotency_key_adopts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tollms.api.gateway import chat_service  # canonical: run_chat reads chat_service.build_adapter
-    from tollms.api.gateway.schemas import ChatRequest
 
     user = user_factory()
-    uid = uuid.UUID(user["id"])
+    _uid = uuid.UUID(user["id"])
     p = provider_factory("IdemG")
     m = model_factory(p["id"])
     raw, kid = _make_key(client)

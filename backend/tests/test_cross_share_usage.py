@@ -19,7 +19,6 @@ from sqlalchemy.orm import Session
 from tollms.api.conversations import compaction
 from tollms.api.conversations.schemas import ConversationCreate
 from tollms.api.conversations.service import (
-    active_path,
     add_message,
     create_conversation,
     get_message,
@@ -183,7 +182,7 @@ def test_branched_compacted_conversation_shares_full_tree(
         json={"content": "second version"},
     )
     assert r.status_code == 200, r.text
-    edited_id = uuid.UUID(r.json()["message"]["id"])
+    _edited_id = uuid.UUID(r.json()["message"]["id"])
     child_id = uuid.UUID(r.json()["regenerating_message_id"])
     _wait_terminal(db, child_id)
     roots = [m for m in list_messages(db, conv.id, user_id) if m.parent_message_id is None]
@@ -661,7 +660,7 @@ def test_model_provider_key_gates(db, client, user_factory, provider_factory, mo
     m = model_factory(p["id"])
     m2 = model_factory(p["id"], model_id="mock-2", name="Mock 2")
     owner_key = ensure_primary_key(db, uuid.UUID(owner["id"])).id
-    conv_id = _conv(db, uuid.UUID(owner["id"]), p, m).id
+    _conv_id = _conv(db, uuid.UUID(owner["id"]), p, m).id
     scoped = client.post("/api/v1/keys", json={
         "name": "Scoped",
         "model_permissions": [{"provider_id": p["id"], "model_id": m["id"]}],
@@ -724,11 +723,8 @@ def test_in_app_chat_sends_no_tool_definitions(fake):
     from tollms.api.gateway import chat_service
 
     with mock.patch.object(chat_service, "build_adapter", lambda *a, **k: fake):
-        p_uid, m_uid = uuid.uuid4(), uuid.uuid4()
-        import datetime as _dt
+        _p_uid, _m_uid = uuid.uuid4(), uuid.uuid4()
 
-        from tollms.models.provider import Provider as _P
-        from tollms.models.registered_model import AIModel as _M
 
         # Service-level: history assembly path uses ChatMessage(content-only).
         msgs = [ChatMessage(role="user", content="hello")]

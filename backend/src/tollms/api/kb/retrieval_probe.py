@@ -25,7 +25,7 @@ from tollms.services.kb import retrieval as retrieval_engine
 from tollms.services.kb.qdrant_store import HttpQdrantStore, QdrantStore
 
 if TYPE_CHECKING:  # pragma: no cover
-    from tollms.services.embeddings.client import EmbdClient
+    pass
 
 logger = logging.getLogger(__name__)
 

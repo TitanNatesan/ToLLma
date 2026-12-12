@@ -13,7 +13,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tollms.api.public_gateway import service as pg_service
 from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
 from tollms.models.api_key import ApiKey, ApiRequestLog
 from tollms.models.message import MessageStatus

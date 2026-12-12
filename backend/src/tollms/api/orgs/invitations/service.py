@@ -291,7 +291,7 @@ def accept_invitation(db: Session, user_id: uuid.UUID, token: str) -> OrgRead:
         raise ValidationError("invitation cannot be accepted this way")
     org = _get_org(db, inv.org_id)
     inv.user_id = user_id
-    mem = _activate_membership(db, org, user_id, list(inv.set_ids or []))
+    _activate_membership(db, org, user_id, list(inv.set_ids or []))
     inv.status = InvitationStatus.ACCEPTED.value
     _audit(db, org.id, user_id, "member.accepted", email=inv.email, invitation_id=str(inv.id))
     for approver_id in _approver_ids(db, org.id):

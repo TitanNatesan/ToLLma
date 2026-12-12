@@ -15,6 +15,7 @@ from tollms.db.base import SoftDeleteMixin, TimestampedModel
 if TYPE_CHECKING:
     from tollms.models.api_key import ApiKey
     from tollms.models.attachment import Attachment
+    from tollms.models.conversation import Conversation
 
 
 class Role(str, enum.Enum):

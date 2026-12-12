@@ -9,23 +9,24 @@ No network, no weights, no DB rows (conftest DB fixtures still init the
 isolated test DB, but no live embd/Qdrant touched). MockTransport captures
 the exact JSON bodies the backend would send on the wire.
 """
+import asyncio
 import sys
 from pathlib import Path
+
+import httpx
+import pytest
+
+from tollms.services.embeddings.client import EmbdClient
 
 _REPO = Path(__file__).resolve().parents[2]
 _EMBD_SRC = str(_REPO / "embd" / "src")
 if _EMBD_SRC not in sys.path:
     sys.path.insert(0, _EMBD_SRC)
 
-import pytest
-
 embd_schemas = pytest.importorskip(
     "embd.api.schemas",
     reason="embd package not importable (needs repo-root seam)")
 
-from tollms.services.embeddings.client import EmbdClient  # noqa: E402
-import httpx  # noqa: E402
-import asyncio  # noqa: E402
 
 
 def _capture_client(captured: dict):

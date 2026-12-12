@@ -15,7 +15,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.models.message import Message, MessageStatus, Role
+from tollms.models.message import Message, Role
 from tollms.services.admin import AdminWindow
 from tollms.services.admin import cache as cache_service
 from tollms.services.admin import errors as errors_service

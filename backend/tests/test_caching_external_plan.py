@@ -16,7 +16,6 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from tollms.api.gateway import _shared
 from tollms.api.public_gateway import service as pg_service
 from tollms.api.public_gateway import _shared as pg_shared
 from tollms.models.provider import ProviderType

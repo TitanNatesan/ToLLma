@@ -17,7 +17,6 @@ import pytest
 
 from tollms.api.attachments import service as attachment_service
 from tollms.api.conversations.service import list_messages
-from tollms.api.gateway import service as gateway_service
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.gateway.service import (
     IMAGE_MAX_COUNT,

@@ -44,8 +44,6 @@ Defect fixed: adapter single-retry on transient 401/408/429/5xx/network +
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
 import io
 import os
 import sys
@@ -69,13 +67,13 @@ try:
 except Exception:
     OCR_PKG = False
 
-import httpx
+import httpx  # noqa: E402
 
-from tollms.core.config import get_settings
-from tollms.core.exceptions import ValidationError
-from tollms.services.gateway import attachments as ATT
-from tollms.services.kb import ingestion as ING
-from tollms.services.ocr.client import OcrClient
+from tollms.core.config import get_settings  # noqa: E402
+from tollms.core.exceptions import ValidationError  # noqa: E402
+from tollms.services.gateway import attachments as ATT  # noqa: E402
+from tollms.services.kb import ingestion as ING  # noqa: E402
+from tollms.services.ocr.client import OcrClient  # noqa: E402
 
 VISION_MODEL = "ucx0204/glm-4.6V-Flash-Q8:latest"
 

@@ -240,7 +240,6 @@ def test_guardrail_eval_no_policies_allows(iclient, live_key):
 
 
 def test_credential_mint_auth_matrix(iclient, live_provider, monkeypatch):
-    import os
 
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "contracts-pytest-token")
     good = {"Authorization": "Bearer contracts-pytest-token"}

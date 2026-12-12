@@ -14,7 +14,7 @@ from sqlalchemy import BigInteger, Date, Index, Integer, Numeric, UniqueConstrai
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
-from tollms.db.base import Base, TimestampedModel
+from tollms.db.base import TimestampedModel
 
 
 class UsageDailyAggregate(TimestampedModel):

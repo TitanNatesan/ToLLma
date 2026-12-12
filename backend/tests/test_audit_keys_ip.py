@@ -596,7 +596,7 @@ def test_restrict_model_allow_list_bypass_attempts(
     user_factory()
     p = provider_factory("ScopedP")
     allowed = model_factory(p["id"])
-    other = model_factory(p["id"], model_id="other-model", name="Other")
+    _other = model_factory(p["id"], model_id="other-model", name="Other")
     calls = _bind_public(monkeypatch, _FakePublicAdapter([]))
     raw, kid = _raw(
         client, name="Scoped",

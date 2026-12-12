@@ -2,7 +2,6 @@
 
 import json
 import logging
-import os
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -14,24 +13,23 @@ from sqlalchemy.orm import Session
 from tollms.api.orgs.common.membership import list_active_org_ids, require_org_member, require_org_perm
 from tollms.core.crypto import current_kid, decrypt, encrypt, mask, needs_reencrypt
 from tollms.core.egress import UnsafeEgressError, assert_safe_url
-from tollms.core.exceptions import NotFoundError, ValidationError
+from tollms.core.exceptions import ValidationError
 from tollms.services.cache import constants as cache_ttl
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.locks import locked
 from tollms.services.cache.manager import cache_invalidate_sync, get_manager
 from tollms.services.gateway.factory import build_adapter
 from tollms.services.provider_health import (
-    VALIDATION_MESSAGE_MAX_LENGTH,
+    VALIDATION_MESSAGE_MAX_LENGTH as VALIDATION_MESSAGE_MAX_LENGTH,
     check_provider,
     sanitize_validation_message,
 )
 from tollms.services.observability.events import emit
 from tollms.services.provider_credentials import (
-    REVALIDATION_COOLDOWN_SECONDS,
     decrypted_credentials,
     get_provider,
     invalidate_decrypted_credentials,
-    request_revalidation,
+    request_revalidation as request_revalidation,
 )  # canonical home (PY-01 cycle 5); re-exported so existing importers keep working
 from tollms.models.registered_model import AIModel
 from tollms.models.provider import Provider, ProviderType

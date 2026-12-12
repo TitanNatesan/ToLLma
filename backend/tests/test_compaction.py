@@ -10,7 +10,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import sessionmaker
 
 from tollms.api.conversations import compaction
 from tollms.api.conversations import service as conv_service
@@ -286,7 +286,7 @@ def _auto_setup(db, client, user_factory, provider_factory, model_factory, **mkw
 def test_auto_below_threshold_no_compact(db, client, user_factory, provider_factory, model_factory):
     user_id, conv, p, m = _auto_setup(db, client, user_factory, provider_factory, model_factory, context_window=WINDOW)
     add_message(db, conv.id, Role.USER, "short question", user_id=user_id)
-    rows = active_path(db, conv.id, user_id)
+    _rows = active_path(db, conv.id, user_id)
     compaction.set_summarizer(_fake_summarizer())
 
     async def _main():

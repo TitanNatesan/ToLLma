@@ -182,14 +182,19 @@ def list_scores(db: Session, caller_id: uuid.UUID, *,
                 name: str | None = None,
                 limit: int = 50, cursor: str | None = None):
     """Workspace-scoped listing, newest-first, stable cursor order."""
-    if org_id is None:stmt = select(Score).where(Score.user_id == caller_id,Score.org_id.is_(None))
+    if org_id is None:
+        stmt = select(Score).where(Score.user_id == caller_id,Score.org_id.is_(None))
     else:
         _scope_check(db, caller_id, org_id, "PromptLogs.Read")
         stmt = select(Score).where(Score.org_id == org_id)
-    if trace_id is not None:stmt = stmt.where(Score.trace_id == trace_id)
-    if prompt_log_id is not None:stmt = stmt.where(Score.prompt_log_id == prompt_log_id)
-    if session_key is not None:stmt = stmt.where(Score.session_key == session_key)
-    if name is not None and name.strip():stmt = stmt.where(Score.name == name.strip()[:128])
+    if trace_id is not None:
+        stmt = stmt.where(Score.trace_id == trace_id)
+    if prompt_log_id is not None:
+        stmt = stmt.where(Score.prompt_log_id == prompt_log_id)
+    if session_key is not None:
+        stmt = stmt.where(Score.session_key == session_key)
+    if name is not None and name.strip():
+        stmt = stmt.where(Score.name == name.strip()[:128])
     decoded = _decode_cursor(cursor)
     if decoded is not None:
         created_at, row_id = decoded
@@ -213,7 +218,8 @@ def delete_score(db: Session, caller_id: uuid.UUID, score_id: uuid.UUID,
     """Owner (personal) or PromptLogs.Manage (org). Cross-owner is 404."""
     if org_id is None:
         row = db.get(Score, score_id)
-        if row is None or row.user_id != caller_id or row.org_id is not None: raise NotFoundError("score not found")
+        if row is None or row.user_id != caller_id or row.org_id is not None:
+            raise NotFoundError("score not found")
         db.delete(row)
         try:
             db.commit()
@@ -224,7 +230,8 @@ def delete_score(db: Session, caller_id: uuid.UUID, score_id: uuid.UUID,
         return
     _scope_check(db, caller_id, org_id, "PromptLogs.Manage")
     row = db.get(Score, score_id)
-    if row is None or row.org_id != org_id: raise NotFoundError("score not found")
+    if row is None or row.org_id != org_id:
+        raise NotFoundError("score not found")
     db.delete(row)
     try:
         db.commit()

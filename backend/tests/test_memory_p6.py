@@ -267,7 +267,7 @@ def test_consent_gate(client: TestClient, user_factory, model_a) -> None:
 def test_attribution_and_per_scope_model_pin(
     client: TestClient, db: Session, user_factory, model_a,
 ) -> None:
-    user = user_factory()
+    _user = user_factory()
     model_b = EmbeddingModel(model_key="p6-embed-b", provider="local",
                              dimensions=8, status="active")
     db.add(model_b)

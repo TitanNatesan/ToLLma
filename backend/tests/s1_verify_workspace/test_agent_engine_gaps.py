@@ -15,7 +15,6 @@ from __future__ import annotations
 import uuid
 from decimal import Decimal
 
-import pytest
 
 from tollms.core.exceptions import TooManyRequestsError
 from tollms.models.user import User

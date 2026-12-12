@@ -402,26 +402,21 @@ def delete_log(db: Session, caller_id: uuid.UUID, log_id: uuid.UUID,
 def purge_logs(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID | None,
                before: datetime | None = None) -> int:
     """Expire content (NULL ciphers, keep metadata) for rows before cutoff."""
-    from sqlalchemy import update
+    from tollms.services.prompt_logging.retention import apply_expiry
 
     cutoff = before or datetime.now(timezone.utc)
     if cutoff.tzinfo is None:
         cutoff = cutoff.replace(tzinfo=timezone.utc)
     if org_id is None:
-        stmt = (update(PromptLog)
-                .where(PromptLog.user_id == caller_id, PromptLog.org_id.is_(None),
-                       PromptLog.created_at < cutoff,
-                       PromptLog.content_expired.is_(False))
-                .values(input_cipher=None, output_cipher=None, content_expired=True))
-        count = db.execute(stmt).rowcount or 0
+        count = apply_expiry(
+            db, PromptLog.user_id == caller_id, PromptLog.org_id.is_(None),
+            PromptLog.created_at < cutoff, PromptLog.content_expired.is_(False))
         db.commit()
         return count
     _scope_org(db, caller_id, org_id, "PromptLogs.Delete")
-    stmt = (update(PromptLog)
-            .where(PromptLog.org_id == org_id, PromptLog.created_at < cutoff,
-                   PromptLog.content_expired.is_(False))
-            .values(input_cipher=None, output_cipher=None, content_expired=True))
-    count = db.execute(stmt).rowcount or 0
+    count = apply_expiry(
+        db, PromptLog.org_id == org_id, PromptLog.created_at < cutoff,
+        PromptLog.content_expired.is_(False))
     try:
         _audit(db, org_id, caller_id, "prompt_logs.purge", expired=count)
         db.commit()

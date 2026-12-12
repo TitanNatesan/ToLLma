@@ -9,8 +9,8 @@ Split layout (PY-02): stream lifecycle lives in stream_service (split 2),
 non-streaming chat in chat_service (split 5: run_chat + adoption),
 tree/regeneration in tree_service (split 5: siblings + regen), the key
 policy surface in policy_service (split 7: key gate + key picker), and the
-media/attachment surface in media_service + attachments (split 8:
-re-exports of the _shared-canonical implementations). This module keeps
+media/attachment surface in media_service + attachments (split 8).
+This module keeps
 thin same-signature delegates so existing import paths
 (router, messages, prompts, tests) keep working.
 """
@@ -18,37 +18,38 @@ thin same-signature delegates so existing import paths
 import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from datetime import datetime, timezone
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 import httpx
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tollms.api.conversations.service import get_message
+# Re-exported for the long-standing test patch surface (canonical home:
+# tollms.api.conversations.service).
+from tollms.api.conversations.service import get_message as get_message
 from tollms.api.gateway._shared import (
     # Re-exported for the long-standing test patch surface (canonical home:
     # tollms.api.gateway._shared, itself bound to workspace.find_model_entry).
     find_for_model as find_for_model,
-    _cross_key_clash,
-    _eligible_models,
-    _enforce_key_model,
-    _key_expired,
-    _release_chat_reservation,
-    _require_chat_key,
-    _require_same_fingerprint,
-    _resolve,
-    validated_reasoning_level,
+    _cross_key_clash as _cross_key_clash,
+    _eligible_models as _eligible_models,
+    _enforce_key_model as _enforce_key_model,
+    _key_expired as _key_expired,
+    _release_chat_reservation as _release_chat_reservation,
+    _require_chat_key as _require_chat_key,
+    _require_same_fingerprint as _require_same_fingerprint,
+    _resolve as _resolve,
+    validated_reasoning_level as validated_reasoning_level,
 )
 from tollms.api.gateway.media_service import (
-    IMAGE_MAX_COUNT,
-    _parse_image_intent,
-    _parse_video_intent,
-    _resolve_image_reference,
-    _select_media_operation,
-    caching_for_model,
+    IMAGE_MAX_COUNT as IMAGE_MAX_COUNT,
+    _parse_image_intent as _parse_image_intent,
+    _parse_video_intent as _parse_video_intent,
+    _resolve_image_reference as _resolve_image_reference,
+    _select_media_operation as _select_media_operation,
+    caching_for_model as caching_for_model,
 )
-from tollms.api.models.schemas import ModelRead, read_model
+from tollms.api.models.schemas import ModelRead
 from tollms.models.api_key import ApiKey
 from tollms.models.message import Message
 from tollms.models.provider import Provider
@@ -57,7 +58,7 @@ from tollms.services.api_keys import keys as key_engine
 from tollms.services.gateway.adapters.base import BaseProviderAdapter, ChatMessage, ChatResult
 from tollms.services.gateway.costing import CostBreakdown, UsageTokens
 # Re-exported for the long-standing test patch surface (canonical home: services.gateway.factory).
-from tollms.services.gateway.factory import build_adapter
+from tollms.services.gateway.factory import build_adapter as build_adapter
 from tollms.services.reliability.idempotency import normalize_key as normalize_key
 from tollms.api.gateway.schemas import (
     ActiveGenerationRead,
@@ -67,6 +68,9 @@ from tollms.api.gateway.schemas import (
     GenerationCancelRead,
     GenerationStarted,
 )
+
+if TYPE_CHECKING:
+    from tollms.api.gateway import stream_service
 
 
 logger = logging.getLogger(__name__)
@@ -364,7 +368,7 @@ async def _setup_generation(
     transport: httpx.AsyncBaseTransport | None,
     user_id: uuid.UUID | None,
     client_ip: str | None = None,
-) -> "_Setup":
+) -> "stream_service._Setup":
     """Delegate to stream_service (canonical implementation)."""
     from tollms.api.gateway import stream_service as _stream_service
 

@@ -225,7 +225,7 @@ def test_live_default_wiring_text_pdf_rag(client, db, user_factory, live
     backend embed path with the registry model_key, real HttpQdrantStore).
     """
     _token, pre = live
-    uid = user_factory()["id"]
+    _uid = user_factory()["id"]
     row = _model_row(db)
     kb = _kb(client, str(row.id), "live-default")
     marker = f"zephyr-harbor-{uuid.uuid4().hex[:8]}"

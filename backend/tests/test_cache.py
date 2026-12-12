@@ -15,7 +15,6 @@ from fakeredis.aioredis import FakeRedis
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from tollms.api.conversations.service import usage_totals
 from tollms.api.providers.service import discover_provider_models, validate_provider
 from tollms.api.repository import service as repository_service
 from tollms.core.exceptions import ValidationError

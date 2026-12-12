@@ -22,7 +22,6 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from sqlalchemy.orm import sessionmaker
 
 from tollms.api.conversations import compaction
 from tollms.api.conversations import service as conv_service
@@ -32,8 +31,8 @@ from tollms.api.conversations.service import (
     add_message,
     create_conversation,
 )
-from tollms.core.exceptions import ConflictError, ValidationError
-from tollms.models.message import Message, MessageStatus, Role
+from tollms.core.exceptions import ValidationError
+from tollms.models.message import Message, Role
 from tollms.services.gateway.adapters.base import ChatMessage, MediaPart
 
 WINDOW = 2000  # manual 20% = 400 tokens, auto 80% = 1600 tokens
@@ -625,7 +624,7 @@ def test_t5_compact_on_branch_covers_branch_only(db, client, user_factory, provi
     conv = _conv(db, user_id, provider, model)
     root_q = add_message(db, conv.id, Role.USER, "root question", user_id=user_id)
     root_a = add_message(db, conv.id, Role.ASSISTANT, "root answer", user_id=user_id)
-    assert (root_q.id, root_a.id)  # shared ancestors
+    assert root_q.id and root_a.id  # shared ancestors
     branch_u = add_message(db, conv.id, Role.USER, "branch q " + "q" * 3000,
                            user_id=user_id, parent_message_id=root_a.id)
     branch_a = add_message(db, conv.id, Role.ASSISTANT, "branch a " + "a" * 3000,

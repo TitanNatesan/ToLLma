@@ -1009,13 +1009,12 @@ def test_public_prepare_propagates_reasoning_level(
     """End to end over HTTP with a mocked upstream: "none" reaches the
     adapter with no thinking requested; a real level enables on capable
     models and 403s on incapable ones."""
-    from tollms.api.public_gateway import service as pg_service
     from tollms.services.gateway.adapters.base import ChatResult
 
     user_factory()
     p = provider_factory("PubReason")
     model_factory(p["id"])  # supports_reasoning defaults False
-    reasoning_model = model_factory(p["id"], supports_reasoning=True,
+    _reasoning_model = model_factory(p["id"], supports_reasoning=True,
                                     **{"model_id": "reason-model", "name": "Reason"})
 
     class _Recording:
@@ -1038,7 +1037,7 @@ def test_public_prepare_propagates_reasoning_level(
 
     r = client.post("/api/v1/keys", json={"name": "Reason key"})
     assert r.status_code == 201, r.text
-    raw, kid = r.json()["raw_key"], r.json()["key"]["id"]
+    raw, _kid = r.json()["raw_key"], r.json()["key"]["id"]
     headers = {"Authorization": f"Bearer {raw}"}
     ref = f"{p['name']}/mock-model"
     reason_ref = f"{p['name']}/reason-model"

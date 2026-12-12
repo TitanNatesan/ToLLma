@@ -11,7 +11,6 @@ from tollms.core.exceptions import ForbiddenError
 from tollms.services.guardrails import deterministic as det
 from tollms.services.guardrails import enforcement as enforcement_engine
 from tollms.services.guardrails import evaluation as evaluation_engine
-from tollms.services.guardrails import resolution as resolution_engine
 
 G = "/api/v1/guardrails"
 
@@ -63,7 +62,6 @@ def test_block_wins_over_warn(client: TestClient, db: Session, user_factory) -> 
 
     # NOTE: db fixture rows and HTTP-created rows share the test database, so
     # resolution sees both. (SessionLocal would point at the dev database.)
-    from tollms.models.guardrail import GuardrailPolicy
 
     uid = _uid(client, db)
     for name in ("WarnP", "BlockP"):
@@ -194,10 +192,14 @@ def test_laya_health_proxy_and_evaluate(client: TestClient, user_factory) -> Non
 
 
 def test_migration_head_is_guardrails() -> None:
+    from pathlib import Path
+
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
-    cfg = Config("alembic.ini")
+    backend_dir = Path(__file__).resolve().parents[1]
+    cfg = Config(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "alembic"))
     heads = ScriptDirectory.from_config(cfg).get_heads()
     assert list(heads) == ["db12_index_debt_close"], heads  # single head: DB-12 index debt close (parent DB-02/DB-11 FK indexes, grandparent db05_budget_hold_request_id)
 

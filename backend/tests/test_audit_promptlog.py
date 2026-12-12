@@ -369,7 +369,6 @@ def test_audit_request_log_always_metadata_only(
         provider_factory, model_factory, monkeypatch) -> None:
     """RequestLog (analytics ledger) is written even with prompt logging OFF
     and never carries content — only usage metadata."""
-    import pytest as _pytest
 
     user = user_factory()
     uid = _uid(user)

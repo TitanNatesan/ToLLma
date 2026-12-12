@@ -2,14 +2,13 @@
 
 import enum
 import uuid
-from datetime import datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import Boolean, Float, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from tollms.db.base import Base, SoftDeleteMixin, TimestampedModel
+from tollms.db.base import SoftDeleteMixin, TimestampedModel
 
 if TYPE_CHECKING:
     from tollms.models.api_key import ApiKey

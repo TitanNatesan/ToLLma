@@ -6,7 +6,6 @@ between validation and fetch, without touching SNI/Host behavior.
 
 import socket
 
-import pytest
 
 from tollms.services.tools import security as sec
 

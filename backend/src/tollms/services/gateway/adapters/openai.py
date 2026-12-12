@@ -319,10 +319,14 @@ class OpenAIChatAdapter(OpenAIBaseAdapter):
         """Wire message with tool envelopes preserved (calls, results, legacy)."""
         message: dict = {"role": m.role, "content": self._content(m)}
         extra = m.extra or {}
-        if extra.get("tool_calls") is not None:message["tool_calls"] = extra["tool_calls"]
-        if extra.get("function_call") is not None:message["function_call"] = extra["function_call"]
-        if extra.get("tool_call_id") is not None:message["tool_call_id"] = extra["tool_call_id"]
-        if extra.get("name") is not None and m.role in ("tool", "function", "assistant"):message["name"] = extra["name"]
+        if extra.get("tool_calls") is not None:
+            message["tool_calls"] = extra["tool_calls"]
+        if extra.get("function_call") is not None:
+            message["function_call"] = extra["function_call"]
+        if extra.get("tool_call_id") is not None:
+            message["tool_call_id"] = extra["tool_call_id"]
+        if extra.get("name") is not None and m.role in ("tool", "function", "assistant"):
+            message["name"] = extra["name"]
         return message
 
     async def chat_stream(
@@ -334,11 +338,14 @@ class OpenAIChatAdapter(OpenAIBaseAdapter):
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-        if tools is not None:body["tools"] = _normalize_chat_tools(tools)
-        if tool_choice is not None:body["tool_choice"] = _normalize_chat_tool_choice(tool_choice)
+        if tools is not None:
+            body["tools"] = _normalize_chat_tools(tools)
+        if tool_choice is not None:
+            body["tool_choice"] = _normalize_chat_tool_choice(tool_choice)
         body.update(openai_params(self.prompt_cache))
         effort = reasoning_effort(self.reasoning_level)
-        if effort:body["reasoning_effort"] = effort
+        if effort:
+            body["reasoning_effort"] = effort
         headers = self._headers()
         in_reasoning = False
         try:
@@ -357,7 +364,8 @@ class OpenAIChatAdapter(OpenAIBaseAdapter):
                             continue
                         for tool_delta in tool_deltas:
                             yield StreamChunk(tool_call_delta=tool_delta)
-                        if finish_reason:yield StreamChunk(finish_reason=finish_reason)
+                        if finish_reason:
+                            yield StreamChunk(finish_reason=finish_reason)
                         if reasoning:
                             if not in_reasoning:
                                 yield StreamChunk(delta=THINK_OPEN)
@@ -380,7 +388,8 @@ class OpenAIChatAdapter(OpenAIBaseAdapter):
                                 cache_write_tokens=extras["cache_write_tokens"],
                                 reasoning_tokens=extras["reasoning_tokens"],
                             )
-                if in_reasoning:yield StreamChunk(delta=THINK_CLOSE)
+                if in_reasoning:
+                    yield StreamChunk(delta=THINK_CLOSE)
         except RuntimeError:
             raise
         except Exception as e:

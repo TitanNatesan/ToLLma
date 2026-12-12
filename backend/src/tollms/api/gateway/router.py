@@ -17,7 +17,6 @@ from tollms.api.gateway.schemas import (
     ChatRequest,
     ChatResponse,
     GenerationCancelRead,
-    GenerationStarted,
 )
 
 router = APIRouter(prefix="/api/v1/gateway", tags=["gateway"])

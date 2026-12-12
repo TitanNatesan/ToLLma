@@ -7,7 +7,6 @@ correct token via Bearer or X-Internal-Token -> pass. The main app must not
 mount internal routes at all (404), and minted credential refs are single-use.
 """
 
-import os
 import uuid
 
 import pytest

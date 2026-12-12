@@ -113,7 +113,7 @@ def _org_provider_with_model(c: TestClient, oid: str, name: str) -> tuple[str, s
     pid = r.json()["id"]
     mid = c.get(f"{ORG}/{oid}/providers").json()  # sanity: visible in org scope
     assert any(p["id"] == pid for p in mid)
-    model = None
+    _model = None
     # Model id is deterministic from the register payload; fetch via org member
     # visibility through the gateway listing instead of guessing UUIDs.
     return pid, f"{name}-model"

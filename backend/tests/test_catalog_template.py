@@ -15,7 +15,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.api.catalog import service as catalog_service
 from tollms.core.crypto import encrypt
 from tollms.core.exceptions import ValidationError
 from tollms.models.provider import Provider, ProviderType

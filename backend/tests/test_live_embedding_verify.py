@@ -698,5 +698,5 @@ def test_e2_migration_path_pg_only(client, db, user_factory) -> None:
         == old["id"]
     ret = kb_service.retire_migration(db, kb_id, uid)
     assert ret["state"] == "retired"
-    print(f"\nVERIFIED E2: 384->768 migration in_progress -> cut_over -> "
-          f"rolled_back -> retired (read pin followed each state)")
+    print("\nVERIFIED E2: 384->768 migration in_progress -> cut_over -> "
+          "rolled_back -> retired (read pin followed each state)")

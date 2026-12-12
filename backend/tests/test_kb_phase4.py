@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 
 from tollms.api.kb import purge, service
 from tollms.models.embedding_mappings import KbChunkEmbedding, KbEmbeddingMigration
-from tollms.models.kb import KbChunk, KbDocument, KbIngestJob, KnowledgeBase
+from tollms.models.kb import KbChunk, KbDocument, KbIngestJob
 from tollms.models.user import PlatformRole, User
 
 
@@ -283,7 +283,7 @@ def test_document_delete_purge_path(client, db, user_factory) -> None:
     model = _model(client, db, uid)
     kb_id = _kb(client, model["id"])["id"]
     up = _upload(client, kb_id, content=b"bye").json()
-    chunks = _seed_chunks(db, uuid.UUID(kb_id), n=2)
+    _chunks = _seed_chunks(db, uuid.UUID(kb_id), n=2)
 
     calls: dict = {"points": None, "objects": [], "collections": []}
     purge.register_qdrant_purger(

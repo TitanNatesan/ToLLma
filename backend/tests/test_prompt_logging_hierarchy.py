@@ -52,7 +52,6 @@ def _resolve(db, **kw):
 
 
 def _mk_org_team(db, owner_id, name="H"):
-    from tollms.models.organization import Membership
 
     org, mem = _mk_org_rows(db, owner_id, name)
     team = _mk_team(db, org.id)

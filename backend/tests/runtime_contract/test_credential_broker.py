@@ -5,7 +5,6 @@ a fake session factory for the provider row. The decrypt step runs both
 mocked and for real (Fernet round-trip through the canonical path).
 """
 
-import json
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone

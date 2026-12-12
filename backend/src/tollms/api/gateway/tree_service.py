@@ -44,13 +44,13 @@ from tollms.api.gateway.schemas import GenerationStarted
 from tollms.api.gateway.stream_service import _live_generation_row
 from tollms.core.exceptions import ConflictError, ValidationError
 from tollms.models.message import Message, MessageStatus, Role, TERMINAL_STATUSES
-from tollms.models.message_history import GenerationRun
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
 from tollms.services import generation as generation_engine
 from tollms.services.gateway.adapters.base import BaseProviderAdapter, ChatMessage
 from tollms.services.gateway.factory import build_adapter
 from tollms.services.generation import GenerationSpec
+from tollms.services.generation.runs import make_generation_run
 from tollms.services.provider_credentials import decrypted_credentials
 from tollms.services.tokens import estimate_tokens
 
@@ -190,11 +190,10 @@ async def _spawn_sibling_assistant(
                     user_id=user_id, session_id=session_id, api_key_id=api_key_id,
                     parent_message_id=parent_id, use_active_leaf=False,
                 )
-                run = GenerationRun(
+                run = make_generation_run(
                     message_id=assistant.id,
                     user_id=user_id,
                     api_key_id=api_key_id,
-                    generation_number=1,
                     provider_id=provider.id,
                     model_id=model.id,
                     content="",

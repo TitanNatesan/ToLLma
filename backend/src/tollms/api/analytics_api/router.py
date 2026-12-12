@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from tollms.api.analytics_api import schemas, service
 from tollms.core.deps import get_db
-from tollms.core.security import get_current_user, platform_admin_required, require_active_user
+from tollms.core.security import platform_admin_required, require_active_user
 from tollms.models.user import User
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])

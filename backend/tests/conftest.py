@@ -1,6 +1,7 @@
 """Pytest fixtures: isolated tollms_test database on the compose postgres."""
 
 import os
+import uuid
 
 # Test Valkey isolation: the dev server and live users share Valkey DB 0
 # (sessions, verify nonces, cache), and the compose environment pins

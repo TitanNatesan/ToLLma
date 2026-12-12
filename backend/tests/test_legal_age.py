@@ -56,7 +56,7 @@ def test_legal_acceptance_flow(client: TestClient, db: Session, user_factory) ->
     # covered by platform gate; service-level test here).
     from tollms.models.user import User
 
-    admin = db.query(User).filter(User.email == "legal@tollma.ai").one()
+    _admin = db.query(User).filter(User.email == "legal@tollma.ai").one()
     doc = legal_service.upsert_document(
         db, slug="test-terms", version="0.1.0", title="Test Terms",
         locale="en-IN", body="# Test\nbody", requires_reaccept=False,

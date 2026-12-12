@@ -2,18 +2,18 @@
 ownership columns on user-owned tables reference this."""
 
 import enum
-import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import Boolean, DateTime, Enum, Index, SmallInteger, String, Text, text
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from tollms.db.base import SoftDeleteMixin, TimestampedModel
 
 if TYPE_CHECKING:
     from tollms.models.conversation import Conversation
+    from tollms.models.legal import LegalAcceptance
     from tollms.models.guardrail import GuardrailPolicy, GuardrailTrigger
     from tollms.models.benchmark import BenchmarkRun
     from tollms.models.prompt_logging import PromptLog, PromptLoggingSetting

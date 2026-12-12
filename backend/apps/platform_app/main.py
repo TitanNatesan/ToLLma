@@ -86,6 +86,8 @@ from tollms.core.config import (
 from tollms.core.exceptions import register_handlers
 from tollms.api.lifespan import (
     configure_core_ports,
+    log_scheduler_ownership,
+    log_seam_visibility,
     register_kb_purge_backends,
     start_background_pipelines,
     start_schedulers,
@@ -102,12 +104,13 @@ from tollms.services.prompt_logging import queue as promptlog_queue
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_core_ports()
-    ensure_internal_service_token(get_settings())
     await cache_service.connect()
     # A-03 single-owner sweep rule: gateway_app is the canonical generation
     # owner — platform lifespan must not sweep stale generations.
     await generation_engine.manager.clear_all_cached_state()
     start_schedulers()
+    log_scheduler_ownership()
+    log_seam_visibility()
     # Purge backends first: the KB ingest thread can call purge.read_object
     # immediately after it starts.
     register_kb_purge_backends()

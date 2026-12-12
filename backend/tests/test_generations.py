@@ -17,7 +17,6 @@ from tollms.api.gateway import stream_service
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.core.exceptions import ConflictError, NotFoundError
 from tollms.models.message import MessageStatus
-from tollms.models.request_log import RequestLog, RequestStatus
 from tollms.services import generation as generation_engine
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.manager import cache_get_sync

@@ -20,6 +20,16 @@ if (typeof window.matchMedia !== "function") {
   })) as unknown as typeof window.matchMedia;
 }
 
+// jsdom has no ResizeObserver; charts (useElementSize) and the Radix popper
+// only need observe/unobserve/disconnect to exist (no resize assertions here).
+if (typeof window.ResizeObserver === "undefined") {
+  window.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+}
+
 const RANGE = {
   preset: "this_month",
   timezone: "UTC",
@@ -83,12 +93,14 @@ const OK_BODIES: Record<string, unknown> = {
     branch_count: 0,
     shared_conversations: 0,
     export_count: 0,
+    most_regenerated: [],
+    most_edited: [],
   },
 };
 
 function endpointOf(url: string): string {
   const path = new URL(url).pathname;
-  return path.startsWith("/api/analytics/") ? path.slice("/api/analytics/".length) : `other:${path}`;
+  return path.startsWith("/api/v1/analytics/") ? path.slice("/api/v1/analytics/".length) : `other:${path}`;
 }
 
 function mockAnalytics(
@@ -111,6 +123,21 @@ function counts(calls: string[]): Record<string, number> {
   const out: Record<string, number> = {};
   for (const c of calls) out[c] = (out[c] ?? 0) + 1;
   return out;
+}
+
+/** Radix DropdownMenuTrigger opens on pointerdown (button 0), not click. */
+function openRadixMenu(trigger: HTMLElement) {
+  act(() => {
+    trigger.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 1,
+        pointerType: "mouse",
+      }),
+    );
+  });
 }
 
 function deferred<T>() {
@@ -153,12 +180,15 @@ describe("analytics query gating (FE-08)", () => {
   it("shows the custom prompt and fires nothing new while the range is incomplete", async () => {
     const calls = mockAnalytics();
     const host = await renderAnalytics();
-    await vi.waitFor(() => expect(host.querySelector('[data-testid="analytics-page"]')).not.toBeNull());
-    const before = calls.length;
-    expect(before).toBeGreaterThan(0);
-    act(() => {
-      (host.querySelector('[data-testid="range-picker"]') as HTMLElement).click();
+    // Settle the default-range fan-out first so in-flight secondaries cannot
+    // drift the snapshot while the picker interaction is in progress.
+    await vi.waitFor(() => {
+      for (const name of ["summary", "timeseries", "breakdown", ...SECONDARIES]) {
+        expect(counts(calls)[name]).toBe(1);
+      }
     });
+    const before = calls.length;
+    openRadixMenu(host.querySelector('[data-testid="range-picker"]') as HTMLElement);
     await vi.waitFor(() => {
       expect(document.body.querySelector('[data-testid="range-custom"]')).not.toBeNull();
     });
@@ -187,17 +217,19 @@ describe("analytics query gating (FE-08)", () => {
     expect(host.querySelector('[data-testid="analytics-section-models"]')).toBeNull();
   });
 
-  it("renders the empty state with no secondary sections on zero traffic", async () => {
+  it("renders the empty state and fires no secondary queries on zero traffic", async () => {
     const calls = mockAnalytics({ summary: { status: 200, body: summaryFixture("0") } });
     const host = await renderAnalytics();
     await vi.waitFor(() => {
       expect(host.querySelector('[data-testid="analytics-empty"]')).not.toBeNull();
     });
     expect(host.querySelector('[data-testid="analytics-section-models"]')).toBeNull();
-    // The gate is isSuccess-based: secondaries legitimately fired (documented
-    // here), but none of their UI renders on empty. Error above proves the
-    // failure path stays silent at the fetch level.
-    expect(Object.keys(counts(calls))).toContain("models");
+    // Empty success must stay silent at the fetch level too: the gate is
+    // documented as error/empty ranges never fanning out (page.tsx:219-222),
+    // so no secondary query may fire for a zero-traffic range.
+    for (const name of SECONDARIES) {
+      expect(counts(calls)[name] ?? 0).toBe(0);
+    }
   });
 
   it("fires each query once on success and refetches only models on sort change", async () => {
@@ -206,9 +238,11 @@ describe("analytics query gating (FE-08)", () => {
     await vi.waitFor(() => {
       expect(host.querySelector('[data-testid="analytics-section-models"]')).not.toBeNull();
     });
-    for (const name of ["summary", "timeseries", "breakdown", ...SECONDARIES]) {
-      expect(counts(calls)[name]).toBe(1);
-    }
+    await vi.waitFor(() => {
+      for (const name of ["summary", "timeseries", "breakdown", ...SECONDARIES]) {
+        expect(counts(calls)[name]).toBe(1);
+      }
+    });
     act(() => {
       (host.querySelector('[data-testid="model-sort"]') as HTMLElement).click();
     });
@@ -239,7 +273,7 @@ describe("analytics query gating (FE-08)", () => {
     });
     // Summary resolved but models still pending: the section skeleton shows.
     expect(host.querySelector('[data-testid="analytics-section-models"]')!.textContent).toContain("Loading");
-    expect(counts(calls).models).toBe(1);
+    await vi.waitFor(() => expect(counts(calls).models).toBe(1));
     await act(async () => {
       modelsGate.resolve(OK_BODIES.models);
     });

@@ -63,6 +63,22 @@ def assert_secret_scope(secret: Secret, *,
     raise NotFoundError("secret not found")
 
 
+def append_secret_version(db: Session, secret: Secret, *, version_no: int,
+                          encrypted_blob: str, kek_id: str,
+                          created_by: uuid.UUID) -> SecretVersion:
+    """Construct + ``db.add`` a SecretVersion row. Add-only: no flush/commit.
+
+    Callers keep version_no computation (literal 1 or max+1), encryption,
+    current-KID selection, and flush/commit/audit/pointer updates at the
+    call site — KEK handling stays with the caller.
+    """
+    version = SecretVersion(secret_id=secret.id, version_no=version_no,
+                            encrypted_blob=encrypted_blob, kek_id=kek_id,
+                            created_by=created_by)
+    db.add(version)
+    return version
+
+
 def _reencrypt_version(db: Session, secret: Secret, material: str,
                        actor_user_id: uuid.UUID | None) -> None:
     """Append a same-material version sealed under the current KEK.
@@ -73,11 +89,11 @@ def _reencrypt_version(db: Session, secret: Secret, material: str,
     """
     max_no = db.scalar(select(func.max(SecretVersion.version_no)).where(
         SecretVersion.secret_id == secret.id)) or 0
-    db.add(SecretVersion(secret_id=secret.id, version_no=max_no + 1,
-                         encrypted_blob=crypto.encrypt(
-                             json.dumps({"material": material})),
-                         kek_id=crypto.current_kid(),
-                         created_by=actor_user_id or secret.created_by))
+    append_secret_version(
+        db, secret, version_no=max_no + 1,
+        encrypted_blob=crypto.encrypt(json.dumps({"material": material})),
+        kek_id=crypto.current_kid(),
+        created_by=actor_user_id or secret.created_by)
     secret.current_version_no = max_no + 1
     secret.rotated_at = datetime.now(timezone.utc)
     _audit(db, secret, actor_user_id=actor_user_id,
@@ -128,11 +144,11 @@ def rotate_secret_material(db: Session, *, secret_id: uuid.UUID,
         raise NotFoundError("secret not found")
     max_no = db.scalar(select(func.max(SecretVersion.version_no)).where(
         SecretVersion.secret_id == secret.id)) or 0
-    db.add(SecretVersion(secret_id=secret.id, version_no=max_no + 1,
-                         encrypted_blob=crypto.encrypt(
-                             json.dumps({"material": material})),
-                         kek_id=crypto.current_kid(),
-                         created_by=actor_user_id or secret.created_by))
+    append_secret_version(
+        db, secret, version_no=max_no + 1,
+        encrypted_blob=crypto.encrypt(json.dumps({"material": material})),
+        kek_id=crypto.current_kid(),
+        created_by=actor_user_id or secret.created_by)
     secret.current_version_no = max_no + 1
     secret.rotated_at = datetime.now(timezone.utc)
     _audit(db, secret, actor_user_id=actor_user_id,

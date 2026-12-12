@@ -11,12 +11,16 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import CheckConstraint, DateTime, Float, ForeignKey, Index, Text, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from tollms.db.base import Base
+
+if TYPE_CHECKING:
+    from tollms.models.embedding_mappings import MemoryFactEmbedding
 
 USER = "user"
 ORG = "org"

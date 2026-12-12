@@ -11,7 +11,6 @@ from sqlalchemy.orm import Session
 from tollms.api.gateway import chat_service
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.prompt_logging.settings import decrypt_body
-from tollms.api.public_gateway import service as pg_service
 from tollms.core.exceptions import ProviderError
 from tollms.models.message import MessageStatus
 from tollms.models.prompt_logging import PromptLog
@@ -269,7 +268,7 @@ def test_public_personal_key_never_org_logged(client: TestClient, db: Session,
                                                monkeypatch: pytest.MonkeyPatch) -> None:
     """Org policy ON + personal key traffic => no org row, no row at all."""
     user = user_factory()
-    uid = uuid.UUID(user["id"])
+    _uid = uuid.UUID(user["id"])
     oid = client.post(ORG, json={"name": "Pub Org"}).json()["id"]
     client.put(f"{PL}/settings", json={"org_id": oid, "enabled": True, "mode": "global",
                                        "capture_input": True, "capture_output": True})

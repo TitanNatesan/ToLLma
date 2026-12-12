@@ -264,7 +264,6 @@ def test_prm05_bind_resolve_render_latest_wins(
 def test_prm05_publish_rejects_unknown_or_stale_template(
     client, user_factory,
 ) -> None:
-    from tollms.models.prompts import PromptAssociation
 
     user_factory()
     tid = _template(client, name="bound")["id"]

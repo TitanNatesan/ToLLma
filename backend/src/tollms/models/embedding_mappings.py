@@ -12,6 +12,7 @@ model with live mappings).
 
 import uuid
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     CheckConstraint,
@@ -26,6 +27,10 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from tollms.db.base import Base, TimestampedModel
+
+if TYPE_CHECKING:
+    from tollms.models.kb import KbChunk, KnowledgeBase
+    from tollms.models.memory import MemoryFact
 
 QUEUED = "queued"
 INDEXED = "indexed"

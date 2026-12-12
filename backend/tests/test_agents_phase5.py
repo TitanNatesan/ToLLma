@@ -167,7 +167,7 @@ def test_binding_same_scope_rule(client, db, user_factory) -> None:
 
 def test_grant_scoping(client, user_factory) -> None:
     user_factory()
-    me = _me(client)
+    _me(client)
     other = _mkuser("grantee")
     other_me = _me(other)
 
@@ -269,7 +269,7 @@ def test_secret_write_only_and_masked(client, user_factory) -> None:
 
 def test_secret_rotation_and_events(client, db, user_factory) -> None:
     user_factory()
-    me = _me(client)
+    _me(client)
     created = _secret(client, material="first-material-1111")
     sid = created["id"]
 

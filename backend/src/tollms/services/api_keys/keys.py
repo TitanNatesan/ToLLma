@@ -16,7 +16,7 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from tollms.models.api_key import ApiKey, ApiKeyModelPermission, IpRuleType
+from tollms.models.api_key import ApiKey, IpRuleType
 from tollms.models.user import User
 
 logger = logging.getLogger(__name__)

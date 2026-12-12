@@ -142,13 +142,20 @@ def _task_done(task: asyncio.Task | None) -> bool:
 
 
 def _accumulate(result: ChatResult, chunk) -> None:
-    if chunk.prompt_tokens is not None: result.prompt_tokens = chunk.prompt_tokens
-    if chunk.completion_tokens is not None: result.completion_tokens = chunk.completion_tokens
-    if chunk.total_tokens is not None: result.total_tokens = chunk.total_tokens
-    if chunk.cache_read_tokens is not None: result.cache_read_tokens = chunk.cache_read_tokens
-    if chunk.cache_write_tokens is not None: result.cache_write_tokens = chunk.cache_write_tokens
-    if chunk.reasoning_tokens is not None: result.reasoning_tokens = chunk.reasoning_tokens
-    if getattr(chunk, "images", None): result.images.extend(chunk.images)
+    if chunk.prompt_tokens is not None:
+        result.prompt_tokens = chunk.prompt_tokens
+    if chunk.completion_tokens is not None:
+        result.completion_tokens = chunk.completion_tokens
+    if chunk.total_tokens is not None:
+        result.total_tokens = chunk.total_tokens
+    if chunk.cache_read_tokens is not None:
+        result.cache_read_tokens = chunk.cache_read_tokens
+    if chunk.cache_write_tokens is not None:
+        result.cache_write_tokens = chunk.cache_write_tokens
+    if chunk.reasoning_tokens is not None:
+        result.reasoning_tokens = chunk.reasoning_tokens
+    if getattr(chunk, "images", None):
+        result.images.extend(chunk.images)
 
 
 async def _cancellable_stream(

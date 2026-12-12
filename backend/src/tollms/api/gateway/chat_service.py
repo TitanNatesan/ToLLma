@@ -65,7 +65,6 @@ from tollms.core.exceptions import (
     classify_provider_failure,
 )
 from tollms.models.message import MessageStatus, Role, TERMINAL_STATUSES
-from tollms.models.message_history import GenerationRun
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
 from tollms.models.request_log import RequestStatus
@@ -77,6 +76,7 @@ from tollms.services.gateway import key_policy
 from tollms.services.gateway.adapters.base import ChatMessage, ChatResult
 from tollms.services.gateway.costing import CostBreakdown, UsageTokens, finalize
 from tollms.services.gateway.factory import build_adapter
+from tollms.services.generation.runs import make_generation_run
 from tollms.services.observability.events import emit, incr_counter
 from tollms.services.provider_credentials import decrypted_credentials, request_revalidation
 from tollms.services.tokens import estimate_tokens
@@ -397,11 +397,10 @@ async def run_chat(
         if guard_action == "blocked" and assistant.content != content:
             assistant.content = content
         db.add(
-            GenerationRun(
+            make_generation_run(
                 message_id=assistant.id,
                 user_id=user_id,
                 api_key_id=api_key_id,
-                generation_number=1,
                 provider_id=provider.id,
                 model_id=model.id,
                 content=content,

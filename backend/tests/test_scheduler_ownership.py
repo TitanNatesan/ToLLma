@@ -98,10 +98,10 @@ def test_repo_sync_add_job_has_explicit_dedup_policy():
 
 def test_visibility_loggers_exist_and_callable(caplog):
     """Startup ownership line names both schedulers + the replica policy."""
-    assert callable(app_main._log_scheduler_ownership)
-    assert callable(app_main._log_seam_visibility)
+    assert callable(app_main.log_scheduler_ownership)
+    assert callable(app_main.log_seam_visibility)
     with caplog.at_level(logging.INFO, logger="tollms.main"):
-        app_main._log_scheduler_ownership()
+        app_main.log_scheduler_ownership()
     text = caplog.text
     assert "model-repository-sync" in text
     assert "operations" in text
@@ -113,7 +113,7 @@ def test_seam_visibility_logs_effective_mode_per_service(caplog, monkeypatch):
     for var in _SEAM_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     with caplog.at_level(logging.INFO, logger="tollms.main"):
-        app_main._log_seam_visibility()
+        app_main.log_seam_visibility()
     text = caplog.text
     assert "seam" in text.lower()
     assert "same-process" in text
@@ -126,7 +126,7 @@ def test_seam_visibility_warns_on_cutover_only_urls(caplog, monkeypatch):
     monkeypatch.setenv("PLATFORM_BASE_URL", "http://platform:8000")
     monkeypatch.setenv("WORKSPACE_BASE_URL", "http://workspace:8000")
     with caplog.at_level(logging.INFO, logger="tollms.main"):
-        app_main._log_seam_visibility()
+        app_main.log_seam_visibility()
     warnings = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
     assert any("check_pools" in w and "CUTOVER" in w for w in warnings), (
         "must warn that check_pools is CUTOVER-only"
@@ -142,6 +142,6 @@ def test_cutover_only_paths_documented():
     assert callable(workspace_client.enqueue_promptlog)
     assert "CUTOVER" in (platform_client.check_pools.__doc__ or "")
     assert "CUTOVER" in (workspace_client.enqueue_promptlog.__doc__ or "")
-    seam_source = inspect.getsource(app_main._log_seam_visibility)
+    seam_source = inspect.getsource(app_main.log_seam_visibility)
     assert "check_pools" in seam_source
     assert "enqueue_promptlog" in seam_source

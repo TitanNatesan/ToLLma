@@ -338,18 +338,14 @@ EXPECTED_PRIVATE_API_IMPORTS: set[tuple[str, str, str]] = {
     ("tollms/api/gateway/policy_service.py", _GW, "_enforce_key_model"),
     ("tollms/api/gateway/policy_service.py", _GW, "_key_expired"),
     ("tollms/api/gateway/policy_service.py", _GW, "_require_chat_key"),
-    # -- SANCTIONED same-package split: gateway media_service/attachments -> gateway._shared + service -> media_service --
-    # PY-02 split 8: media_service (intent/reference/estimates forward home) +
-    # attachments (assemble/transcribe/video-fallback forward home) re-export
-    # _shared-canonical objects verbatim (proven `is` identity); service imports
-    # media names via media_service to keep one stable path. _shared depends
-    # only on models/core/services - never back on service/media/attachments -
-    # so the import direction stays acyclic. Same-package ONLY; cross-domain and
-    # cross-package private imports remain banned - do not extend this pattern.
-    ("tollms/api/gateway/attachments.py", _GW, "_assemble_attachments"),
-    ("tollms/api/gateway/attachments.py", _GW, "_transcribe_or_fail"),
-    ("tollms/api/gateway/attachments.py", _GW, "_transcriber"),
-    ("tollms/api/gateway/attachments.py", _GW, "_video_fallback"),
+    # -- SANCTIONED same-package split: gateway media_service -> gateway._shared + service -> media_service --
+    # PY-02 split 8: media_service (intent/reference/estimates forward home)
+    # re-exports _shared-canonical objects verbatim (proven `is` identity);
+    # service imports media names via media_service to keep one stable path.
+    # _shared depends only on models/core/services - never back on
+    # service/media - so the import direction stays acyclic. Same-package ONLY;
+    # cross-domain and cross-package private imports remain banned - do not
+    # extend this pattern.
     ("tollms/api/gateway/media_service.py", _GW, "_MediaGenerationAdapter"),
     ("tollms/api/gateway/media_service.py", _GW, "_is_media_model"),
     ("tollms/api/gateway/media_service.py", _GW, "_parse_image_intent"),
@@ -360,29 +356,12 @@ EXPECTED_PRIVATE_API_IMPORTS: set[tuple[str, str, str]] = {
     ("tollms/api/gateway/service.py", "tollms.api.gateway.media_service", "_parse_video_intent"),
     ("tollms/api/gateway/service.py", "tollms.api.gateway.media_service", "_resolve_image_reference"),
     ("tollms/api/gateway/service.py", "tollms.api.gateway.media_service", "_select_media_operation"),
-    # -- SANCTIONED same-package split: public_gateway service/execution -> public_gateway._shared --
-    # Full-remediation split: service (delegates) + execution (34-line re-export) both import
-    # shared helpers from _shared; _shared depends only on models/core/services - never back
-    # on service/execution - so the import direction stays acyclic. Same-package ONLY;
-    # cross-domain and cross-package private imports remain banned - do not extend this pattern.
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_LimitsDenied"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_STATUS_CODES"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_absorb"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_denied_result"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_deny_event"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_error_code"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_execute_chat"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_execute_media"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_ip_allowed"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_log_request"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_media_cost"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_pick_options"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_provider_error_event"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_responses_usage_details"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_sse"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_stream_chat"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_tool_kwargs"),
-    ("tollms/api/public_gateway/execution.py", "tollms.api.public_gateway._shared", "_usage_details"),
+    # -- SANCTIONED same-package split: public_gateway service -> public_gateway._shared --
+    # Full-remediation split: service (delegates) imports shared helpers from
+    # _shared; _shared depends only on models/core/services - never back on
+    # service - so the import direction stays acyclic. Same-package ONLY;
+    # cross-domain and cross-package private imports remain banned - do not
+    # extend this pattern.
     ("tollms/api/public_gateway/service.py", "tollms.api.public_gateway._shared", "_Prepared"),
     ("tollms/api/public_gateway/service.py", "tollms.api.public_gateway._shared", "_REASONING_OFF_LEVELS"),
     ("tollms/api/public_gateway/service.py", "tollms.api.public_gateway._shared", "_ReplayAdapter"),

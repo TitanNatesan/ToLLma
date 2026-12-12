@@ -241,7 +241,6 @@ class FinalizeMixin:
             else:
                 prompt, completion = estimate_tokens(spec.history_text), estimate_tokens(result.text)
                 estimated = True
-        total = result.total_tokens or (prompt + completion)
         tokens = UsageTokens(
             prompt=prompt, completion=completion,
             cache_read=result.cache_read_tokens or 0,

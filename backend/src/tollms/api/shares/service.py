@@ -13,7 +13,7 @@ from tollms.api.shares.schemas import (
     PublicShareRead,
     ShareRead,
 )
-from tollms.core.exceptions import NotFoundError, ValidationError
+from tollms.core.exceptions import NotFoundError
 from tollms.models.conversation import Conversation
 from tollms.models.message import Message, MessageStatus, Role
 from tollms.models.provider import Provider

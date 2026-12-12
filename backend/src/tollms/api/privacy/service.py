@@ -25,7 +25,6 @@ from tollms.models.privacy import (
     DSREvent,
     DSRRequest,
     DSRStatus,
-    DSRType,
     RetentionPolicy,
 )
 from tollms.models.user import User

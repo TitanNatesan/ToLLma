@@ -30,7 +30,7 @@ from tollms.api.orgs.schemas import (
     MemberAnalyticsTrendPoint,
 )
 from tollms.services.orgs.teams import get_team
-from tollms.core.exceptions import NotFoundError, ValidationError
+from tollms.core.exceptions import NotFoundError
 from tollms.models.organization import Membership, TeamMembership
 from tollms.models.user import User
 

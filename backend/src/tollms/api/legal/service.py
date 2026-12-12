@@ -2,7 +2,6 @@
 
 import hashlib
 import logging
-import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import select

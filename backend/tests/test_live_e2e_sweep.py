@@ -322,7 +322,7 @@ def test_w2_agent_approval_roundtrip(client, db, user_factory) -> None:
     assert parked["status"] == "awaiting_approval", parked
     pend = executor.list_pending_approvals(db, run["id"])
     assert len(pend) == 1
-    print(f"W2 parked awaiting_approval approvals=1 (model fake, tool REAL)")
+    print("W2 parked awaiting_approval approvals=1 (model fake, tool REAL)")
 
     # approve WITH comment via HTTP; decision_note must be readable.
     # (self-approval is denied; the owner acts here under the platform-admin
@@ -450,7 +450,7 @@ def test_w4_authz_negatives(client, db, user_factory,
                             provider_factory, model_factory) -> None:
     uid = user_factory()["id"]
     p = provider_factory("W4Prov")
-    m = model_factory(p["id"], model_id="w4-chat")
+    _m = model_factory(p["id"], model_id="w4-chat")
     tag = uuid.uuid4().hex[:8]
     emb = _emb_model(client, db, uid, f"w4small{tag}", 8)
     kb = client.post("/api/v1/kb", json={"name": f"w4-kb-{tag}",
@@ -487,7 +487,7 @@ def test_w4_authz_negatives(client, db, user_factory,
     print("W4 disabled-model pin rejected (422-class ValidationError)")
 
     # revoked-key invoke denied on the external plane
-    owner3 = user_factory(email="w4-key@tollma.ai")
+    _owner3 = user_factory(email="w4-key@tollma.ai")
     r = client.post("/api/v1/keys", json={"name": "w4-invoke-key"})
     assert r.status_code == 201, r.text
     raw = r.json()["raw_key"]

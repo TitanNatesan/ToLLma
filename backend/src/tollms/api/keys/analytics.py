@@ -29,7 +29,7 @@ import hashlib
 import json
 import logging
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import func, select, union_all
@@ -43,7 +43,6 @@ from tollms.api.keys.schemas import (
     KeyAnalytics,
 )
 from tollms.api.keys.service import get_key_for_read
-from tollms.core.exceptions import ValidationError
 from tollms.models.api_key import ApiKey, ApiRequestLog
 from tollms.models.registered_model import AIModel
 from tollms.models.request_log import RequestLog

@@ -1,7 +1,6 @@
 """Retention CRUD + F9 precedence: TTL min, zero-retention, org gating."""
 
 import uuid
-from datetime import datetime, timezone
 
 import tollms.models.privacy  # noqa: F401 — register tables before create_all
 from tollms.api.privacy import service as privacy_service

@@ -28,7 +28,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Awaitable, Callable
+from typing import Any, Callable
 
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -210,7 +210,7 @@ def create_run(
     """
     from tollms.services.agents.attribution import build_attribution
 
-    attribution = build_attribution(
+    build_attribution(
         agent_id=agent_id, agent_version_id=agent_version_id,
         owner_user_id=owner_user_id, owner_org_id=owner_org_id,
         initiated_by_user_id=initiated_by_user_id, trace_id=trace_id,

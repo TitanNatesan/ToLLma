@@ -7,7 +7,6 @@ import base64
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 PNG_HEADER = b"\x89PNG\r\n\x1a\n"
 MP4_HEADER = b"\x00\x00\x00\x18ftypmp42"

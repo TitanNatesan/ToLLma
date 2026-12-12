@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 
 from tollms.models.user import PlatformRole, User
 from tollms.services.cache import keys as cache_keys
-from tollms.services.cache.manager import cache_get_sync, get_manager
+from tollms.services.cache.manager import cache_get_sync
 from tollms.services.observability import events as events_mod
 
 PASSWORD = "Password123"

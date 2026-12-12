@@ -11,7 +11,6 @@ import asyncio
 import uuid
 from datetime import datetime, timedelta, timezone
 
-import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -23,12 +22,8 @@ from tollms.models.api_key import ApiKey
 from tollms.models.organization import (
     AuditLog,
     Invitation,
-    Membership,
-    MembershipState,
-    Team,
-    TeamMembership,
 )
-from tollms.models.prompt_logging import PromptLog, PromptLoggingSetting
+from tollms.models.prompt_logging import PromptLog
 from tollms.services import generation as generation_engine
 from tollms.services.gateway.adapters.base import BaseProviderAdapter, ChatResult, StreamChunk
 

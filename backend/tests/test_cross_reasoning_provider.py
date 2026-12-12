@@ -21,7 +21,6 @@ import pytest
 from tollms.api.conversations import compaction
 from tollms.api.conversations.schemas import ConversationCreate
 from tollms.api.conversations.service import (
-    active_path,
     add_message,
     create_conversation,
     list_messages,
@@ -30,8 +29,7 @@ from tollms.api.gateway import service as gateway_service
 from tollms.api.gateway import stream_service as _stream_service
 from tollms.api.gateway import tree_service as _tree_service
 from tollms.api.gateway.schemas import ChatRequest
-from tollms.api.public_gateway import service as pg_service
-from tollms.models.message import MessageStatus, Role
+from tollms.models.message import Role
 from tollms.models.provider import ProviderType
 from tollms.services import generation as generation_engine
 from tollms.services.gateway.adapters.anthropic import AnthropicAdapter
@@ -49,7 +47,7 @@ from tollms.services.gateway.adapters.bedrock import (
 )
 from tollms.services.gateway.adapters.gemini import GeminiAdapter, VertexAdapter
 from tollms.services.gateway.adapters.openai import CustomAdapter, OpenAIChatAdapter, OpenAIResponsesAdapter
-from tollms.services.gateway.factory import adapter_class, build_adapter
+from tollms.services.gateway.factory import adapter_class
 from tollms.services.gateway import translators
 
 
@@ -485,7 +483,7 @@ def test_s7_public_levels_translation_and_usage(client, db, provider_factory, mo
     seen: dict = {}
     _pg_bind(monkeypatch, seen)
     provider_factory("S7Pub")
-    p = {"name": "S7Pub"}
+    _p = {"name": "S7Pub"}
     # Re-resolve the created provider id via the registry listing.
     providers = client.get("/api/v1/providers").json()
     pid = next(x["id"] for x in providers if x["name"] == "S7Pub")

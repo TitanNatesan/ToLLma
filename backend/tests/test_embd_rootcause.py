@@ -11,13 +11,13 @@ import asyncio
 import sys
 from pathlib import Path
 
+import pytest
+from fastapi.testclient import TestClient
+
 _REPO = Path(__file__).resolve().parents[2]
 _EMBD_SRC = str(_REPO / "embd" / "src")
 if _EMBD_SRC not in sys.path:
     sys.path.insert(0, _EMBD_SRC)
-
-import pytest
-from fastapi.testclient import TestClient
 
 embd_app_mod = pytest.importorskip(
     "embd.api.app",

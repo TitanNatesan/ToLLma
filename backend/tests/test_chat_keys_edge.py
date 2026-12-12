@@ -31,7 +31,6 @@ from sqlalchemy.orm import Session
 from tollms.api.gateway import service as gateway_service
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.public_gateway import _shared as pg_shared
-from tollms.api.public_gateway import service as pg_service
 from tollms.core.exceptions import NotFoundError
 from tollms.main import app
 from tollms.models.api_key import ApiKey, ApiKeyModelPermission, ApiRequestLog
@@ -118,7 +117,7 @@ class _BoomAdapter:
 
     async def chat_stream(self, messages):
         raise RuntimeError("provider blew up")
-        yield  # noqa: unreachable — makes this an async generator
+        yield  # unreachable after raise; makes this an async generator
 
     async def chat(self, messages):
         raise RuntimeError("provider blew up")

@@ -62,9 +62,7 @@ from tollms.core.exceptions import register_handlers
 from tollms.api.lifespan import (
     configure_core_ports,
     log_scheduler_ownership,
-    log_scheduler_ownership as _log_scheduler_ownership,
     log_seam_visibility,
-    log_seam_visibility as _log_seam_visibility,
     register_kb_purge_backends,
     shutdown_generations,
     start_schedulers,

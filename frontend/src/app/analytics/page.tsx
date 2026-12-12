@@ -223,7 +223,7 @@ function PersonalAnalyticsView() {
   const summary = useAnalyticsSummary(params, { enabled: ready });
   const timeseries = useAnalyticsTimeseries(params, granularity, { enabled: ready });
   const breakdown = useAnalyticsBreakdown(params, { enabled: ready });
-  const summaryReady = ready && summary.isSuccess;
+  const summaryReady = ready && summary.isSuccess && Number(summary.data?.total_requests.value) > 0;
   const models = useAnalyticsModels(params, modelSort, { enabled: summaryReady });
   const heatmap = useAnalyticsHeatmap(params, { enabled: summaryReady });
   const performance = useAnalyticsPerformance(params, { enabled: summaryReady });

@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -458,6 +458,15 @@ def get_message(db: Session, message_id: uuid.UUID, user_id: uuid.UUID | None = 
     if user_id is not None and msg.user_id != user_id:
         raise NotFoundError(f"message {message_id} not found")
     return msg
+
+
+def set_message_metadata(db: Session, message_id: uuid.UUID, metadata: dict) -> None:
+    """Stage a metadata_ replacement (None values dropped); caller owns the commit."""
+    db.execute(
+        update(Message)
+        .where(Message.id == message_id)
+        .values(metadata_={key: value for key, value in metadata.items() if value is not None})
+    )
 
 
 def active_assistant_message(

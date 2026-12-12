@@ -12,10 +12,7 @@ so ref-less runs still read back via ``results``.
 
 from __future__ import annotations
 
-import logging
 import uuid
-from datetime import datetime, timezone
-from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import text
@@ -27,12 +24,10 @@ from tollms.api.evals.schemas import (
     RunCreate,
 )
 from tollms.core.exceptions import NotFoundError, ValidationError
-
-logger = logging.getLogger(__name__)
+from tollms.services.evals.store import PgEvalStore as _SharedPgEvalStore
 
 MAX_BULK_ITEMS = 500
 # Re-exported from the runner (single shape for inline + worker persistence).
-from tollms.services.evals.runner import MAX_EMBEDDED_CASES
 
 
 def check_target(target_type: str, target_id: str) -> None:
@@ -52,7 +47,7 @@ def check_membership_default(db: Session, caller_id: uuid.UUID,
     _member_org(db, org_id, caller_id)
 
 
-class PgEvalStore:
+class PgEvalStore(_SharedPgEvalStore):
     """Raw-SQL store over the canonical eval tables (ERD §§27–29).
 
     Assumed columns (integration contract for the tables owner):
@@ -62,9 +57,6 @@ class PgEvalStore:
     eval_runs(id, dataset_id, target_type, target_id, status,
       aggregate JSONB, created_at, updated_at).
     """
-
-    def __init__(self, db: Session) -> None:
-        self._db = db
 
     # -- datasets --
 
@@ -133,13 +125,6 @@ class PgEvalStore:
         self._db.commit()
         return out
 
-    def list_items(self, dataset_id: str) -> list[dict[str, Any]]:
-        rows = self._db.execute(text(
-            "SELECT id, dataset_id, input_ref, expected, created_at "
-            "FROM eval_items WHERE dataset_id = :ds ORDER BY created_at"),
-            {"ds": dataset_id}).mappings().all()
-        return [dict(r) for r in rows]
-
     # -- runs (append-only log; update path is status completion only) --
 
     def create_run(self, dataset_id: uuid.UUID, target_type: str,
@@ -185,55 +170,10 @@ class PgEvalStore:
             {"ds": dataset_id, "limit": limit}).mappings().all()
         return [dict(r) for r in rows]
 
-    def complete_run(self, run_id: str, status: str,
-                     aggregate: dict[str, Any]) -> None:
-        self._db.execute(text(
-            "UPDATE eval_runs SET status = :st, aggregate = CAST(:agg AS JSONB),"
-            " updated_at = now() WHERE id = :id"),
-            {"st": status, "agg": _json(aggregate), "id": run_id})
-        self._db.commit()
-
-    def record_score(self, score: dict[str, Any]) -> None:
-        """Sink per-case judgments to EXISTS Score when refs exist (subject
-        required there); the run aggregate always embeds cases regardless."""
-        from tollms.models.scores import Score
-
-        trace_id = score.get("trace_id")
-        prompt_log_id = _as_uuid(score.get("prompt_log_id"))
-        if trace_id is None and prompt_log_id is None:
-            return  # ref-less case: aggregate embed is the record
-        run = self._db.execute(text(
-            "SELECT r.dataset_id, d.owner_user_id, d.owner_org_id "
-            "FROM eval_runs r JOIN eval_datasets d ON d.id = r.dataset_id "
-            "WHERE r.id = :id"), {"id": score.get("run_id")}).mappings().first()
-        if run is None:
-            return
-        today = datetime.now(timezone.utc).date()
-        self._db.add(Score(
-            user_id=run["owner_user_id"], org_id=run["owner_org_id"],
-            name="eval.case", subject_day=today, data_type="numeric",
-            value_num=Decimal(str(score.get("score", 0.0))),
-            trace_id=trace_id, prompt_log_id=prompt_log_id,
-            experiment_id=str(score.get("run_id")), source="system",
-            comment=str(score.get("item_id") or "")[:1024]))
-        try:
-            self._db.commit()
-        except Exception:  # rewrite-UQ race: latest wins, never fail the run
-            self._db.rollback()
-            logger.debug("eval score rewrite collision ignored")
-
-
 def _json(value: Any) -> str:
     import json
 
     return json.dumps(value, default=str)
-
-
-def _as_uuid(value: Any) -> uuid.UUID | None:
-    try:
-        return uuid.UUID(str(value)) if value else None
-    except (ValueError, TypeError):
-        return None
 
 
 def _scope(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID | None,

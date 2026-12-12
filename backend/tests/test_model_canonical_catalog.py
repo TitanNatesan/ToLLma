@@ -16,7 +16,6 @@ import logging
 import os
 import subprocess
 import sys
-import uuid
 from decimal import Decimal
 from pathlib import Path
 
@@ -27,7 +26,6 @@ from sqlalchemy.orm import Session
 
 from tollms.api.repository import service
 from tollms.models.canonical_model import CanonicalModel
-from tollms.models.model_repository import RepositoryModel
 
 
 def _api_model(model_id: str, **overrides):

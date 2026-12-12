@@ -39,7 +39,6 @@ Documented query counts per endpoint (grouped SQL only, no N+1):
   key-scoped (with the same chat union).
 """
 
-import hashlib
 import csv
 import io
 import json
@@ -65,9 +64,6 @@ from tollms.services.analytics import providers as providers_engine
 from tollms.services.analytics import timeseries as timeseries_engine
 from tollms.services.analytics import tokens as tokens_engine
 from tollms.services import exporters
-from tollms.services.cache import constants as cache_ttl
-from tollms.services.cache import keys as cache_keys
-from tollms.services.cache.manager import cache_get_sync, cache_set_sync
 
 logger = logging.getLogger(__name__)
 

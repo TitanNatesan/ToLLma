@@ -8,7 +8,6 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from tollms.api.conversations.schemas import MessageRead
 from tollms.api.conversations.service import (
     add_message,
     get_conversation,
@@ -299,16 +298,11 @@ def activate_generation(
 
 
 def delete_message(db: Session, message_id: uuid.UUID, user_id: uuid.UUID | None) -> None:
-    from sqlalchemy import delete as sql_delete
-
-    from tollms.models.search_index import ConversationSearchEntry
-
     message = get_message(db, message_id, user_id)
     conversation_id = message.conversation_id
     message.is_deleted = True
-    db.execute(sql_delete(ConversationSearchEntry).where(ConversationSearchEntry.message_id == message.id))
+    search_engine.remove_message(db, message.id)
     db.commit()
-    search_engine._invalidate(message.user_id)
     _invalidate_conversation_caches(conversation_id, user_id)
     retarget_leaf_after_delete(db, conversation_id, message, user_id)
 

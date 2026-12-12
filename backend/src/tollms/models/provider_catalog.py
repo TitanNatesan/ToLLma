@@ -5,10 +5,9 @@ hold credentials. User connections (personal/org Provider rows with Fernet
 credentials) reference the catalog by slug for display/discovery only.
 """
 
-import uuid
 
 from sqlalchemy import Boolean, Index, String, Text, text
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from tollms.db.base import SoftDeleteMixin, TimestampedModel

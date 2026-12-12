@@ -25,6 +25,7 @@ Canonical names/columns per ERD §§6-9 + API contracts §4:
 
 import uuid
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     BigInteger,
@@ -35,13 +36,15 @@ from sqlalchemy import (
     Integer,
     Text,
     UniqueConstraint,
-    func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from tollms.db.base import SoftDeleteMixin, TimestampedModel
+
+if TYPE_CHECKING:
+    from tollms.models.embedding_mappings import KbChunkEmbedding, KbEmbeddingMigration
 
 DOC_UPLOADED = "uploaded"
 DOC_EXTRACTING = "extracting"

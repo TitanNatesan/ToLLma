@@ -164,7 +164,6 @@ def test_failing_flag_set_on_failure_notify(db: Session, user_factory) -> None:
 
 
 def test_policy_repeat_validation(client, user_factory) -> None:
-    from fastapi.testclient import TestClient
 
     user_factory()
     r = client.post("/api/v1/guardrails",

@@ -30,6 +30,8 @@ Isolated TEST DB (conftest hard-cleans all tables between tests). Never prod.
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -49,6 +51,7 @@ import tollms.models.secrets  # noqa: F401
 import tollms.models.security_audit  # noqa: F401
 import tollms.models.tools  # noqa: F401
 from tollms.models.agents import Agent, AgentGrant, AgentRun, AgentVersion
+from tollms.models.attachment import Attachment
 from tollms.models.embedding_mappings import KbChunkEmbedding, MemoryFactEmbedding
 from tollms.models.embedding_models import EmbeddingModel
 from tollms.models.evals import EvalDataset, EvalItem, EvalRun
@@ -521,3 +524,92 @@ def test_purge_best_effort_backends_never_raise(
 
     assert memory_expiry.drop_fact_points(db, []) == 0
 
+
+def test_purge_rollback_after_collect_preserves_disk_and_rows(
+    db: Session, user_factory, tmp_path, monkeypatch
+) -> None:
+    """DB-08 rollback-after-collect: attachment paths are collected
+    in-transaction (scheduler.py:783-790) but bytes are deleted only by the
+    post-commit executor (scheduler.py:287-318). A LATE plane failure
+    (secrets, :871) after collection + in-transaction deletes, followed by
+    the caller rollback, must leave disk bytes and PG rows intact.
+
+    Attachment only: no KB blob is seeded — the existing KB fixture
+    (_seed_all_planes) uses a synthetic kb:// storage_uri that never hits
+    disk, so it cannot prove the on-disk deferral; the attachment can.
+    """
+    from tollms.core.config import get_settings
+    from tollms.services.gateway import attachments as attachment_engine
+
+    user = user_factory("purge-rollback@tollma.ai")
+    uid = uuid.UUID(user["id"])
+    monkeypatch.setattr(get_settings(), "storage_dir", str(tmp_path / "uploads"))
+    rel = attachment_engine.save_bytes(uid, "chat", "keep.txt", b"keep-bytes")
+    att = Attachment(
+        user_id=uid, conversation_id=None, filename="keep.txt",
+        mime_type="text/plain", kind="document", file_size=10,
+        storage_path=rel,
+    )
+    db.add(att)
+    db.commit()
+    att_id = att.id
+    disk = attachment_engine.storage_root() / rel
+    assert disk.read_bytes() == b"keep-bytes"
+
+    def _boom(_db, _uid):
+        raise RuntimeError("late plane boom")
+
+    monkeypatch.setattr(scheduler, "_purge_secrets_plane", _boom)
+    with pytest.raises(RuntimeError, match="late plane boom"):
+        scheduler._purge_user_data(db, uid)  # never returns _post_commit
+    db.rollback()
+    db.expire_all()
+
+    # Executor never ran: bytes survive on disk...
+    assert disk.exists()
+    assert disk.read_bytes() == b"keep-bytes"
+    # ...and the in-transaction PG deletes rolled back with the caller.
+    assert db.get(User, uid) is not None
+    row = db.get(Attachment, att_id)
+    assert row is not None and row.user_id == uid and row.storage_path == rel
+
+
+def test_purge_executor_failure_still_commits_audit_and_receipt(
+    db: Session, user_factory, monkeypatch
+) -> None:
+    """DB-08 executor failure: session revocation is the executor's last,
+    best-effort step (scheduler.py:307-312). Patching the revoke helper it
+    calls to raise must not propagate, undo the committed purge, or swallow
+    the receipt: user gone, single PurgeAuditLog result="ok" persisted,
+    send_account_purged still called (post-commit, scheduler.py:969-970).
+    """
+    from tollms.core import security as security_module
+
+    user = user_factory("purge-executor-fail@tollma.ai")
+    uid = uuid.UUID(user["id"])
+    email = user["email"]
+
+    async def _boom_revoke(_user_id):
+        raise RuntimeError("revoke boom")
+
+    monkeypatch.setattr(security_module, "revoke_all_user_sessions", _boom_revoke)
+    sent: list[str] = []
+
+    def _spy_send(to: str) -> bool:
+        sent.append(to)
+        return True
+
+    monkeypatch.setattr("tollms.services.email.send_account_purged", _spy_send)
+    _due(db, uid)
+
+    # No exception propagates (implicit: reaching the asserts below).
+    scheduler._purge_due_accounts(db, datetime.now(timezone.utc))  # :918
+    db.expire_all()
+
+    assert db.get(User, uid) is None
+    audits = db.scalars(
+        select(PurgeAuditLog).where(PurgeAuditLog.deleted_user_id == uid)
+    ).all()
+    assert len(audits) == 1
+    assert audits[0].result == "ok"
+    assert sent == [email]

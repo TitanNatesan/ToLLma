@@ -7,12 +7,16 @@ new rows, except the same-(name, subject, day) rewrite which replaces.
 import uuid
 from datetime import date
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from sqlalchemy import CheckConstraint, Date, ForeignKey, Index, Numeric, String, Text, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from tollms.db.base import TimestampedModel
+
+if TYPE_CHECKING:
+    from tollms.models.prompt_logging import PromptLog
 
 DATA_TYPES = ("numeric", "categorical", "boolean")
 SOURCES = ("human", "api", "judge", "system")

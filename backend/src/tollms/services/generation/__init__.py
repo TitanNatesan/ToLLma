@@ -44,7 +44,6 @@ import logging
 import threading
 import uuid
 from collections.abc import Callable
-from datetime import datetime, timezone
 from typing import Protocol
 
 from sqlalchemy import inspect as sa_inspect

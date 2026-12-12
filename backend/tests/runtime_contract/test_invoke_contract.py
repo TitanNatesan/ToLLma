@@ -143,7 +143,7 @@ def test_invoke_streaming_forwards_chunks_verbatim(runtime_client, auth_headers)
 
 
 def test_invoke_midstream_failure_sends_interrupted_envelope(runtime_client, auth_headers):
-    from .conftest import FakeAdapter, FakeCredentialProvider, make_adapter_factory, fake_probe_ok
+    from .conftest import FakeCredentialProvider, make_adapter_factory, fake_probe_ok
     from apps.runtime_app.main import create_app
     from fastapi.testclient import TestClient
 

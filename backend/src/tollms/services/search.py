@@ -102,6 +102,16 @@ def remove_conversation(db: Session, conversation_id: uuid.UUID) -> None:
     _invalidate(owners)
 
 
+def remove_message(db: Session, message_id: uuid.UUID) -> None:
+    owner = db.execute(
+        select(ConversationSearchEntry.user_id)
+        .where(ConversationSearchEntry.message_id == message_id)
+        .limit(1)
+    ).scalar_one_or_none()
+    db.execute(delete(ConversationSearchEntry).where(ConversationSearchEntry.message_id == message_id))
+    _invalidate(owner)
+
+
 def search(
     db: Session,
     user_id: uuid.UUID | None,

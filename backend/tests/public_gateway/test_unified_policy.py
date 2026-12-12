@@ -31,7 +31,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from tollms.api.gateway import chat_service  # canonical: run_chat reads chat_service.build_adapter
@@ -39,7 +39,7 @@ from tollms.api.gateway import stream_service as _stream_service  # canonical: s
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.public_gateway import service as pg_service
 from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
-from tollms.core.exceptions import ForbiddenError, NotFoundError, TooManyRequestsError
+from tollms.core.exceptions import ForbiddenError, NotFoundError
 from tollms.models.api_key import ApiKey, ApiRequestLog
 from tollms.models.request_log import RequestLog, RequestStatus
 from tollms.services import gateway as _gateway_pkg  # noqa: F401 (ensures engines import)
@@ -1097,7 +1097,7 @@ def test_personal_and_org_keys_serve_both_planes(
     oid, opid, omid, oraw, okid = _org_setup(client, db, "both")
     org_pub = client.post(
         "/v1/chat/completions",
-        json={"model": f"OrgProvboth/org-model-both",
+        json={"model": "OrgProvboth/org-model-both",
               "messages": [{"role": "user", "content": "hi"}]},
         headers=_auth(oraw))
     assert org_pub.status_code == 200, org_pub.text
@@ -1110,7 +1110,7 @@ def test_personal_and_org_keys_serve_both_planes(
 def test_cross_owner_key_is_404(
     client: TestClient, db: Session, user_factory, provider_factory, model_factory,
 ) -> None:
-    owner = user_factory("crossowner@tollma.ai")
+    _owner = user_factory("crossowner@tollma.ai")
     p = provider_factory("CrossP")
     m = model_factory(p["id"])
     owner_keys = client.get("/api/v1/chat/keys").json()

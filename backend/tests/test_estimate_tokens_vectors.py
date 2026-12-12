@@ -132,7 +132,6 @@ def test_all_call_sites_share_canonical_object() -> None:
     """Import-level equivalence: every call site binds the canonical fn."""
     import tollms.api.conversations.compaction as compaction
     import tollms.api.gateway.chat_service as gateway_chat_service
-    import tollms.api.gateway.service as gateway_service
     import tollms.api.gateway.stream_service as gateway_stream_service
     import tollms.api.gateway.tree_service as gateway_tree_service
     import tollms.api.gateway._shared as gateway_shared

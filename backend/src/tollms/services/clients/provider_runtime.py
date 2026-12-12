@@ -177,7 +177,11 @@ async def chat_stream(
         if unified is not None else None
     )
     if envelope is not None and _http_ready(envelope):
-        async for chunk in _http_chat_stream(envelope, deadline_ms, idempotency_key):
+        family = float(getattr(adapter, "timeout", 120.0) or 120.0)
+        secs = min(family, deadline_ms / 1000.0) if deadline_ms is not None else family
+        async for chunk in _http_chat_stream(
+            envelope, deadline_ms, idempotency_key, timeout_secs=secs
+        ):
             yield chunk
         return
     async for chunk in adapter.chat_stream(messages, **kwargs):
@@ -185,7 +189,8 @@ async def chat_stream(
 
 
 async def _http_chat_stream(
-    envelope: dict[str, Any], deadline_ms: int | None, idempotency_key: str | None
+    envelope: dict[str, Any], deadline_ms: int | None, idempotency_key: str | None,
+    timeout_secs: float | None = None,
 ) -> AsyncIterator[Any]:
     """HTTP-cut SSE transport. Unreached until provider-runtime deploys (see ``_http_ready``)."""
     import json
@@ -197,7 +202,10 @@ async def _http_chat_stream(
 
     base = base_url("provider_runtime")
     assert base is not None
-    async with httpx.AsyncClient(timeout=None) as client:
+    if timeout_secs is None:
+        family = 120.0
+        timeout_secs = min(family, deadline_ms / 1000.0) if deadline_ms is not None else family
+    async with httpx.AsyncClient(timeout=httpx.Timeout(max(timeout_secs, 0.001))) as client:
         async with client.stream(
             "POST", base.rstrip("/") + INVOKE_PATH, json=envelope,
             headers=service_headers(

@@ -90,7 +90,7 @@ def test_zero_retention_ignores_other_categories(db, user_factory) -> None:
 
 def test_purge_terminal_holds_expired_only(db, user_factory) -> None:
     uid = uuid.UUID(user_factory("h-user@tollma.ai")["id"])
-    old_terminal, recent_terminal, old_open = [], None, None
+    old_terminal, _recent_terminal, _old_open = [], None, None
     for status in ("settled", "refunded", "expired"):
         h = hold_engine.create_hold(db, scope_type="user", scope_id=uid,
                                     amount_usd="0.05")
@@ -292,13 +292,21 @@ def test_purge_user_data_counts_unchanged_when_valkey_down(
     up_counts = scheduler_mod._purge_user_data(db, up_uid)
 
     # PG counts never depend on Valkey state. key_hashes holds the
-    # signup-minted primary key hash (random per user), so it is compared
-    # by shape while every other count must match exactly.
+    # signup-minted primary key hash (random per user) and _post_commit
+    # holds per-user key_ids/paths (also random per user), so both are
+    # excluded from the equality compare while every other count must
+    # match exactly.
     down_hashes = down_counts.pop("key_hashes")
     up_hashes = up_counts.pop("key_hashes")
+    down_counts.pop("_post_commit")
+    up_work = up_counts.pop("_post_commit")
     assert down_counts == up_counts
     assert len(down_hashes) == len(up_hashes) == 1
     assert down_counts["api_keys"] == 1
     assert down_counts["prompt_logs"] == 1
     assert not any(k.startswith("valkey") for k in down_counts)
+    # Post-commit slice (DB-08): direct _purge_user_data no longer touches
+    # Valkey; the caller-side executor does, after commit. Run it for the
+    # up case so the erasure assertion below still proves the real path.
+    scheduler_mod._run_purge_side_effects(up_work, up_hashes, up_uid)
     assert fake.store == {}  # up-path really erased the seeded rows

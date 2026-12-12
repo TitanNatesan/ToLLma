@@ -11,7 +11,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tollms.api.providers.service import _guard_base_url
-from tollms.core.egress import UnsafeEgressError
 from tollms.core.exceptions import ValidationError
 
 

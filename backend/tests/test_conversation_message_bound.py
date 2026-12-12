@@ -11,7 +11,6 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session
 
-from tollms.api.conversations import service as conv_service
 from tollms.api.conversations.schemas import ConversationCreate
 from tollms.api.conversations.service import create_conversation, list_messages
 from tollms.models.message import Message, Role

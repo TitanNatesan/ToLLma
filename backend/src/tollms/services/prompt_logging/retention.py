@@ -20,23 +20,37 @@ from tollms.models.prompt_logging import PromptLog
 logger = logging.getLogger(__name__)
 
 
+def apply_expiry(db: Session, *predicates) -> int:
+    """NULL ciphers + flag content_expired where predicates match.
+
+    No commit/flush: callers own transaction boundaries (expire_* commit
+    here; records.purge_logs commits after audit, so an audit failure
+    rolls the expiry back with it). Returns affected rowcount. Empty predicates return 0 without executing
+    (never a blanket UPDATE).
+    """
+    if not predicates:
+        return 0
+    result = db.execute(
+        update(PromptLog)
+        .where(*predicates)
+        .values(input_cipher=None, output_cipher=None, content_expired=True)
+    )
+    return result.rowcount or 0
+
+
 def expire_due_logs(db: Session, *, now: datetime | None = None) -> int:
     """NULL expired bodies (content_expired=True), keep metadata. Returns rows."""
     moment = now or datetime.now(timezone.utc)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     try:
-        result = db.execute(
-            update(PromptLog)
-            .where(
-                PromptLog.expires_at.is_not(None),
-                PromptLog.expires_at < moment,
-                PromptLog.content_expired.is_(False),
-            )
-            .values(input_cipher=None, output_cipher=None, content_expired=True)
+        count = apply_expiry(
+            db,
+            PromptLog.expires_at.is_not(None),
+            PromptLog.expires_at < moment,
+            PromptLog.content_expired.is_(False),
         )
         db.commit()
-        count = result.rowcount or 0
         if count:
             logger.info("promptlog retention expired %d rows", count)
         return count
@@ -87,14 +101,12 @@ def expire_zero_retention_logs(db: Session) -> int:
             PromptLog.org_id.is_not(None),
             PromptLog.org_id.in_(org_zero),
         )
-        result = db.execute(
-            update(PromptLog)
-            .where(PromptLog.content_expired.is_(False))
-            .where(or_(and_(*personal_hit), and_(*org_hit)))
-            .values(input_cipher=None, output_cipher=None,
-                    content_expired=True))
+        count = apply_expiry(
+            db,
+            PromptLog.content_expired.is_(False),
+            or_(and_(*personal_hit), and_(*org_hit)),
+        )
         db.commit()
-        count = result.rowcount or 0
         if count:
             logger.info("promptlog zero-retention expired %d rows", count)
         return count

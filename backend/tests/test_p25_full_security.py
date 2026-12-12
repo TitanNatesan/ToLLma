@@ -18,7 +18,8 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-UID = lambda: uuid.uuid4().hex[:8]
+def UID() -> str:
+    return uuid.uuid4().hex[:8]
 
 
 def _email(tag: str) -> str:
@@ -112,7 +113,7 @@ def test_cross_user_ownership_oracle(client: TestClient, db, user_factory) -> No
 def test_org_rbac_grant_gating(client: TestClient, db, user_factory) -> None:
     from tollms.models.organization import Invitation
 
-    root = user_factory(_email("root"))
+    _root = user_factory(_email("root"))
     head_root = _authz(client)
     org = client.post("/api/v1/orgs", json={"name": "RBAC Org"}).json()
     oid = org["id"]
@@ -573,7 +574,7 @@ def test_expired_and_revoked_keys_rejected(client: TestClient, user_factory, db)
 
     from tollms.models.api_key import ApiKey
 
-    user = user_factory(_email("keylife"))
+    _user = user_factory(_email("keylife"))
     p = client.post("/api/v1/providers", json={"name": "KL", "provider_type": "CUSTOM",
                                                 "credentials": {"base_url": "http://mock"}})
     assert p.status_code == 201, p.text

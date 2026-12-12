@@ -27,7 +27,6 @@ from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.models.api_key import ApiKey, ApiRequestLog
 from tollms.models.request_log import RequestLog, RequestStatus
 from tollms.services import generation as generation_engine
-from tollms.services.gateway.adapters.base import BaseProviderAdapter, ChatResult
 from tollms.services.request_logs import touch_key_last_used
 
 SSE_BODY = (
@@ -250,7 +249,7 @@ def test_org_key_chat_attributed_to_org_key_and_org(
 class _BoomAdapter:
     async def chat_stream(self, messages):
         raise RuntimeError("provider blew up")
-        yield  # noqa: unreachable
+        yield  # unreachable after raise; makes this an async generator
 
     async def chat(self, messages):
         raise RuntimeError("provider blew up")
@@ -505,8 +504,6 @@ def test_per_key_analytics_unions_ledgers_ranges_and_empty(
 def test_retry_single_row_history_survives_deletes_and_org_404(
     client: TestClient, db: Session, user_factory, provider_factory, model_factory
 ) -> None:
-    from tollms.models.provider import Provider
-    from tollms.models.registered_model import AIModel
 
     user = user_factory()
     uid = uuid.UUID(user["id"])

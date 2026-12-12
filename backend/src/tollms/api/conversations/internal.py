@@ -22,7 +22,7 @@ import uuid
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from tollms.api.conversations.schemas import CompactResponse

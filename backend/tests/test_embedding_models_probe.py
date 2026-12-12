@@ -3,6 +3,8 @@
 Isolated DB (TOLLMS_TEST_DB) + Valkey DB; adapter is faked, never live.
 """
 
+import uuid
+
 from tollms.models.embedding_models import EmbeddingModel
 
 

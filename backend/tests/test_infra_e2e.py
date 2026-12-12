@@ -300,7 +300,6 @@ def test_a_upload_native_extract_chunk_embed_retrieve(client, db,
 @needs_ocr
 def test_b_scanned_doc_ocr_fail_closed_and_stable_retry(
         client, db, user_factory) -> None:
-    from tollms.api.kb import service as kb_service
     from tollms.models.kb import KbChunk, KbDocument
 
     uid = user_factory(email="infra-b@tollma.ai")["id"]
@@ -443,7 +442,6 @@ def test_e_model_config_change_cutover_rollback(
     import asyncio as _aio
     from tollms.api.kb import service as kb_service
     from tollms.models.kb import KbChunk
-    from tollms.services.embedding_mappings import mapping as MH
     from tollms.services.kb import indexing as indexing_engine
 
     uid = user_factory(email="infra-e@tollma.ai")["id"]
@@ -544,8 +542,8 @@ def test_e_model_config_change_cutover_rollback(
     # Retire drops the registry-only Qwen space (never the shared bge one).
     r = client.post(f"/api/v1/kb/{kb['id']}/embedding-migration/retire")
     assert r.status_code == 200 and r.json()["state"] == "retired", r.text
-    print(f"\nVERIFIED E: qwen-2048d registry-only backfill/cutover(fail-closed)/"
-          f"rollback, pin moved + restored, 422 on cross-space query")
+    print("\nVERIFIED E: qwen-2048d registry-only backfill/cutover(fail-closed)/"
+          "rollback, pin moved + restored, 422 on cross-space query")
 
 
 # ------------------------------------------------------- C1: parallel embeds
@@ -853,7 +851,6 @@ def test_r2_backend_restart_recovery() -> None:
 
 def test_r3_readiness_accuracy(client) -> None:
     from tollms.services.embeddings.client import EmbdClient
-    from tollms.services.kb.qdrant_store import qdrant_status
 
     r = client.get("/health/ready")
     assert r.status_code == 200, r.text

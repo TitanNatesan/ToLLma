@@ -16,13 +16,14 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 import httpx
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from tollms.api.attachments import service as attachment_service
 from tollms.api.conversations.service import (
     client_fingerprint as _stored_client_fingerprint,
     find_assistant_by_client_key,
+    set_message_metadata,
 )
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.core.exceptions import (
@@ -33,7 +34,7 @@ from tollms.core.exceptions import (
     ValidationError,
 )
 from tollms.models.api_key import ApiKey
-from tollms.models.message import Message, Role
+from tollms.models.message import Role
 from tollms.models.provider import Provider, ProviderType
 from tollms.models.registered_model import AIModel
 from tollms.services.api_keys import keys as key_engine
@@ -437,11 +438,7 @@ class _MediaGenerationAdapter(BaseProviderAdapter):
                 metadata["estimated_cost"] = str(cost.estimated_cost)
                 metadata["cost_source"] = cost.source
                 metadata["cost_estimated"] = cost.estimated
-            db.execute(
-                update(Message)
-                .where(Message.id == self.message_id)
-                .values(metadata_={key: value for key, value in metadata.items() if value is not None})
-            )
+            set_message_metadata(db, self.message_id, metadata)
             db.commit()
         finally:
             db.close()
@@ -880,8 +877,8 @@ async def _assemble_attachments(
 async def _transcribe_or_fail(row, data: bytes, transcriber: tuple[str, str] | None, transport) -> str:
     if transcriber is None:
         raise ValidationError(
-            f"audio is not supported here and transcription is unavailable "
-            f"(upload to an OpenAI-compatible provider or use an audio-capable model)"
+            "audio is not supported here and transcription is unavailable "
+            "(upload to an OpenAI-compatible provider or use an audio-capable model)"
         )
     base_url, api_key = transcriber
     text = await attachment_engine.transcribe_audio(

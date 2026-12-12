@@ -10,7 +10,7 @@ routes through the shared provider adapters, and lands in `api_request_logs`
 import uuid
 from collections.abc import AsyncIterator
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import Depends, Request
 from sqlalchemy import select
@@ -19,45 +19,45 @@ from sqlalchemy.orm import Session
 from tollms.api.public_gateway._shared import (
     # Canonical seam bindings (workspace/platform clients live in _shared;
     # patch _shared.<name> — these are the same objects).
-    find_for_model,
-    log_request,
+    find_for_model as find_for_model,
+    log_request as log_request,
     # Request preparation + idempotency + guardrail + costing seam (verbatim
     # in _shared; same objects, no logic change).
     ClientMeta,
     _Prepared,
-    CHAT_ENDPOINTS,
-    ENDPOINT_CAPABILITY,
-    _REASONING_OFF_LEVELS,
-    _prompt_tokens,
-    _media_rate_card_for,
-    _estimated_cost,
-    _finalize_usage,
-    _org_cap_usd,
-    _audit_route,
-    _record_usage,
-    _release_reservation,
-    _require_capability,
-    _reasoning_requested,
-    _require_chat_capabilities,
-    _caller_org_ids,
-    _prepare,
-    _guardrail_invocation_parts,
-    _guardrail_action_text,
-    _guardrail_post_action_text,
-    _guardrail_text,
-    _guardrail_pre,
-    _guardrail_post,
-    _deterministic_generation_id,
-    _promptlog_capture,
-    _idem_fingerprint,
-    _stored_chat_outcome,
-    _stored_media_outcome,
-    _idem_complete,
-    _idem_fail,
-    _rebuild_chat_outcome,
-    _rebuild_media_outcome,
-    _ReplayAdapter,
-    _replay_stored,
+    CHAT_ENDPOINTS as CHAT_ENDPOINTS,
+    ENDPOINT_CAPABILITY as ENDPOINT_CAPABILITY,
+    _REASONING_OFF_LEVELS as _REASONING_OFF_LEVELS,
+    _prompt_tokens as _prompt_tokens,
+    _media_rate_card_for as _media_rate_card_for,
+    _estimated_cost as _estimated_cost,
+    _finalize_usage as _finalize_usage,
+    _org_cap_usd as _org_cap_usd,
+    _audit_route as _audit_route,
+    _record_usage as _record_usage,
+    _release_reservation as _release_reservation,
+    _require_capability as _require_capability,
+    _reasoning_requested as _reasoning_requested,
+    _require_chat_capabilities as _require_chat_capabilities,
+    _caller_org_ids as _caller_org_ids,
+    _prepare as _prepare,
+    _guardrail_invocation_parts as _guardrail_invocation_parts,
+    _guardrail_action_text as _guardrail_action_text,
+    _guardrail_post_action_text as _guardrail_post_action_text,
+    _guardrail_text as _guardrail_text,
+    _guardrail_pre as _guardrail_pre,
+    _guardrail_post as _guardrail_post,
+    _deterministic_generation_id as _deterministic_generation_id,
+    _promptlog_capture as _promptlog_capture,
+    _idem_fingerprint as _idem_fingerprint,
+    _stored_chat_outcome as _stored_chat_outcome,
+    _stored_media_outcome as _stored_media_outcome,
+    _idem_complete as _idem_complete,
+    _idem_fail as _idem_fail,
+    _rebuild_chat_outcome as _rebuild_chat_outcome,
+    _rebuild_media_outcome as _rebuild_media_outcome,
+    _ReplayAdapter as _ReplayAdapter,
+    _replay_stored as _replay_stored,
 )
 from tollms.core.deps import get_db
 from tollms.core.sessions import client_meta as _request_client_meta
@@ -66,18 +66,26 @@ from tollms.models.registered_model import AIModel
 from tollms.services.api_keys.keys import KeyContext, authenticate, parse_bearer
 # Test patch surface: same module object _shared uses, so module-attr patches
 # (e.g. key_policy_engine.postgres_deny) keep affecting preparation.
-from tollms.services.gateway import key_policy as key_policy_engine
+from tollms.services.gateway import key_policy as key_policy_engine  # noqa: F401
 from tollms.services.gateway import translators as translators
 from tollms.services.gateway.adapters.base import ChatResult, StreamChunk
 from tollms.services.gateway.costing import UsageTokens
 # Re-exported for the long-standing test patch surface (canonical home: services.gateway.factory).
-from tollms.services.gateway.factory import build_adapter
+from tollms.services.gateway.factory import build_adapter as build_adapter
 from tollms.services.gateway.unified import UnifiedRequest as UnifiedRequest
 # Re-exported for the long-standing test patch surface (canonical home: services.tokens).
-from tollms.services.tokens import estimate_tokens
+from tollms.services.tokens import estimate_tokens as estimate_tokens
 
-# Shared-seam re-exports: outcome types + constants live in _shared (the same
-# objects execution.py re-exports). Lazy attribute keeps the `service.<name>`
+if TYPE_CHECKING:
+    from tollms.api.public_gateway._shared import (
+        ChatOutcome,
+        DeniedResult,
+        MediaOutcome,
+        StreamResult,
+    )
+
+# Shared-seam re-exports: outcome types + constants live in _shared. Lazy
+# attribute keeps the `service.<name>`
 # identity (isinstance/except/construction) without an import cycle.
 _SHARED_REEXPORTS = frozenset({
     "ChatOutcome", "MediaOutcome", "StreamResult", "DeniedResult",

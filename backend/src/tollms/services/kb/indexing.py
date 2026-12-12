@@ -29,7 +29,7 @@ from typing import Any, Awaitable, Callable, Protocol
 from tollms.core.exceptions import ValidationError
 from tollms.services.kb.chunking import Chunk
 from tollms.services.kb.qdrant_store import (
-    QdrantStore, check_space, collection_name,
+    QdrantStore, check_space,
 )
 
 logger = logging.getLogger(__name__)

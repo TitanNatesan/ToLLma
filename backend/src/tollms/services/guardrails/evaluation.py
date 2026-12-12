@@ -11,7 +11,6 @@ call positive and the policy enforcement decides the floor.
 import logging
 import time
 from typing import Any
-from uuid import UUID
 
 from sqlalchemy.orm import Session
 
@@ -157,7 +156,6 @@ async def _run_evaluator(etype: str, config, text: str, timeout_ms: int) -> dict
         result = await laya_engine.evaluate(text, cats, timeout_ms=timeout_ms)
     elif etype == "openai_moderation":
         from tollms.services.guardrails import openai_moderation as mod_engine
-        from tollms.core.crypto import decrypt
 
         creds = _decrypt_config(config)
         result = await mod_engine.evaluate(text, creds, timeout_ms=timeout_ms)

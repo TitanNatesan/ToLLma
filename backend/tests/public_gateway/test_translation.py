@@ -390,7 +390,6 @@ class _FakeAdapter:
 
 
 def _stream_prepared(response_format: str, chunks):
-    from tollms.services.gateway.adapters.base import StreamChunk
 
     provider = SimpleNamespace(
         id=uuid.uuid4(), name="Mock", provider_type=ProviderType.OPENAI, user_id=uuid.uuid4()

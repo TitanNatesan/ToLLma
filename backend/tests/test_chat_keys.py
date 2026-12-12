@@ -141,7 +141,7 @@ def test_sync_skips_disabled_primary(db: Session, user_factory, provider_factory
     )
     db.commit()
     db.expire_all()
-    m2 = model_factory(p["id"], model_id="mock-2", name="Mock 2")
+    _m2 = model_factory(p["id"], model_id="mock-2", name="Mock 2")
     db.expire_all()
     perms = db.scalars(select(ApiKeyModelPermission).where(ApiKeyModelPermission.api_key_id == key.id)).all()
     assert len(perms) == 1  # new model NOT added; key stays disabled
@@ -241,7 +241,7 @@ def test_disabled_model_out_of_eligibility(db: Session, client: TestClient, user
 
 def test_chat_keys_and_models_lists(client: TestClient, db: Session, user_factory, provider_factory, model_factory) -> None:
     user = user_factory()
-    uid = uuid.UUID(user["id"])
+    _uid = uuid.UUID(user["id"])
     p = provider_factory("P1")
     m1 = model_factory(p["id"])
     m2 = model_factory(p["id"], model_id="mock-2", name="Mock 2")

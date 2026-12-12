@@ -1,13 +1,10 @@
 """Provider catalog: discovery, idempotent sync, gateway distinction, logo URLs."""
 
-import uuid
 
-import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tollms.api.repository import service as repo_service
 from tollms.models.provider_catalog import ProviderCatalog
 from tollms.services.model_repository import sync as sync_engine
 from tollms.services.model_repository.sources import (

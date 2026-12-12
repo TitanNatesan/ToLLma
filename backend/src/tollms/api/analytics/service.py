@@ -13,12 +13,11 @@ write-through invalidation; admin aggregates are always live.
 
 import calendar
 import csv
-import hashlib
 import io
 import json
 import logging
 import uuid
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -52,13 +51,9 @@ from tollms.models.registered_model import AIModel
 from tollms.services import exporters
 from tollms.services import request_logs as request_log_engine
 from tollms.services.analytics import aggregations
-from tollms.services.analytics import presets as preset_vocab
 from tollms.services.analytics.costs import projected_run_rate
 from tollms.services.analytics.ranges import RangeQuery
 from tollms.services.analytics.ranges import resolve_range as _resolve_service_range
-from tollms.services.cache import constants as cache_ttl
-from tollms.services.cache import keys as cache_keys
-from tollms.services.cache.manager import cache_get_sync, cache_set_sync
 
 logger = logging.getLogger(__name__)
 

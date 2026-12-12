@@ -26,6 +26,7 @@ sites were located by direct source read only, no graphify results.
 """
 
 import ast
+import re
 import uuid
 from pathlib import Path
 
@@ -184,8 +185,6 @@ def test_orgs_list_active_org_ids_binds_lowercase_active() -> None:
 #   (``p.get("status") == "ACTIVE"`` -- AWS inference-profile status, not
 #   Membership.state)
 # ---------------------------------------------------------------------------
-
-import re
 
 _SRC_ROOT = Path(__file__).resolve().parent.parent / "src"
 if not _SRC_ROOT.is_dir():  # container layout (/app == backend/)

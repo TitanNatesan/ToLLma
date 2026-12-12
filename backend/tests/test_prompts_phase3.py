@@ -429,10 +429,9 @@ def test_prompt_org_write_gate_member_ok_stranger_404(client, db, user_factory) 
 
 def test_prompt_bind_requires_agent_editor(client, user_factory) -> None:
     """Viewers who can see the agent still cannot bind prompts to its slots."""
-    from fastapi.testclient import TestClient
 
     user_factory()
-    me = client.get("/auth/me").json()
+    _me = client.get("/auth/me").json()
     stranger = _org_client("viewer")
 
     aid = client.post("/api/v1/agents", json={"name": "bound"}).json()["id"]

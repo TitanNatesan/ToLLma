@@ -23,9 +23,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from tollms.core.crypto import encrypt
 from tollms.core.exceptions import ForbiddenError
-from tollms.services.guardrails import deterministic as det
 from tollms.services.guardrails import enforcement as enf
 from tollms.services.guardrails import evaluation as ev
 
@@ -762,7 +760,6 @@ def test_trigger_shared_global_policy_across_scopes(
 
 
 def test_triggers_survive_policy_delete(db: Session, user_factory) -> None:
-    from tollms.models.guardrail import GuardrailPolicy
 
     user = user_factory()
     uid = uuid.UUID(user["id"])
@@ -1043,7 +1040,6 @@ def test_llm_transport_retries_once_then_applies(
     import tollms.services.gateway.factory as factory_mod
     from sqlalchemy.orm import sessionmaker
 
-    from tollms.services.guardrails import llm as llm_engine
 
     user = user_factory(email="judge@tollma.ai")
     uid = uuid.UUID(user["id"])
@@ -1115,7 +1111,6 @@ def test_llm_cross_tenant_provider_rejected(client: TestClient, user_factory,
     provider_factory("OwnerJudge")
     stranger = _verified_client("judge-stranger@tollma.ai")
     pid = stranger.post(G, json=_api_policy("StrangeJudge")).json()["id"]
-    from tollms.models.provider import Provider
     assert True  # oracle check below needs a foreign provider id
     foreign = uuid.uuid4()
     r = stranger.post(f"{G}/{pid}/evaluators", json={

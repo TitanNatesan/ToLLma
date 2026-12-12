@@ -489,7 +489,7 @@ def _seed_org_traffic(db, oid: str, user_a: str, user_b: str) -> None:
 
 def test_org_analytics_gates_and_cost_redaction(client: TestClient, db, user_factory) -> None:
     user_factory()
-    root_id = _me(client)["id"]
+    _root_id = _me(client)["id"]
     org = _mkorg(client)
     oid = org["id"]
     member_set = _member_set_id(client, oid)
@@ -1036,7 +1036,7 @@ def test_org_models_lists_only_org_models(client: TestClient, db, user_factory) 
     """GET /orgs/{id}/models returns live models of that org's providers."""
     from tollms.models.registered_model import AIModel as _AIModel
     user_factory()
-    root_id = _me(client)["id"]
+    _root_id = _me(client)["id"]
     oid = _mkorg(client)["id"]
 
     personal = client.post("/api/v1/providers", json={
@@ -1178,7 +1178,7 @@ def test_org_key_update_requires_keys_update(client: TestClient, db, user_factor
     oid = _mkorg(client)["id"]
     member_set = _member_set_id(client, oid)
     sub = _mkuser("noupdate")
-    sub_id = _me(sub)["id"]
+    _sub_id = _me(sub)["id"]
     _invite_and_accept(client, sub, db, oid, [member_set])
     kid = _issue(client, oid, root_id)["key"]["id"]
 

@@ -74,7 +74,7 @@ def _minipdf(pages: list[str]) -> bytes:
     objs.append(f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode())  # 2
     objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")  # 3
     for i, text in enumerate(pages):
-        pageno, fontno, streamno = 4 + i * 2, 3, 5 + i * 2
+        _pageno, fontno, streamno = 4 + i * 2, 3, 5 + i * 2
         objs.append(  # page
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
             f"/Resources << /Font << /F1 {fontno} 0 R >> >> "

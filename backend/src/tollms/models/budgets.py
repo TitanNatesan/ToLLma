@@ -20,14 +20,13 @@ from sqlalchemy import (
     Integer,
     Numeric,
     String,
-    Text,
     UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from tollms.db.base import Base, TimestampedModel
+from tollms.db.base import TimestampedModel
 
 if TYPE_CHECKING:
     from tollms.models.api_key import ApiKey

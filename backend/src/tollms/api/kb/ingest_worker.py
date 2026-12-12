@@ -193,7 +193,7 @@ def run_ingest_job(
             raise ValidationError("kb embedding model is not configured")
         model = model_row  # registry row: model_key/dimensions/metric/is_active
         active_store = store or _svc._default_qdrant_store()
-        collection = active_store.ensure_collection(model)
+        active_store.ensure_collection(model)
         report = _kbs._run_capped(indexing_engine.index_chunks(
             chunks, model=model, doc_id=str(doc.id), kb_id=str(kb.id),
             tenant=_kbs._kb_tenant(kb),

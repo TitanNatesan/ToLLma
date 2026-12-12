@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 
 from tollms.api.kb import purge, service as kb_service
 from tollms.core.exceptions import ServiceUnavailableError
-from tollms.models.kb import KbChunk, KbDocument, KbIngestJob
+from tollms.models.kb import KbChunk, KbDocument
 from tollms.models.embedding_mappings import KbChunkEmbedding
 from tollms.models.user import PlatformRole, User
 from tollms.services.kb.qdrant_store import InMemoryQdrantStore

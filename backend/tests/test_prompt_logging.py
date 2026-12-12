@@ -1,10 +1,8 @@
 """Workspace prompt logging: settings, resolution, capture flags, ledger reads."""
 
-import base64
 import uuid
 from datetime import datetime, timedelta, timezone
 
-import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -542,7 +540,7 @@ def _org_seed(client: TestClient, db: Session, user: dict, oid: str) -> str:
 
 def _roster(client: TestClient, db: Session, codes: list[str]) -> tuple[TestClient, str]:
     """Root org + member holding exactly `codes`. Returns (member_client, oid)."""
-    user_factory_member = None
+    _user_factory_member = None
     member = _other(f"pl-{uuid.uuid4().hex[:8]}@tollma.ai")
     oid = _org(client)["id"]
     _invite(client, member, db, oid)

@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from tollms.models.api_key import ApiKey, ApiKeyPolicy
+from tollms.models.api_key import ApiKey
 from tollms.services.api_keys import keys as key_engine
 
 from ._helpers import MODELS_PROBE, auth_headers, mkuser, raw_key

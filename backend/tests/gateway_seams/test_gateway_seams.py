@@ -8,9 +8,13 @@ and the provider-runtime wire parsers map provider signals without branching on 
 """
 
 import asyncio
+import json
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
+from tollms.core.exceptions import ProviderTimeoutError, classify_provider_failure
 from tollms.services.clients import platform
 from tollms.services.clients import provider_runtime
 from tollms.services.clients import transport
@@ -287,3 +291,204 @@ def test_seam_bindings_are_the_patch_surface():
     assert inapp.find_for_model is workspace.find_model_entry
     assert public.find_for_model is workspace.find_model_entry
     assert public.log_request is platform.append_api_log
+
+
+# --- BE-12 gate: HTTP streaming timeouts, SSE parsing, idle-gap ----------
+
+
+
+class _Be12StreamResponse:
+    def __init__(self, lines, exc_after=None):
+        self._lines = list(lines)
+        self._exc_after = exc_after
+
+    def raise_for_status(self):
+        return None
+
+    async def aiter_lines(self):
+        for line in self._lines:
+            yield line
+        if self._exc_after is not None:
+            raise self._exc_after
+
+
+class _Be12StreamCM:
+    def __init__(self, response):
+        self._response = response
+
+    async def __aenter__(self):
+        return self._response
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def _install_be12_fake_httpx(monkeypatch, *, lines=(), exc_after=None):
+    captured = {"timeout": None, "client_count": 0, "stream_calls": 0}
+    response = _Be12StreamResponse(lines, exc_after)
+
+    class _FakeAsyncClient:
+        def __init__(self, timeout=None, **kwargs):
+            captured["timeout"] = timeout
+            captured["client_count"] += 1
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def stream(self, method, url, json=None, headers=None, **kwargs):
+            captured["stream_calls"] += 1
+            captured["method"] = method
+            captured["url"] = url
+            return _Be12StreamCM(response)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    return captured
+
+
+def _be12_drive_http(monkeypatch, adapter, *, deadline_ms=None, lines=(), exc_after=None):
+    captured = _install_be12_fake_httpx(monkeypatch, lines=lines, exc_after=exc_after)
+    monkeypatch.setattr(
+        provider_runtime, "base_url", lambda svc: "http://provider-runtime:1"
+    )
+
+    async def _main():
+        return [chunk async for chunk in provider_runtime.chat_stream(
+            adapter, [{"role": "user", "content": "hi"}],
+            unified=_unified(stream=True), deadline_ms=deadline_ms,
+            credential_ref={"ref": "abc"},
+        )]
+
+    chunks = asyncio.run(_main())
+    return captured, chunks
+
+
+def _assert_be12_timeout(captured, expected):
+    timeout = captured["timeout"]
+    assert isinstance(timeout, httpx.Timeout)
+    assert (timeout.connect, timeout.read, timeout.write, timeout.pool) == (expected,) * 4
+
+
+_DONE_LINES = ['data: {"delta": "x"}', "data: [DONE]"]
+
+
+def test_be12_http_timeout_deadline_wins(monkeypatch):
+    captured, _chunks = _be12_drive_http(
+        monkeypatch, SimpleNamespace(timeout=120), deadline_ms=5000, lines=_DONE_LINES
+    )
+    _assert_be12_timeout(captured, 5.0)
+
+
+def test_be12_http_timeout_family_fallback(monkeypatch):
+    captured, _chunks = _be12_drive_http(
+        monkeypatch, SimpleNamespace(timeout=30), deadline_ms=None, lines=_DONE_LINES
+    )
+    _assert_be12_timeout(captured, 30.0)
+    captured, _chunks = _be12_drive_http(
+        monkeypatch, SimpleNamespace(), deadline_ms=None, lines=_DONE_LINES
+    )
+    _assert_be12_timeout(captured, 120.0)
+    captured, _chunks = _be12_drive_http(
+        monkeypatch, SimpleNamespace(timeout=0), deadline_ms=None, lines=_DONE_LINES
+    )
+    _assert_be12_timeout(captured, 120.0)
+
+
+def test_be12_http_timeout_min_semantics(monkeypatch):
+    captured, _chunks = _be12_drive_http(
+        monkeypatch, SimpleNamespace(timeout=2), deadline_ms=60000, lines=_DONE_LINES
+    )
+    _assert_be12_timeout(captured, 2.0)
+
+
+def test_be12_http_timeout_floor_direct(monkeypatch):
+    captured = _install_be12_fake_httpx(monkeypatch, lines=_DONE_LINES)
+    monkeypatch.setattr(
+        provider_runtime, "base_url", lambda svc: "http://provider-runtime:1"
+    )
+    env = provider_runtime.invoke_envelope(_unified(stream=True), request_id="r1")
+
+    async def _main():
+        return [chunk async for chunk in provider_runtime._http_chat_stream(
+            env, None, None, timeout_secs=0.0
+        )]
+
+    asyncio.run(_main())
+    _assert_be12_timeout(captured, 0.001)
+
+
+def test_be12_http_timeout_zero_deadline(monkeypatch):
+    captured, _chunks = _be12_drive_http(
+        monkeypatch, SimpleNamespace(timeout=120), deadline_ms=0, lines=_DONE_LINES
+    )
+    _assert_be12_timeout(captured, 0.001)
+
+
+def test_be12_http_chunk_parsing_unchanged(monkeypatch):
+    payload = {
+        "delta": "hello",
+        "prompt_tokens": 3,
+        "completion_tokens": 2,
+        "total_tokens": 5,
+        "cache_read_tokens": 1,
+        "cache_write_tokens": 4,
+        "reasoning_tokens": 6,
+        "images": [{"kind": "image", "mime_type": "image/png", "data_b64": "AA=="}],
+        "tool_call_delta": {"index": 0, "id": "c1", "name": "f", "arguments_delta": "{}"},
+        "finish_reason": "stop",
+    }
+    lines = [
+        "data: " + json.dumps(payload),
+        ": ping",
+        "data: {not-json",
+        "data: [DONE]",
+        'data: {"delta": "must-not-appear"}',
+    ]
+    captured, chunks = _be12_drive_http(
+        monkeypatch, SimpleNamespace(timeout=30), lines=lines
+    )
+    assert chunks == [StreamChunk(
+        delta="hello",
+        prompt_tokens=3,
+        completion_tokens=2,
+        total_tokens=5,
+        cache_read_tokens=1,
+        cache_write_tokens=4,
+        reasoning_tokens=6,
+        images=payload["images"],
+        tool_call_delta=payload["tool_call_delta"],
+        finish_reason="stop",
+    )]
+    assert captured["stream_calls"] == 1
+
+
+def test_be12_http_idle_gap_timeout_after_first_chunk(monkeypatch):
+    exc = httpx.ReadTimeout(
+        "read timeout idle gap",
+        request=httpx.Request("POST", "http://provider-runtime:1/internal/v1/invoke"),
+    )
+    captured = _install_be12_fake_httpx(
+        monkeypatch,
+        lines=['data: {"delta": "first"}'],
+        exc_after=exc,
+    )
+    monkeypatch.setattr(
+        provider_runtime, "base_url", lambda svc: "http://provider-runtime:1"
+    )
+    delivered = []
+
+    async def _main():
+        async for chunk in provider_runtime.chat_stream(
+            SimpleNamespace(timeout=30), [{"role": "user", "content": "hi"}],
+            unified=_unified(stream=True), credential_ref={"ref": "abc"},
+        ):
+            delivered.append(chunk)
+
+    with pytest.raises(httpx.ReadTimeout) as excinfo:
+        asyncio.run(_main())
+    assert delivered == [StreamChunk(delta="first")]
+    assert captured["client_count"] == 1
+    assert captured["stream_calls"] == 1
+    assert type(classify_provider_failure(excinfo.value)) is ProviderTimeoutError

@@ -58,7 +58,7 @@ from tollms.services.api_keys.keys import KeyContext, KeyPolicy, ModelPermission
 from tollms.services.cache import client as cache_client
 from tollms.services.cache.manager import call_sync, get_manager
 from tollms.services.gateway import limits, translators
-from tollms.services.gateway.adapters.base import ChatResult, StreamChunk
+from tollms.services.gateway.adapters.base import StreamChunk
 from tollms.services.gateway.factory import build_adapter as real_build_adapter
 
 NOW = datetime(2026, 9, 25, 12, 0, 0, tzinfo=timezone.utc)

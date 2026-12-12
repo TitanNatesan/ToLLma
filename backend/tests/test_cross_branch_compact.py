@@ -622,7 +622,7 @@ def test_s9_regen_failed_after_compact_sibling_not_rewrite(
         db, client, user_factory, provider_factory, model_factory,
         context_window=WINDOW, email="s9regen@tollma.ai")
     conv = _conv(db, user_id, provider, model)
-    u1 = add_message(db, conv.id, Role.USER, "s9 q1 " + "q" * 800, user_id=user_id)
+    _u1 = add_message(db, conv.id, Role.USER, "s9 q1 " + "q" * 800, user_id=user_id)
     add_message(db, conv.id, Role.ASSISTANT, "s9 a1 " + "a" * 800, user_id=user_id)
     u2 = add_message(db, conv.id, Role.USER, "s9 q2 " + "q" * 800, user_id=user_id)
     failed = add_message(db, conv.id, Role.ASSISTANT, "s9 boom FAILED-MARK " + "f" * 800,

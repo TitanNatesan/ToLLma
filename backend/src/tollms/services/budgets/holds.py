@@ -26,7 +26,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from tollms.models.budgets import BudgetHold
-from tollms.services.budgets.pools import HELD_STATUSES, usd_to_micros
+from tollms.services.budgets.pools import usd_to_micros
 
 logger = logging.getLogger(__name__)
 

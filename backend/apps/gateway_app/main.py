@@ -57,7 +57,6 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_core_ports()
-    ensure_internal_service_token(get_settings())
     await cache_service.connect()
     _sweep_stale_generations("gateway restarted")
     await generation_engine.manager.clear_all_cached_state()

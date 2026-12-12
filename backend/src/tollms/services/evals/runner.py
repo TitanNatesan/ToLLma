@@ -34,7 +34,7 @@ class RunSummary:
 
 
 class EvalStore(Protocol):
-    """PG callable bundle owned by ``api/evals`` (raw SQL today, ORM later)."""
+    """PG callable bundle (``services.evals.store.PgEvalStore``; raw SQL today)."""
 
     def list_items(self, dataset_id: str) -> list[dict[str, Any]]: ...
     def record_score(self, score: dict[str, Any]) -> None: ...

@@ -42,7 +42,6 @@ from tollms.models.agents import (
     DRAFT,
     PUBLISHED,
     Agent,
-    AgentApproval,
     AgentGrant,
     AgentGuardrailBinding,
     AgentKbBinding,
@@ -705,10 +704,11 @@ def create_secret(db: Session, data: SecretIn,
                     created_by=user_id)
     db.add(secret)
     db.flush()
-    db.add(SecretVersion(secret_id=secret.id, version_no=1,
-                         encrypted_blob=_encrypt_material(data.material),
-                         kek_id=crypto.current_kid(),
-                         created_by=user_id))
+    from tollms.services.secrets.resolution import append_secret_version
+    append_secret_version(db, secret, version_no=1,
+                          encrypted_blob=_encrypt_material(data.material),
+                          kek_id=crypto.current_kid(),
+                          created_by=user_id)
     try:
         db.commit()
     except IntegrityError:
@@ -787,10 +787,11 @@ def rotate_secret(db: Session, secret_id: uuid.UUID, data: RotateIn,
     secret = get_secret(db, secret_id, user_id)
     max_no = db.scalar(select(func.max(SecretVersion.version_no)).where(
         SecretVersion.secret_id == secret.id)) or 0
-    db.add(SecretVersion(secret_id=secret.id, version_no=max_no + 1,
-                         encrypted_blob=_encrypt_material(data.material),
-                         kek_id=crypto.current_kid(),
-                         created_by=user_id))
+    from tollms.services.secrets.resolution import append_secret_version
+    append_secret_version(db, secret, version_no=max_no + 1,
+                          encrypted_blob=_encrypt_material(data.material),
+                          kek_id=crypto.current_kid(),
+                          created_by=user_id)
     secret.current_version_no = max_no + 1
     secret.rotated_at = datetime.now(timezone.utc)
     db.flush()

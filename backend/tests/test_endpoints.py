@@ -27,7 +27,6 @@ from tollms.services.gateway.adapters.openai import (
     OpenAIResponsesAdapter,
 )
 from tollms.services.gateway.factory import (
-    adapter_class,
     build_adapter,
     default_endpoint,
     provider_supported_endpoints,

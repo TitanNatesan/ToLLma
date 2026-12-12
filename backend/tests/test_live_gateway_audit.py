@@ -15,9 +15,7 @@ prints key material (latencies, counts, dims only).
 import asyncio
 import os
 import time
-import uuid
 
-import httpx
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -105,9 +103,6 @@ def test_audit_adapter_request_shapes_offline() -> None:
 def test_audit_rotation_resets_validation_offline(client, provider_factory) -> None:
     row = provider_factory("RotAudit", creds={"base_url": "http://mock", "api_key": "rotation-key-aaaa1111"})
     pid = row["id"]
-    from tollms.api.providers import service as providers_service
-    from tollms.models.provider import Provider
-    from tollms.api.providers.schemas import ProviderUpdate
     # Fake a prior successful validation, then rotate credentials.
     from tollms.db.session import SessionLocal as _SL  # noqa: F401 (kept for seam clarity)
     # Use the test session via direct DB read: patch through the API layer.
@@ -124,7 +119,6 @@ def test_audit_rotation_resets_validation_offline(client, provider_factory) -> N
 
 def test_audit_credential_security_offline(client, provider_factory) -> None:
     import json as _json
-    from tollms.api.providers import service as providers_service
     from tollms.core.crypto import decrypt, encrypt, mask
     from tollms.services.provider_health import sanitize_validation_message
     token = encrypt(_json.dumps({"api_key": "sk-secret-1234"}))
@@ -140,8 +134,6 @@ def test_audit_credential_security_offline(client, provider_factory) -> None:
 
 def test_audit_repository_offline(db: Session) -> None:
     from tollms.services.model_repository import mapping as mapping_engine
-    from tollms.services.model_repository.lookup import find_for_model
-    from tollms.services.model_repository.scheduler import start as scheduler_start
     from tollms.services.gateway.costing import PriceSet, prices_for_model
     from tollms.api.repository import service as repo_service
     import tollms.services.model_repository.scheduler as sched_mod
@@ -238,9 +230,6 @@ def test_audit_reliability_offline() -> None:
 
 @needs_live
 def test_live_audit_provider_custom(client, provider_factory, model_factory) -> None:
-    from tollms.api.providers import service as providers_service
-    from tollms.models.provider import Provider
-    import uuid as _uuid
     base, _ = _env()
     created = provider_factory("AuditCustom", ptype="CUSTOM",
                                creds={"base_url": base, "api_key": os.environ.get("OPENWEBUI_API_KEY")})
@@ -270,13 +259,12 @@ def test_live_audit_provider_custom(client, provider_factory, model_factory) -> 
     assert rel["timeout_seconds"] == 120.0
     print(f"VERIFIED provider-security+reliability: encrypted={sec['encrypted']} breaker={rel['breaker']['state']}")
     # Rotation resets validation (no extra probe here); deletion hides models.
-    m = model_factory(pid, model_id=CHAT_MODEL, name=CHAT_MODEL, endpoint_type="chat_completions")
+    _m = model_factory(pid, model_id=CHAT_MODEL, name=CHAT_MODEL, endpoint_type="chat_completions")
     rot = client.patch(f"/api/v1/providers/{pid}", json={"credentials": {"base_url": base, "api_key": os.environ.get("OPENWEBUI_API_KEY")}}).json()
     assert rot["credentials_masked"]["api_key"].endswith(os.environ.get("OPENWEBUI_API_KEY", "")[-4:])
     assert client.get(f"/api/v1/providers/{pid}/security").json()["validation_status"] == "unknown"
     print("VERIFIED provider-rotation: credentials rotated, validation reset to unknown")
     assert client.delete(f"/api/v1/providers/{pid}").status_code == 204
-    from tollms.api.models.service import list_models
     # list_models needs a session; use the API 404 oracle instead (deletion hides the row).
     assert client.get(f"/api/v1/providers/{pid}").status_code == 404
     print("VERIFIED provider-deletion: soft-deleted, 404 oracle (models excluded via live provider filter)")

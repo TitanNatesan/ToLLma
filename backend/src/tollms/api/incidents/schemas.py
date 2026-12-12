@@ -12,15 +12,9 @@ from datetime import datetime
 from pydantic import BaseModel, Field
 
 from tollms.models.incidents import (
-    ComplaintStatus,
     IncidentKind,
     IncidentSeverity,
-    IncidentStatus,
-    LegalRequestStatus,
-    LegalRequestType,
     SubprocessorStatus,
-    VulnReportStatus,
-    VulnSeverity,
 )
 
 # --- intake (public, rate-limited) -------------------------------------------

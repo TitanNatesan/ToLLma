@@ -59,7 +59,7 @@ def test_branch_includes_cutoff_ordering_and_copies(
         db, conv.id, Role.ASSISTANT, "second",
         provider_id=pid, model_id=mid, user_id=user_id,
     )
-    m3 = add_message(db, conv.id, Role.USER, "third", user_id=user_id)
+    _m3 = add_message(db, conv.id, Role.USER, "third", user_id=user_id)
     # Idempotency key on the source assistant: must never leak onto copies.
     m2.client_key = "idem-branch-1"
     # Edit history on the first message (version numbers must survive the fork).

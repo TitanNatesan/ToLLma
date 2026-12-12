@@ -4,6 +4,10 @@ Routing (3.10): ``route_input`` runs the text-sufficiency check — documents
 with enough native text skip OCR entirely. Batch ``extract_documents`` is
 bounded (page + batch caps), per-item partial failures (one bad document
 never fails the batch), and idempotent on ``(idempotency_key, content_hash)``.
+
+``MIN_NATIVE_CHARS``/``MIN_ALPHA_RATIO`` mirror by value the backend
+canonical ``backend/src/tollms/services/ocr/routing.py`` (pinned by
+``ocr/tests/test_sufficiency_parity.py``, IF-04; no shared package).
 """
 
 from __future__ import annotations

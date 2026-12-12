@@ -408,7 +408,7 @@ def test_api_keys_list_scopes_to_owner(client: TestClient, db: Session, user_fac
 
 def test_api_key_scoping_returns_404(client: TestClient, db: Session, user_factory) -> None:
     owner = user_factory("analytics-scope-owner@tollma.ai")
-    other = user_factory("analytics-scope-other@tollma.ai")
+    _other = user_factory("analytics-scope-other@tollma.ai")
     key = _make_key(db, uuid.UUID(owner["id"]))
 
     for path in (

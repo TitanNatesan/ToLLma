@@ -1,9 +1,9 @@
 """Public gateway shared seam: preparation, idempotency, guardrails, dispatch.
 
-Split out of ``public_gateway.service`` and ``public_gateway.execution``
-(full-remediation import-boundary fix): service.py and execution.py both
-import from here. This module depends only on models, core and services —
-never back on service/execution — so the import direction stays acyclic.
+Split out of ``public_gateway.service`` (full-remediation import-boundary
+fix): service.py imports from here. This module depends only on models,
+core and services — never back on service — so the import direction
+stays acyclic.
 Same-package ONLY; cross-domain private imports stay banned.
 """
 
@@ -30,11 +30,9 @@ from tollms.core.exceptions import (
     ForbiddenError,
     NotFoundError,
     ProviderError,
-    ServiceUnavailableError,
     ValidationError,
     classify_provider_failure,
 )
-from tollms.models.api_key import ApiRequestLog
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
 from tollms.services.api_keys.keys import KeyContext
@@ -44,7 +42,6 @@ from tollms.services.gateway.adapters.base import (
     StreamChunk,
     _accumulate_tool_call,
 )
-from tollms.services.gateway.api_logs import ApiLogEntry
 from tollms.services.gateway.costing import (
     CostBreakdown,
     UsageTokens,
@@ -55,15 +52,13 @@ from tollms.services.gateway.costing import (
 from tollms.services.gateway import key_policy
 from tollms.services.gateway import key_policy as key_policy_engine
 from tollms.services.gateway.factory import build_adapter
-from tollms.services.gateway.limits import LimitsDecision, check_request, record_usage
+from tollms.services.gateway.limits import LimitsDecision, check_request, record_usage as record_usage
 from tollms.services.gateway.model_resolution import ResolvedModel, resolve_model
 from tollms.services.gateway.unified import UnifiedRequest
 from tollms.services.provider_credentials import decrypted_credentials, request_revalidation
 from tollms.services.cost_estimator import (
-    actual_image_cost,
     estimate_image_cost,
     estimate_video_cost,
-    media_rate_card,
 )
 from tollms.services.clients import provider_runtime as provider_runtime_client
 from tollms.services.clients import platform as platform_client
@@ -72,6 +67,8 @@ from tollms.services.reliability import breaker as reliability
 from tollms.services.reliability import idempotency as idem_store
 from tollms.services.observability.events import emit, incr_counter
 from tollms.services.tokens import estimate_tokens
+import tollms.api.public_gateway.accounting as _accounting_mod
+import tollms.api.public_gateway.idempotency as _idem_mod
 
 
 logger = logging.getLogger(__name__)
@@ -85,11 +82,9 @@ find_for_model = workspace_client.find_model_entry
 log_request = platform_client.append_api_log
 
 # PY-02 split 6: idempotency + accounting homes (verbatim moves, same objects).
-# Re-exported here so service.py/execution.py/delegates/tests keep working
+# Re-exported here so service.py/delegates/tests keep working
 # with ZERO changes. Uses `import ... as` (never `from ... import _*`) to keep
 # test_import_boundaries green (no new private cross-module from-imports).
-import tollms.api.public_gateway.accounting as _accounting_mod
-import tollms.api.public_gateway.idempotency as _idem_mod
 
 
 # --- idempotency re-exports (canonical home: idempotency.py) ---
@@ -118,7 +113,7 @@ _usage_details = _accounting_mod._usage_details
 _responses_usage_details = _accounting_mod._responses_usage_details
 
 
-# --- shared outcome types (owned here; execution.py/service.py re-export) ---
+# --- shared outcome types (owned here; service.py re-exports) ---
 
 # MEDIA_IDEM_MAX_BYTES/_STATUS_CODES: canonical home idempotency.py; re-exported above.
 

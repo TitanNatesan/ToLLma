@@ -14,9 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from tollms.core.exceptions import ForbiddenError
-from tollms.models.api_key import ApiKey, ApiRequestLog
-from tollms.models.provider import Provider
-from tollms.models.registered_model import AIModel
+from tollms.models.api_key import ApiRequestLog
 from tollms.services.api_keys import keys as key_engine
 from tollms.services.gateway.adapters.base import ChatResult, StreamChunk
 

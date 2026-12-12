@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from tollms.models.api_key import ApiKey
 from tollms.services.api_keys import keys as key_engine
 
-from ._helpers import MODELS_PROBE, ORG, auth_headers, issue_org_key, mkorg, mkuser, raw_key, tombstone_key_for, valkey_ttl
+from ._helpers import MODELS_PROBE, ORG, auth_headers, issue_org_key, mkorg, raw_key, tombstone_key_for, valkey_ttl
 
 
 def test_delete_writes_tombstone_with_longer_ttl_than_context_cache(

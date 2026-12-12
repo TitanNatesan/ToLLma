@@ -21,16 +21,16 @@ live backend at the same seam tests use; unwired runs fail visibly with
 the wiring note in ``last_error`` instead of rotting as ``queued``.
 
 ORM-agnostic like the runner: claims/reclaims are raw SQL over the
-canonical ``eval_runs`` columns (services/ never imports tollms.api, so the
-api-owned ``PgEvalStore`` cannot be reused here); the case store below
-mirrors it. Never imports ``models/`` except ``scores`` for attribution.
+canonical ``eval_runs`` columns and stay worker-owned here; the case store
+(list/record/complete) is the shared ``services.evals.store`` PgEvalStore,
+also inherited by the inline api path. services/ never imports tollms.api;
+``models/`` only via the shared store.
 """
 
 from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -43,6 +43,7 @@ from tollms.services.evals.runner import (
     embed_summary,
     run_eval,
 )
+from tollms.services.evals.store import PgEvalStore
 
 logger = logging.getLogger(__name__)
 
@@ -53,70 +54,6 @@ WORKER_CLAIM_LIMIT = 10
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
-
-
-class _WorkerStore:
-    """Minimal EvalStore over the canonical eval tables (worker-owned copy).
-
-    Mirrors ``api.evals.service.PgEvalStore`` list/record/complete (same
-    columns, same Score attribution shape) because services/ cannot import
-    tollms.api — keep the two in sync when the tables evolve.
-    """
-
-    def __init__(self, db: Session) -> None:
-        self._db = db
-
-    def list_items(self, dataset_id: str) -> list[dict[str, Any]]:
-        rows = self._db.execute(text(
-            "SELECT id, dataset_id, input_ref, expected, created_at "
-            "FROM eval_items WHERE dataset_id = :ds ORDER BY created_at"),
-            {"ds": dataset_id}).mappings().all()
-        return [dict(r) for r in rows]
-
-    def record_score(self, score: dict[str, Any]) -> None:
-        from tollms.models.scores import Score
-
-        trace_id = score.get("trace_id")
-        prompt_log_id = _as_uuid(score.get("prompt_log_id"))
-        if trace_id is None and prompt_log_id is None:
-            return  # ref-less case: aggregate embed is the record
-        run = self._db.execute(text(
-            "SELECT r.dataset_id, d.owner_user_id, d.owner_org_id "
-            "FROM eval_runs r JOIN eval_datasets d ON d.id = r.dataset_id "
-            "WHERE r.id = :id"), {"id": score.get("run_id")}).mappings().first()
-        if run is None:
-            return
-        today = _utcnow().date()
-        self._db.add(Score(
-            user_id=run["owner_user_id"], org_id=run["owner_org_id"],
-            name="eval.case", subject_day=today, data_type="numeric",
-            value_num=Decimal(str(score.get("score", 0.0))),
-            trace_id=trace_id, prompt_log_id=prompt_log_id,
-            experiment_id=str(score.get("run_id")), source="system",
-            comment=str(score.get("item_id") or "")[:1024]))
-        try:
-            self._db.commit()
-        except Exception:  # rewrite-UQ race: latest wins, never fail the run
-            self._db.rollback()
-            logger.debug("eval worker score rewrite collision ignored")
-
-    def complete_run(self, run_id: str, status: str,
-                     aggregate: dict[str, Any]) -> None:
-        import json
-
-        self._db.execute(text(
-            "UPDATE eval_runs SET status = :st, aggregate = CAST(:agg AS JSONB),"
-            " updated_at = now() WHERE id = :id"),
-            {"st": status, "agg": json.dumps(aggregate, default=str),
-             "id": run_id})
-        self._db.commit()
-
-
-def _as_uuid(value: Any) -> UUID | None:
-    try:
-        return UUID(str(value)) if value else None
-    except (ValueError, TypeError):
-        return None
 
 
 def default_execute_case(target_type: str, target_id: str,
@@ -240,7 +177,8 @@ def _same_scope(target: tuple, run_owner: tuple) -> bool:
     """Exact owner-scope equality (personal vs org never equal)."""
     tu, to = target
     ru, ro = run_owner
-    norm = lambda v: str(v) if v is not None else None
+    def norm(v):
+        return str(v) if v is not None else None
     return norm(tu) == norm(ru) and norm(to) == norm(ro)
 
 
@@ -527,7 +465,7 @@ def run_worker_pass(db: Session, *, execute_case=None,
     report["claimed"] = len(claimed)
     if not claimed:
         return report
-    st = store or _WorkerStore(db)
+    st = store or PgEvalStore(db)
     run = execute_case or default_execute_case
     for header in claimed:
         run_id = str(header["id"])

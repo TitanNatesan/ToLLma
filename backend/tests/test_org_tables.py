@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from fastapi.testclient import TestClient
-from sqlalchemy import select
 
 from tollms.main import app
 from tollms.models.api_key import ApiRequestLog
@@ -146,7 +145,7 @@ def test_sets_counts_search_pagination(client: TestClient, db, user_factory) -> 
     user_factory()
     org = _mkorg(client)
     oid = org["id"]
-    member_set = _member_set_id(client, oid)
+    _member_set = _member_set_id(client, oid)
     extra = _make_set(client, oid, "Counted", ["Members.Read"])
 
     sub = _mkuser("cnt")

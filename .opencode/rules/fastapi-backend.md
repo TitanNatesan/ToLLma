@@ -192,9 +192,11 @@ Rules:
   (guardrail evaluators, `services/clients/*`). `qdrant-client` is NOT
   installed — `HttpQdrantStore` speaks the Qdrant REST API over httpx, and
   live-qdrant tests stay SKIPped when unreachable.
-- No formatter is pinned in `backend/pyproject.toml` and no lint gate is
-  enforced by these rules — follow surrounding file style. `ruff` and
-  `tenacity` are not dependencies (absent from `backend/uv.lock`).
+- `ruff` 0.17.7 was adopted 2026-12-11 as a dev-only lint dependency
+  in `backend/pyproject.toml` (`[tool.ruff]` target py312, line-length
+  88, lint select E4/E7/E9/F) — check-only, no formatter gate
+  (`ruff format` not adopted); follow surrounding file style.
+  `tenacity` is not a dependency (absent from `backend/uv.lock`).
 
 ## Testing layout
 

@@ -10,7 +10,6 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from tollms.api.keys import routing as routing_service
-from tollms.api.keys.schemas import RoutingConfigIn
 from tollms.core.exceptions import TooManyRequestsError, ValidationError
 from tollms.models.api_key import ApiKey
 from tollms.models.budgets import BudgetEvent, BudgetHold, BudgetPool
@@ -241,7 +240,6 @@ def test_pool_breach_429_and_event_row(
     _uid, kid = _key_id(client, user_factory)
     p = provider_factory("PC")
     m = model_factory(p["id"])
-    uid = _uid
     db.add(BudgetPool(scope_type="key", scope_id=kid, window="rolling",
                       limit_usd=Decimal("0.01"), notify_at_pct=80))
     db.commit()
@@ -268,7 +266,7 @@ def test_hold_settle_refund_expire(
 ) -> None:
     uid, kid = _key_id(client, user_factory)
     p = provider_factory("PH")
-    m = model_factory(p["id"])
+    _m = model_factory(p["id"])
     hold = hold_engine.create_hold(
         db, scope_type="key", scope_id=kid, amount_usd=Decimal("1.50"), api_key_id=kid,
     )

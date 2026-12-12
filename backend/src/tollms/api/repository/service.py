@@ -5,7 +5,7 @@ Router -> this module -> services.model_repository.* -> tollms.models.*.
 
 import uuid
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from tollms.api.orgs.common.guards import _escape_like

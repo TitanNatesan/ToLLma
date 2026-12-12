@@ -274,7 +274,7 @@ def _assert_pending(response) -> None:
 def test_pending_deletion_gates_feature_routes(
     client: TestClient, db: Session, user_factory, provider_factory, model_factory
 ) -> None:
-    user = user_factory("del-gate@tollma.ai")
+    _user = user_factory("del-gate@tollma.ai")
     provider = provider_factory("Gate P")
     model = model_factory(provider["id"])
     assert client.post(DELETE_REQUEST, json={"current_password": "Password123"}).status_code == 200
@@ -310,7 +310,7 @@ def test_pending_deletion_gates_feature_routes(
 
 
 def test_logout_allowed_while_pending(client: TestClient, user_factory) -> None:
-    user = user_factory("del-logout@tollma.ai")
+    _user = user_factory("del-logout@tollma.ai")
     assert client.post(DELETE_REQUEST, json={"current_password": "Password123"}).status_code == 200
     assert client.post("/auth/logout").status_code == 200
     assert client.get("/auth/me").status_code == 401

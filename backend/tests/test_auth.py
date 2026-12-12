@@ -83,9 +83,7 @@ def test_email_verification_activates_and_replay_is_idempotent(client: TestClien
 def test_verification_expired_link_rejected(client: TestClient, db: Session) -> None:
     import asyncio
 
-    from tollms.api.auth import service as auth_service
     from tollms.models.user import User
-    from tollms.services.cache.manager import get_manager
 
     body = _signup(client, email="exp@tollma.ai")
     uid = body["user"]["id"]

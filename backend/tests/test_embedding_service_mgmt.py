@@ -376,7 +376,7 @@ def test_mgmt_status_pins_and_no_token_leak(client, db, user_factory,
     _reset_fake()
     monkeypatch.setattr("tollms.services.embeddings.client.EmbdClient",
                         _FakeEmbd)
-    admin = _admin_user(client, db, user_factory)
+    _admin = _admin_user(client, db, user_factory)
     _row(db, QWEN, 2048)
     qwen_id = db.scalar(select(EmbeddingModel.id).where(
         EmbeddingModel.model_key == QWEN))
