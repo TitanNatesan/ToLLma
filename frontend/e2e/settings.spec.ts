@@ -23,7 +23,10 @@ test("change provider and model in chat settings", async ({ page, request }) => 
   await sendMessage(page, `route alpha ${stamp}`);
   await expect(page.getByTestId("message-assistant").last()).toContainText("Hello from mock", { timeout: 20000 });
 
-  // Switch pair mid-session: new chat routes to B.
+  // Switch pair mid-session: new chat routes to B. The draft send adopts
+  // `/c/{id}` asynchronously (dev builds can lag ~1-2s); wait for it so
+  // New chat observably changes the URL and the send targets a fresh draft.
+  await page.waitForURL(/\/c\/[0-9a-f-]{36}/, { timeout: 20000 });
   const beforeNewChat = page.url();
   await page.getByTestId("new-chat").click();
   await expect(page).not.toHaveURL(beforeNewChat);

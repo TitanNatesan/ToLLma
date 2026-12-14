@@ -6,6 +6,15 @@ Status: Phase 3 deliverable. Source-verified 2026-12-13 against the live repo
 benchmarks). Companion to `01_CURRENT_IMPLEMENTATION_INVENTORY.md`
 (verified service/feature inventory) and `02_DUPLICATION_AND_REDUNDANCY_AUDIT.md`.
 
+**Ground-truth update 2026-12-14 (R-1/R-6 + verification):** monolith deleted,
+Rust gateway is the live local edge (`:8101`) with gateway-python-legacy
+(`:8103`) as fallback; adapters consolidated into
+`backend/src/tollms/services/adapters/`; duplicate analytics computation
+removed behind both prefixes. Exception verdicts are unchanged — the
+guardrail evaluator (laya), the sidecars (embd/ocr/laya), the in-app chat and
+generation state machines keep their Python exceptions. Nothing was removed
+from this register by the cutover.
+
 ## 1. Rust feasibility rule (restated) + no-blanket-exemption statement
 
 **Rust feasibility rule.** A module is a Rust candidate iff ALL hold:
@@ -47,27 +56,29 @@ Effort scale: `S` ≤ 1 week, `M` = 1–3 weeks, `L` = 1–2 months,
 ## 2. Gateway runtime modules
 
 Python sources: `backend/src/tollms/services/gateway/**`,
+`backend/src/tollms/services/adapters/**`,
 `backend/src/tollms/api/public_gateway/**`,
 `backend/src/tollms/api/gateway/**`,
-`backend/src/tollms/apps/runtime_app/**`.
+`backend/apps/runtime_app/**`.
 Rust mirror: `rust/gateway/src/{translate,costing,limits,sse,breaker,idempotency,request_context,providers,store,guardrails}.rs`
-(`rust/gateway/src/routes.rs::app()` is the shadow edge; images/video → 422
+(`rust/gateway/src/routes.rs::app()` is the live local edge `:8101`; Python
+`gateway_app/main.py` is the `:8103` fallback; images/video → 422
 by design — `docs/architecture/01_CURRENT_IMPLEMENTATION_INVENTORY.md:26`).
 
 | Module | Current language | Rust feasibility | Recommended language | Reason | Effort |
 |---|---|---|---|---|---|
-| Public exec edge (chat/completions, responses, messages, `/me`, `/models`) | Rust (shadow) + Python (prod) | `RUST_DIRECT` | Rust | `routes.rs::app()` + `live.rs`/`upstream.rs` already authenticate→resolve→policy→reserve→invoke→settle; differential harness `rust/gateway/tests/differential.rs` gates parity. Python `gateway_app/main.py` stays prod edge only until cutover. | done |
-| In-app chat (session/tree/regen, attachments mount, conversation locks) | Python | `PYTHON_EXCEPTION` | Python | Stateful UX orchestration: per-conversation asyncio locks + threading single-flight guards + sibling-regen tree (`api/gateway/service.py:10-11`, `services/generation/driver.py:42`, `services/generation/__init__.py:184 GenerationManager` in-process registry + `manager.clear_all_cached_state()` in `main.py:84`). Port = re-architecting session state, not transliterating. | XL |
-| Factory / dispatch (`services/gateway/factory.py:64 resolve_endpoint`, `dispatch.py`) | Python | `RUST_DIRECT` | Rust | Pure endpoint resolution + provider dispatch over `Provider` rows; no ML dep, no APScheduler, HTTP-representable. | S |
-| Adapter base (`services/gateway/adapters/base.py:41 MediaPart, :51 ChatMessage, :64 StreamChunk, :81 ChatResult, :181 BaseProviderAdapter, :213 multi-adapter note`) | Python | `RUST_PREFERRED` | Rust | Trait-shaped base (`providers.rs` is the parity target); port needs error-taxonomy unification across 7 adapters. | M |
-| OpenAI adapters (`adapters/openai.py:225 OpenAIBaseAdapter, :306 Chat, :411 Responses, :558 Embeddings, :580 Images, :659/:680 Audio, :705 Video`) | Python | `RUST_PREFERRED` | Rust | REST+SSE JSON mapping; widest surface (chat/responses/embeddings/images/audio/video) so port is per-endpoint mechanical work, gated by differential tests. | M |
-| Anthropic adapter (`adapters/anthropic.py:77 AnthropicAdapter`) | Python | `RUST_DIRECT` | Rust | Single REST+SSE dialect; `translate.rs` already covers the message-role/content mapping pattern. | S |
-| Gemini adapter (`adapters/gemini.py:160 GeminiAdapter`) | Python | `RUST_DIRECT` | Rust | Same shape as Anthropic: REST generation mapping, no native dep. | S |
-| Vertex adapter (`adapters/gemini.py:264 VertexAdapter`) | Python | `INVESTIGATE` | PYTHON_EXCEPTION (spike-verified; auth+protocol in provider-runtime, Rust seam-only) | Blocked on `google-auth>=2.0` (`backend/pyproject.toml:29`) GCP credential flow parity in Rust (token refresh, ADC, region endpoints) + live probe access. Time-boxed spike, no default port. | M |
-| Bedrock adapter (`adapters/bedrock.py:59 resolve_bedrock_model_id, :197 BedrockAdapter`) | Python | `RUST_PREFERRED` | Rust | SigV4 via `boto3>=1.34` (`backend/pyproject.toml:28`) must move to `aws-sdk-*` Rust signer; request mapping itself is direct. | M |
+| Public exec edge (chat/completions, responses, messages, `/me`, `/models`) | Rust (live `:8101`) + Python (fallback `:8103`) | `RUST_DIRECT` | Rust | `routes.rs::app()` + `live.rs`/`upstream.rs` already authenticate→resolve→policy→reserve→invoke→settle; differential harness `rust/gateway/tests/differential.rs` gates parity. Python `gateway_app/main.py` stays the fallback edge only until R-4 retirement. | done |
+| In-app chat (session/tree/regen, attachments mount, conversation locks) | Python | `PYTHON_EXCEPTION` | Python | Stateful UX orchestration: per-conversation asyncio locks + threading single-flight guards + sibling-regen tree (`api/gateway/service.py:10-11`, `services/generation/driver.py:42`, `services/generation/__init__.py:184 GenerationManager` in-process registry + `manager.clear_all_cached_state()` in `gateway_app/main.py:63`). Port = re-architecting session state, not transliterating. | XL |
+| Factory / dispatch (`services/adapters/factory.py:64 resolve_endpoint`, `services/adapters/dispatch.py`) | Python | `RUST_DIRECT` | Rust | Pure endpoint resolution + provider dispatch over `Provider` rows; no ML dep, no APScheduler, HTTP-representable. | S |
+| Adapter base (`services/adapters/base.py:41 MediaPart, :51 ChatMessage, :64 StreamChunk, :81 ChatResult, :181 BaseProviderAdapter, :213 supported_endpoints`) | Python | `RUST_PREFERRED` | Rust | Trait-shaped base (`providers.rs` is the parity target); port needs error-taxonomy unification across 7 adapters. | M |
+| OpenAI adapters (`services/adapters/openai.py:225 OpenAIBaseAdapter, :306 Chat, :411 Responses, :558 Embeddings, :580 Images, :659/:680 Audio, :705 Video`) | Python | `RUST_PREFERRED` | Rust | REST+SSE JSON mapping; widest surface (chat/responses/embeddings/images/audio/video) so port is per-endpoint mechanical work, gated by differential tests. | M |
+| Anthropic adapter (`services/adapters/anthropic.py:77 AnthropicAdapter`) | Python | `RUST_DIRECT` | Rust | Single REST+SSE dialect; `translate.rs` already covers the message-role/content mapping pattern. | S |
+| Gemini adapter (`services/adapters/gemini.py:160 GeminiAdapter`) | Python | `RUST_DIRECT` | Rust | Same shape as Anthropic: REST generation mapping, no native dep. | S |
+| Vertex adapter (`services/adapters/gemini.py:264 VertexAdapter`) | Python | `INVESTIGATE` | PYTHON_EXCEPTION (spike-verified; auth+protocol in provider-runtime, Rust seam-only) | Blocked on `google-auth>=2.0` (`backend/pyproject.toml:29`) GCP credential flow parity in Rust (token refresh, ADC, region endpoints) + live probe access. Time-boxed spike, no default port. | M |
+| Bedrock adapter (`services/adapters/bedrock.py:67 resolve_bedrock_model_id, :205 BedrockAdapter`) | Python | `RUST_PREFERRED` | Rust | SigV4 via `boto3>=1.34` (`backend/pyproject.toml:28`) must move to `aws-sdk-*` Rust signer; request mapping itself is direct. | M |
 | CUSTOM provider path | Python | `RUST_DIRECT` | Rust | OpenAI-compatible base-URL override + egress guard (`core/egress.py:62,76` pure-string checks); no SDK. | S |
-| Translators (provider↔canonical message/tool/usage mapping) | Rust + Python | `RUST_DIRECT` | Rust | `rust/gateway/src/translate.rs` mirrors `services/gateway/translators.py`; parity covered by `differential.rs`. | done |
-| Prompt-cache plan (`services/gateway/caching.py:38 CachingPlan`) | Python | `RUST_PREFERRED` | Rust | Pure cache-key/plan computation over Valkey `store::Cache`; needs provider-capability matrix port. | S |
+| Translators (provider↔canonical message/tool/usage mapping) | Rust + Python | `RUST_DIRECT` | Rust | `rust/gateway/src/translate.rs` mirrors `services/adapters/translators.py`; parity covered by `differential.rs`. | done |
+| Prompt-cache plan (`services/adapters/caching.py:38 CachingPlan`) | Python | `RUST_PREFERRED` | Rust | Pure cache-key/plan computation over Valkey `store::Cache`; needs provider-capability matrix port. | S |
 | Credentials broker (`apps/runtime_app/**`, `POST /internal/v1/invoke\|probe`, Bearer `INTERNAL_SERVICE_TOKEN`) | Python (host) | `EXTERNAL_RUNTIME` | Python host + Rust caller | Secret material (Fernet KEKs, `core/crypto.py:1`, `core/config.py:76,432 ensure_prod_secrets`) must live in ONE external broker process; Rust `providers.rs` calls it over HTTP (parity pair today, sole caller at cutover; `01 §3.1` row 8: zero DB connections post-cutover). Porting the *caller* is direct; porting the *vault* is out of scope. | M |
 | Key-context split (`services/gateway/auth.py:3,56 finish_key_context` + `services/gateway/key_policy.py:15,96 chat_key_context`, `core/sessions.py:161`, Rust `request_context.rs:1-30` RequestContext) | Rust + Python | `EXTERNAL+RUST_DIRECT` | Rust edge + external auth gate | Split already landed: ingress `X-Request-ID`/`X-Deadline-Ms`/idempotency key in Rust middleware; fail-closed key gate (`finish_key_context`, deny-wins IP rules) callable as an HTTP seam. What stays external is the secret-bearing session read, not the policy logic. | done |
 | Limits (`services/gateway/limits.py:77 LimitsDecision, :379 _Applied, :472 _Spec`) | Rust + Python | `RUST_DIRECT` | Rust | `rust/gateway/src/limits.rs` mirrors the decision machine; Valkey counters via `store::Cache`. | done |
@@ -76,7 +87,7 @@ by design — `docs/architecture/01_CURRENT_IMPLEMENTATION_INVENTORY.md:26`).
 | Idempotency | Rust + Python | `RUST_DIRECT` | Rust | `rust/gateway/src/idempotency.rs`; relay contract is at-least-once + consumer dedupe on `(request_id, event_id)` (`services/outbox/relay.py:1-29`). | done |
 | Cache subset (key ctx, provider/model caches, probe-result caching) | Rust + Python | `RUST_DIRECT` | Rust | Valkey `store::Cache` paths; generation active-state sweep stays OUT (gateway never sweeps — `01 §3.1` row 6 vs 7). | done |
 | SSE framing | Rust + Python | `RUST_DIRECT` | Rust | `rust/gateway/src/sse.rs` + `tests/sse_bytes.rs`, `tests/sse_formats.rs` byte-parity. | done |
-| Generation engine (`services/generation/__init__.py:184 GenerationManager`, `driver.py:42 GenerationSpec`, `main.py:68,75,83-92` lifespan sweep) | Python | `PYTHON_EXCEPTION` | Python | In-process asyncio registry with conv locks + cross-thread spawn guards + stale-sweep (`QUEUED/RUNNING→FAILED`); gateway-rs intentionally holds NO generation state. Port requires a durable state machine (DB/Valkey), not a transliteration. | XL |
+| Generation engine (`services/generation/__init__.py:184 GenerationManager`, `driver.py:42 GenerationSpec`, `gateway_app/main.py:58-93` lifespan sweep) | Python | `PYTHON_EXCEPTION` | Python | In-process asyncio registry with conv locks + cross-thread spawn guards + stale-sweep (`QUEUED/RUNNING→FAILED`); the Rust gateway intentionally holds NO generation state. Port requires a durable state machine (DB/Valkey), not a transliteration. | XL |
 | Runtime wiring (`apps/runtime_app/{main,routers/credentials,wiring}.py`, lifespan, health `live/ready`) | Python | `RUST_PREFERRED` | Rust (callers) + Python (broker host) | Wiring is portable (axum routers + health gates); the credential-holding host process itself stays Python per the broker row above. Sequenced: port callers first, then shrink host surface. | L |
 
 `ProviderPolicy` note (product gap, not feasibility gap): no
@@ -107,7 +118,7 @@ thin HTTP).
 | 4 | budgets/usage aggregates (`models/budgets.py`, `usage_aggregate.py`, `Budgets.Reclaim` in `services/orgs/guards.py:90`) | Python | `RUST_PREFERRED` | Rust | Ledger arithmetic already proven portable by `costing.rs` oracle. | M |
 | 5 | providers + catalog + repository (`api/providers`, `api/catalog`, `api/repository`, `services/model_repository/{scheduler,sources,lookup}.py`, `models/provider*.py`) | Python | `RUST_PREFERRED` | Rust | CRUD + sync scheduler portable; live vendor discovery stays HTTP. | M |
 | 6 | conversations/messages/attachments (`api/conversations/*`, `api/messages/*`, `api/attachments/*`, `services/conversation_reads.py`, compaction `api/conversations/compaction.py`) | Python | `RUST_PREFERRED` | Rust | Straight SQL + object-store pointers; generation-tree coupling handled at seam. | L |
-| 7 | promptlog (`services/prompt_logging/{capture,retention,queue,resolution}.py`, `api/prompt_logging/*`, `main.py:76,88,91` queue lifespan) | Python | `RUST_PREFERRED` | Rust | Append-only queue + retention windows; trivially serializable. | S |
+| 7 | promptlog (`services/prompt_logging/{capture,retention,queue,resolution}.py`, `api/prompt_logging/*`, queue lifespan `platform_app/main.py:121` + `gateway_app/main.py:64`) | Python | `RUST_PREFERRED` | Rust | Append-only queue + retention windows; trivially serializable. | S |
 | 8 | traces/observability (`api/traces/{router,service}.py`, `services/observability/{spans,events}.py`, `services/gateway/api_logs.py:214 ApiLogEntry`) | Python | `RUST_PREFERRED` | Rust | Structured log/span writes; no native deps. | S |
 | 9 | analytics (`api/analytics/*`, `api/analytics_api/*`) | Python | `RUST_PREFERRED` | Rust | Read-model aggregations over ledger/log tables. | M |
 | 10 | admin/ops (`api/admin/*`: counts-only health, `credential_health` counters, `models/secrets.py` pointers) | Python | `RUST_PREFERRED` | Rust | Counts + status reads; never returns secret bytes (`api/admin/schemas.py:4`). | S |
@@ -116,7 +127,7 @@ thin HTTP).
 | 13 | evals + scores (`api/evals/*`, `api/scores/*`, `models/evals.py`, `models/scores.py`) | Python | `RUST_PREFERRED` | Rust | Dataset/run/score ledger; runners stay where they are. | M |
 | 14 | KB ingest/query (`api/kb/*`, `api/kb/ingest_worker.py:284`, `services/kb/ingestion.py:473 claim`, `services/embeddings/*`, `services/ocr/*`) | Python | `RUST_PREFERRED` | Rust (orchestration) + Python sidecars (inference) | Claim/transition state machine + qdrant writes portable; embedding/OCR *inference* stays behind `embd`/`ocr` HTTP (see §5). | L |
 | 15 | memory (`api/memory/*`, `models/memory.py`, `models/message_history.py`) | Python | `RUST_PREFERRED` | Rust | Scoped fact CRUD; summarization calls route via gateway seam. | M |
-| 16 | agents + runs (`api/agents/*`, `api/agent_runs/*`, `models/agents.py`, `main.py:33 secrets_router`) | Python | `RUST_PREFERRED` | Rust | Definition/execution-record CRUD; secrets by pointer (`models/tools.py:1-5` vault rule). | L |
+| 16 | agents + runs (`api/agents/*`, `api/agent_runs/*`, `models/agents.py`, `platform_app/main.py:31,214 secrets_router`) | Python | `RUST_PREFERRED` | Rust | Definition/execution-record CRUD; secrets by pointer (`models/tools.py:1-5` vault rule). | L |
 | 17 | tools/MCP (`api/tools/*`, `models/tools.py`, `tool_credentials` → `secrets.id` `RESTRICT` `:134-154`) | Python | `RUST_PREFERRED` | Rust | Registry CRUD portable; credential bytes never leave vault. | M |
 | 18 | prompts registry + execution (`api/prompts/*`, `services/prompts/execution.py`, `models/prompts.py`) | Python | `RUST_PREFERRED` | Rust | Template CRUD + render; execution fans out via gateway. | M |
 | 19 | exports/shares (`api/exports/*`, `api/shares/*`, `models/share.py`, `fpdf2/openpyxl` render in `pyproject.toml:33-34`) | Python | `RUST_PREFERRED` | Rust | Export assembly; binary renderers re-evaluated per format at port time (HTML/CSV trivial, XLSX/PDF need crate pick). | M |
@@ -133,7 +144,8 @@ CRUD, last the KB/agents/prompts orchestration that fans out to sidecars.
 ## 4. Workers
 
 All workers are async/thread tasks inside the Python deployables today
-(`main.py:68-92` lifespan) or APScheduler jobs — no separate daemon, no
+(`apps/platform_app/main.py` / `apps/gateway_app/main.py` lifespans) or
+APScheduler jobs — no separate daemon, no
 Python-only native dep in the worker logic itself.
 
 | Worker | Location | Current | Feasibility | Recommended | Reason | Effort |
@@ -142,8 +154,8 @@ Python-only native dep in the worker logic itself.
 | repo scheduler (same job family) | `services/model_repository/{sync,lookup,sources}.py` | Python | `PORTABLE` | Rust | Pure fetch→normalize→upsert (`sources.py:116 _split_key`, `:238` slug split). | S |
 | outbox relay | `services/outbox/relay.py:1-50` (`STREAM=tollma:events`, `BATCH_DEFAULT=100`, publish-then-mark, `MAXLEN ~`) | Python | `PORTABLE` (strong fit) | Rust | Poll→XADD→mark loop with at-least-once + consumer dedupe is a textbook Rust background task; single-owner rule (`01 §3.1` row 6: platform-workspace only) carries over. | S |
 | KB claim-loop (ingest_worker + `ingestion.py:473 claim`, `:495 transition`, `:465 normalize_key`) | Python | `PORTABLE` + pipeline exception | Rust (claim loop) + Python (pipeline stages) | Claim/transition/idempotency-key machine is portable; the *extraction→chunk→embed* pipeline stages call `ocr`/`embd` sidecars and keep their Python orchestration until the §3-row-14 port. | M |
-| promptlog queue | `services/prompt_logging/queue.py`, `main.py:88 start / :91 stop` | Python | `PORTABLE` (trivial) | Rust | Bounded async append queue; no native deps. | S |
-| generation driver/sweep | `services/generation/*`, `main.py:83 sweep_stale_generations` | Python | `PORTABLE-WITH-REWORK` | Python (now) → Rust after state externalization | Today bound to the in-process `GenerationManager` registry (§2 row); portable only after active-state moves to DB/Valkey. Do NOT port the loop without porting the state. | L |
+| promptlog queue | `services/prompt_logging/queue.py`, `platform_app/main.py:121` / `gateway_app/main.py:64` start+stop | Python | `PORTABLE` (trivial) | Rust | Bounded async append queue; no native deps. | S |
+| generation driver/sweep | `services/generation/*`, `gateway_app/main.py:62,93 sweep_stale_generations` | Python | `PORTABLE-WITH-REWORK` | Python (now) → Rust after state externalization | Today bound to the in-process `GenerationManager` registry (§2 row); portable only after active-state moves to DB/Valkey. Do NOT port the loop without porting the state. | L |
 | eval runners | `api/evals/*` + harness scripts | Python | `PORTABLE` | Rust | Dataset iteration + score writes; model calls via gateway seam. | M |
 | prompt/agent executor | `services/prompts/execution.py`, agent run loop | Python | `PORTABLE` | Rust | Render→invoke→record; secrets by pointer, inference via gateway. | M |
 | embd/ocr thin clients | `services/embeddings/client.py:37 _token (INTERNAL_EMBED_TOKEN), :59-143 POST /v1/embeddings\|/v1/embed-image`, `services/ocr/client.py:45 INTERNAL_OCR_TOKEN, :52-79 _get/extract` | Python | `TRIVIALLY PORTABLE` | Rust | reqwest + Bearer + wire-shape check (`client.py:40 _check_wire_shape`); error taxonomy maps 1:1 (`errors.py`, `classify_provider_failure`). | S |
@@ -335,6 +347,10 @@ row inherits another row's verdict.
 - **Sidecar exceptions:** 3 (embd scoped, ocr, laya) — each with pinned
   libs + engine `file:line` + alternatives + HTTP contract + replacement
   conditions above. No other Python service claims an exception.
+- **Post-R-1 note (2026-12-14):** counts unchanged — the monolith was never a
+  port candidate in this register, and no exception row was added or removed.
+  Paths for the adapter rows were updated to `services/adapters/` after the
+  consolidation; verdicts and line numbers re-confirmed on 2026-12-14.
 
 **Validation performed (read-only + target-only fence):**
 
@@ -348,8 +364,9 @@ row inherits another row's verdict.
    (contracts + thresholds + accuracy caveat), `guardrails/laya.py:1-67`
    (evaluate POST), `embeddings/client.py:37,122` + `ocr/client.py:45`
    (tokens + routes).
-3. Gateway/Rust parity confirmed: `factory.py:64`, `adapters/*.py` class
-   lines (§2 rows), `auth.py:1-56` + `key_policy.py:15,96` + Rust
+3. Gateway/Rust parity confirmed: `services/adapters/factory.py:64`,
+   `services/adapters/*.py` class lines (§2 rows), `auth.py:1-56` +
+   `key_policy.py:15,96` + Rust
    `request_context.rs:1-30`, Rust `translate/costing/limits/sse/breaker/
    idempotency` + 8 test files, `generation/__init__.py:184`,
    `outbox/relay.py:1-50`, `kb/ingestion.py:465-504`,
@@ -357,6 +374,11 @@ row inherits another row's verdict.
 4. `python3 -c` fence sanity + `git diff --check` on
    `docs/architecture/03_PYTHON_EXCEPTION_REGISTER.md` only (no staging,
    no commits, no sibling edits).
+5. **2026-12-14 truth pass:** adapter paths/line numbers re-checked at
+   `services/adapters/` (factory:64, base:41/51/64/81/181, openai:225/306/411/
+   558/580/659/680/705, anthropic:77, gemini:160/264, bedrock:67/205,
+   caching:38); `git ls-tree` confirms no `tollms/main.py`; worker lifespan
+   refs re-pointed to `platform_app/main.py` / `gateway_app/main.py`.
 
 ## 7. Escalation / open spikes
 

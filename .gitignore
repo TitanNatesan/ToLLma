@@ -28,3 +28,6 @@ rust/**/target/
 
 # Bench outputs (generated CSVs, never commit)
 scripts/bench/results_*.csv
+
+# Local stale Playwright artifacts preserved from a root-owned run (renamed, not deleted)
+frontend/test-results.stale-root-*/

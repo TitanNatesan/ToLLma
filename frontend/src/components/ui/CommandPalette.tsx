@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { Command } from "cmdk";
 import { toast } from "@/lib/notify";
 import { logout } from "@/services/api";
+import { clearPendingConversation } from "@/lib/pendingConversation";
 import { useAuthStore } from "@/store/auth";
 import { Dialog, DialogContent } from "./primitives";
 import { ThemeStudio } from "../theme/ThemeStudio";
@@ -261,7 +262,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
               <div className="space-y-0.5">
                 <PaletteItem
                   value="new chat start conversation"
-                  onSelect={() => run(() => { setConversation(null); router.push("/"); })}
+                  onSelect={() => run(() => { clearPendingConversation(); setConversation(null); router.push("/"); })}
                   testId="cmd-new-chat"
                   icon={Plus}
                   title="New chat"

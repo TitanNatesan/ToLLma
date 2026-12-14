@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "@/lib/notify";
+import { clearPendingConversation } from "@/lib/pendingConversation";
 import {
   Download,
   FileJson,
@@ -115,6 +116,7 @@ export function ChatHeader() {
     if (!activeConversationId) return;
     await mutations.remove.mutateAsync(activeConversationId);
     setDeleteOpen(false);
+    clearPendingConversation();
     setConversation(null);
     // The deleted id no longer resolves; `/` mints a fresh conversation.
     router.replace("/");
@@ -231,6 +233,7 @@ export function ChatHeader() {
               className="h-8 w-8 p-0"
               onClick={() => {
                 // Draft intent is synchronous; the router commit is async.
+                clearPendingConversation();
                 setConversation(null);
                 router.push("/");
               }}

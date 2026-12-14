@@ -3,6 +3,9 @@ import { expect, test } from "@playwright/test";
 import { MOCK_URL, API, apiLoginAs, clickCoveredButton } from "./helpers";
 
 test("personal nav renders directly without the gear toggle", async ({ page }) => {
+  // Long single-flow spec (org create/switch + every section + legacy redirects):
+  // the default 30s budget covers only the first half on a dev server.
+  test.setTimeout(180_000);
   await apiLoginAs(page, "nav");
   await page.goto("/");
 
@@ -283,7 +286,13 @@ test("personal nav renders directly without the gear toggle", async ({ page }) =
   await expect(page.getByTestId("sidebar-personal-nav")).toBeVisible();
   await expect(page.getByTestId("sidebar-org-nav")).toHaveCount(0);
   await expect(page.getByTestId("workspace-menu-trigger")).toContainText("Personal");
-  // Personal providers scope is back (remount per scope).
+  // Personal providers scope is back (remount per scope). Seed one personal
+  // provider first — the scope chip lives in the detail header, so the list
+  // must have data to select (same rationale as the org seed above).
+  const personalProvRes = await page.request.post(`${API}/api/v1/providers`, {
+    data: { name: `NavPersonalProv ${Date.now()}`, provider_type: "CUSTOM", credentials: { base_url: MOCK_URL } },
+  });
+  expect(personalProvRes.ok(), await personalProvRes.text()).toBeTruthy();
   await page.goto("/providers");
   await expect(page.getByTestId("provider-scope-personal")).toBeVisible({ timeout: 20000 });
   // Bottom-anchored nav persists on every workspace page.

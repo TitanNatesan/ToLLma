@@ -6,30 +6,44 @@ Source-verified against the repo on 2026-12-13. Baseline: `docs/architecture/01_
 before writing. Rows that could not be resolved to two live implementations are
 marked **INVESTIGATE**, never guessed.
 
+**Resolution update 2026-12-14 (post-R-1 ground truth).** Rows whose duplication
+was removed by a landed change carry an inline **RESOLVED (2026-12-14)** marker;
+every other row keeps its 2026-12-13 verdict. Landed since the audit: R-1
+monolith deleted (`src/tollms/main.py` + compose `backend` service gone,
+platform-workspace sole `:8000`); R-3 PY-02 shim deleted; adapter copies
+consolidated into `backend/src/tollms/services/adapters/` (runtime and the
+Python fallback edge import the same package); R-6 duplicate analytics
+computation removed behind both prefixes (shared `services/analytics`
+engines, A-02 prefixes kept); provider-runtime has zero PG connections
+(HTTP-only broker seam, `db/session.py:7`). Local verification standing at
+that date: backend 2945/0 ×3, Rust 291/0, frontend 724/0; no prod environment
+exists, so no prod claim is made.
+
 Type legend: **MIGRATION_DEBT** (intentional parity pair pending cutover) ·
 **DUPLICATE** (same behavior, two live owners) · **OVERLAPPING** (partial scope
 overlap) · **REDUNDANT** (one side adds no behavior) · **FRAGMENTED** (one
 capability split across owners) · **CONFLICTING** (same contract, diverging
 semantics) · **OBSOLETE** (dead/superseded, safe to delete after precondition) ·
 **UNUSED** (no writers/callers) · **VALID_SEPARATION** (explicitly NOT
-duplication — do not consolidate) · **INVESTIGATE** (ambiguous, needs probe).
+duplication — do not consolidate) · **RESOLVED** (duplication removed by a
+landed change; row kept for history) · **INVESTIGATE** (ambiguous, needs probe).
 
 ## Level 1 — Service splits (S-01…S-03)
 
 | ID | Capability | Implementations | Type | Verdict |
 |----|-----------|-----------------|------|---------|
-| S-01 | Public edge (OpenAI/Anthropic/Responses shapes) | Python `backend/src/tollms/api/public_gateway/router.py:217` (`chat_completions`), `backend/src/tollms/api/public_gateway/service.py:19` + `_shared.py:3` + `accounting.py:3` + `idempotency.py:3` (PY-02 split-6 shards) served by `backend/apps/gateway_app/main.py:create_gateway_app()` (fallback `:8000→8103`) AND temp-mounted on platform-workspace (§3.2 #9 P(temp)+G) ↔ Rust `rust/gateway/src/routes.rs::app()` (`routes.rs:3491-3504`) + `sse.rs:432-475` (`StreamFormatter`, 3 formats), live edge `:8000→8101` | MIGRATION_DEBT | Keep both through burn-in; then retire Python B1 per R-4. Rust images/video → 422 by design (chat-first scope). |
-| S-02 | Provider execution (invoke + probe) | (a) `backend/apps/runtime_app/routers/` (`POST /internal/v1/invoke`, `POST /internal/v1/probe`) — versioned internal service, Bearer `INTERNAL_SERVICE_TOKEN` ↔ (b) same-process fallbacks in `backend/apps/platform_app/main.py` (platform workspace) AND `backend/apps/gateway_app/main.py` (gateway-python-legacy) borrowing `SessionLocal` for provider-row read (`db/session.py:7`) ↔ (c) Rust `upstream.rs:3` (`UnifiedProviderRequest` + `credential_ref`, never raw secrets; `require_credential_ref` at `upstream.rs:498-507` fail-closed 422) calling runtime over HTTP | MIGRATION_DEBT (3 places) | Keep (a) as authority. Delete (b) same-process fallbacks at cutover → runtime zero DB connections. (c) is consumer, not owner. |
+| S-01 | Public edge (OpenAI/Anthropic/Responses shapes) | Python `backend/src/tollms/api/public_gateway/router.py:217` (`chat_completions`), `_shared.py:3` + `accounting.py:3` + `idempotency.py:3` (PY-02 split-6 shards) served by `backend/apps/gateway_app/main.py:create_gateway_app()` (fallback `:8000→8103`) AND mounted on platform-workspace (§3.2 #9 P(temp)+G) ↔ Rust `rust/gateway/src/routes.rs::app()` (`routes.rs:3491-3504`) + `sse.rs:432-475` (`StreamFormatter`, 3 formats), live edge `:8000→8101` | MIGRATION_DEBT | Keep both through burn-in; then retire Python B1 per R-4. Rust images/video → 422 by design (chat-first scope). |
+| S-02 | Provider execution (invoke + probe) | (a) `backend/apps/runtime_app/routers/` (`POST /internal/v1/invoke`, `POST /internal/v1/probe`) — versioned internal service, Bearer `INTERNAL_SERVICE_TOKEN`, zero PG (HTTP-only broker seam, `db/session.py:7`) ↔ (b) same-process execution fallback in the Python fallback edge (`services/clients/provider_runtime.py:1-14`, used only while `PROVIDER_RUNTIME_BASE_URL` is unset; once armed, calls go HTTP and a missing broker ref fails closed, never silently local) ↔ (c) Rust `upstream.rs:3` (`UnifiedProviderRequest` + `credential_ref`, never raw secrets; `require_credential_ref` at `upstream.rs:498-507` fail-closed 422) calling runtime over HTTP | MIGRATION_DEBT (fallbacks) | Keep (a) as authority. Provider-row DB borrow is **RESOLVED 2026-12-14** (runtime zero PG, REQ-P0-01 evidence-backed). Delete (b) same-process execution fallback at cutover (R-2). (c) is consumer, not owner. |
 | S-03 | Credential handling (encrypt/store/broker/validate) | `backend/src/tollms/core/crypto.py:1` (Fernet + versioned KEKs, `credentials_kek_id` on `models/provider.py:79-83`) ↔ `backend/src/tollms/api/providers/organization_service.py:60-80` (encrypt on write) + `api/providers/router.py:130-132` (encryption validation) + `api/providers/internal.py:1` (broker seam, same-process) ↔ tool credentials `models/tools.py:143-158` (`tool_credentials`, `secret_id` FK) ↔ guardrail evaluator credentials `models/guardrail.py:176` (`credentials_encrypted`) ↔ embedding-model credential pointer `models/embedding_models.py:110-116` ↔ Rust `upstream.rs:53` (`credential_ref: Option<CredentialRef>`, `credential_ref_debug_never_logs_the_ref` at `upstream.rs:897`) | FRAGMENTED — **critical** | No single credential owner. Consolidate per §4.3 decisions C-03/C-04 (provider-runtime broker + secrets-vault KEK as authorities; router-level encrypt/validate become thin callers). Never consolidate by copying raw secrets across seams — `credential_ref` only. |
 
 ## Level 2 — Module splits (M-01…M-04)
 
 | ID | Capability | Implementations | Type | Verdict |
 |----|-----------|-----------------|------|---------|
-| M-01 | PY-02 shim (`public_gateway.service` re-export layer) | `backend/src/tollms/api/public_gateway/service.py:80-202` (thin `_impl` re-exports from `_shared`: `_denied_result:134`, `_provider_error_event:163`, `_error_code:202`) ↔ `backend/src/tollms/api/public_gateway/_shared.py:1327-1348` (real emitters) + `accounting.py` + `idempotency.py` consumers (`import _shared as _sh` at `accounting.py:47`, `idempotency.py:179`) | REDUNDANT | Keep shim until import-boundary remediation completes (callers `services/clients/provider_runtime.py:6`, `services/gateway/auth.py:5`, `media_service.py:8` still import via `service.*`); then collapse to direct `_shared` imports. No behavior lives in the shim. |
-| M-02 | Public-gateway logic (auth/key-policy/accounting/idempotency/SSE) | `backend/src/tollms/api/public_gateway/` (router + service + `_shared` + `accounting` + `idempotency` + schemas) ↔ `backend/src/tollms/services/gateway/{auth.py:5,key_policy.py:3}.py` (key-policy enforcement used BY public_gateway) ↔ Rust `routes.rs` + `sse.rs:436-475` + `limits.rs` (KeyContext/ModelPermission checks, e.g. `limits.rs:876`) | FRAGMENTED | Python side: `services/gateway/*` are shared helpers, not a second owner (VALID sub-structure — do not merge into router). Rust side is parity pair (S-01). Action: document the helper-vs-owner boundary; no code move. |
+| M-01 | PY-02 shim (`public_gateway.service` re-export layer) | ~~`backend/src/tollms/api/public_gateway/service.py:80-202` (thin `_impl` re-exports from `_shared`)~~ **deleted 2026-12-14**; `_shared.py:1327-1348` (real emitters) + `accounting.py` + `idempotency.py` are the package surface now | RESOLVED (2026-12-14) | `service.py` deleted with the B1 consolidation; no `service.*` imports remain (`provider_runtime.py:6` / `gateway/auth.py:5` mentions are stale docstring prose only). |
+| M-02 | Public-gateway logic (auth/key-policy/accounting/idempotency/SSE) | `backend/src/tollms/api/public_gateway/` (router + `_shared` + `accounting` + `idempotency` + schemas) ↔ `backend/src/tollms/services/gateway/{auth.py:5,key_policy.py:3}.py` (key-policy enforcement used BY public_gateway) ↔ Rust `routes.rs` + `sse.rs:436-475` + `limits.rs` (KeyContext/ModelPermission checks, e.g. `limits.rs:876`) | FRAGMENTED | Python side: `services/gateway/*` are shared helpers, not a second owner (VALID sub-structure — do not merge into router). Rust side is parity pair (S-01). Action: document the helper-vs-owner boundary; no code move. |
 | M-03 | Guardrail evaluation (policies/rules/triggers + evaluator configs + remote eval) | `backend/src/tollms/api/guardrails/` (`/api/v1/guardrails` policies/rules/triggers/assignments, §3.2 #25) ↔ `backend/src/tollms/api/evals/internal.py` (guardrail-evaluator-config seam — configs live under evals, not guardrails) ↔ `models/guardrail.py:160-182` (`guardrail_evaluator_configs` + provider FK `models/provider.py:95`) ↔ Rust `RemoteEvaluator` → `POST` evals seam (§3.3 B4) | OVERLAPPING | Evaluator-config ownership is split guardrails↔evals. Consolidate per §4.3 C-09: guardrails own policy/rule/trigger/assignment; evals own datasets/runs; evaluator-config row stays in `guardrail.py` but is served via ONE seam (keep `evals/internal.py`, remove any second read path). S4 evaluators are never-remove (see §4.4). |
-| M-04 | Prompt-cache / prompt-log capture path | `backend/src/tollms/services/prompt_logging/capture.py:145-252` (build/emit/worker-thread `promptlog-sync:226`,  `gateway.promptlog` counters `:187-188`) + `promptlog_queue.start/stop` (`main.py:88-91`) ↔ `models/` prompt-log rows (`prompt_logging_settings`, `prompt_logging_key_overrides/targets`, `prompt_logs`) ↔ conversation usage-totals cache `tollma:conversation:usage:*` (§3.4) mirroring DB aggregates | INVESTIGATE | Unresolved whether prompt-log capture duplicates conversation-usage aggregation or feeds it. Probe required: trace one chat turn through `capture.py` → `prompt_logs` row → usage cache → analytics rollup before classifying. Do NOT consolidate blind. |
+| M-04 | Prompt-cache / prompt-log capture path | `backend/src/tollms/services/prompt_logging/capture.py:145-252` (build/emit/worker-thread `promptlog-sync:226`,  `gateway.promptlog` counters `:187-188`) + `promptlog_queue.start/stop` (`platform_app/main.py:121`, `gateway_app/main.py:64`) ↔ `models/` prompt-log rows (`prompt_logging_settings`, `prompt_logging_key_overrides/targets`, `prompt_logs`) ↔ conversation usage-totals cache `tollma:conversation:usage:*` (§3.4) mirroring DB aggregates | INVESTIGATE | Unresolved whether prompt-log capture duplicates conversation-usage aggregation or feeds it. Probe required: trace one chat turn through `capture.py` → `prompt_logs` row → usage cache → analytics rollup before classifying. Do NOT consolidate blind. |
 
 ## Level 3 — Logic rows (L-01…L-20)
 
@@ -45,7 +59,7 @@ duplication — do not consolidate) · **INVESTIGATE** (ambiguous, needs probe).
 | L-08 | Key auth + tombstones | `services/gateway/auth.py:5` + `services/gateway/key_policy.py:3` + `tollma:keytomb:*` (§3.4) | `providers::{KeyContext, ModelPermission}` (`limits.rs:12`), Valkey `store::Cache` key ctx | gateways | MIGRATION_DEBT (parity pair) |
 | L-09 | Budget hold/settle/refund | `api/budgets/` + `budgets/internal.py` seam (B4) | hold lifecycle (`hold_lifecycle` tests) via HTTP seam | gateways | MIGRATION_DEBT (Python owns ledger; Rust calls seam) |
 | L-10 | Ledger append | `services/outbox/append.py:1` (same-txn, caller commits; MONEY-002 in `models/outbox.py:28`) + `api/request_logs/internal.py` seam | `LedgerSink` → HTTP seam (§3.2 #45) | gateways | MIGRATION_DEBT (parity pair) |
-| L-11 | Provider adapters (openai/anthropic/gemini/bedrock) | gateway adapters ×4 (D8, §3.4) | `upstream.rs` unified request + adapter dispatch | provider-runtime invoke | OVERLAPPING (converge on runtime `default_adapter_factory` as authority, §4.3 C-06) |
+| L-11 | Provider adapters (openai/anthropic/gemini/bedrock) | single Python package `services/adapters/` ×4 families (D8, §3.4), imported by runtime + fallback edge | `upstream.rs` unified request + adapter dispatch | provider-runtime invoke | RESOLVED (Python copies) 2026-12-14 — one adapter package, one `factory.build_adapter`; Rust remains the behavioral parity implementation by design (C-23 rule) |
 | L-12 | Probe/validate (connection templates) | `api/providers/router.py:78-82` (validate-without-persist) | `POST /internal/v1/probe` consumer | providers wizard, gateways | VALID_SEPARATION (wizard UX vs runtime probe — different layers) |
 | L-13 | Health (liveness/ready/cache) | `api/health/router.py:113` (`GET /health/cache`) + `/health`, `/health/ready` | `routes.rs:3495` (`GET /health/cache`) + `/health/live` (§3.3 B2) + runtime inline impl (Valkey `bypass`, never 503) | compose healthchecks, CI | VALID_SEPARATION (ready semantics differ by design — 4 impls are parity, not drift, §3.2 #43) |
 | L-14 | Idempotency claim-first | `api/public_gateway/idempotency.py` (PY-02 shard) | Rust idempotency claim-first (parity batch) | gateways | MIGRATION_DEBT |
@@ -61,7 +75,7 @@ duplication — do not consolidate) · **INVESTIGATE** (ambiguous, needs probe).
 | ID | Capability | Implementations | Type | Verdict |
 |----|-----------|-----------------|------|---------|
 | A-01 | Triple model truth | `api/models/` (user rows) ↔ `api/catalog/` (provider catalog) ↔ `api/repository/` (synced index) + `provider_catalog` table ↔ repository canonical (D1/D12, §3.4) | FRAGMENTED | Consolidate per §4.3 C-11: repository canonical = match authority; catalog = display/discovery; models = user rows. Three read models, ONE match path (`repository/internal.py`). |
-| A-02 | Double analytics namespace | `api/analytics/` (`/api/v1/analytics` 7 endpoints) ↔ `api/analytics_api/` (`/api/analytics` platform/api-keys) | DUPLICATE (namespace) | Keep both paths (frontend + `analytics-settings.spec.ts` depend on each); single shared rollup service underneath. Never delete a prefix without migrating consumers. |
+| A-02 | Double analytics namespace | `api/analytics/` (`/api/v1/analytics` 7 endpoints) ↔ `api/analytics_api/` (`/api/analytics` platform/api-keys) | DUPLICATE (namespace) | Keep both paths (frontend + `analytics-settings.spec.ts` depend on each); single shared rollup service underneath. Never delete a prefix without migrating consumers. **RESOLVED (computation) 2026-12-14:** both prefixes delegate to shared `services/analytics` engines (`analytics_api/service.py:66-76`); analytics 36/36 + reviewer APPROVE; prefixes intentionally retained (R-6 option A). |
 | A-03 | Compliance intake sprawl | `api/governance/` (abuse-reports, provider-policies) ↔ `api/incidents/` (cases, subprocessors, `/api/admin/compliance/*`) ↔ `api/security/` (vuln-reports) ↔ `api/legal/` (documents/acceptances/requests) | FRAGMENTED | Consolidate per §4.3 C-13: incidents = case authority; governance/security/legal keep domain endpoints but route case lifecycle through incidents. |
 | A-04 | Triple approval chain | agents-service approvals ↔ tools-service invocation approvals ↔ runs-service approvals (D5) | OVERLAPPING | Consolidate per §4.3 C-14: one approval primitive; three bind points (agent/tool/run) remain as callers, not owners. |
 | A-05 | Embedding metadata vs live proxy | `api/embedding_models/` (metadata rows) ↔ `api/embedding_service/` (live embd/TEI proxy, `EmbeddingServiceSection` UI) | OVERLAPPING | Keep both (D7): metadata ≠ proxy. Single collection-naming authority (`qdrant_store.py:36`, `PAYLOAD_KEYS` at `:32`). |
@@ -70,22 +84,23 @@ duplication — do not consolidate) · **INVESTIGATE** (ambiguous, needs probe).
 
 | ID | Capability | Implementations | Type | Verdict |
 |----|-----------|-----------------|------|---------|
-| D-01 | Provider-row reads from the edge | gateway-python-legacy reads keys/providers/budgets/models (§3.1 #7) + provider-runtime borrows `SessionLocal` for provider-row read (`db/session.py:7`) ↔ gateway (Rust live edge) zero-DB (HTTP seams only) | MIGRATION_DEBT | Cutover target: runtime zero DB connections (delete borrowed read → broker seam read). Gateway is already the target shape. |
+| D-01 | Provider-row reads from the edge | gateway-python-legacy fallback reads keys/providers/budgets/models (§3.1 #7); provider-runtime holds **no** PG connection (HTTP-only broker seam, `db/session.py:7`) ↔ gateway (Rust live edge) zero-DB (HTTP seams only) | MIGRATION_DEBT | Cutover target: gateway is already the target shape; the runtime borrow is already gone (RESOLVED 2026-12-14) — no borrowed provider-row read remains. |
 | D-02 | Usage aggregates triple-write | `usage_daily_aggregates` table ↔ Valkey `usage_totals` ↔ analytics rollups (D9, §3.4) | OVERLAPPING | Consolidate per §4.3 C-16: DB table = authority; Valkey = read cache; rollups derive, never write. |
 | D-03 | Conversation usage mirror | `tollma:conversation:usage:*` cache ↔ DB aggregates (§3.2 #12 hint) | OVERLAPPING | Same rule as D-02: cache mirrors, DB owns. See M-04 INVESTIGATE for the prompt-log feed question. |
 | D-04 | Org key-management dual paths | `api/orgs/` submodules (teams/members/keys/budgets) ↔ `api/keys/` router + `internal.py` seam (D10, §3.2 #2/#3) | OVERLAPPING | Consolidate per §4.3 C-17: keys router = key authority; orgs submodules = membership/ownership scope only. |
 
 ## Level 6 — DB ownership rows (DB-01…DB-08)
 
-Per-service write map (§3.4): platform-workspace + monolith write all tables;
-gateway-python-legacy writes generations/request_logs/outbox; provider-runtime
-writes none (post-cutover); gateway writes none; sidecars/landing write none.
+Per-service write map (§3.4): platform-workspace writes all tables (monolith
+deleted, R-1); gateway-python-legacy writes
+generations/request_logs/outbox; provider-runtime writes none; gateway writes
+none; sidecars/landing write none.
 
 | ID | Table group | Writers today | Type | Verdict |
 |----|------------|---------------|------|---------|
 | DB-01 | Ledger/money (`request_logs`, `budget_holds`, `budget_events`, `budget_pools`, `outbox_events`) | platform-workspace (owner) + gateway-python-legacy (generations/request_logs/outbox append) | OVERLAPPING (bounded) | Keep: single owner-commit per request (MONEY-002, `models/outbox.py:28`); gateway appends same-txn via `append.py:1`, caller commits. No second committer. |
 | DB-02 | Keys/auth (`api_keys`, policies, IP rules, model perms, tombstones) | platform-workspace (owner) + gateway-python-legacy (reads; tombstone checks) | VALID_SEPARATION | Reads ≠ writes. Tombstone cache `tollma:keytomb:*` is invalidation, not a second truth. |
-| DB-03 | Provider rows + credentials | platform-workspace (owner) + provider-runtime borrowed `SessionLocal` read (`db/session.py:7`) | MIGRATION_DEBT | Delete borrowed read at cutover (broker seam becomes sole read path). |
+| DB-03 | Provider rows + credentials | platform-workspace (owner); provider-runtime holds no PG connection (`db/session.py:7`, HTTP-only broker seam) | VALID_SEPARATION | **RESOLVED (2026-12-14):** borrowed read deleted; the broker seam is the sole provider-row path. |
 | DB-04 | Generations/request logs | gateway-python-legacy (writer) + platform-workspace (reader/rollups) | VALID_SEPARATION | Writer/reader split by design; ledger seam mediates Rust. |
 | DB-05 | KB (`knowledge_bases`, docs, chunks, embeddings, ingest jobs) | platform-workspace KB ingest (canonical owner, `api/kb/ingest_worker.py:322-368` under `LOCK_KB_INGEST`) | VALID_SEPARATION | Single owner. Lock-stall accepted residual (see §4.5). |
 | DB-06 | Agent/tool/run + approvals/secrets | platform-workspace only | VALID_SEPARATION | Single owner. Secrets via KEK vault (`sec04_credential_kek` migration). |
@@ -103,7 +118,7 @@ writes none (post-cutover); gateway writes none; sidecars/landing write none.
 | VS-05 | Health ×4 impls (L-13) | Ready semantics differ by design (runtime Valkey `bypass`); equivalent coverage, different paths. |
 | VS-06 | Wizard validate-without-persist ↔ runtime probe (L-12) | UX layer vs execution layer; different callers, different contracts. |
 | VS-07 | `services/gateway/*` helpers ↔ `api/public_gateway/` owner (M-02) | Helper-vs-owner: shared service used BY the router, not a second owner. |
-| VS-08 | Monolith ↔ platform-workspace mount-for-mount (§3.1 #4/#6) | Intentional cutover pair: monolith is profile-gated rollback (`monolith`), deleted only after cutover. |
+| VS-08 | ~~Monolith ↔ platform-workspace mount-for-mount (§3.1 #4/#6)~~ | **RETIRED (2026-12-14, R-1):** monolith deployable deleted; platform-workspace is the sole `:8000` holder. No profile-gated rollback pair remains. |
 
 ## Level 7 — Background workers (L7-01…L7-08, all authoritative/pinned)
 
@@ -113,11 +128,11 @@ listed deployable — do not move or duplicate.
 
 | ID | Worker | Owner | Notes |
 |----|--------|-------|-------|
-| L7-01 | Schedulers (APScheduler) | platform-workspace (+monolith legacy) | Gateway has NO schedulers by design. |
+| L7-01 | Schedulers (APScheduler) | platform-workspace only (monolith deleted, R-1) | Gateway has NO schedulers by design. |
 | L7-02 | Outbox relay | platform-workspace (canonical) | Same-txn append (`append.py:1`); shutdown-budget residual (§4.5). |
 | L7-03 | KB ingest worker | platform-workspace (`api/kb/ingest_worker.py:322-368`, `LOCK_KB_INGEST`) | Lock-stall residual (§4.5). |
 | L7-04 | Stale-generation sweep (`QUEUED/RUNNING→FAILED`) | gateway-python-legacy | Only worker gateway owns; promptlog queue co-located, no schedulers. |
-| L7-05 | Promptlog queue consumer | platform-workspace + gateway-python-legacy (each drains own queue) | `promptlog_queue.start/stop` (`main.py:88-91`); capture at `capture.py:145-252`. |
+| L7-05 | Promptlog queue consumer | platform-workspace + gateway-python-legacy (each drains own queue) | `promptlog_queue.start/stop` (`platform_app/main.py:121`, `gateway_app/main.py:64`); capture at `capture.py:145-252`. |
 | L7-06 | Prompt-log sync thread (`promptlog-sync`) | owning deployable (`capture.py:226`, daemon) | Timeout-guarded (`capture.py:230`); session-close warnings `:224,:252` are observability, not leaks. |
 | L7-07 | laya checkpoint load | laya sidecar (120 s start period) | Minutes-long warm; dependents must not gate on it. |
 | L7-08 | OCR warmup extraction | ocr sidecar (`OCR_CAPABILITY_CONFIRMED` gate) | Ships `false` in `.env.example`; KB ingest degrades gracefully (job→failed). |
@@ -127,7 +142,7 @@ listed deployable — do not move or duplicate.
 | ID | Pair | Verdict |
 |----|------|---------|
 | L8-01 | `.env.example` (361 lines, placeholder secrets) ↔ per-service env (`BIND_ADDR`, `GATEWAY_PORT`, `RUNTIME_PORT`, `GATEWAY_FALLBACK_PORT`, `INTERNAL_SERVICE_TOKEN`, `SECRET_KEY`, pool tunables) | VALID_SEPARATION: example documents, env provides. CI uses placeholders (no secrets, `contents:read`). |
-| L8-02 | `BIND_ADDR=0.0.0.0:8000` in-container (all Python deployables + `rust/gateway/Dockerfile:24`) ↔ host-publish ports (`:8000` platform, `:8101` gateway live, `:8102` runtime, `:8103` fallback) | VALID_SEPARATION: container socket vs host mapping; no conflict (see L10 B132). |
+| L8-02 | `BIND_ADDR=0.0.0.0:8000` in-container (all Python deployables + `rust/gateway/Dockerfile:24`) ↔ host-publish ports (`:8000` platform, `:8101` gateway live, `:8102` runtime, `:8103` fallback) | VALID_SEPARATION: container socket vs host mapping; no conflict (see L10). |
 | L8-03 | Capability flags (`OCR_CAPABILITY_CONFIRMED=false`, `EMBD_TEXT_BACKEND=auto`, Valkey `bypass` in runtime ready) | VALID_SEPARATION: degrade-gracefully switches, not duplication. Flip OCR flag only after extraction verified in env. |
 
 ## Level 9 — Dependencies (L9-01…L9-04, valid separation)
@@ -139,18 +154,19 @@ listed deployable — do not move or duplicate.
 | L9-03 | torch unbounded (`laya>=2.4`, `transformers>=4.48.0`) ↔ `==`-pinned embd/ocr stacks | VALID_SEPARATION with debt note: laya's loose bounds are upstream-model-server convention; pin at next laya image rebuild. Unpinned base images (`python:3.12-slim` for embd/ocr) noted in §3.5 — pin to digest when touching those Dockerfiles. |
 | L9-04 | `uv.lock` (198 pkgs, unscanned by CI) ↔ digest-pinned compose images | VALID_SEPARATION with debt note: lockfile ≠ image pinning; add lock-audit CI job (hint from §3.5, no behavior change). |
 
-## Level 10 — Deploy topology (incl. B132 :8000 double-claim; shadow retired)
+## Level 10 — Deploy topology (`:8000` single holder; shadow retired)
 
-- **B132 `:8000` double-claim is intentional profile-gated rollback design.**
-  `backend` (monolith, `backend/Dockerfile` target `dev`) and
-  `platform-workspace` (`backend/apps/platform_app/main.py`, `:8000` host
-  `${BACKEND_PORT}`) both listen on container `:8000`, but they NEVER run
-  together: monolith only under compose profile `monolith` (opt-in rollback
-  with `frontend` as a pair); default `up` runs the split deployables.
-  Bare `up` = data plane (both gateway edges start, no profile flag);
-  `--profile monolith` = legacy pair. The historical `rust-gateway` profile
-  is retired — there is no shadow opt-in. (Verified: stale Created
-  backend/frontend removed via profile-scoped `rm`; zero port-collision lines.)
+- **`:8000` has a single holder (R-1 COMPLETE, 2026-12-14).** The monolith
+  (`backend/Dockerfile` target `dev`, compose profile `monolith`, paired with
+  compose `frontend`) is deleted: `backend/src/tollms/main.py` and the compose
+  `backend` service no longer exist, so there is no double-claim and no
+  profile-gated rollback. `platform-workspace`
+  (`backend/apps/platform_app/main.py`, `:8000` host `${BACKEND_PORT}`) is the
+  sole container `:8000` owner; the compose `frontend` pair now points at it
+  (`BACKEND_URL=http://platform-workspace:8000`). Bare `up` runs the split
+  deployables only. The historical `rust-gateway` profile is retired — there is
+  no shadow opt-in. (Verified: no `backend` service in `docker-compose.yml`;
+  only `tollms-platform-workspace` publishes `:8000`.)
 - **Gateway edges (live + fallback, no profiles).** Compose service `gateway`
   (Rust, live on `127.0.0.1:${GATEWAY_PORT:-8101}:8000`) and
   `gateway-python-legacy` (fallback on
@@ -212,17 +228,17 @@ read-model — never a second owner).
 | # | Capability | Authoritative implementation | Reason | What the others are |
 |---|-----------|----------------------------|--------|---------------------|
 | C-01 | Public chat edge (post-cutover) | Rust `rust/gateway/src/routes.rs::app()` (B1, differential-tested) | Single edge removes the P/G/R triple-serve; Rust already fail-closed + seam-mediated | Python `api/public_gateway/*` → retired after parity gate; temp mounts on platform-workspace → removed |
-| C-02 | Public chat edge (pre-cutover) | Python `backend/src/tollms/api/public_gateway/router.py:217` via `apps/gateway_app/main.py` (:8101) | Production edge today; proven traffic path | Rust = shadow parity harness; platform temp mounts = cutover scaffolding |
-| C-03 | Provider credential broker | `backend/src/tollms/api/providers/internal.py:1` seam (backed by runtime) | One broker read path; kills 3-place debt (S-02) | Runtime borrowed `SessionLocal` read (`db/session.py:7`) → deleted; same-process fallbacks → deleted |
+| C-02 | Public chat edge (fallback) | Python `backend/src/tollms/api/public_gateway/router.py:217` via `apps/gateway_app/main.py` (`:8103` fallback) | Rust `:8101` is the live local edge; Python stays the rollback edge until R-4 | Rust = live local edge (`:8101`, no profile); platform mounts = B2 single-registry mechanism (kept, not scaffolding) |
+| C-03 | Provider credential broker | `backend/src/tollms/api/providers/internal.py:1` seam (backed by runtime) | One broker read path; kills 3-place debt (S-02) | Runtime borrowed `SessionLocal` read (`db/session.py:7`) → **deleted 2026-12-14** (zero PG); execution fallback stays until R-2 |
 | C-04 | Credential encryption (KEK) | `backend/src/tollms/core/crypto.py:1` + `credentials_kek_id` (`models/provider.py:79-83`) | Single crypto authority; tool/guardrail/embedding pointers stay pointers | Router-level encrypt/validate (`organization_service.py:60-80`, `router.py:130-132`) → thin callers of crypto, not owners |
-| C-05 | Provider invoke/probe transport | `backend/apps/runtime_app/routers/` (`POST /internal/v1/invoke`, `/probe`) | Versioned internal contract; Bearer `INTERNAL_SERVICE_TOKEN` | Gateway adapters ×4 → callers of invoke; `default_adapter_factory` → the one factory behind the seam |
-| C-06 | Adapter selection | Runtime `default_adapter_factory` (D8) | One factory, N adapters | Per-gateway adapter copies → registrations into the factory, not forks |
+| C-05 | Provider invoke/probe transport | `backend/apps/runtime_app/routers/` (`POST /internal/v1/invoke`, `/probe`) | Versioned internal contract; Bearer `INTERNAL_SERVICE_TOKEN` | Python adapters → callers of invoke; one shared factory behind the seam |
+| C-06 | Adapter selection | `backend/src/tollms/services/adapters/factory.py::build_adapter` (D8) | One factory, N adapters | **RESOLVED (2026-12-14):** per-gateway copies gone — runtime + fallback edge import the same package; Rust `upstream.rs` remains the behavioral parity implementation (C-23 rule) |
 | C-07 | Key resolution + material | `backend/src/tollms/api/keys/internal.py` seam (B4) | Gateways resolve, never store | `services/gateway/auth.py:5` + `key_policy.py:3` → enforcement callers; `tollma:keytomb:*` → invalidation signal |
 | C-08 | Budget hold/settle/refund | `backend/src/tollms/api/budgets/internal.py` seam (B4) | Money has one committer (MONEY-002) | Rust hold lifecycle → seam caller; gateway-side 409 handling (`tree_service.py:209`, `stream_service.py:419`) stays as fail-closed UX, not a second ledger |
 | C-09 | Guardrail policy/rule/trigger/assignment | `backend/src/tollms/api/guardrails/` (`/api/v1/guardrails`) | Domain owner (S4 evaluators never-remove, §4.4) | `evals/internal.py` guardrail seam → THE read seam (kept); evaluator-config row (`models/guardrail.py:160`) stays where it is, served once |
 | C-10 | Eval datasets/runs | `backend/src/tollms/api/evals/` (`/api/v1/evals`) | Counterpart of C-09: evals own runs, guardrails own policy | No move; document the seam as the only cross-read |
 | C-11 | Model match (canonical) | `backend/src/tollms/api/repository/internal.py` (B4 model match) | One match path for the A-01 triple | `api/models/` (user rows) + `api/catalog/` (display) → projections; `provider_catalog` table → display seed only |
-| C-12 | Analytics rollup computation | Single shared rollup service under `api/analytics/` | Kills double-compute behind A-02 | Both prefixes (`/api/v1/analytics`, `/api/analytics`) → thin routes over the shared service; no prefix deleted without consumer migration |
+| C-12 | Analytics rollup computation | Single shared rollup service `services/analytics/` | Kills double-compute behind A-02 | **RESOLVED (2026-12-14):** both prefixes (`/api/v1/analytics`, `/api/analytics`) → thin routes over the shared engines; no prefix deleted (consumer rule) |
 | C-13 | Compliance case lifecycle | `backend/src/tollms/api/incidents/` (cases + `/api/admin/compliance/*`) | One case machine for the A-03 sprawl | governance/security/legal keep INTAKE endpoints; lifecycle transitions route through incidents |
 | C-14 | Approval primitive | One approval service (agents-service implementation as base) | Kills triple-approval divergence (A-04/D5) | Tool/run bind points → callers with (approver, scope); no per-domain state machine |
 | C-15 | Ledger append | `backend/src/tollms/services/outbox/append.py:1` + `api/request_logs/internal.py` seam | Same-txn, caller-commits; `MONEY_TYPES` (`models/outbox.py:28`) | Rust `LedgerSink` → seam caller; `append_best_effort` post-commit branches stay (api_request_logs, holds) |
@@ -236,7 +252,7 @@ read-model — never a second owner).
 | C-23 | SSE emission per deployable | Python `_shared.py:1327-1348` (Python edge) + `sse.rs:436-475` (Rust edge) | Language-idiomatic emitters; behavioral parity via differential harness | No shared-code merge across languages; converge on bytes, not on modules |
 | C-24 | Health semantics | Per-deployable ready checks (platform strict, runtime Valkey-`bypass`, Rust `/health/live`, ocr capability-gated) | Ready MEANS something different per deployable (L-13/VS-05) | No unification; document the four contracts side by side |
 | C-25 | Outbox relay placement | Relay thread with the writer (platform-workspace canonical) | Relay co-located with committer; gateway keeps promptlog-only queue | No relay in gateway-python-legacy beyond its own queue; no relay in runtime |
-| C-26 | Monolith removal | Delete `backend/` monolith deployable AFTER cutover | Mount-for-mount twin of platform-workspace (VS-08); rollback only | `migrate` job stays (schema DDL); compose `monolith` profile deleted with it; `frontend` profile pair re-pointed |
+| C-26 | Monolith removal | **DONE (2026-12-14, R-1):** `backend/src/tollms/main.py` + compose `backend` service deleted | Mount-for-mount twin of platform-workspace (VS-08); retired | `migrate` job stays (schema DDL); compose `monolith` profile gone; compose `frontend` re-pointed to `platform-workspace:8000` |
 
 ## §4.4 Removal candidates (top 7) + never-remove list
 
@@ -244,12 +260,12 @@ Preconditions are gates: no removal without the listed green evidence.
 
 | # | Candidate | Precondition (all must hold) |
 |---|-----------|------------------------------|
-| R-1 | Monolith `backend/` deployable + compose `monolith` profile | Platform-workspace serves 100% of B3 in prod for 2 consecutive releases; rollback drill performed FROM platform (not TO monolith); `frontend` pair re-pointed to `platform-workspace:8000` |
-| R-2 | Same-process provider fallbacks (platform + gateway) | Zero `SessionLocal`-borrowed provider reads for 1 release (`db/session.py:7` TODO cleared); all invoke/probe traffic via `POST /internal/v1/*` with contract tests green |
-| R-3 | PY-02 `public_gateway.service` shim | Zero imports of `service.*` outside `_shared`/`accounting`/`idempotency` (callers `provider_runtime.py:6`, `gateway/auth.py:5`, `media_service.py:8` migrated to direct imports); full-remediation import-boundary job green |
-| R-4 | Python B1 public edge (`api/public_gateway/*` + gateway `:8101` serve) | Differential parity gate green (`differential.rs` byte-compat incl. SSE 3 formats); Rust serves prod shadow ≥1 release with zero P1 divergences; rollback runbook points at R-1 monolith, not at Python B1 |
-| R-5 | Temp gateway-OWNED mounts on platform-workspace (§3.1 #6) | Gateway-python-legacy proven as sole B2 owner for 1 release (stream/reattach/cancel exercised in prod); frontend chat pinned to `:8101` (later Rust edge) |
-| R-6 | Second analytics prefix (ONE of the two, after C-12 shared service) | Shared rollup service live; ALL consumers of the dropped prefix migrated (incl. `analytics-settings.spec.ts` for `/api/analytics`); 301/alias window of 1 release |
+| R-1 | Monolith `backend/` deployable + compose `monolith` profile — **RESOLVED (2026-12-14)** | Deleted: `src/tollms/main.py` + compose `backend` service/profile removed; platform-workspace is sole `:8000`; `frontend` pair re-pointed; evidence: backend 2945/0 ×3, burn-in probes green, soak started 2026-12-14T03:45Z |
+| R-2 | Same-process provider fallbacks (platform + gateway) | Zero `SessionLocal`-borrowed provider reads (cleared 2026-12-14, `db/session.py:7`); all invoke/probe traffic via `POST /internal/v1/*` with contract tests green |
+| R-3 | PY-02 `public_gateway.service` shim — **RESOLVED (2026-12-14)** | `backend/src/tollms/api/public_gateway/service.py` deleted; zero `service.*` imports remain (docstring mentions only); import-boundary job green (reviewer APPROVE) |
+| R-4 | Python B1 public edge (`api/public_gateway/*` + gateway `:8103` fallback serve) | Differential parity gate green (`differential.rs` byte-compat incl. SSE 3 formats); Rust live edge burn-in with zero P1 divergences; rollback runbook points at gateway-python-legacy `:8103`, not at the deleted monolith (R-1) |
+| R-5 | Temp gateway-OWNED mounts on platform-workspace (§3.1 #6) — **CARVED OUT (2026-12-14): REFUTED, mounts retained** | Precondition refuted: the platform mounts are the B2 single-registry mechanism (C-02), not temp gateway scaffolding. Chat/generation streaming runs on platform-workspace `:8000` (in-process generation registry); stateless B2/media on gateway-python-legacy `:8103` (fallback); Rust `:8101` is the live edge. No frontend pin to `:8101`, and no prod environment exists to exercise "sole owner for 1 release" |
+| R-6 | Second analytics prefix (ONE of the two, after C-12 shared service) — **RESOLVED (2026-12-14, option A)** | No prefix deleted: shared `services/analytics` engines are the single computation path for both prefixes (A-02 consumer rule); analytics 36/36 + reviewer APPROVE |
 | R-7 | Governance provider-policies store (projection over providers policies, C-18) | Providers policies serve 100% of reads; governance endpoints return identical payloads from the projection for 1 release; audit log shows no direct writes to the old store |
 
 **NEVER-REMOVE list** (load-bearing; proposals to delete must be rejected):
@@ -277,9 +293,10 @@ Preconditions are gates: no removal without the listed green evidence.
 
 ## Validation performed (read-only + fence sanity)
 
-1. `grep public_gateway main.py` → `main.py:23` import + `:172` mount; `_shared.py:3`
+1. `grep public_gateway main.py` (2026-12-13) → `_shared.py:3`
    split note; `service.py:80-202` shim re-exports; `accounting.py`/`idempotency.py`
-   `_shared as _sh` consumers — M-01/S-01 grounded.
+   `_shared as _sh` consumers — M-01/S-01 grounded. **Superseded 2026-12-14:
+   shim deleted; `_shared`/`accounting`/`idempotency` are the package surface.**
 2. `grep credential providers/*` → `organization_service.py:60-80` encrypt,
    `router.py:130-132` validation, `internal.py:1` broker seam; `models/tools.py:143`,
    `models/guardrail.py:176`, `models/embedding_models.py:110-116` pointers;
@@ -287,9 +304,18 @@ Preconditions are gates: no removal without the listed green evidence.
 3. `grep BIND_ADDR|8101|8102|8103|GATEWAY_FALLBACK_PORT compose/.env/README` →
    `:8000/:8101/:8102/:8103` map (platform / gateway live / runtime /
    gateway-python-legacy fallback), no compose profile gate on either gateway
-   edge, B132 double-claim — L10 grounded.
-4. `grep promptlog/LOCK_KB_INGEST/outbox chat+ingest+capture` →
-   `capture.py:145-252`, `main.py:88-91`, `ingest_worker.py:235,322-368`,
+   edge — L10 grounded. **B132 double-claim superseded 2026-12-14: monolith
+   deleted; platform-workspace is the sole `:8000` holder.**
+4. `grep promptlog/LOCK_KB_INGEST/outbox chat+ingest+capture` (2026-12-13) →
+   `capture.py:145-252`, `main.py:88-91` (then-monolith; now
+   `platform_app/main.py:121` / `gateway_app/main.py:64`),
+   `ingest_worker.py:235,322-368`,
    `tree_service.py:96`, `stream_service.py:146`, `chat_service.py:280` broker
    TODOs — M-04/L7/§4.5 grounded.
 5. `python3 -c` fence sanity + `git diff --check` on the new file (below).
+6. **2026-12-14 truth pass:** `git ls-tree -r HEAD` shows no `tollms/main.py`
+   and no `services/gateway/adapters/**`; `docker-compose.yml` has no `backend`
+   service or `profiles:` key; `docker ps` shows `platform-workspace` alone on
+   `:8000`, gateway `:8101`, fallback `:8103`; `grep SessionLocal backend/apps/runtime_app`
+   → 0; `analytics_api/service.py:66-76` imports shared `services/analytics`
+   engines. `git diff --check` clean on this file (no staging, no commits).

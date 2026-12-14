@@ -42,7 +42,7 @@ export function ConfirmDialog({ open, title, description, confirmLabel, destruct
       onConfirm={onConfirm}
       onClose={onClose}
       testId={testId}
-      confirmTestId={testId === "org-confirm-dialog" ? "org-confirm-action" : `${testId}-action`}
+      confirmTestId="org-confirm-action"
       titleClassName="text-sm font-semibold"
     />
   );

@@ -27,7 +27,8 @@ Baseline verified 2026-12-13 against the tree before writing:
   construct `httpx.AsyncClient` per call, e.g. guardrails/ocr paths);
   single shared sync `QueuePool` engine in `db/session.py:20-27`;
   Fernet KEK broker in `core/crypto.py`; adapters
-  `services/gateway/adapters/` (openai, anthropic, gemini+vertex, bedrock);
+  `services/adapters/` (openai, anthropic, gemini+vertex, bedrock; one shared
+  package imported by runtime + fallback edge);
   `ProviderType.CUSTOM`; APScheduler in
   `services/model_repository/scheduler.py` + `services/jobs/scheduler.py`.
 
@@ -40,9 +41,12 @@ uses the named single equivalent, never a second competing library.
 ## ADR-01 — Edge HTTP framework: Axum (keep)
 
 - **Status:** Accepted (keep).
-- **Context:** `gateway-rs` shadow serves HTTP on Axum 0.8.9 with tower
-  middleware; it is profile-gated, loopback-only (`:8103`), and not yet on
-  production traffic. Python deployables serve on FastAPI/uvicorn.
+- **Context:** The Rust gateway (`compose` service `gateway`, renamed from the
+  retired `gateway-rs` shadow name) serves HTTP on Axum 0.8.9 with tower
+  middleware; it is the live local edge on loopback-only `:8101` (no compose
+  profile flag), with gateway-python-legacy as the `:8103` fallback. No
+  production traffic exists (no prod environment), so the prod cutover gate is
+  still open. Python deployables serve on FastAPI/uvicorn.
 - **Decision:** Keep Axum `0.8.9` as the single Rust HTTP framework for the
   gateway. No second framework (warp, actix-web, poem) in `rust/**`.
 - **Alternatives considered:** actix-web (actor model, larger API surface,
@@ -56,7 +60,7 @@ uses the named single equivalent, never a second competing library.
 
 - **Status:** Accepted (keep).
 - **Context:** `tokio = "=1.54.1", features = ["full"]` drives axum,
-  reqwest/stream, and `redis` async (`tokio-comp`) in `gateway-rs`.
+  reqwest/stream, and `redis` async (`tokio-comp`) in the gateway.
 - **Decision:** Keep Tokio as the single async runtime for all Rust code.
   No async-std / smol interop.
 - **Alternatives considered:** async-std (incompatible executor with axum/
@@ -101,7 +105,7 @@ uses the named single equivalent, never a second competing library.
 
 - **Status:** Accepted.
 - **Context:** All writes go through the Python SQLAlchemy 2.0 sync stack
-  (Alembic migrations, `SessionLocal`). Rust `gateway-rs` holds NO database
+  (Alembic migrations, `SessionLocal`). The Rust gateway holds NO database
   connection today (no `sqlx`, no async driver) and must not gain one
   silently: two writers against the same tables without a single migration
   owner = schema drift and split-brain writes.
@@ -133,11 +137,11 @@ uses the named single equivalent, never a second competing library.
   unmeasured gain — rejected until p95 evidence demands it); PgBouncer
   sidecar (operational cost without a pooling problem — rejected);
   NullPool (loses pooling entirely — rejected).
-- **Consequences:** Pool tuning is config, not code; `provider-runtime`
-  keeps borrowing `SessionLocal` instead of opening its own engine
-  CURRENT-only until R-2 deletes the same-process fallback
-  (`02` §4.4 R-2; `04` §6.2 C-03/C-04; `05` §5.1; `09` REQ-P0-01) →
-  zero DB connections.
+- **Consequences:** Pool tuning is config, not code; provider-runtime opens no
+  engine at all — its credential access is HTTP-only (`db/session.py:7`;
+  `apps/runtime_app/credentials.py:4-12`), so it holds zero PG connections and
+  this pool is not shared with it (`02` §4.4 R-2; `04` §6.2 C-03/C-04;
+  `05` §5.1; `09` REQ-P0-01).
 
 ## ADR-07 — Valkey client: `redis` crate (Rust) + `redis` package (Python) (keep)
 
@@ -306,13 +310,13 @@ uses the named single equivalent, never a second competing library.
 
 - **Status:** Accepted (keep).
 - **Context:** FastAPI generates OpenAPI for every Python deployable
-  automatically; `gateway-rs` has no OpenAPI derive today.
+  automatically; the Rust gateway has no OpenAPI derive today.
 - **Decision:** FastAPI's built-in OpenAPI stays the single API reference
   for Python surfaces. Rust gateway documents its routes in code + the
   architecture docs; adding `utoipa` (or equivalent) becomes required only
-  when `gateway-rs` takes production traffic (cutover gate), not before.
+  when the Rust edge takes production traffic (cutover gate), not before.
 - **Alternatives considered:** hand-written OpenAPI YAML now (drifts from
-  code — rejected); `utoipa` immediately (ceremony on a shadow service —
+  code — rejected); `utoipa` immediately (ceremony on a local-only edge —
   deferred to cutover).
 - **Consequences:** Docs never contradict the Python implementation; Rust
   route docs are informational until cutover makes them contractual.

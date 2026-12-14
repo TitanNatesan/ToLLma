@@ -10,6 +10,7 @@ import { useConversationMutations, useConversationsInfinite } from "@/hooks/useC
 import { useChatStore } from "@/store/chat";
 import { useShallow } from "zustand/react/shallow";
 import { toastApiError } from "@/lib/errors";
+import { clearPendingConversation } from "@/lib/pendingConversation";
 import { ConfirmDialog } from "@/app/api-keys/components/ConfirmDialog";
 import type { Conversation } from "@/types";
 import { cn } from "@/lib/utils";
@@ -224,6 +225,9 @@ export function SidebarConversations() {
   // The store is cleared synchronously so a send fired immediately after the
   // click already sees the draft route (the URL/router commit is async).
   const newChat = useCallback(() => {
+    // Explicit draft intent: drop the recovery marker so a just-sent draft
+    // cannot drag this fresh chat back to its conversation.
+    clearPendingConversation();
     setConversation(null);
     router.push("/");
   }, [router, setConversation]);

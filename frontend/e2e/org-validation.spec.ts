@@ -293,7 +293,12 @@ test.describe("org invitation & join validation", () => {
     await page.getByTestId("login-email").fill(T("newuser@test.tollma.ai"));
     await page.getByTestId("login-password").fill(PW);
     await page.getByTestId("login-submit").click();
-    // Hard identity check: fail fast here instead of cascading as the wrong user.
+    // Hard identity check: fail fast here instead of cascading as the wrong
+    // user. The UI login sets httpOnly cookies asynchronously; poll until the
+    // session is live before asserting identity.
+    await expect
+      .poll(async () => (await page.request.get(`${API}/auth/me`)).status(), { timeout: 20000 })
+      .toBe(200);
     const me = await page.request.get(`${API}/auth/me`);
     expect(me.ok(), `identity check for ${T("newuser@test.tollma.ai")}`).toBeTruthy();
     expect((await me.json()).email, `logged in as ${T("newuser@test.tollma.ai")}`).toBe(T("newuser@test.tollma.ai"));

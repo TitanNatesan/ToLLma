@@ -3,13 +3,21 @@
 > **Status: PROPOSAL — NOT RATIFIED. No owner sign-off. Cutover is NOT authorized.**
 > Reference: `docs/quality/CUTOVER_CHECKLIST.md:23-29` (gate 3 MISSING until this document is signed).
 > Evidence basis below is transcribed from existing code/docs; no new measurements were taken for this proposal.
+>
+> **Ground truth 2026-12-14 — still PROPOSAL.** Local verification is green:
+> backend 2945/0 over 3 consecutive full runs, Rust 291/0, frontend 724/0,
+> soak started 2026-12-14T03:45Z. The local edge is Rust `:8101` with
+> gateway-python-legacy `:8103` as fallback. That is LOCAL standing only: no
+> prod target, prod secrets, prod routing, or prod observability sink exists,
+> so every prod gate below is UNTESTED. Local green is not gate approval; no
+> owner sign-off exists and cutover remains NOT authorized.
 
 ## 1. Scope
 
 This gate defines the probe set and pass thresholds that must ALL be green
 immediately pre-flip, the failure-injection and load evidence required, and the
 rollback triggers. It covers the local cutover topology only
-(`gateway-rs` + `gateway-python-legacy` + `platform-workspace` +
+(`gateway` (Rust edge, ex-`gateway-rs`) + `gateway-python-legacy` + `platform-workspace` +
 `provider-runtime` + Postgres + Valkey + `embd` + `ocr` + Qdrant/TEI).
 
 Non-goals: prod target, prod secrets, prod routing, prod observability sink —
@@ -24,7 +32,7 @@ all REQUIRED-ABSENT per `docs/quality/ROLLBACK_RUNBOOK.md` §Deployment.
 | R3 | Rust boot gate | Refuse-to-bind (non-zero exit) when any required downstream unreachable at boot: Valkey PING (2s-bounded) + one GET per invoke/broker/catalog base URL (2s each, joined; worst case ~4s); disabled cache excuses Valkey only | `rust/gateway/src/main.rs:12-18,42-44,172-206`, decision table `:257-272` |
 | P1 | Platform `GET /health/ready` | `200` + `status: ok` + `database: reachable` + migration `expected == live` (single head computed by `_expected_heads()`; live from `alembic_version`) | `backend/src/tollms/api/health/router.py:65-110`, heads `:33-57` |
 | P2 | Platform `GET /health` (liveness) | `200` `{"status": "ok"}` | `router.py:60-62` |
-| G1 | Legacy gateway `:8101 /health` + `/health/ready` | Both `200`; ready body migration `expected == live` | Runbook §2a/§2c; rehearsal §8 |
+| G1 | Legacy gateway `:8103 /health` + `/health/ready` | Both `200`; ready body migration `expected == live` | Runbook §2a/§2c; rehearsal §8 |
 | T1 | Runtime `GET /health/live` | `200` `status: ok` | `backend/apps/runtime_app/main.py:71-73` |
 | T2 | Runtime `GET /health/ready` | `200` `status: ok`; `valkey: reachable\|bypass` (best-effort, never 503s on Valkey) | `runtime_app/main.py:75-84` |
 | V1 | Valkey PING | `reachable` from Rust (`/health/ready` + `/health/cache`), Python (`/health/cache`), and runtime (`ready`); outage conditioner applies (§5) | `routes.rs:250-255`, `health/router.py:113-138`, `runtime_app/main.py:79` |
@@ -46,19 +54,24 @@ reachable; only transport failure counts as unreachable (`routes.rs:273-281`,
    (single head; mismatch = NO-GO). Rehearsal-observed head was
    `db12_index_debt_close` (evidence only, now superseded; live head
    `sec05_kek_status_index` per `backend/alembic/versions/sec05_kek_status_index.py:18-19`).
-3. **Boot gate:** `gateway-rs` starts clean (no `readiness gate failed` bail).
-   A boot refusal = NO-GO (never bypass by disabling checks).
-4. **Rehearsal timing bounds** (shadow-only timed drill, `ROLLBACK_RUNBOOK.md`
-   Appendix R — the only executed timings; full cutover rehearsal DEFERRED):
+3. **Boot gate:** `gateway` (ex-`gateway-rs`) starts clean (no
+   `readiness gate failed` bail). A boot refusal = NO-GO (never bypass by
+   disabling checks).
+4. **Rehearsal timing bounds** (shadow-era timed drill, `ROLLBACK_RUNBOOK.md`
+   Appendix R — the only executed timings; full cutover rehearsal DEFERRED).
+   The drill was recorded 2026-12-12/13 when the Rust edge was the opt-in
+   shadow on `:8103` and legacy held `:8101`; the service is now `gateway` on
+   `:8101` with legacy fallback on `:8103`, so the port labels in these
+   recorded results are historical, not current topology:
    - `build gateway-rs` (cached): ~`2s`.
    - `stop gateway-rs`: ~`0s`; post-stop `:8103` refused (curl exit 7,
      expected), `:8101` + `:8000` stay `200`.
    - `start gateway-rs`: `:8103` live+ready `200` within ~`3s`
      (includes intentional 3s sleep before check).
-   - Non-shadow containers untouched: legacy + platform `StartedAt`
-     identical before/after.
+   - Containers outside the stop/start scope untouched: legacy + platform
+     `StartedAt` identical before/after.
    - Bound: any stop/start exceeding `30s` `stop_grace_period`, any legacy
-     `:8101` non-200 during the window, or any non-shadow restart = NO-GO.
+     `:8101` non-200 during the window, or any out-of-scope restart = NO-GO.
    - Probe/drain budgets: Rust per-dependency probe `2s`
      (`main.rs:44`, `routes.rs:266`); drain `25s` < compose
      `stop_grace_period` `30s` (`main.rs:47`, test
@@ -88,14 +101,14 @@ exit codes + counts. Baseline shapes from `test_failover_polarity.py:1-17`
    (`policies()=vec![]` staged gap noted in cutover gate 6).
 6. Promptlog fail-open; Valkey reservation fail-open — prove no request
    denial on these two outages alone.
-7. In-flight kill during `stop gateway-rs`: original may time out while its
+7. In-flight kill during `stop gateway` (ex-`gateway-rs`): original may time out while its
    legacy row sweeps `QUEUED/RUNNING → FAILED` (`gateway_app/main.py:58-80`);
    same-key retry → `422` failed-claim (expected, not corruption); duplicates
    → `409`/Wait only when Valkey healthy (Runbook §4-§5).
-8. Oracle split (not a regression): guard denial at `:8103` → `403`
+8. Oracle split (not a regression): guard denial at `:8101` (Rust edge) → `403`
    (key-policy `routes.rs:502-515`, enforced `:596-606`; allow-list
    `:645`; guardrail pre `:835-863`, bridge-fail-closed `:899,917`,
-   local `:973`); in-app `:8101` path → `404` oracle
+   local `:973`); in-app `:8103` (Python fallback) path → `404` oracle
    (`key_policy.py:309-314`).
 
 Pass bar: every scenario denies/allows per the polarity above with zero
@@ -108,9 +121,9 @@ inversions; any inversion = NO-GO.
   *"provided Valkey healthy; during Valkey outage duplicates execute."*
 - **Port-separation ≠ state-isolation:** concurrent `:8101` + `:8103` 200s
   prove TCP separation only. Shared PG volume + shared Valkey keyspace +
-  shadow writes mutate shared state (test identities scope rows, not
+  edge writes mutate shared state (test identities scope rows, not
   isolation) — Runbook §3.
-- **Drop ≠ drain:** `stop gateway-rs` drops in-flight Rust-edge requests; the
+- **Drop ≠ drain:** `stop gateway` drops in-flight Rust-edge requests; the
   25s drain budget bounds only post-signal shutdown, never the stop path.
 
 ## 6. Load/latency harness criteria (PROPOSED — no Rust-vs-Python comparison exists)
@@ -145,11 +158,13 @@ evidence:
    then — Runbook §Deployment).
 4. Failure-injection inversion (§4) discovered at any time.
 5. Owner call — no justification required.
-6. Procedure: `docker compose --profile rust-gateway stop gateway-rs`
-   (profile flag REQUIRED) → single-edge re-verify (`:8101` 200 + ready
-   body match, `:8103` refused, `ps` scope `gateway-rs exited`) — full steps
+6. Procedure: `docker compose stop gateway` (no profile flag — the historical
+   `rust-gateway` profile and `gateway-rs` service name are retired) →
+   single-edge re-verify (`:8103` 200 + ready
+   body match, `:8101` refused, `ps` scope `gateway exited`) — full steps
    in `ROLLBACK_RUNBOOK.md` §2b/§2c; in-flight + oracle expectations per
-   Runbook §5/§6.
+   Runbook §5/§6. Note: the runbook itself still uses the shadow-era names;
+   this line is the current name mapping.
 
 ## 8. Sign-off
 

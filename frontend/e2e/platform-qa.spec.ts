@@ -547,7 +547,11 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     await expect(mdrawer).toBeVisible({ timeout: 20000 });
     await mdrawer.getByRole("button", { name: "Suspend" }).click();
     await root.page.getByTestId("org-confirm-action").click();
-    // Suspend closes the drawer on success; reopen to observe the new state.
+    // Settle the backend state first: the reopen must observe the committed
+    // membership status, not a pre-mutation cache snapshot.
+    await expect
+      .poll(async () => (await multi.page.request.get(`${API}/api/v1/orgs/${S.org1}`)).status(), { timeout: 20000 })
+      .toBe(404);
     await mcard.getByRole("button", { name: "View" }).click();
     await expect(mdrawer).toBeVisible({ timeout: 20000 });
     await expect(mdrawer.getByRole("button", { name: "Reactivate" })).toBeVisible({ timeout: 20000 });
@@ -557,7 +561,10 @@ test.describe("platform QA: orgs, users, permissions, admin", () => {
     expect((await multi.page.request.get(`${API}/auth/me`)).status()).toBe(200);
     await mdrawer.getByRole("button", { name: "Reactivate" }).click();
     await root.page.getByTestId("org-confirm-action").click();
-    // Reactivate closes the drawer on success; reopen to observe the new state.
+    // Settle the backend state first (see suspend above).
+    await expect
+      .poll(async () => (await multi.page.request.get(`${API}/api/v1/orgs/${S.org1}`)).status(), { timeout: 20000 })
+      .toBe(200);
     await mcard.getByRole("button", { name: "View" }).click();
     await expect(mdrawer).toBeVisible({ timeout: 20000 });
     await expect(mdrawer.getByRole("button", { name: "Suspend" })).toBeVisible({ timeout: 20000 });

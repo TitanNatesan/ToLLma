@@ -3,6 +3,9 @@
 Status: ratified. Source of truth for the `tollma:events` stream contract and
 for background-worker pinning. No code changes proposed — this document pins
 existing behavior so future consumers and deployables cannot drift from it.
+Re-verified 2026-12-14 against the post-R-1 topology (monolith deleted): only
+stale deployable names were corrected; stream identity, delivery semantics,
+MONEY_TYPES rules and the no-consumer decision are unchanged.
 
 Evidence pointers use `backend/src/tollms/...` paths, except `apps/...`
 citations which live at `backend/apps/...`.
@@ -44,8 +47,9 @@ Exactly one producer exists: the outbox relay sidecar thread started by
 Forbidden producers:
 
 - `gateway_app`, `runtime_app` — never start the relay.
-- Opt-in monolith (`tollms/main.py` lifespan) — does not start it
-  (`relay.py:205-206`, `platform_app/main.py:118-119`).
+- Monolith (deleted per R-1, 2026-12-14) — no longer a deployable; it never
+  started the relay while it existed (`relay.py:205-206`,
+  `platform_app/main.py:118-119`).
 
 Cross-replica safety is the per-batch Valkey lock (crash-recovery dedup with
 a TTL, not leader election — deploy one active replica). Row claims use
@@ -114,12 +118,12 @@ outside the owner column may start the worker.
 
 | Worker | Owner (starts) | Never starts | Shutdown | Notes |
 |---|---|---|---|---|
-| Outbox relay | platform-workspace (`platform_app/main.py:120` via `lifespan.start_background_pipelines`, `lifespan.py:75-89`) | gateway, runtime, opt-in monolith | `stop_background_pipelines` (`lifespan.py:92-99`), ≤10s join | Single producer of `tollma:events` (§3) |
-| KB ingest worker | platform-workspace (same call site) | gateway, runtime, opt-in monolith | same, ≤30s join; orphaned job rows recovered at next startup / 10-min sweep after 1h stale window (`ingest_worker.py:215-242`, `426-433`) | Lock-guarded, `FOR UPDATE SKIP LOCKED` claims |
-| Promptlog queue | monolith (`main.py:88`) AND platform-workspace (`platform_app/main.py:121`) AND gateway (`gateway_app/main.py:64`) — one in-process queue per deployable process, in-process queue, never crossing a deployable boundary | runtime only (`runtime_app/main.py:42-50` Valkey-only lifespan) | `promptlog_queue.stop()` on lifespan exit; best-effort drain ≤10s (`queue.py:176-188`) | In-process `queue.Queue`, fail-open enqueue (`queue.py:231-291`: `put_nowait`, `Full` → `dropped`) |
-| Model-repository scheduler | monolith (`main.py:85` via `start_schedulers`) AND platform (`platform_app/main.py:112`) | gateway, runtime | `stop_schedulers` (`lifespan.py:66-72`) | Startup + every 6h, `tollma:lock:model_repo_sync` |
-| Operations (jobs) scheduler | monolith AND platform (same call sites) | gateway, runtime | same | 9 jobs, shared `tollma:lock:model_repo_scheduler`, coalesce + `max_instances=1` per job |
-| Stale-generation sweep | gateway (`gateway_app/main.py:62`, `_sweep_stale_generations`) + monolith (`main.py:83`, `sweep_stale_generations`) | platform (must not reference `sweep_stale_running` — pinned by `test_sweep_ownership`; `lifespan.py:8-15`) | n/a (one-shot at startup/shutdown) | A-03 single-owner rule; platform only stops drivers via `stop_generation_tasks` |
+| Outbox relay | platform-workspace (`platform_app/main.py:120` via `lifespan.start_background_pipelines`, `lifespan.py:75-89`) | gateway, runtime (monolith deleted) | `stop_background_pipelines` (`lifespan.py:92-99`), ≤10s join | Single producer of `tollma:events` (§3) |
+| KB ingest worker | platform-workspace (same call site) | gateway, runtime (monolith deleted) | same, ≤30s join; orphaned job rows recovered at next startup / 10-min sweep after 1h stale window (`ingest_worker.py:215-242`, `426-433`) | Lock-guarded, `FOR UPDATE SKIP LOCKED` claims |
+| Promptlog queue | platform-workspace (`platform_app/main.py:121`) AND gateway (`gateway_app/main.py:64`) — one in-process queue per deployable process, in-process queue, never crossing a deployable boundary | runtime only (`runtime_app/main.py:42-50` Valkey-only lifespan) | `promptlog_queue.stop()` on lifespan exit; best-effort drain ≤10s (`queue.py:176-188`) | In-process `queue.Queue`, fail-open enqueue (`queue.py:231-291`: `put_nowait`, `Full` → `dropped`) |
+| Model-repository scheduler | platform-workspace (`platform_app/main.py:112` via `start_schedulers`) | gateway, runtime | `stop_schedulers` (`lifespan.py:66-72`) | Startup + every 6h, `tollma:lock:model_repo_sync` |
+| Operations (jobs) scheduler | platform-workspace (same call site) | gateway, runtime | same | 9 jobs, shared `tollma:lock:model_repo_scheduler`, coalesce + `max_instances=1` per job |
+| Stale-generation sweep | gateway (`gateway_app/main.py:62`, `_sweep_stale_generations`) | platform (must not reference `sweep_stale_running` — pinned by `test_sweep_ownership`; `lifespan.py:8-15`) | n/a (one-shot at startup/shutdown) | A-03 single-owner rule; platform only stops drivers via `stop_generation_tasks`; monolith deleted |
 | Runtime app | n/a — Valkey-only lifespan, no schedulers, no DB engine (`runtime_app/main.py:5`) | all of the above | n/a | Explicitly worker-free by design |
 
 Replica policy (global): single active replica per owner deployable. Locks

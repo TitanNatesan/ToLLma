@@ -32,6 +32,11 @@ import {
 } from "@/services/api";
 import { useChatKeyStore } from "@/app/components/chat/chatKeyStore";
 import { perfDelta, perfDone, perfSend, perfSnapshot } from "@/lib/perf";
+import {
+  clearPendingConversation,
+  readPendingConversation,
+  setPendingConversation,
+} from "@/lib/pendingConversation";
 import { useChatStore } from "@/store/chat";
 import { useShallow } from "zustand/react/shallow";
 import { useSettingsStore } from "@/store/settings";
@@ -97,34 +102,8 @@ function clearPendingSend(): void {
   }
 }
 
-// Draft sends learn their conversation id from the stream meta. Persisting it
-// lets a reload (which can beat the URL replace) still adopt `/c/{id}`.
-const PENDING_CONVERSATION_KEY = "tollma-pending-conversation";
-
-function readPendingConversation(): string | null {
-  try {
-    return sessionStorage.getItem(PENDING_CONVERSATION_KEY);
-  } catch {
-    // sessionStorage unavailable — treat as no pending conversation
-    return null;
-  }
-}
-
-function setPendingConversation(id: string): void {
-  try {
-    sessionStorage.setItem(PENDING_CONVERSATION_KEY, id);
-  } catch {
-    // storage unavailable — the URL replace still runs in the live tab
-  }
-}
-
-function clearPendingConversation(): void {
-  try {
-    sessionStorage.removeItem(PENDING_CONVERSATION_KEY);
-  } catch {
-    // sessionStorage unavailable — nothing persisted, nothing to clear
-  }
-}
+// Draft-send recovery marker (see lib/pendingConversation): a reload that
+// beats the `/c/{id}` router commit still adopts the conversation.
 
 /** Route id the backend can't resolve: deleted/unknown (404) or malformed (422). */
 function isNotFound(error: unknown): boolean {
@@ -372,7 +351,15 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
     setActiveGeneration(null);
     clearOptimistic();
     clearPendingSend();
-    clearPendingConversation();
+    // Keep the draft-send recovery marker until the route actually points at
+    // the conversation: the URL replace can still be in flight when the first
+    // stream settles, and dropping the marker here made a reload inside that
+    // ~1s window land on the empty draft route. The route effect above clears
+    // it once `/c/{id}` commits; re-assert the replace so it converges even
+    // if the original navigation was dropped mid-transition.
+    if (convId && routeIdRef.current !== convId) {
+      router.replace(`/c/${convId}`);
+    }
     refreshAll(convId);
     perfDone(status);
     if (status === "failed") {
@@ -383,6 +370,7 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
     setActiveGeneration,
     clearOptimistic,
     refreshAll,
+    router,
   ]);
 
   /** Callbacks shared by fresh sends and refresh-reattach subscriptions.
@@ -406,7 +394,13 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
       // ids for routing, but don't yank the store back to this conversation.
       if (routeIdRef.current !== owner.routeAtSend) return;
       setConversation(meta.conversation_id);
-      setPendingConversation(meta.conversation_id);
+      // Recovery marker only while the URL still lags the conversation: once
+      // `/c/{id}` has committed the route effect clears it, and writing it
+      // afterwards would leak into the next New chat (hijacking the draft
+      // route back to this conversation).
+      if (routeIdRef.current !== meta.conversation_id) {
+        setPendingConversation(meta.conversation_id);
+      }
       const genId = owner.genId;
       const msgId = owner.msgId;
       if (genId && msgId && !useChatStore.getState().optimisticMessages.some((m) => m.id === msgId)) {

@@ -54,6 +54,10 @@ export async function apiSignupRequest(request: APIRequestContext, tag: string):
   const email = `pw-${tag}-${Date.now()}@tollma.ai`;
   const signup = await request.post(`${API}/auth/signup`, { data: { email, password: "Password123", age_confirmed: true } });
   if (!signup.ok()) throw new Error(`e2e signup failed: ${await signup.text()}`);
+  // Verified-only endpoints (e.g. model-repository sync) 403 for unverified
+  // signups; mirror apiLoginAs and consume the non-prod debug token.
+  const token = (await signup.json()).debug_verification_token as string | null;
+  if (token) await request.get(`${API}/auth/verify`, { params: { token } });
   return { email };
 }
 

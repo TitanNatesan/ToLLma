@@ -21,7 +21,7 @@ test("empty ledger renders filters, validates filter round-trip, exports header-
   await apiLoginAs(page, "plogsempty");
 
   await page.goto("/prompt-logs");
-  await expect(page.getByRole("heading", { name: "Prompt Logs" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Prompt Logs", exact: true })).toBeVisible();
   await expect(page.getByTestId("prompt-logs-panel")).toBeVisible();
   await expect(page.getByTestId("no-prompt-logs")).toContainText("No prompt logs yet");
 

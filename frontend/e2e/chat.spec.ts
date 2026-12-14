@@ -32,7 +32,10 @@ test("chat flow streams, tracks usage, survives reload", async ({ page, request 
   await expect(sidebar.getByText(text.slice(0, 20)).first()).toBeVisible();
 
 
-  // Reload -> conversation + both messages persist.
+  // Reload -> conversation + both messages persist. The draft send adopts
+  // `/c/{id}` asynchronously (dev builds can lag ~1-2s), so wait for the URL
+  // before reloading — a reload mid-commit lands on the empty draft route.
+  await page.waitForURL(/\/c\/[0-9a-f-]{36}/, { timeout: 20000 });
   await page.reload();
   await selectProviderModel(page, providerId, modelId);
   await expect(page.getByTestId("message-user").last()).toContainText(text);
