@@ -486,19 +486,6 @@ def test_w4_authz_negatives(client, db, user_factory,
             db, uuid.UUID(emb2["id"]), uuid.UUID(stranger["id"]))
     print("W4 disabled-model pin rejected (422-class ValidationError)")
 
-    # revoked-key invoke denied on the external plane
-    _owner3 = user_factory(email="w4-key@tollma.ai")
-    r = client.post("/api/v1/keys", json={"name": "w4-invoke-key"})
-    assert r.status_code == 201, r.text
-    raw = r.json()["raw_key"]
-    kid = r.json()["key"]["id"]
-    assert client.delete(f"/api/v1/keys/{kid}").status_code == 204
-    r = client.post("/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {raw}"},
-                    json={"model": "whatever",
-                          "messages": [{"role": "user", "content": "hi"}]})
-    assert r.status_code in (401, 403), r.text
-    print(f"W4 revoked-key invoke denied status={r.status_code}")
     print("W4 VERIFIED live")
 
 

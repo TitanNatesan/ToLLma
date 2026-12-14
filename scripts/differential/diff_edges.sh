@@ -2,16 +2,17 @@
 # RW-17 local differential harness: Python edge vs Rust shadow edge.
 #
 # Read-only by construction: GET only, localhost only, no auth, no traffic
-# switching. Compares HTTP codes + `status` words per endpoint and reports
-# shape deltas as INFO (shapes differ by design, see DIFF doc §3).
+# switching. Compares HTTP codes + `status` words per endpoint, except
+# /health/ready which is design-aware by contract (DIFF doc §3: shapes
+# differ by design): py is migration-gated, rs is probe-based.
 #
 # Usage: ./scripts/differential/diff_edges.sh [--py URL] [--rs URL]
-#   defaults: --py http://127.0.0.1:8101 --rs http://127.0.0.1:8103
+#   defaults: --py http://127.0.0.1:8103 --rs http://127.0.0.1:8101
 # Exit: 0 iff every endpoint PASSes, 1 otherwise.
 set -u
 
-PY="http://127.0.0.1:8101"
-RS="http://127.0.0.1:8103"
+PY="http://127.0.0.1:8103"
+RS="http://127.0.0.1:8101"
 ENDPOINTS="/health /health/ready /health/cache"
 
 while [ $# -gt 0 ]; do
@@ -60,6 +61,33 @@ print(f"{ps}|{rs_}|{'|'.join(note)}")
 EOF
 }
 
+# ready_contracts <py_body> <rs_body> <pc> <rc> -> "py_c|rs_c|note"
+# Design-aware /ready rule (NOT cross-edge equality):
+#   py: code 200, has database+migration keys, migration expected==live
+#   rs: code 200, has broker+catalog+invoke+valkey keys
+ready_contracts() {
+  python3 - "$1" "$2" "$3" "$4" <<'EOF'
+import json,sys
+def load(p):
+    try: return json.load(open(p))
+    except Exception as e: return {"_unparseable": str(e)[:80]}
+py, rs = load(sys.argv[1]), load(sys.argv[2])
+pc, rc = sys.argv[3], sys.argv[4]
+notes = []
+py_ok = (pc == "200" and isinstance(py, dict)
+         and "database" in py and "migration" in py
+         and isinstance(py.get("migration"), dict)
+         and sorted(py["migration"].get("expected") or []) == sorted(py["migration"].get("live") or []))
+if not py_ok:
+    notes.append("py contract: want code 200 + database/migration keys + expected==live")
+rs_ok = (rc == "200" and isinstance(rs, dict)
+         and all(k in rs for k in ("broker", "catalog", "invoke", "valkey")))
+if not rs_ok:
+    notes.append("rs contract: want code 200 + broker/catalog/invoke/valkey keys")
+print(f"{'PASS' if py_ok else 'FAIL'}|{'PASS' if rs_ok else 'FAIL'}|{' ; '.join(notes)}")
+EOF
+}
+
 pass=0; fail=0
 printf '%-14s | %-7s | %-7s | %-6s | %-10s | %-10s | %-6s | %s\n' \
   "endpoint" "py_code" "rs_code" "codes" "py_status" "rs_status" "status" "verdict"
@@ -70,7 +98,14 @@ for ep in $ENDPOINTS; do
   # shellcheck disable=SC2034
   out="$(shape "$TMP/py.json" "$TMP/rs.json")"
   ps="${out%%|*}"; rest="${out#*|}"; rs_="${rest%%|*}"; note="${rest#*|}"
-  if [ -n "$ps" ] && [ "$ps" = "$rs_" ]; then status_v="PASS"; else status_v="FAIL"; fi
+  if [ "$ep" = "/health/ready" ]; then
+    rout="$(ready_contracts "$TMP/py.json" "$TMP/rs.json" "$pc" "$rc")"
+    py_c="${rout%%|*}"; rrest="${rout#*|}"; rs_c="${rrest%%|*}"; rnote="${rrest#*|}"
+    if [ "$py_c" = "PASS" ] && [ "$rs_c" = "PASS" ]; then status_v="PASS"; else status_v="FAIL"; fi
+    [ -n "$rnote" ] && note="$note ; $rnote"
+  else
+    if [ -n "$ps" ] && [ "$ps" = "$rs_" ]; then status_v="PASS"; else status_v="FAIL"; fi
+  fi
   if [ "$code_v" = "PASS" ] && [ "$status_v" = "PASS" ]; then v="PASS"; pass=$((pass+1));
   else v="FAIL"; fail=$((fail+1)); fi
   printf '%-14s | %-7s | %-7s | %-6s | %-10s | %-10s | %-6s | %s\n' \

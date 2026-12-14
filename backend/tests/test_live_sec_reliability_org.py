@@ -626,7 +626,7 @@ def test_kb_purge_removes_qdrant_points_live(client, db, user_factory) -> None:
 
 
 def test_audit_rows_have_no_mutation_routes(client, user_factory) -> None:
-    from tollms.main import app
+    from apps.platform_app.main import app
     paths = app.openapi()["paths"]
     audit_paths = [p for p in paths if "audit" in p.lower()]
     assert audit_paths, "no audit paths registered"

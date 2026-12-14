@@ -65,9 +65,7 @@ class Settings(BaseSettings):
     debug: bool = True
 
     # Server configuration
-    backend_host: str = "0.0.0.0"
     backend_port: int = 8000
-    api_v1_prefix: str = "/api/v1"
 
     # Security (Required: must be provided via environment or .env)
     secret_key: str
@@ -460,6 +458,33 @@ def ensure_prod_secrets(settings: Settings) -> None:
         )
 
 
+def ensure_prod_debug_off(settings: Settings) -> None:
+    """
+    Fail closed at boot when prod runs with debug mode on (L1).
+
+    Refuse (``ConfigurationError``) rather than silently forcing
+    ``debug=False``: debug mode enables the interactive debugger/reloader
+    surface, and a silent override would hide a misconfiguration the operator
+    must fix explicitly — consistent with the other prod fail-closed gates
+    (``ensure_prod_secrets``, ``ensure_internal_service_token``).
+
+    Wired explicitly in every create_app (src/tollms/main.py,
+    apps/platform_app, apps/gateway_app, apps/runtime_app lifespan) next to
+    ``ensure_prod_secrets`` / ``ensure_internal_service_token``;
+    ``get_settings()`` below also enforces it so every entry point —
+    lifespan, scheduler jobs, tests — refuses prod+debug even if the
+    explicit call is missed.
+    """
+    if settings.environment.strip().lower().startswith("prod") and settings.debug:
+        raise ConfigurationError(
+            "DEBUG must be false in production "
+            f"(environment={settings.environment!r}). Set DEBUG=false in the "
+            "environment or .env file. Refusing to boot (fail-closed)."
+        )
+
+
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    settings = Settings()
+    ensure_prod_debug_off(settings)
+    return settings

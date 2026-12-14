@@ -201,7 +201,7 @@ def test_migration_head_is_guardrails() -> None:
     cfg = Config(str(backend_dir / "alembic.ini"))
     cfg.set_main_option("script_location", str(backend_dir / "alembic"))
     heads = ScriptDirectory.from_config(cfg).get_heads()
-    assert list(heads) == ["db12_index_debt_close"], heads  # single head: DB-12 index debt close (parent DB-02/DB-11 FK indexes, grandparent db05_budget_hold_request_id)
+    assert list(heads) == ["sec05_kek_status_index"], heads  # single head: SEC-05 KEK status index (parent db12_index_debt_close, grandparent DB-02/DB-11 FK indexes)
 
 
 def test_monitor_failure_is_fallback_continued(db: Session, user_factory) -> None:

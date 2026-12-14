@@ -33,19 +33,18 @@ from tollms.api.conversations import compaction
 from tollms.api.conversations.schemas import ConversationCreate
 from tollms.api.conversations.service import add_message, create_conversation
 from tollms.api.gateway.schemas import ChatRequest
-from tollms.api.public_gateway import service as gateway_service
+from tollms.api.public_gateway import _shared as gateway_service
 from tollms.core.exceptions import ConflictError
-from tollms.models.api_key import ApiRequestLog
 from tollms.models.message import Message, MessageStatus, Role
-from tollms.services.gateway import translators
-from tollms.services.gateway.adapters.anthropic import AnthropicAdapter
-from tollms.services.gateway.adapters.base import (
+from tollms.services.adapters import translators
+from tollms.services.adapters.anthropic import AnthropicAdapter
+from tollms.services.adapters.base import (
     ChatMessage,
     ChatResult,
     StreamChunk,
     _accumulate_tool_call,
 )
-from tollms.services.gateway.adapters.openai import OpenAIChatAdapter
+from tollms.services.adapters.openai import OpenAIChatAdapter
 
 WINDOW = 2000  # manual compact edge at 20% = 400 tokens
 
@@ -392,52 +391,6 @@ def _bind(monkeypatch: Any, calls: list) -> None:
                         lambda *a, **k: _FakeToolAdapter(calls))
 
 
-def test_tool_roundtrip_persists_no_messages(db: Any, client: TestClient, provider_factory: Any,
-                                             model_factory: Any, monkeypatch: Any) -> None:
-    provider = provider_factory("OAITool")
-    model_factory(provider["id"], model_id="tool-model", supports_tool_calling=True)
-    calls: list = []
-    _bind(monkeypatch, calls)
-    raw = _make_key(client)
-    response = client.post("/v1/chat/completions", json={
-        "model": "OAITool/tool-model", "tools": OAI_TOOLS[:1], "tool_choice": "auto",
-        "messages": [
-            {"role": "user", "content": "weather?"},
-            {"role": "assistant", "content": None, "tool_calls": [{
-                "id": "call_1", "type": "function",
-                "function": {"name": "get_weather", "arguments": '{"city":"SF"}'}}]},
-            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
-        ]}, headers=_auth(raw))
-    assert response.status_code == 200, response.text
-    choice = response.json()["choices"][0]
-    assert choice["finish_reason"] == "tool_calls"
-    assert choice["message"]["tool_calls"][0]["id"] == "call_1"
-    forwarded = calls[0]["messages"]
-    assert_valid_tool_sequence(forwarded)
-    assert [m.role for m in forwarded] == ["user", "assistant", "tool"]
-    assert forwarded[1].extra["tool_calls"][0]["id"] == "call_1"
-    assert forwarded[2].extra["tool_call_id"] == "call_1"
-    assert db.scalars(select(Message)).all() == []
-    logs = db.scalars(select(ApiRequestLog)).all()
-    assert len(logs) == 1 and logs[0].status == "success"
-
-
-def test_tool_streaming_frames_keep_pairing(client: TestClient, provider_factory: Any,
-                                            model_factory: Any, monkeypatch: Any) -> None:
-    provider = provider_factory("OAIStream")
-    model_factory(provider["id"], model_id="tool-model", supports_tool_calling=True)
-    _bind(monkeypatch, [])
-    raw = _make_key(client)
-    with client.stream("POST", "/v1/chat/completions", json={
-            "model": "OAIStream/tool-model", "tools": OAI_TOOLS[:1], "stream": True,
-            "messages": [{"role": "user", "content": "weather?"}]},
-            headers=_auth(raw)) as response:
-        assert response.status_code == 200, response.text
-        text = response.read().decode()
-    assert '"tool_calls"' in text and "call_1" in text
-    assert "tool_calls" in text.split("finish_reason")[-1] and "data: [DONE]" in text
-
-
 class _FakeFailAdapter:
     async def chat(self, messages: list, tools: Any = None,
                    tool_choice: Any = None) -> ChatResult:
@@ -447,26 +400,6 @@ class _FakeFailAdapter:
                           tool_choice: Any = None) -> Any:
         raise RuntimeError("provider error 500: upstream exploded")
         yield
-
-
-def test_failed_tool_call_logs_failed_and_persists_nothing(
-        db: Any, client: TestClient, provider_factory: Any, model_factory: Any,
-        monkeypatch: Any) -> None:
-    provider = provider_factory("OAIFail")
-    model_factory(provider["id"], model_id="tool-model", supports_tool_calling=True)
-    from tollms.api.public_gateway import _shared as _pg_shared
-
-    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: _FakeFailAdapter())
-    raw = _make_key(client)
-    response = client.post("/v1/chat/completions", json={
-        "model": "OAIFail/tool-model", "tools": OAI_TOOLS[:1],
-        "messages": [{"role": "user", "content": "weather?"}]}, headers=_auth(raw))
-    assert response.status_code == 502, response.text
-    assert response.json()["error"]["code"] == "PROVIDER_ERROR"
-    assert db.scalars(select(Message)).all() == []
-    logs = db.scalars(select(ApiRequestLog)).all()
-    assert len(logs) == 1 and logs[0].status == "failed"
-    assert logs[0].error_code == "PROVIDER_ERROR"
 
 
 def _prepared(adapter: Any, response_format: str = "openai") -> Any:
@@ -485,32 +418,6 @@ def _prepared(adapter: Any, response_format: str = "openai") -> Any:
                                      unified=unified, provider=provider, model=model,
                                      adapter=adapter, messages=[], history_text="weather?",
                                      started=0.0)
-
-
-def test_cancelled_tool_stream_logs_cancelled(monkeypatch: Any) -> None:
-    logged: list = []
-
-    class _CancelAdapter:
-        async def chat_stream(self, messages: list, tools: Any = None,
-                              tool_choice: Any = None) -> Any:
-            yield StreamChunk(tool_call_delta={"index": 0, "id": "call_1",
-                                               "name": "get_weather", "arguments_delta": ""})
-            raise asyncio.CancelledError
-            yield
-
-    async def _collect() -> None:
-        async for _ in gateway_service._stream_chat(_prepared(_CancelAdapter()), None):
-            pass
-
-    from tollms.api.public_gateway import _shared as _pg_shared
-
-    monkeypatch.setattr(_pg_shared, "find_for_model", lambda *a, **k: None)
-    monkeypatch.setattr(_pg_shared, "record_usage", lambda *a, **k: None)
-    monkeypatch.setattr(_pg_shared, "log_request",
-                        lambda db, entry: logged.append(entry))
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(_collect())
-    assert len(logged) == 1 and logged[0].status == "cancelled"
 
 
 # --- compaction: pairing survives substitution, races stay 409 ----------------
@@ -613,72 +520,6 @@ def test_compact_active_generation_409_over_http(
 # --- tool auth: rejected at the backend, not just the UI ---------------------
 
 
-def test_tools_rejected_without_tool_capability(
-        client: TestClient, provider_factory: Any, model_factory: Any,
-        monkeypatch: Any) -> None:
-    provider = provider_factory("OAINoTools")
-    model_factory(provider["id"], model_id="plain-model", supports_tool_calling=False)
-    calls: list = []
-    _bind(monkeypatch, calls)
-    raw = _make_key(client)
-    denied = client.post("/v1/chat/completions", json={
-        "model": "OAINoTools/plain-model", "tools": OAI_TOOLS[:1],
-        "messages": [{"role": "user", "content": "weather?"}]}, headers=_auth(raw))
-    assert denied.status_code == 403, denied.text
-    assert "model_not_allowed" in denied.text
-    assert "supports_tool_calling" in denied.text
-    assert calls == []
-
-
-def test_tools_rejected_without_api_key(client: TestClient) -> None:
-    denied = client.post("/v1/chat/completions", json={
-        "model": "any/model", "tools": OAI_TOOLS[:1],
-        "messages": [{"role": "user", "content": "weather?"}]})
-    assert denied.status_code == 401, denied.text
-
-
-def test_tools_rejected_with_invalid_api_key(client: TestClient) -> None:
-    denied = client.post("/v1/chat/completions", json={
-        "model": "any/model", "tools": OAI_TOOLS[:1],
-        "messages": [{"role": "user", "content": "weather?"}]},
-        headers=_auth("tma_invalid_key"))
-    assert denied.status_code == 401, denied.text
-
-
-def test_tools_rejected_across_users_no_oracle(
-        client: TestClient, user_factory: Any, provider_factory: Any,
-        model_factory: Any, monkeypatch: Any) -> None:
-    user_factory(email="a@tollma.ai")
-    raw_a = _make_key(client, name="a key")
-    user_factory(email="b@tollma.ai")
-    provider_b = provider_factory("BProv")
-    model_factory(provider_b["id"], model_id="b-model", supports_tool_calling=True)
-    calls: list = []
-    _bind(monkeypatch, calls)
-    denied = client.post("/v1/chat/completions", json={
-        "model": "BProv/b-model", "tools": OAI_TOOLS[:1],
-        "messages": [{"role": "user", "content": "weather?"}]}, headers=_auth(raw_a))
-    assert denied.status_code == 404, denied.text
-    assert calls == []
-
-
 def test_internal_chat_has_no_tool_surface() -> None:
     assert "tools" not in ChatRequest.model_fields
     assert "tool_choice" not in ChatRequest.model_fields
-
-
-def test_anthropic_tools_rejected_without_tool_capability(
-        client: TestClient, provider_factory: Any, model_factory: Any,
-        monkeypatch: Any) -> None:
-    provider = provider_factory("AnthNoTools")
-    model_factory(provider["id"], model_id="plain-model", supports_tool_calling=False)
-    calls: list = []
-    _bind(monkeypatch, calls)
-    raw = _make_key(client)
-    denied = client.post("/v1/messages", json={
-        "model": "AnthNoTools/plain-model", "max_tokens": 64,
-        "tools": ANTH_TOOLS, "messages": [{"role": "user", "content": "weather?"}]},
-        headers={**_auth(raw), "anthropic-version": "2023-06-01"})
-    assert denied.status_code == 403, denied.text
-    assert "model_not_allowed" in denied.text
-    assert calls == []

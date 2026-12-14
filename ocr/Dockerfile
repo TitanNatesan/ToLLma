@@ -19,6 +19,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY src/ ./src/
 COPY scripts/ ./scripts/
 
+RUN useradd -m -s /usr/sbin/nologin ocr \
+    && mkdir -p /models && chown -R ocr:ocr /srv/ocr /models
+USER ocr
+
 EXPOSE 8003
 
 # Internal-only service: Bearer auth via INTERNAL_OCR_TOKEN (env).

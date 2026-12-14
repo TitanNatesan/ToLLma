@@ -63,6 +63,18 @@ def _async_client() -> httpx.AsyncClient:
         return client
 
 
+def pooled_client() -> httpx.AsyncClient:
+    """Public pooled ``AsyncClient`` for the running loop (BE-12).
+
+    Same pool as the internal seams: 50 s default timeout (per-request
+    ``timeout=`` overrides), keep-alive expiry 4 s (under uvicorn 5 s).
+    External callers (guardrails, ocr, embeddings, auth) pass their own
+    per-request timeout; test ``MockTransport`` flows through
+    ``httpx.AsyncClient`` construction, so monkeypatching still applies.
+    """
+    return _async_client()
+
+
 # Canonical service name -> env names in precedence order (canonical first).
 _BASE_URL_ENV: dict[str, tuple[str, ...]] = {
     "provider_runtime": ("PROVIDER_RUNTIME_BASE_URL",),

@@ -2,7 +2,7 @@
 
 from fastapi.testclient import TestClient
 
-from tollms.main import app
+from apps.platform_app.main import app
 
 client = TestClient(app)
 

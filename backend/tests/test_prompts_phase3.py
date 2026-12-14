@@ -169,7 +169,7 @@ class _FakeAdapter:
         pass
 
     async def chat(self, messages, tools=None, tool_choice=None):
-        from tollms.services.gateway.adapters.base import ChatResult
+        from tollms.services.adapters.base import ChatResult
 
         return ChatResult(text="Hello", prompt_tokens=8, completion_tokens=5,
                           total_tokens=13)
@@ -356,7 +356,7 @@ def test_mapping_unique_per_space_and_stale(db) -> None:
 def _org_client(tag: str):
     from fastapi.testclient import TestClient
 
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     c = TestClient(app)
     email = f"s8h1-{tag}-{uuid.uuid4().hex[:8]}@tollma.ai"

@@ -4,9 +4,9 @@ import asyncio
 import json
 
 import httpx
-from tollms.services.gateway import caching
-from tollms.services.gateway.adapters.base import ChatMessage, usage_extras
-from tollms.services.gateway.adapters.gemini import (
+from tollms.services.adapters import caching
+from tollms.services.adapters.base import ChatMessage, usage_extras
+from tollms.services.adapters.gemini import (
     GeminiAdapter,
     VertexAdapter,
     _gemini_body,

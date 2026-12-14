@@ -409,3 +409,197 @@ fn idempotency_raw_matches_pydantic_dump_live_python() {
         "3e54b542179e08dbd8ddafc20778ce12d441779708c25f0c00fd0b5630864f99"
     );
 }
+
+#[test]
+fn probe_fixtures_take_distinct_oneof_branches() {
+    // probe.valid carries inline `credentials`; probe.edge carries a vault
+    // `credential_ref`. The contract oneOf requires exactly one branch.
+    let valid = fixture("probe.valid");
+    assert!(!valid["credentials"].as_object().unwrap().is_empty());
+    assert!(valid.get("credential_ref").is_none());
+    assert_eq!(valid["provider_type"], "OPENAI");
+    assert!(!valid["service_identity"].as_str().unwrap().is_empty());
+
+    let edge = fixture("probe.edge");
+    assert!(edge["credential_ref"].is_object());
+    assert!(edge.get("credentials").is_none());
+    // `vault:` prefix is a fixture-convention pin (schema: minLength 1;
+    // the mint pattern is stricter).
+    assert!(edge["credential_ref"]["ref"]
+        .as_str()
+        .unwrap()
+        .starts_with("vault:"));
+    assert!(edge["credential_ref"]["expires_at"].as_str().is_some());
+    assert_eq!(edge["provider_type"], "OPENAI");
+    assert!(!edge["service_identity"].as_str().unwrap().is_empty());
+}
+
+#[test]
+fn spend_snapshot_valid_rows_balance_ledger_plus_holds() {
+    // Invariant: spent_micros == ledger_micros + open_holds_micros per row.
+    let v = fixture("spend_snapshot.valid");
+    let rows = v.as_array().unwrap();
+    // Row count is a freeze pin, not a schema rule.
+    assert_eq!(rows.len(), 4);
+    for r in rows {
+        for key in [
+            "scope_type",
+            "scope_id",
+            "spent_micros",
+            "spent_usd",
+            "ledger_micros",
+            "open_holds_micros",
+        ] {
+            assert!(r.get(key).is_some(), "missing {key}");
+        }
+        let spent = r["spent_micros"].as_i64().unwrap();
+        let ledger = r["ledger_micros"].as_i64().unwrap();
+        let holds = r["open_holds_micros"].as_i64().unwrap();
+        assert_eq!(spent, ledger + holds);
+        // spent_usd is string-only money: must be a string that parses.
+        assert!(r["spent_usd"]
+            .as_str()
+            .unwrap()
+            .parse::<rust_decimal::Decimal>()
+            .is_ok());
+    }
+}
+
+#[test]
+fn spend_snapshot_edge_annotations_declare_expected_status() {
+    // Parse-only: each edge case annotates the expected HTTP status and the
+    // fail-open case pins the zero body. No live-model calls here.
+    let v = fixture("spend_snapshot.edge");
+    let cases = v.as_array().unwrap();
+    // Case count is a freeze pin, not a schema rule.
+    assert_eq!(cases.len(), 3);
+    for c in cases {
+        assert!(c["case"].as_str().is_some());
+        assert!(c["params"]["scope_type"].as_str().is_some());
+        assert!(c["params"]["scope_id"].as_str().is_some());
+        assert!(c["expected_status"].as_u64().is_some());
+        assert!(c["note"].as_str().is_some());
+    }
+    let by_case = |name: &str| cases.iter().find(|c| c["case"] == name).unwrap();
+    assert_eq!(
+        by_case("unknown-scope")["expected_status"]
+            .as_u64()
+            .unwrap(),
+        422
+    );
+    assert_eq!(
+        by_case("malformed-scope-id")["expected_status"]
+            .as_u64()
+            .unwrap(),
+        422
+    );
+    let fail_open = by_case("store-timeout");
+    assert_eq!(fail_open["expected_status"].as_u64().unwrap(), 200);
+    let body = &fail_open["expected_body"];
+    assert_eq!(body["spent_micros"].as_i64().unwrap(), 0);
+    assert_eq!(body["ledger_micros"].as_i64().unwrap(), 0);
+    assert_eq!(body["open_holds_micros"].as_i64().unwrap(), 0);
+    assert_eq!(body["spent_usd"], "0");
+}
+
+#[test]
+fn credential_fixtures_carry_vault_refs_and_provider_keys() {
+    // credential_mint.valid: vault ref + expiry, no raw secrets.
+    let mint = fixture("credential_mint.valid");
+    // Full ref-pattern pin: ^vault:s3-cred:[0-9a-f]{32}$.
+    let re = regex::Regex::new(r"^vault:s3-cred:[0-9a-f]{32}$").unwrap();
+    assert!(re.is_match(mint["credential_ref"].as_str().unwrap()));
+    assert!(chrono::DateTime::parse_from_rfc3339(mint["expires_at"].as_str().unwrap()).is_ok());
+    assert_eq!(mint.as_object().unwrap().len(), 2);
+    assert!(mint.get("credentials").is_none());
+
+    // redeem/resolve: inline credentials + provider identity.
+    // (No expires_at on these fixtures — left unasserted, schema-faithful.)
+    for (name, provider_type) in [
+        ("credential_redeem.valid", "OPENAI"),
+        ("credential_resolve.valid", "ANTHROPIC_MESSAGES"),
+    ] {
+        let v = fixture(name);
+        assert!(v["credentials"].is_object(), "{name}");
+        assert_eq!(v["provider_type"], provider_type, "{name}");
+        assert!(
+            uuid::Uuid::parse_str(v["provider_id"].as_str().unwrap()).is_ok(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn pool_check_valid_shape_has_identity_and_estimate() {
+    let v = fixture("pool_check.valid");
+    // Schema requires key_id/user_id/estimated_cost_usd; org_id presence
+    // is a fixture pin.
+    for key in ["key_id", "user_id", "estimated_cost_usd"] {
+        assert!(v.get(key).is_some(), "missing {key}");
+    }
+    assert!(v.get("org_id").is_some(), "missing org_id (fixture pin)");
+    // estimated_cost_usd accepts a decimal string or a JSON number.
+    let est = &v["estimated_cost_usd"];
+    assert!(
+        est.as_str()
+            .is_some_and(|s| s.parse::<rust_decimal::Decimal>().is_ok())
+            || est.is_number()
+    );
+}
+
+#[test]
+fn prompt_log_append_valid_shape_has_expected_keys() {
+    // Schema requires only request_id; the other 14 keys are fixture pins.
+    let v = fixture("prompt_log_append.valid");
+    for key in [
+        "request_id",
+        "generation_id",
+        "user_id",
+        "org_id",
+        "api_key_id",
+        "provider_id",
+        "model_id",
+        "conversation_id",
+        "endpoint",
+        "status",
+        "input_text",
+        "output_text",
+        "tokens",
+        "cost",
+        "latency_ms",
+    ] {
+        assert!(v.get(key).is_some(), "missing {key}");
+    }
+    // Inner value pins (fixture pins):
+    assert_eq!(v["endpoint"], "chat_completions");
+    assert!(v["tokens"]["prompt"].as_u64().is_some());
+    assert!(v["cost"]["total"].as_str().is_some());
+}
+
+#[test]
+fn model_list_valid_shape_has_catalog_rows() {
+    let v = fixture("model_list.valid");
+    let items = v["items"].as_array().unwrap();
+    // Item count and sort order are freeze pins, not schema rules.
+    assert_eq!(items.len(), 2);
+    for item in items {
+        for key in [
+            "provider_id",
+            "provider_name",
+            "model_row_id",
+            "model_id",
+            "name",
+            "created_at",
+        ] {
+            assert!(item.get(key).is_some(), "missing {key}");
+        }
+        assert!(item["created_at"].as_i64().unwrap() > 0);
+    }
+    // (provider_name, model_id) ascending across rows.
+    let name0 = items[0]["provider_name"].as_str().unwrap();
+    let name1 = items[1]["provider_name"].as_str().unwrap();
+    assert!(name0 <= name1);
+    let model0 = items[0]["model_id"].as_str().unwrap();
+    let model1 = items[1]["model_id"].as_str().unwrap();
+    assert!(model0 <= model1);
+}

@@ -34,7 +34,7 @@ from tollms.api.keys.service import ensure_primary_key
 from tollms.core.exceptions import ConflictError
 from tollms.models.message import Message, MessageStatus, Role
 from tollms.services import generation as generation_engine
-from tollms.services.gateway.adapters.base import (
+from tollms.services.adapters.base import (
     BaseProviderAdapter,
     ChatMessage,
     StreamChunk,

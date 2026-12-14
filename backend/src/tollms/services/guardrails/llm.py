@@ -110,7 +110,7 @@ async def evaluate(text: str, *, provider_id, model_ref: str | None,
     """
     # Local imports: engines stay below the feature-service layer.
     from tollms.db.session import SessionLocal
-    from tollms.services.gateway.factory import build_adapter
+    from tollms.services.adapters.factory import build_adapter
 
     started = time.monotonic()
     db = SessionLocal()
@@ -168,7 +168,7 @@ async def evaluate(text: str, *, provider_id, model_ref: str | None,
             last: Exception | None = None
             for _ in range(2):  # one attempt + one bounded retry
                 try:
-                    from tollms.services.gateway.adapters.base import ChatMessage
+                    from tollms.services.adapters.base import ChatMessage
 
                     result = await adapter.chat([ChatMessage(role="user", content=prompt)])
                     return _parse(result.text, (time.monotonic() - started) * 1000)

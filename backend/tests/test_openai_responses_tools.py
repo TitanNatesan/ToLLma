@@ -8,9 +8,9 @@ import httpx
 from fastapi.testclient import TestClient
 
 from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
-from tollms.services.gateway import translators
-from tollms.services.gateway.adapters.base import ChatResult, StreamChunk
-from tollms.services.gateway.adapters.openai import OpenAIResponsesAdapter
+from tollms.services.adapters import translators
+from tollms.services.adapters.base import ChatResult, StreamChunk
+from tollms.services.adapters.openai import OpenAIResponsesAdapter
 
 TOOLS = [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}]
 
@@ -110,52 +110,3 @@ def test_adapter_sends_tools_and_parses_function_calls() -> None:
     assert result.tool_calls == [
         {"id": "call_1", "name": "get_weather", "arguments": '{"city":"SF"}'}
     ]
-
-
-def test_responses_function_call_roundtrip(
-    client: TestClient, provider_factory, model_factory, monkeypatch
-) -> None:
-    provider = provider_factory("RespTool")
-    model_factory(provider["id"], model_id="tool-model", supports_tool_calling=True)
-    calls: list = []
-    _bind(monkeypatch, calls)
-    raw = _make_key(client)
-
-    response = client.post(
-        "/v1/responses",
-        json={"model": "RespTool/tool-model", "input": "weather?", "tools": TOOLS},
-        headers=_auth(raw),
-    )
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["output"][0]["type"] == "message"
-    assert body["output"][1] == {
-        "type": "function_call",
-        "id": "call_1",
-        "call_id": "call_1",
-        "name": "get_weather",
-        "arguments": '{"city":"SF"}',
-    }
-    assert calls and calls[0]["tools"] == TOOLS
-
-
-def test_responses_tool_stream_events(
-    client: TestClient, provider_factory, model_factory, monkeypatch
-) -> None:
-    provider = provider_factory("RespStream")
-    model_factory(provider["id"], model_id="tool-model", supports_tool_calling=True)
-    _bind(monkeypatch, [])
-    raw = _make_key(client)
-
-    with client.stream(
-        "POST",
-        "/v1/responses",
-        json={"model": "RespStream/tool-model", "input": "weather?", "tools": TOOLS, "stream": True},
-        headers=_auth(raw),
-    ) as response:
-        assert response.status_code == 200, response.text
-        text = response.read().decode()
-    assert "response.output_item.added" in text
-    assert "response.function_call_arguments.delta" in text
-    assert "response.function_call_arguments.done" in text
-    assert "response.completed" in text

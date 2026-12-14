@@ -1,6 +1,7 @@
 ---
 description: Diagnoses failures from logs, containers, and DB state; reports root cause without editing
 mode: subagent
+model: opencode-go/muse-ember-1.1-free#max
 permissions:
   - action: edit
     resource: "*"

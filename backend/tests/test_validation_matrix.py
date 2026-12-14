@@ -15,9 +15,9 @@ import pytest
 
 from tollms.core.exceptions import ProviderError
 from tollms.models.provider import Provider, ProviderType
-from tollms.services.gateway.adapters.base import ChatMessage, MediaPart
-from tollms.services.gateway.dispatch import call_endpoint
-from tollms.services.gateway.factory import build_adapter
+from tollms.services.adapters.base import ChatMessage, MediaPart
+from tollms.services.adapters.dispatch import call_endpoint
+from tollms.services.adapters.factory import build_adapter
 
 # The cheapest possible probes; live script mirrors these.
 CHAT_PROMPT = "Say Hello"

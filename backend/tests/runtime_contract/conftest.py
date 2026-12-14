@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from tollms.services.gateway.adapters.base import (
+from tollms.services.adapters.base import (
     BaseProviderAdapter,
     ChatResult,
     DiscoveredModel,
@@ -114,7 +114,7 @@ class FakeAdapter(BaseProviderAdapter):
         return True, "credentials valid", 1.0
 
     async def discover_models(self):
-        from tollms.services.gateway.adapters.base import DiscoveredModel as DM
+        from tollms.services.adapters.base import DiscoveredModel as DM
 
         return [DM(model_id="mock-model", name="Mock")]
 

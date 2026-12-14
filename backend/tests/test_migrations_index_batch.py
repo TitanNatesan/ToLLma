@@ -71,7 +71,9 @@ def test_head_chain_single_head_parent_db05() -> None:
     cfg = Config(str(backend_dir / "alembic.ini"))
     cfg.set_main_option("script_location", str(backend_dir / "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert tuple(script.get_heads()) == ("db12_index_debt_close",)
+    assert tuple(script.get_heads()) == ("sec05_kek_status_index",)
+    rev = script.get_revision("sec05_kek_status_index")
+    assert rev is not None and rev.down_revision == "db12_index_debt_close"
     rev = script.get_revision("db12_index_debt_close")
     assert rev is not None and rev.down_revision == "db02_db11_missing_fk_indexes"
     rev = script.get_revision("db02_db11_missing_fk_indexes")

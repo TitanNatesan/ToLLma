@@ -1570,7 +1570,22 @@ async fn fallback_and_malformed_json_use_app_error_shape() {
     let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(v["success"], false);
     assert_eq!(v["error"]["code"], "NOT_FOUND");
-    // Malformed JSON → VALIDATION_ERROR envelope (422), not axum's 400 text.
+    // Malformed JSON with valid auth → VALIDATION_ERROR envelope (422).
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("authorization", "Bearer tok")
+        .body(Body::from("{not json"))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let b = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["success"], false);
+    assert_eq!(v["error"]["code"], "VALIDATION_ERROR");
+    assert_eq!(v["error"]["message"], "JSON decode error");
+    // Malformed JSON without auth → 401 (auth-before-validation parity).
     let req = Request::builder()
         .method("POST")
         .uri("/v1/chat/completions")
@@ -1578,12 +1593,35 @@ async fn fallback_and_malformed_json_use_app_error_shape() {
         .body(Body::from("{not json"))
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     let b = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
     let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(v["success"], false);
-    assert_eq!(v["error"]["code"], "VALIDATION_ERROR");
-    assert_eq!(v["error"]["message"], "JSON decode error");
+    assert_eq!(v["error"]["code"], "UNAUTHENTICATED");
+    assert_eq!(v["error"]["message"], "missing API key");
+}
+
+#[tokio::test]
+async fn auth_before_validation_no_key_invalid_body_is_401() {
+    // Python parity: no-key + invalid body → 401 first, never 422.
+    let app = app_with(StubUpstream::with_chunks(chunks()), |_| {});
+    for (path, body) in [
+        ("/v1/chat/completions", serde_json::json!({"messages": []})),
+        ("/v1/responses", serde_json::json!({"model": "default/m"})),
+        (
+            "/v1/messages",
+            serde_json::json!({"model": "default/m", "messages": []}),
+        ),
+        (
+            "/api/v1/gateway/chat",
+            serde_json::json!({"model": "default/m", "message": "hi"}),
+        ),
+    ] {
+        let (s, _, b) = post_json(app.clone(), path, body, &[]).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{path}");
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["error"]["code"], "UNAUTHENTICATED", "{path}");
+        assert_eq!(v["error"]["message"], "missing API key", "{path}");
+    }
 }
 
 #[tokio::test]

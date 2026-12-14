@@ -8,8 +8,9 @@ fail-polarity semantics are the service's, unchanged.
 Unknown/revoked key -> 404-oracle (gateway maps to 401 upstream, never 403);
 disabled/expired/owner-blocked key -> 200 with context (gateway maps to 403).
 
-# SEAM: same-process callers only. The HTTP cut must add
-X-Service-Name/Version caller checks per §3 and must NOT accept raw secrets
+# SEAM: same-process callers only. N-01 caller checks done
+(gateway-only mint, provider-runtime-only redeem/resolve; 403 otherwise;
+CUTOVER remainder is mTLS only) and must NOT accept raw secrets
 (credential_ref per ADR-11, pending human approval).
 """
 
@@ -17,9 +18,8 @@ from __future__ import annotations
 
 import logging
 import re
-import secrets
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Header
@@ -33,12 +33,20 @@ from tollms.api.keys.schemas import CredentialRedeemIn, CredentialRedeemOut
 from tollms.core.exceptions import (
     ForbiddenError,
     NotFoundError,
-    ServiceUnavailableError,
     ValidationError,
 )
 from tollms.models.api_key import ApiKey
 from tollms.models.user import User
 from tollms.services.api_keys import keys as key_engine
+from tollms.services.ledger.seams import (
+    CREDENTIAL_REF_PREFIX as CREDENTIAL_REF_PREFIX,
+    CREDENTIAL_REF_TTL_SECONDS as CREDENTIAL_REF_TTL_SECONDS,
+    CREDREF_CACHE_PREFIX as CREDREF_CACHE_PREFIX,
+    consume_credential_ref,
+    credref_cache_key as credref_cache_key,
+    mint_credential_ref,
+    read_provider_material,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -172,7 +180,8 @@ def read_key_context_by_hash(
     key_hash = (body.key_hash or "").strip().lower()
     if not _HASH_RE.fullmatch(key_hash):
         raise ValidationError("key_hash must be a sha256 hex digest")
-    if key_engine._is_tombstoned(key_hash):  # noqa: SLF001 (platform-owned seam)
+    tombstoned = key_engine._is_tombstoned(key_hash)  # noqa: SLF001 (platform-owned seam)
+    if tombstoned is None or tombstoned:  # fail-closed: None = indeterminate read -> deny
         return None
     cached = cache_get_sync(key_engine._cache_key(key_hash))  # noqa: SLF001
     if isinstance(cached, dict):
@@ -216,78 +225,42 @@ def read_key_context_by_hash(
     return _serialize(ctx, db)
 
 
-# --- Credential broker mint (ADR-11, APPROVED 2026-11-26) -------------------
-# platform mints short-lived single-use per-request credential refs. Additive only:
-# nothing above is touched. Auth is a shared service token (same shape as the
-# provider-runtime `require_internal_auth` stub); CUTOVER: mTLS + X-Service-Name/Version
-# caller checks per §3. gateway pass-through wiring is CUTOVER C-02 (not here).
-
-CREDENTIAL_REF_PREFIX = "vault:s3-cred:"
-CREDENTIAL_REF_TTL_SECONDS = 60
-CREDREF_CACHE_PREFIX = "tollma:credref:"
-
-
-def credref_cache_key(ref: str) -> str:
-    """Valkey key for one minted ref."""
-    return f"{CREDREF_CACHE_PREFIX}{ref}"
+# --- N-01 caller allow-list (CLOSES the any-holder-mint gap; no mTLS, no
+# insecure fallback) -----------------------------------------------------------
+# Prefix shape mirrors the provider-runtime invoke gate
+# (apps/runtime_app/auth.py: gateway only); the broker side
+# splits it by route: only gateway callers may mint, only provider-runtime
+# callers may redeem/resolve. Missing or unknown X-Service-Name -> 403
+# (distinct from 401 bad-token / 503 unconfigured, which
+# `require_internal_auth` raises first — it stays the earlier Depends).
+MINT_CALLER_PREFIXES = ("gateway",)
+CREDENTIAL_CALLER_PREFIXES = ("provider-runtime",)
 
 
-async def mint_credential_ref(
-    provider_id: uuid.UUID | str, *, request_id: str, manager=None,
-) -> tuple[str, datetime]:
-    """Generate a single-use ref and store ref->provider_id with 60s TTL.
+def _check_caller(identity: str | None, *, allowed: tuple[str, ...], route: str) -> None:
+    lowered = (identity or "").lower()
+    if not lowered or not lowered.startswith(allowed):
+        raise ForbiddenError(
+            f"{route} caller must identify as one of "
+            f"{'/'.join(allowed)} (got {identity!r})"
+        )
 
-    Fail-closed: a store write failure raises instead of handing out an
-    unbacked ref. The single-use consume side lives in
-    `apps.runtime_app.credentials.BrokerCredentialProvider` (same-process reads
-    this same store same-process via atomic `consume_credential_ref`;
-    CUTOVER is the platform redeem endpoint, same atomic semantics server-side).
-    """
-    from tollms.services.cache.manager import get_manager
 
-    ref = f"{CREDENTIAL_REF_PREFIX}{secrets.token_hex(16)}"
-    expires_at = datetime.now(timezone.utc) + timedelta(seconds=CREDENTIAL_REF_TTL_SECONDS)
-    ok = await (manager or get_manager()).set(
-        credref_cache_key(ref),
-        {"provider_id": str(provider_id), "request_id": request_id},
-        ttl=CREDENTIAL_REF_TTL_SECONDS,
+async def require_mint_caller(
+    x_service_name: str | None = Header(default=None),
+) -> None:
+    """N-01: `/credential-mint` accepts gateway callers only (403 otherwise)."""
+    _check_caller(x_service_name, allowed=MINT_CALLER_PREFIXES, route="credential-mint")
+
+
+async def require_credential_caller(
+    x_service_name: str | None = Header(default=None),
+) -> None:
+    """N-01: redeem/resolve accept provider-runtime callers only (403 otherwise)."""
+    _check_caller(
+        x_service_name, allowed=CREDENTIAL_CALLER_PREFIXES,
+        route="credential redeem/resolve",
     )
-    if not ok:
-        raise ServiceUnavailableError("credential store unavailable")
-    return ref, expires_at
-
-
-async def consume_credential_ref(ref: str, *, manager=None) -> dict | None:
-    """Single-use atomic consume: server-side GETDEL fetches the ref binding
-    and deletes it in one atomic step, so concurrent redeemers cannot both
-    win (closes the get-then-delete TOCTOU). None when unknown, expired (TTL
-    lapsed), already redeemed, or when the store is unreachable (fail-closed).
-    Non-dict bindings are burned (deleted by GETDEL) and map to None, exactly
-    as the old get-then-delete did — the caller never sees material twice."""
-    from tollms.services.cache.manager import get_manager
-
-    store = manager or get_manager()
-    entry = await store.getdel(credref_cache_key(ref))
-    return entry if isinstance(entry, dict) else None
-
-
-def read_provider_material(db: Session, provider_id: uuid.UUID) -> tuple[dict, str]:
-    """Platform-owned provider-row read + canonical decrypt (BE-09 seam).
-
-    The providers table is platform-owned: provider-runtime same-process
-    callers pass their session in, but the row read and the decrypt live
-    here, never in ``apps/runtime_app``. HTTP callers use
-    ``POST /internal/v1/credential/resolve`` (``provider:<uuid>`` refs) or
-    ``/credential/redeem`` (broker refs) instead. Unknown/deleted provider
-    -> NotFoundError (404-oracle); never logs material.
-    """
-    from tollms.models.provider import Provider
-    from tollms.services.provider_health import decrypted_credentials
-
-    provider = db.get(Provider, provider_id)
-    if provider is None or provider.is_deleted:
-        raise NotFoundError(f"provider {provider_id} not found")
-    return dict(decrypted_credentials(provider)), provider.provider_type.value
 
 
 class CredentialMintIn(BaseModel):
@@ -305,9 +278,11 @@ class CredentialMintOut(BaseModel):
 async def mint_credential(
     body: CredentialMintIn,
     _: None = Depends(require_internal_auth),
+    __: None = Depends(require_mint_caller),
 ) -> CredentialMintOut:
-    """Mint one single-use credential ref (60s TTL). Purpose-only audit log:
-    never secret material, never the ref value."""
+    """Mint one single-use credential ref (60s TTL). Gateway callers only
+    (N-01: `X-Service-Name: gateway*`, else 403). Purpose-only
+    audit log: never secret material, never the ref value."""
     ref, expires_at = await mint_credential_ref(
         body.provider_id, request_id=body.request_id,
     )
@@ -321,16 +296,19 @@ async def mint_credential(
 async def redeem_credential(
     body: CredentialRedeemIn,
     _: None = Depends(require_internal_auth),
+    __: None = Depends(require_credential_caller),
     db: Session = Depends(get_db),
 ) -> CredentialRedeemOut:
     """Redeem one single-use credential ref (atomic GETDEL, request-bound).
 
     Miss (unknown/expired/already-redeemed/store-down) -> 404; request
-    binding mismatch -> 403. On hit the provider row is read and its
+    binding mismatch -> 403 (caller identity mismatch -> 403 via the N-01 gate
+    below, before the store is touched). On hit the provider row is read and its
     credentials decrypted server-side via the canonical path. Purpose-only
     audit log: never secret material, never args, never the ref value.
-    Auth mirrors `/credential-mint` (`require_internal_auth` only; CUTOVER
-    adds mTLS + X-Service-Name/Version caller checks per §3).
+    Auth is `require_internal_auth` plus the N-01 provider-runtime caller
+    gate (`X-Service-Name: provider-runtime*`, else 403; CUTOVER
+    remainder is mTLS only).
     """
     raw = (body.credential_ref or "").strip()
     entry = await consume_credential_ref(raw)
@@ -374,6 +352,7 @@ class CredentialResolveOut(BaseModel):
 def resolve_credential(
     body: CredentialResolveIn,
     _: None = Depends(require_internal_auth),
+    __: None = Depends(require_credential_caller),
     db: Session = Depends(get_db),
 ) -> CredentialResolveOut:
     """Resolve one ``provider:<uuid>`` ref to material server-side (BE-09 seam).
@@ -381,8 +360,9 @@ def resolve_credential(
     Lets provider-runtime stop reading the providers table directly: the row
     read and canonical decrypt run here, platform-side. Unknown/deleted
     provider -> 404; purpose-only audit log (never material, never args).
-    Auth mirrors `/credential-mint` (`require_internal_auth` only; CUTOVER
-    adds mTLS + X-Service-Name/Version caller checks per §3).
+    Auth is `require_internal_auth` plus the N-01 provider-runtime caller
+    gate (`X-Service-Name: provider-runtime*`, else 403; CUTOVER
+    remainder is mTLS only).
     """
     credentials, provider_type = read_provider_material(db, body.provider_id)
     logger.info(

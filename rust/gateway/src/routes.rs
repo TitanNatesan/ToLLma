@@ -34,8 +34,8 @@ use crate::{
 };
 use async_trait::async_trait;
 use axum::{
-    body::Body,
-    extract::{rejection::JsonRejection, FromRequest, Request, State},
+    body::{Body, Bytes},
+    extract::{ConnectInfo, FromRequestParts, Request, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     middleware,
     response::{IntoResponse, Response},
@@ -45,7 +45,12 @@ use axum::{
 use futures::StreamExt;
 use rust_decimal::Decimal;
 use serde::Serialize;
-use std::{net::IpAddr, str::FromStr, sync::Arc, time::Instant};
+use std::{
+    net::{IpAddr, SocketAddr},
+    str::FromStr,
+    sync::Arc,
+    time::Instant,
+};
 
 // --- combined ports ----------------------------------------------------------
 
@@ -98,15 +103,75 @@ pub struct AppState<C: Cache, D: ProviderPorts> {
     pub config: Arc<Settings>,
 }
 
-async fn client_ip(headers: &HeaderMap) -> Option<String> {
-    // Policy-grade IP: first X-Forwarded-For entry, else None (trust boundary
-    // is the platform edge; same simplification as `gateway_client_ip`).
-    headers
+/// Direct TCP peer as an optional extractor: `axum::serve` always sets
+/// `ConnectInfo<SocketAddr>`, but oneshot-style tests (and any fronting stack
+/// that strips it) carry none — where a missing peer must mean "untrusted"
+/// (XFF ignored, key IP rules fail closed), never a 500 rejection. axum 0.8
+/// has no `Option<ConnectInfo<_>>` impl, so this reads the extension by hand.
+struct PeerIp(Option<IpAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(PeerIp(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0.ip()),
+        ))
+    }
+}
+
+/// `TRUSTED_PROXIES` (`core/config.py:123-126`): extra trusted direct peers
+/// (IPs or CIDRs, comma-separated) beyond the loopback/private default. Read
+/// live — never snapshotted — so deploys rotate it without a rebuild and the
+/// edge never carries a stale trust list.
+fn trusted_proxies_raw() -> String {
+    std::env::var("TRUSTED_PROXIES").unwrap_or_default()
+}
+
+/// `_peer_trusted` (`core/sessions.py:124-141`): true when X-Forwarded-For may
+/// be honored from this direct peer. Loopback and private peers (RFC 1918
+/// incl. the docker bridge; v6 unique-local) are trusted by default — the
+/// gateway normally sits behind such a hop. Anything else must be listed in
+/// `TRUSTED_PROXIES`; an unparsable rule never matches (same as
+/// [`match_network`]). Unparsable peers never trust XFF.
+fn peer_trusted(peer: &IpAddr, trusted_proxies: &str) -> bool {
+    let local = match peer {
+        IpAddr::V4(v) => v.is_loopback() || v.is_private(),
+        IpAddr::V6(v) => v.is_loopback() || v.is_unique_local(),
+    };
+    if local {
+        return true;
+    }
+    trusted_proxies
+        .split(',')
+        .any(|rule| !rule.trim().is_empty() && match_network(peer, rule))
+}
+
+/// `gateway_client_ip` (`core/sessions.py:144-162`): policy-grade client IP —
+/// XFF only behind a trusted direct peer, else the peer itself. Never trust
+/// X-Forwarded-For blindly: any client can forge it. No peer (oneshot-style
+/// tests, proxy misconfig) never elects XFF — returns `None` so key IP rules
+/// fail closed exactly like the Python empty-string path.
+fn client_ip(headers: &HeaderMap, peer: Option<IpAddr>, trusted_proxies: &str) -> Option<String> {
+    let first_xff = headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(xff), Some(peer)) = (first_xff, peer) {
+        if peer_trusted(&peer, trusted_proxies) {
+            // Code-point clip like Python's `[:64]`.
+            return Some(xff.chars().take(64).collect());
+        }
+    }
+    peer.map(|p| p.to_string().chars().take(64).collect())
 }
 
 /// Port of `key_policy.ip_allowed` + `_match_network` (deny wins; fail-closed
@@ -257,35 +322,12 @@ async fn health_ready<C: Cache, D: ProviderPorts>(
 
 // --- wire-shape extractors / fallbacks -------------------------------------------
 
-/// JSON extractor that renders axum rejections through the [`AppError`] wire
-/// envelope (Python `RequestValidationError` handler parity) instead of
-/// axum's plain-text defaults.
-pub struct AppJson<T>(pub T);
-
-impl<T, S> FromRequest<S> for AppJson<T>
-where
-    Json<T>: FromRequest<S, Rejection = JsonRejection>,
-    S: Send + Sync,
-{
-    type Rejection = AppError;
-
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        match Json::<T>::from_request(req, state).await {
-            Ok(Json(value)) => Ok(AppJson(value)),
-            Err(rejection) => Err(AppError::validation(json_rejection_message(&rejection))),
-        }
-    }
-}
-
-/// FastAPI-shaped validation detail: body decode failures read
-/// `JSON decode error`; everything else keeps axum's precise text.
-fn json_rejection_message(rejection: &JsonRejection) -> String {
-    match rejection {
-        JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => {
-            "JSON decode error".to_string()
-        }
-        other => other.body_text(),
-    }
+/// Parse the raw ingress body AFTER authentication (auth-before-validation
+/// parity: no-key + any body → 401, never a 422 from body shape or JSON
+/// syntax). Any serde failure reads `JSON decode error` (FastAPI-shaped
+/// detail, Python `RequestValidationError` handler parity).
+fn parse_json_body(raw: &Bytes) -> Result<serde_json::Value, AppError> {
+    serde_json::from_slice(raw).map_err(|_| AppError::validation("JSON decode error"))
 }
 
 /// Unmatched route → the AppError envelope (`NOT_FOUND`, message `Not Found`
@@ -486,10 +528,11 @@ async fn authenticate_key<C: Cache, D: ProviderPorts>(
 async fn require_key<C: Cache, D: ProviderPorts>(
     state: &AppState<C, D>,
     headers: &HeaderMap,
+    peer: Option<IpAddr>,
     rctx: &RequestContext,
 ) -> Result<KeyContext, AppError> {
     let key_ctx = authenticate_key(state, headers, rctx).await?;
-    let ip = client_ip(headers).await;
+    let ip = client_ip(headers, peer, &trusted_proxies_raw());
     if let Some(e) = key_policy_denial(&key_ctx, ip.as_deref()) {
         return Err(e);
     }
@@ -768,11 +811,13 @@ fn default_entry(
 /// `guardrail_blocked: <policy>: <category>` (category only — external/model
 /// text never reaches the message).
 ///
-/// Exactly one evaluator runs: when the catalog resolves policies locally the
-/// in-process deterministic engine decides (remote kinds still degrade via
-/// [`remote_eval_unavailable`]); when nothing is resolved, one
-/// enforcement-level `guardrail-eval` call decides. Never both (no double
-/// evaluation, no double trigger writes at S4).
+/// Exactly one evaluator runs per stage (W1-06): when the catalog resolves
+/// policies locally the in-process deterministic engine decides (remote kinds
+/// still degrade via [`remote_eval_unavailable`], never via the
+/// `RemoteEvaluator` seam); when nothing is resolved, one enforcement-level
+/// `guardrail-eval` call decides. Never both (no double evaluation, no double
+/// trigger writes at S4). Live `HttpPorts::policies()` is `vec![]` by
+/// construction, so the live path always takes the remote branch.
 ///
 /// Fail polarity (`enforcement.py:333-412`): a dead evaluator is fail-open
 /// unless an applied blocking pre policy demands `failure_action == block`,
@@ -808,6 +853,12 @@ async fn guardrail_pre<C: Cache, D: ProviderPorts>(
             _ => Ok(None),
         },
         Err(kind) => {
+            // Live transport death is fail-open by construction: `policies` is
+            // always empty here (early return above), so this is `Ok(())`
+            // today — S4 owns resolution + fail-closed when it responds, and
+            // this edge has no guardrail tables to re-resolve. The call keeps
+            // `bridge_fail_closed` total for staged non-empty callers (none
+            // in-tree) without blocking live.
             bridge_fail_closed(&policies)?;
             tracing::warn!(
                 failure = %kind,
@@ -846,6 +897,8 @@ fn bridge_fail_closed(policies: &[PolicyView]) -> Result<(), AppError> {
 
 /// In-process deterministic pre gate (policy rows resolved locally). Worst
 /// verdict wins; mandatory-wins: no allow from another policy overrides.
+/// M1: category allow-list only — structured validation (`invalid_structure`)
+/// is never evaluated on this path (see `PolicyView`).
 async fn guardrail_pre_local(
     policies: &[PolicyView],
     text: &str,
@@ -906,6 +959,12 @@ async fn guardrail_pre_local(
 
 fn policy_remote_kinds(policy: &PolicyView) -> Vec<String> {
     // Kinds are encoded as `remote:<kind>` category markers by the resolver.
+    // m2: staged-test-only contract — markers share the `categories` vec with
+    // the allow-list (no in-tree producer separates them), so a remote-only
+    // policy also filters deterministic findings and any future
+    // plain-category remote verdicts. Kept deliberately: splitting
+    // `remote_kinds` off `PolicyView` buys nothing while the stub is the
+    // only producer.
     policy
         .categories
         .clone()
@@ -1009,6 +1068,10 @@ fn guardrail_post_action_text(text: &str, tool_calls: &[serde_json::Value]) -> O
 /// caller can withhold a blocked `buffer_then_inspect` output. Streaming
 /// callers pass `allow_block=false`: a blocked verdict is recorded at S4 and
 /// logged here, never downgraded (`enforcement.py:100-156`).
+///
+/// Exactly one evaluator runs per stage (W1-06): local policies resolve to
+/// `guardrail_post_local`, otherwise one enforcement-level `guardrail-eval`
+/// call decides. Never both.
 async fn guardrail_post<C: Cache, D: ProviderPorts>(
     state: &AppState<C, D>,
     prep: &Prepared,
@@ -1060,6 +1123,13 @@ async fn guardrail_post<C: Cache, D: ProviderPorts>(
 }
 
 /// In-process deterministic post audit (policy rows resolved locally).
+/// Remote kinds degrade per `failure_action` without touching the
+/// `RemoteEvaluator` seam (no double-eval): the in-process stub always fails,
+/// so a remote-kind policy with `failure_action == block` blocks here, exactly
+/// like `guardrail_pre_local` (`evaluation.py:93-99` parity). Sync by
+/// construction — no await, no transport, never raises.
+/// M1: like the pre path, structured validation (`invalid_structure`) is
+/// never evaluated here (see `PolicyView`).
 pub fn guardrail_post_local(
     policies: &[PolicyView],
     text: &str,
@@ -1070,7 +1140,15 @@ pub fn guardrail_post_local(
         .iter()
         .filter(|p| guardrails::policy_allows_post(p))
     {
-        let result = guardrails::evaluate_deterministic(policy, text, &[], None, action_text);
+        // Mirror `guardrail_pre_local`: remote evaluators stay remote; the
+        // stub degrades per failure_action. Sync (no `await`): the stub always
+        // fails, so inline the failure without a transport call.
+        let failure = if policy_remote_kinds(policy).is_empty() {
+            None
+        } else {
+            Some("remote evaluator unavailable".to_string())
+        };
+        let result = guardrails::evaluate_deterministic(policy, text, &[], failure, action_text);
         let action = guardrails::effective_action(policy, &result);
         if guardrails::action_rank(action) > guardrails::action_rank(worst) {
             worst = action;
@@ -1439,31 +1517,47 @@ type Translator = fn(&serde_json::Value) -> Result<TranslatedRequest, AppError>;
 async fn openai_chat<C: Cache, D: ProviderPorts>(
     State(state): State<Arc<AppState<C, D>>>,
     Extension(rctx): Extension<RequestContext>,
+    peer: PeerIp,
     headers: HeaderMap,
-    AppJson(body): AppJson<serde_json::Value>,
+    body: Bytes,
 ) -> Response {
-    run_chat(state, rctx, headers, body, from_openai_chat, "external").await
+    let peer = peer.0;
+    run_chat(
+        state,
+        rctx,
+        headers,
+        peer,
+        body,
+        from_openai_chat,
+        "external",
+    )
+    .await
 }
 
 async fn responses_chat<C: Cache, D: ProviderPorts>(
     State(state): State<Arc<AppState<C, D>>>,
     Extension(rctx): Extension<RequestContext>,
+    peer: PeerIp,
     headers: HeaderMap,
-    AppJson(body): AppJson<serde_json::Value>,
+    body: Bytes,
 ) -> Response {
-    run_chat(state, rctx, headers, body, from_responses, "external").await
+    let peer = peer.0;
+    run_chat(state, rctx, headers, peer, body, from_responses, "external").await
 }
 
 async fn anthropic_chat<C: Cache, D: ProviderPorts>(
     State(state): State<Arc<AppState<C, D>>>,
     Extension(rctx): Extension<RequestContext>,
+    peer: PeerIp,
     headers: HeaderMap,
-    AppJson(body): AppJson<serde_json::Value>,
+    body: Bytes,
 ) -> Response {
+    let peer = peer.0;
     run_chat(
         state,
         rctx,
         headers,
+        peer,
         body,
         from_anthropic_messages,
         "external",
@@ -1476,7 +1570,8 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
     state: Arc<AppState<C, D>>,
     rctx: RequestContext,
     headers: HeaderMap,
-    payload: serde_json::Value,
+    peer: Option<IpAddr>,
+    raw_body: Bytes,
     translate: Translator,
     // `external` for the public edge, `internal` for `/api/v1/gateway/chat`
     // (`_shared.py:639,707` guardrail source parity).
@@ -1484,15 +1579,21 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
 ) -> Response {
     let started = Instant::now();
     let request_id = rctx.request_id.clone();
-    // Ingress translation first (422 on shape violations, verbatim messages).
-    let t = match translate(&payload) {
-        Ok(t) => t,
-        Err(e) => return e.into_response(),
-    };
-    // 1. authenticate (invalid stays 401 verbatim; dependency outage is 503,
-    // never masked as an invalid key). `x-api-key` and Bearer share one parse.
+    // 1. authenticate first (401 before any 422; invalid stays 401 verbatim;
+    // dependency outage is 503, never masked as an invalid key). `x-api-key`
+    // and Bearer share one parse.
     let key_ctx = match authenticate_key(&state, &headers, &rctx).await {
         Ok(k) => k,
+        Err(e) => return e.into_response(),
+    };
+    // Body-shape validation after auth (422 on JSON syntax or shape
+    // violations, verbatim messages).
+    let payload = match parse_json_body(&raw_body) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let t = match translate(&payload) {
+        Ok(t) => t,
         Err(e) => return e.into_response(),
     };
     // Provider-family hint only: model identity is the catalog row UUID
@@ -1624,7 +1725,7 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
         }
     }
     // 3-7. ordered gate (winner only: reserves counters)
-    let ip = client_ip(&headers).await;
+    let ip = client_ip(&headers, peer, &trusted_proxies_raw());
     let mut prep = match enforce(
         &state,
         &key_ctx,
@@ -2351,11 +2452,9 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                 return;
             }
         };
-        let mut stream_started = false;
         loop {
             match upstream.next().await {
                 Some(Ok(chunk)) => {
-                    stream_started = true;
                     acc.absorb(&chunk);
                     if !chunk.delta.is_empty() {
                         if let Ok(mut text) = delivered.lock() {
@@ -2454,7 +2553,13 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                 None => break,
             }
         }
-        if stream_started { state.breakers.on_success(Some(&provider_key)); }
+        // F1: a successful finalize always settles the probe — an empty stream
+        // (zero chunks, no error) is still a healthy upstream interaction.
+        // Gating on delivered bytes left a half-open probe slot set forever
+        // (HalfOpen denies all later callers until reset/restart). Guarded by
+        // a Closed-state counting proxy for the same gate; the literal HalfOpen
+        // stuck-slot scenario is covered by design, not by that test.
+        state.breakers.on_success(Some(&provider_key));
         // Finalize: costing (with estimate fallback) → ledger → settle.
         let (usage, estimated) = finalize_usage(&acc, &history_text);
         let breakdown = calculate(&usage, &prep.entry_prices);
@@ -2554,8 +2659,10 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                 claim_guard.disarm();
             }
             Err(e) => {
-                // BUG-3: ledger failed ⇒ 503 terminal with NO settle; release
-                // the reservation so the estimate is refunded, and fail the claim
+                // BUG-3: ledger failed ⇒ 503 terminal with NO settle; no failure
+                // recorded — breaker keeps the success from above (a ledger
+                // outage doesn't trip the provider breaker). Release the
+                // reservation so the estimate is refunded, and fail the claim
                 // so a same-key retry executes instead of waiting then 409ing.
                 limits::record_usage(&state.cache, &prep.ctx, 0, &Decimal::ZERO,
                     &prep.provider_id, &prep.model_id, Some(&request_id), prep.org_cap.as_ref(),
@@ -3018,9 +3125,11 @@ struct ModelListView {
 async fn key_identity<C: Cache, D: ProviderPorts>(
     State(state): State<Arc<AppState<C, D>>>,
     Extension(rctx): Extension<RequestContext>,
+    peer: PeerIp,
     headers: HeaderMap,
 ) -> Response {
-    let key_ctx = match require_key(&state, &headers, &rctx).await {
+    let peer = peer.0;
+    let key_ctx = match require_key(&state, &headers, peer, &rctx).await {
         Ok(k) => k,
         Err(e) => return e.into_response(),
     };
@@ -3061,9 +3170,11 @@ async fn key_identity<C: Cache, D: ProviderPorts>(
 async fn list_models<C: Cache, D: ProviderPorts>(
     State(state): State<Arc<AppState<C, D>>>,
     Extension(rctx): Extension<RequestContext>,
+    peer: PeerIp,
     headers: HeaderMap,
 ) -> Response {
-    let key_ctx = match require_key(&state, &headers, &rctx).await {
+    let peer = peer.0;
+    let key_ctx = match require_key(&state, &headers, peer, &rctx).await {
         Ok(k) => k,
         Err(e) => return e.into_response(),
     };
@@ -3087,24 +3198,41 @@ async fn list_models<C: Cache, D: ProviderPorts>(
     }
 }
 
-async fn internal_chat<C: Cache, D: ProviderPorts>(
-    State(state): State<Arc<AppState<C, D>>>,
-    Extension(rctx): Extension<RequestContext>,
-    headers: HeaderMap,
-    AppJson(body): AppJson<serde_json::Value>,
-) -> Response {
-    // Internal `/api/v1/gateway/chat`: same pipeline, JSON outcome.
-    let model = body
+/// Internal `/api/v1/gateway/chat` outer shape → OpenAI pseudo body. Applied
+/// inside `run_chat` AFTER authentication, so no-key + any body stays 401.
+fn from_internal_chat(outer: &serde_json::Value) -> Result<TranslatedRequest, AppError> {
+    let model = outer
         .get("model")
         .and_then(|v| v.as_str())
         .unwrap_or("default/model");
-    let text = body.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    let text = outer.get("message").and_then(|v| v.as_str()).unwrap_or("");
     let pseudo = serde_json::json!({
         "model": model,
         "messages": [{"role": "user", "content": text}],
         "stream": false,
     });
-    run_chat(state, rctx, headers, pseudo, from_openai_chat, "internal").await
+    from_openai_chat(&pseudo)
+}
+
+async fn internal_chat<C: Cache, D: ProviderPorts>(
+    State(state): State<Arc<AppState<C, D>>>,
+    Extension(rctx): Extension<RequestContext>,
+    peer: PeerIp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // Internal `/api/v1/gateway/chat`: same pipeline, JSON outcome.
+    let peer = peer.0;
+    run_chat(
+        state,
+        rctx,
+        headers,
+        peer,
+        body,
+        from_internal_chat,
+        "internal",
+    )
+    .await
 }
 
 async fn not_implemented() -> Response {
@@ -3442,6 +3570,93 @@ mod tests {
         assert_eq!(parse_bearer(None, Some("")), None);
     }
 
+    fn xff_headers(value: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", value.parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn client_ip_honors_xff_only_behind_trusted_peers() {
+        // `core/sessions.py:144-162` parity: XFF only behind a trusted peer.
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let bridge: IpAddr = "172.17.0.2".parse().unwrap();
+        let public: IpAddr = "203.0.113.7".parse().unwrap();
+        // Trusted peers (loopback, docker bridge): leftmost XFF entry wins.
+        assert_eq!(
+            client_ip(&xff_headers("1.2.3.4, 5.6.7.8"), Some(loopback), ""),
+            Some("1.2.3.4".into())
+        );
+        assert_eq!(
+            client_ip(&xff_headers("1.2.3.4"), Some(bridge), ""),
+            Some("1.2.3.4".into())
+        );
+        // Forged XFF from an untrusted peer is ignored: the peer itself is used.
+        assert_eq!(
+            client_ip(&xff_headers("1.2.3.4"), Some(public), ""),
+            Some("203.0.113.7".into())
+        );
+        // ... unless the peer is listed in TRUSTED_PROXIES (IP or CIDR).
+        assert_eq!(
+            client_ip(&xff_headers("1.2.3.4"), Some(public), "203.0.113.0/24"),
+            Some("1.2.3.4".into())
+        );
+        assert_eq!(
+            client_ip(
+                &xff_headers("1.2.3.4"),
+                Some(public),
+                "198.51.100.9, 203.0.113.7"
+            ),
+            Some("1.2.3.4".into())
+        );
+        // No peer (tests/proxy misconfig): never elect XFF — fail closed.
+        assert_eq!(client_ip(&xff_headers("1.2.3.4"), None, ""), None);
+        assert_eq!(client_ip(&HeaderMap::new(), None, ""), None);
+        // No XFF: the peer itself (or nothing).
+        assert_eq!(
+            client_ip(&HeaderMap::new(), Some(public), ""),
+            Some("203.0.113.7".into())
+        );
+        // Blank/whitespace XFF never becomes an identity.
+        assert_eq!(
+            client_ip(&xff_headers("   "), Some(loopback), ""),
+            Some("127.0.0.1".into())
+        );
+        // Identities clip at 64 code points like Python's `[:64]`.
+        let long = format!("{}, 9.9.9.9", "a".repeat(100));
+        let got = client_ip(&xff_headers(&long), Some(loopback), "").unwrap();
+        assert_eq!(got.chars().count(), 64);
+    }
+
+    #[test]
+    fn peer_trust_matches_python_oracle() {
+        // `core/sessions.py:124-141`: loopback/private default, configured
+        // nets, unparsable never trusted.
+        for peer in [
+            "127.0.0.1",
+            "::1",
+            "10.0.0.5",
+            "172.17.0.2",
+            "192.168.1.10",
+            "fd00::1",
+        ] {
+            let addr: IpAddr = peer.parse().unwrap();
+            assert!(peer_trusted(&addr, ""), "{peer} is trusted by default");
+        }
+        for peer in ["203.0.113.7", "8.8.8.8", "2001:db8::1"] {
+            let addr: IpAddr = peer.parse().unwrap();
+            assert!(!peer_trusted(&addr, ""), "{peer} is untrusted");
+            assert!(
+                peer_trusted(&addr, "203.0.113.0/24, 8.8.8.8, 2001:db8::/32"),
+                "{peer} is trusted when listed"
+            );
+        }
+        // Unparsable TRUSTED_PROXIES entries never match (warn-free here;
+        // Python logs a warning — same fail-closed shape).
+        let addr: IpAddr = "203.0.113.7".parse().unwrap();
+        assert!(!peer_trusted(&addr, "banana, 999.999.0.0/99"));
+    }
+
     #[tokio::test]
     async fn reservation_guard_refunds_once_on_drop_and_never_another_requests() {
         // Disconnect backstop: drop refunds exactly once, and the refund is
@@ -3695,6 +3910,34 @@ mod tests {
             ..block
         }])
         .is_ok());
+    }
+    #[test]
+    fn post_local_remote_kind_degrades_per_failure_action() {
+        // `remote:<kind>` categories stay remote: the in-process stub always
+        // fails, so a remote-kind post policy blocks iff
+        // `failure_action == block`; otherwise fail-open
+        // (`fallback_continued` — post never raises).
+        let blocking = PolicyView {
+            name: "laya".into(),
+            enforcement: "block".into(),
+            failure_action: "block".into(),
+            stage: "post".into(),
+            severity: "high".into(),
+            categories: Some(vec!["remote:laya".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            guardrail_post_local(std::slice::from_ref(&blocking), "hello world", None),
+            "blocked"
+        );
+        let open = PolicyView {
+            failure_action: "allow".into(),
+            ..blocking.clone()
+        };
+        assert_eq!(
+            guardrail_post_local(std::slice::from_ref(&open), "hello world", None),
+            "fallback_continued"
+        );
     }
     #[test]
     fn provider_hint_maps_to_provider_type_or_is_omitted() {
@@ -4118,5 +4361,87 @@ mod tests {
         let line = format_access_log("id", "GET", uri.path(), 200, 1.0);
         assert!(!line.contains("secret"));
         assert!(line.contains("/v1/chat/completions"));
+    }
+
+    #[tokio::test]
+    async fn empty_stream_still_settles_the_breaker_probe() {
+        // F1: Closed-state counting proxy for the same gate — an empty
+        // stream (zero chunks, no error) is a healthy upstream interaction,
+        // so finalize settles success even with no delivered bytes; gating on
+        // bytes left the probe slot set forever. The literal HalfOpen
+        // stuck-slot scenario is covered by design, not by this test.
+        use crate::providers::TestPorts;
+        use crate::store::MemoryCache;
+        use std::sync::Arc;
+        let provider_key = "p:m";
+        let ports = TestPorts {
+            invoke: crate::upstream::StubUpstream::with_chunks(vec![]),
+            ..Default::default()
+        };
+        let state = Arc::new(AppState {
+            cache: MemoryCache::new(),
+            deps: ports,
+            breakers: Breakers::new(),
+            config: Arc::new(crate::config::tests::test_settings()),
+        });
+        // Four pre-failures: Closed, one short of the 5-trip threshold. The
+        // discriminator: without the settle the fifth failure below trips
+        // Open (allow false); with it the empty success reset to 0 (allow
+        // true). Public API only — HalfOpen internals stay breaker-private.
+        for _ in 0..4 {
+            state.breakers.on_failure(
+                Some(provider_key),
+                Some(&crate::error::AppError::timeout("t")),
+            );
+        }
+        assert!(state.breakers.allow(Some(provider_key)));
+        let prep = Prepared {
+            ctx: reservation_ctx(),
+            bearer_key_id: "k1".into(),
+            provider_id: "p".into(),
+            model_id: "m".into(),
+            model_identifier: "openai/test".into(),
+            entry_model_id: "test".into(),
+            entry_provider_label: "openai".into(),
+            entry_prices: Default::default(),
+            pricing_pin: None,
+            priced: false,
+            org_cap: None,
+            invoke: crate::upstream::InvokeRequest {
+                endpoint: "/v1/chat/completions".into(),
+                model_identifier: "openai/test".into(),
+                stream: true,
+                ..Default::default()
+            },
+            history_text: "hi".into(),
+            source: "external".into(),
+            session_key: None,
+        };
+        let rctx =
+            crate::request_context::from_headers(&HeaderMap::new(), "gateway/0.1.0", 120_000);
+        let resp = stream_chat(
+            state.clone(),
+            prep,
+            None,
+            5.0,
+            provider_key,
+            rctx,
+            Instant::now(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Drain the SSE body: the settle runs inside the generator as it polls.
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(!bytes.is_empty(), "open + close frames still emitted");
+        state.breakers.on_failure(
+            Some(provider_key),
+            Some(&crate::error::AppError::timeout("t")),
+        );
+        assert!(
+            state.breakers.allow(Some(provider_key)),
+            "empty successful stream must settle the breaker (F1 probe wedge)"
+        );
     }
 }

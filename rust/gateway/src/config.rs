@@ -179,6 +179,47 @@ pub fn validate_prod_secrets(
     Ok(())
 }
 
+/// `SPEND_SNAPSHOT_URL` shape: a trimmed `http(s)://` endpoint serving
+/// `GET /internal/v1/spend-snapshot`. Unset/empty stays legal (pre-cutover
+/// Valkey fallback); a set-but-malformed value warns at startup and fails the
+/// spend gate closed with 503 at first use (never panic, never silent
+/// fallback). The URL carries no secret material, but the value is still
+/// never echoed.
+pub fn is_valid_spend_snapshot_url(url: &str) -> bool {
+    // m1: scheme match is case-insensitive (`HTTP://` accepted).
+    let text = url.trim().to_lowercase();
+    let rest = text
+        .strip_prefix("http://")
+        .or_else(|| text.strip_prefix("https://"));
+    match rest {
+        Some(after) => !after.is_empty() && !after.chars().any(char::is_whitespace),
+        None => false,
+    }
+}
+
+/// Fail-closed gate for `SPEND_SNAPSHOT_URL` (existing `validate_*` style:
+/// `Result<(), String>`, actionable message, never echoes the value, never
+/// panics). `None`/blank ⇒ `Ok` (Valkey fallback stays legal pre-cutover);
+/// malformed ⇒ `Err` (warn-at-startup + fail-closed-503-at-first-use via
+/// `SpendSource::Misconfigured`; NOT wired into `Settings::validate`).
+/// m4 debt: true boot-refusal needs a Settings field + coordinated
+/// tests/api.rs:22 update (main.rs + Settings::validate untouched here).
+pub fn validate_spend_snapshot_url(raw: Option<&str>) -> Result<(), String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(()),
+        Some(url) if is_valid_spend_snapshot_url(url) => Ok(()),
+        Some(_) => Err(
+            "SPEND_SNAPSHOT_URL is invalid: expected an http(s) URL for the \
+             platform-workspace spend-snapshot endpoint (e.g. \
+             http://platform-workspace:8000/internal/v1/spend-snapshot). Unset it \
+             for the pre-cutover Valkey fallback, or set a valid URL. The \
+             gateway logs a warning at startup and the spend gate fails closed \
+             503 until it is unset or fixed."
+                .to_string(),
+        ),
+    }
+}
+
 /// Expected `INTERNAL_SERVICE_TOKEN` shape, mirroring Python
 /// (`core/config.py::_INTERNAL_SERVICE_TOKEN_FORMAT_HINT`): 32-byte hex.
 pub const SERVICE_TOKEN_FORMAT_HINT: &str = "32-byte hex (64 hex characters)";
@@ -215,7 +256,7 @@ pub fn validate_service_token_format(internal_service_token: &str) -> Result<(),
 /// (`Settings::from_env`), so field-nonempty "wired" detection is always true
 /// and cannot tell operator-wired from default;
 /// (2) env-presence detection would misfire on the shipped compose wiring,
-/// which hardcodes all three URLs into `gateway-rs` while leaving the token
+/// which hardcodes all three URLs into `gateway` while leaving the token
 /// blank by default (`docker-compose.yml:148-152`) — porting it would refuse
 /// dev boot and break the documented BUG-1 contract (empty token legal
 /// off-prod, per-request 503).
@@ -619,6 +660,52 @@ pub(crate) mod tests {
                 "http://127.0.0.1:3000".to_string(),
                 "http://172.17.0.1:3000".to_string(),
             ]
+        );
+    }
+    #[test]
+    fn spend_snapshot_url_validation_matrix() {
+        // Unset/blank/whitespace-only ⇒ Ok (pre-cutover Valkey fallback stays legal).
+        for raw in [None, Some(""), Some("   "), Some(" \t\n ")] {
+            assert!(
+                validate_spend_snapshot_url(raw).is_ok(),
+                "raw {raw:?} stays legal"
+            );
+        }
+        // http/https with a host ⇒ Ok (scheme match is case-insensitive, m1).
+        for raw in [
+            "http://platform-workspace:8000/internal/v1/spend-snapshot",
+            "https://broker.internal/spend-snapshot",
+            "HTTP://broker.internal/spend-snapshot",
+            "  https://broker.internal/spend  ",
+        ] {
+            assert!(is_valid_spend_snapshot_url(raw), "{raw:?} is valid");
+            assert!(
+                validate_spend_snapshot_url(Some(raw)).is_ok(),
+                "{raw:?} stays legal"
+            );
+        }
+        // Wrong scheme, bare host, empty-after-scheme, embedded whitespace ⇒ Err.
+        for raw in [
+            "ftp://canary-xyz-999.internal/spend",
+            "platform-workspace:8000/internal/v1/spend-snapshot",
+            "http://",
+            "https://",
+            "http://broker.internal/spend snapshot",
+            "http://broker.internal/	tab",
+        ] {
+            assert!(!is_valid_spend_snapshot_url(raw), "{raw:?} is malformed");
+            assert!(
+                validate_spend_snapshot_url(Some(raw)).is_err(),
+                "{raw:?} must fail closed"
+            );
+        }
+        // The refusal never echoes the value (canary token must not appear).
+        let err = validate_spend_snapshot_url(Some("ftp://canary-xyz-999.internal/spend"))
+            .expect_err("malformed URL must fail");
+        assert!(!err.contains("canary-xyz-999"), "echoed the value: {err}");
+        assert!(
+            err.contains("SPEND_SNAPSHOT_URL"),
+            "names the variable: {err}"
         );
     }
     pub fn test_settings() -> Settings {

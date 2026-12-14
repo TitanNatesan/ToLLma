@@ -49,10 +49,17 @@ def require_owned_key(
     *,
     with_rules: bool = False,
 ) -> ApiKey:
-    """Owned, live key or ``NotFoundError`` (cross-owner access is never a 403)."""
+    """Owned, live *personal* key or ``NotFoundError``.
+
+    Org keys (``org_id`` set) never match here, even for the assignee — they
+    resolve via ``api.keys.organization_service.get_org_key``, which enforces
+    ACTIVE membership (suspended/ex-members denied). Cross-owner access is
+    never a 403.
+    """
     stmt = select(ApiKey).where(
         ApiKey.id == key_id,
         ApiKey.user_id == user_id,
+        ApiKey.org_id.is_(None),
         ApiKey.is_deleted.is_(False),
     )
     if with_rules:

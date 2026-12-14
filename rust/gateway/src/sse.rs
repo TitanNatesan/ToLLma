@@ -53,6 +53,9 @@ impl ChatStreamIds {
 
 fn delta_choice(ids: &ChatStreamIds, text: &str) -> String {
     // Field order mirrors the Python `_delta` openai branch exactly.
+    // UTF-8 DELTA (emission site): Python `json.dumps` escapes non-ASCII
+    // (`\uXXXX`); `serde_json::to_string` below emits raw UTF-8. The bytes
+    // differ, the parsed value is identical and `serde_json`-parseable.
     let payload = format!(
         "{{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}",
         ids.stream_id, ids.created, ids.model,
@@ -102,7 +105,11 @@ pub fn openai_close(ids: &ChatStreamIds, tokens: &UsageTokens, total: i64) -> Ve
 
 /// Terminal tool_calls chunk (`finish_reason` normalized: `tool_use`→`tool_calls`).
 pub fn openai_tool_close(ids: &ChatStreamIds, finish_reason: Option<&str>) -> String {
-    let mut reason = finish_reason.unwrap_or("tool_calls");
+    // Python `result.finish_reason or "tool_calls"`: blank behaves as absent.
+    let mut reason = match finish_reason {
+        Some(r) if !r.is_empty() => r,
+        _ => "tool_calls",
+    };
     if reason == "tool_use" {
         reason = "tool_calls";
     }
@@ -292,6 +299,124 @@ mod tests {
             payload["choices"][0]["message"]["tool_calls"][0]["id"],
             "c9"
         );
+    }
+    #[test]
+    fn termination_is_exactly_once_per_format() {
+        // OpenAI: terminal usage chunk, then exactly one [DONE].
+        let mut f = StreamFormatter::with_ids(StreamFormat::Openai, "s", "i", "m", 1);
+        let t = UsageTokens {
+            prompt: 10,
+            completion: 5,
+            ..Default::default()
+        };
+        let close = f.close_frames(&t, 15, "hi", &[], Some("stop"));
+        assert_eq!(close.len(), 2);
+        assert_eq!(close[1], "data: [DONE]\n\n");
+        assert_eq!(
+            close
+                .iter()
+                .filter(|c| c.as_str() == "data: [DONE]\n\n")
+                .count(),
+            1
+        );
+        // OpenAI errors also terminate with exactly one [DONE].
+        let err = f.error_frames("PROVIDER_ERROR", "boom");
+        assert_eq!(err.len(), 2);
+        assert_eq!(err[1], "data: [DONE]\n\n");
+        // Anthropic: message_stop last, never [DONE].
+        let mut f = StreamFormatter::with_ids(StreamFormat::Anthropic, "s", "i", "m", 1);
+        let close = f.close_frames(&t, 15, "hi", &[], Some("end_turn"));
+        assert!(close.iter().all(|c| c != "data: [DONE]\n\n"));
+        assert!(close.last().unwrap().contains("message_stop"));
+        let err = f.error_frames("PROVIDER_ERROR", "boom");
+        assert_eq!(err.len(), 1);
+        // Responses: response.completed last, never [DONE].
+        let mut f = StreamFormatter::with_ids(StreamFormat::Responses, "s", "i", "m", 1);
+        let close = f.close_frames(&t, 15, "hi", &[], Some("stop"));
+        assert!(close.iter().all(|c| c != "data: [DONE]\n\n"));
+        assert!(close.last().unwrap().contains("response.completed"));
+        // Mid-stream failure after delivered bytes: interrupt envelope first,
+        // then the per-format error frame (Python `_stream_chat` except path).
+        let frames = [
+            interrupted_frame(Some("req-1")),
+            f.error_frames("TIMEOUT", "slow").pop().unwrap(),
+        ];
+        assert!(frames[0].contains("interrupted"));
+        assert!(!frames[1].contains("interrupted"));
+    }
+    #[test]
+    fn blank_and_tool_use_finish_reasons_fall_back() {
+        let ids = ChatStreamIds {
+            stream_id: "x".into(),
+            model: "m".into(),
+            created: 1,
+        };
+        // Python `result.finish_reason or "tool_calls"` + tool_use normalization.
+        for reason in [None, Some(""), Some("tool_use"), Some("tool_calls")] {
+            let frame = openai_tool_close(&ids, reason);
+            assert!(frame.contains("\"tool_calls\""), "reason={reason:?}");
+        }
+        // Duplicate site (`close_frames` OpenAI branch): blank ⇒ fallback
+        // with non-empty tool_blocks, so the tool-close chunk is exercised.
+        let mut f = StreamFormatter::with_ids(StreamFormat::Openai, "s", "i", "m", 1);
+        f.tool_frames(&serde_json::json!({"index": 0, "id": "c1", "name": "fn"}));
+        let t = UsageTokens::default();
+        let close = f.close_frames(
+            &t,
+            0,
+            "",
+            &[serde_json::json!({"id": "c1", "name": "fn", "arguments": ""})],
+            Some(""),
+        );
+        assert!(close[0].contains("\"tool_calls\""), "blank close reason");
+    }
+    #[test]
+    fn openai_tool_frames_omit_blank_name() {
+        // Python `if delta.get("name")`: "" carries no name key.
+        let mut f = StreamFormatter::with_ids(StreamFormat::Openai, "s", "i", "m", 1);
+        let frames = f.tool_frames(
+            &serde_json::json!({"index": 0, "id": "c1", "name": "", "arguments_delta": "{\"a\":1}"}),
+        );
+        assert_eq!(frames.len(), 1);
+        let body = frames[0]
+            .strip_prefix("data: ")
+            .unwrap()
+            .strip_suffix("\n\n")
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        let function = &v["choices"][0]["delta"]["tool_calls"][0]["function"];
+        assert!(
+            function.get("name").is_none(),
+            "blank name omitted: {function}"
+        );
+        assert_eq!(function["arguments"], "{\"a\":1}");
+    }
+    #[test]
+    fn non_ascii_delta_round_trips_parseable() {
+        // UTF-8 DELTA: serde emits raw UTF-8 (Python emits \uXXXX); the frame
+        // must parse back to the exact text with compact separators.
+        let ids = ChatStreamIds {
+            stream_id: "chatcmpl-abc".into(),
+            model: "m".into(),
+            created: 1700000000,
+        };
+        let text = "héllo 🌍";
+        let frame = openai_delta(&ids, text);
+        // Split multi-byte chars stay intact: byte-split + rejoin is lossless.
+        let bytes = frame.as_bytes();
+        let mid = bytes.len() / 2;
+        let (a, b) = (bytes[..mid].to_vec(), bytes[mid..].to_vec());
+        let mut rejoined = a;
+        rejoined.extend_from_slice(&b);
+        assert_eq!(String::from_utf8(rejoined).unwrap(), frame);
+        let body = frame
+            .strip_prefix("data: ")
+            .unwrap()
+            .strip_suffix("\n\n")
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["choices"][0]["delta"]["content"], text);
+        assert!(!body.contains("\": "));
     }
     #[test]
     fn tool_use_normalized_to_tool_calls() {
@@ -486,6 +611,9 @@ impl StreamFormatter {
                 self.tool_blocks[pos].id = id.into();
             }
         }
+        // String-only scope: a non-string `name` is dropped where Python
+        // truthiness (`if delta.get("name")`) would emit it verbatim; every
+        // string case (incl. `""` ⇒ skip) matches exactly.
         if let Some(name) = delta.get("name").and_then(|v| v.as_str()) {
             if !name.is_empty() && self.tool_blocks[pos].name.is_empty() {
                 self.tool_blocks[pos].name = name.into();
@@ -503,10 +631,17 @@ impl StreamFormatter {
                         entry.push_str(&format!(r#","id":{id}"#, id = esc(id)));
                     }
                 }
-                if !args.is_empty() || delta.get("name").and_then(|v| v.as_str()).is_some() {
+                // String-only scope (see above): non-string `name`/`id` are
+                // dropped; Python would emit truthy non-strings verbatim.
+                // String cases — incl. `""` ⇒ omitted — match exactly.
+                let name = delta
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|n| !n.is_empty());
+                if !args.is_empty() || name.is_some() {
                     let mut function = String::from("{");
                     let mut parts = vec![];
-                    if let Some(name) = delta.get("name").and_then(|v| v.as_str()) {
+                    if let Some(name) = name {
                         parts.push(format!(r#""name":{}"#, esc(name)));
                     }
                     if !args.is_empty() {
@@ -626,10 +761,16 @@ impl StreamFormatter {
                 };
                 let mut frames = vec![];
                 if !self.tool_blocks.is_empty() {
-                    let mut reason = finish_reason.unwrap_or("tool_calls");
-                    if reason == "tool_use" {
-                        reason = "tool_calls";
-                    }
+                    // Python `result.finish_reason or "tool_calls"`: blank ⇒ fallback.
+                    let reason = match finish_reason {
+                        Some(r) if !r.is_empty() => r,
+                        _ => "tool_calls",
+                    };
+                    let reason = if reason == "tool_use" {
+                        "tool_calls"
+                    } else {
+                        reason
+                    };
                     frames.push(openai_tool_close(&ids, Some(reason)));
                 }
                 frames.extend(openai_close(&ids, tokens, total));

@@ -20,7 +20,7 @@ from tollms.models.message import MessageStatus
 from tollms.services import generation as generation_engine
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.manager import cache_get_sync
-from tollms.services.gateway.adapters.base import BaseProviderAdapter, StreamChunk
+from tollms.services.adapters.base import BaseProviderAdapter, StreamChunk
 
 
 class SlowAdapter(BaseProviderAdapter):
@@ -537,7 +537,7 @@ def test_failed_streaming_prefers_provider_reported_usage(
     db: Session, provider_factory, model_factory, monkeypatch, maker
 ) -> None:
     """Usage events received before the failure win over text estimates."""
-    from tollms.services.gateway.adapters.base import StreamChunk
+    from tollms.services.adapters.base import StreamChunk
 
     p = provider_factory("RepP")
     m = model_factory(p["id"])
@@ -623,7 +623,7 @@ def test_failed_partial_output_bills_estimated_budget() -> None:
     from tollms.services import generation as gen_engine
     from tollms.services.api_keys.keys import KeyContext, KeyPolicy
     from tollms.services.gateway import limits
-    from tollms.services.gateway.adapters.base import ChatResult
+    from tollms.services.adapters.base import ChatResult
     from tollms.services.gateway.costing import CostBreakdown, UsageTokens
 
     ctx = KeyContext(

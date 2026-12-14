@@ -1,221 +1,265 @@
-# ToLLma Target Architecture
+# ToLLma Target Architecture (BUILD-B)
 
-- Date: 2026-12-08 · Branch: `rust-dev` · Lane: migration-reports (`general`)
-- Method: direct file reads only. No mutating command was run. **VERIFIED** = read from code/compose in this lane; **UNKNOWN** = not verifiable from files.
-- This document records and consolidates decisions already made. It does **not** re-decide them: the decision record is `docs/migration/architecture/ADR/ADR-01.md` … `ADR-15-s4-base-url-rename.md`, plus the audit set in `docs/architecture/audit/`. Code wins over prose on conflict.
-- Companion: `docs/architecture/FINAL_CODEBASE_ARCHITECTURE_AUDIT.md` (current state).
+- Status: **TARGET** — desired end-state, not current behavior. Current behavior lives in
+  `docs/architecture/TOLLMA_SERVICE_CONNECTION_ARCHITECTURE.md` (do not edit that file).
+  Every section below is labeled **TARGET** unless it cites current evidence as its baseline.
+- Baseline verified against: `docker-compose.yml` (14 services, loopback ports),
+  `backend/apps/gateway_app/main.py`, `backend/apps/platform_app/main.py`,
+  `backend/apps/runtime_app/main.py`, `backend/src/tollms/services/clients/transport.py`,
+  `rust/gateway/src/main.rs` (25s drain), `rust/gateway/src/upstream.rs` (SSE cap),
+  `backend/src/tollms/services/outbox/relay.py`,
+  `backend/src/tollms/services/prompt_logging/queue.py`,
+  `backend/src/tollms/services/kb/ingestion.py`,
+  `docs/architecture/API_CONTRACTS.md` (24 schemas),
+  `docs/architecture/SERVICE_OWNERSHIP.md` (legacy inventory — distinct from
+  `TOLLMA_SERVICE_OWNERSHIP.md`), `docs/architecture/DATA_OWNERSHIP.md`
+  (legacy inventory — distinct from `TOLLMA_DATA_OWNERSHIP.md`).
+- Rule: **no new services, no new infra, no compose edits, no prod claims.**
+  A new service appears below ONLY with a demonstrated gap — none is demonstrated,
+  so none appears.
 
-## 1. Principles
+Legend: `[T]` = target (not yet cut over) · `[C]` = current (verified) · `---` = live call ·
+`-.->` = CUTOVER-only HTTP (same-process fallback today).
 
-1. **Strangle, never rewrite.** Each extraction is independently shippable and reversible (`docs/architecture/audit/MIGRATION_ROADMAP.md:3-4,55-58`).
-2. **Four logical services, three deployables + sidecars.** S1 edge, S2 provider runtime, S3+S4 platform-workspace (`ADR-14.md:5`).
-3. **Language follows the workload.** Rust only at the edge (`ADR-01.md:7`); adapters, platform and workspace stay Python (`ADR-09.md:6`; `docs/architecture/audit/RUST_VS_PYTHON_ASSESSMENT.md:109-121`).
-4. **One owner per table; the edge never writes owner tables.** Ledger via synchronous append API, events only for derived views (`ADR-04.md:6`).
-5. **Fail polarity is preserved exactly**, never relaxed during a split (`ADR-13.md:6`).
-6. **REST+JSON first**; gRPC only on proven need (`ADR-05.md:6`). Deadline/cancel travel as headers (`ADR-06.md:6`).
-7. **No new infrastructure without evidence**: Valkey Streams before NATS (`ADR-07.md:6`), no Kubernetes or mesh (`ADR-10.md:7`).
-8. **Vector store stays Qdrant**, never pgvector (`docs/architecture/audit/TECH_STACK_RECOMMENDATION.md:54`).
+## 1. Hybrid Python/Rust strategy — why (TARGET decision, recorded)
 
-## 2. Target architecture (ASCII)
+- **Rust at the edge only (S1).** Highest fan-out, stateless-except-Valkey,
+  money/security-critical path (auth → reserve → invoke → settle). Tokio + Axum +
+  reqwest + redis gives bounded drain, cheap concurrency, no per-request PG.
+- **Python everywhere else.** Provider adapters are five tested wire protocols
+  (OpenAI/Anthropic/Gemini/Vertex/Bedrock+CUSTOM) — largest port cost, least gain.
+  Platform/workspace is CRUD-heavy with no CPU pressure. Sidecars are
+  ecosystem-bound (sentence-transformers, PaddleOCR, checkpoint inference).
+- **Strangle, never rewrite.** Each extraction independently shippable and
+  reversible; rollback is a compose/env change, never a data migration.
 
+## 2. TARGET C4 — service responsibilities
+
+```mermaid
+flowchart TB
+    subgraph EDGE["S1 edge [T] Rust gateway = prod edge"]
+        GWRS["gateway-rs<br/>Axum chat-first edge<br/>Valkey-only, no PG/Qdrant/S3"]
+    end
+    subgraph LEGACY["S1 legacy [C] gateway-python-legacy = prod edge until cutover"]
+        GWPY["gateway-py :8101<br/>health + public + gateway/chat + attachments<br/>owns stale-generation sweep"]
+    end
+    subgraph RUNTIME["S2 provider-runtime [C code / T wiring]"]
+        RUN["provider-runtime :8102<br/>invoke + probe only<br/>Valkey-only lifespan"]
+    end
+    subgraph PLAT["S3+S4 platform-workspace [C+T] one process"]
+        PLW["platform-workspace :8000<br/>owns schedulers + outbox-relay + KB-ingest + purge"]
+    end
+    subgraph SIDE["Sidecars [C, unchanged]"]
+        EMBD["embd :8002 router"]
+        TEI["tei :80 exec behind embd"]
+        OCR["ocr :8003 extract"]
+        LAYA["laya :8001 guardrail eval"]
+        QD["Qdrant :6333 vectors"]
+    end
+    subgraph DATA["Data [C, unchanged]"]
+        PG["Postgres :5432 system of record"]
+        VAL["Valkey :6379 cache/locks/stream"]
+    end
+    GWRS -- "[T] POST /internal/v1/invoke<br/>JWT-or-token" --> RUN
+    GWRS -- "[T] broker + catalog seams<br/>JWT-or-token" --> PLW
+    GWPY -.->"[T CUTOVER] same internal set<br/>same-process fallback today" --> RUN
+    GWPY -.->"[T CUTOVER] platform+workspace seams" --> PLW
+    RUN -- "[T] credential resolve/redeem<br/>runtime-only N-01" --> PLW
+    PLW --> PG
+    PLW --> VAL
+    GWPY --> PG
+    GWRS --> VAL
+    RUN --> VAL
+    PLW --> EMBD --> TEI
+    PLW --> OCR
+    PLW --> LAYA
+    PLW --> QD
 ```
-                         ┌────────────────────────────────────────────────┐
-  SDK / API-key clients ─┤ S1 gateway (Rust: Axum/Tokio/Tower/reqwest)    │  public /v1
-  Next.js frontend ──────┤ today: gateway-python-legacy (FastAPI)         │  /api/v1/gateway, /api/v1/chat
-                         └───────┬───────────────────────┬────────────────┘
-                                 │                       │
-                   POST /internal/v1/invoke      /internal/v1/{key-context, spend-snapshot,
-                                 │                 ledger-append, guardrail-eval,
-                                 ▼                 model-entry, summarize, ...}
-                         ┌───────────────┐       ┌───────────────────────────────────┐
-                         │ S2            │       │ S3 + S4                           │
-                         │ provider-     │       │ platform-workspace (one           │
-                         │ runtime (Py)  │       │ deployable; S3 platform +         │
-                         │ adapters,     │       │ S4 workspace/intelligence)        │
-                         │ translators,  │       │ APScheduler jobs + model sync     │
-                         │ dispatch      │       └───┬───────────┬───────────┬───────┘
-                         └──────┬────────┘           │           │           │
-                                │                 postgres     valkey      qdrant
-                                ▼                (schemas:    (key-prefix  (S4-owned
-                         provider APIs            gateway/      ownership)   vectors)
-                         (OpenAI-compatible,      platform/
-                          Anthropic, Gemini/      workspace
-                          Vertex, Bedrock)        target)
-                                                     │
-                              ┌──────────────────────┼──────────────────────┐
-                              ▼                      ▼                      ▼
-                         embd :8002             ocr :8003               laya :8001
-                              │
-                              ▼
-                         tei :80 (pinned digest, internal only)
+
+### 2.1 S1 Rust gateway (TARGET prod edge)
+
+- **Scope:** chat-first edge. Public `/v1/*` key-auth API + in-app
+  `/api/v1/gateway/*`, `/api/v1/chat/*` (stream/reattach/cancel/status/by-client),
+  pickers, attachments uplink. Images/video stay `422 not_implemented` until a
+  demonstrated need (no scope growth by default).
+- **Statelessness:** Valkey-only (`limits` + `idempotency` + spend-fallback keys).
+  No PG engine, no Qdrant, no S3. No sqlx/diesel.
+- **Auth:** service JWT (HS256, 60s TTL/leeway) **or** `INTERNAL_SERVICE_TOKEN`
+  Bearer / `X-Internal-Token`, plus `X-Request-ID` match gate,
+  `X-Deadline-Ms`, `X-Service-Name/Version` headers (`transport.py`, `internal_auth.py`).
+- **Seams:** broker (`key-context`, `spend-snapshot`, `budget-reserve|settle|refund`,
+  `pool-check`, `credential-mint`, `ledger-append api_request_logs`,
+  `prompt-log-append`) + catalog (`model-entry`, `model-list`, `pricing-snapshot`,
+  `ledger-append request_logs/messages`, `guardrail-eval`, `summarize`).
+- **SSE caps:** `MAX_SSE_FRAME_BYTES` 256 KiB (`upstream.rs:436`); terminal
+  `usage` drained to end-of-stream; non-stream path collects JSON.
+- **Readiness gate [T]:** startup probe gate — serve only after platform +
+  provider report healthy (`depends_on` already encodes this in compose for the
+  shadow; cutover keeps the gate, never weakens it).
+- **Drain [C]:** 25s `SHUTDOWN_DRAIN_TIMEOUT` under 30s `stop_grace_period`
+  (`rust/gateway/src/main.rs:45-47`). In-flight SSE cancels on drain expiry;
+  settle-after-shutdown is best-effort.
+
+### 2.2 S1 legacy Python gateway (CURRENT prod edge, TARGET rollback)
+
+- **Mounts ONLY:** `health` + `public_gateway` + `gateway/gateway_chat` +
+  `attachments` (`backend/apps/gateway_app/main.py:30-35,140-144`). No KB,
+  no Qdrant data path (its `depends_on qdrant` is boot-ordering only).
+- **Owns:** stale-generation sweep (`QUEUED/RUNNING → FAILED` on restart) +
+  non-durable active-state clear + promptlog writer thread. Schedulers are
+  explicitly NOT started here.
+- **TARGET:** stays the rollback edge through cutover; retires only on Rust
+  parity gates (route parity per `API_CONTRACTS.md §1`, incl. `x-api-key`,
+  `/v1/me`, `/v1/models`, stream/cancel/reattach, media bytes, video-path choice).
+
+### 2.3 S3+S4 platform-workspace (CURRENT one process, TARGET stays one process)
+
+- **Owns:** all schedulers (jobs ×9 + model-repo 6h sync), outbox-relay thread,
+  KB-ingest worker thread, KB purge backends — and **runs** (not owns) the
+  promptlog writer queue (`platform_app/main.py:105-127`; `api/lifespan.py`;
+  both gateways enqueue via the workspace client per `SERVICE_OWNERSHIP.md:45`).
+- **Gateway-OWNED mounts marked for removal post-cutover [T]:**
+  `gateway_router`, `chat_router`, `public_gateway_router`
+  (`platform_app/main.py:44-45,62,189-190,208`) serve only bootability today;
+  delete from this app after edge cutover. No behavior change before then.
+- **Split rule:** S3+S4 stay one deployable — no S3/S4 physical split without a
+  demonstrated trigger (deploy cadence or team size). No decision taken now.
+
+### 2.4 S2 provider-runtime (TARGET zero-engine)
+
+- **Owns:** `POST /internal/v1/invoke` (unary + SSE) + `/probe`, `GET /health/live|ready`.
+  Lifespan is Valkey-only (probe-cache); no schedulers, no generation state
+  (`runtime_app/main.py:1-11,41-50`).
+- **Credentials [T]:** redeem/resolve `credential_ref` via platform
+  (`credential/resolve`, `credential/redeem`, runtime-only N-01 gate). Same-process
+  `LocalCredentialProvider` borrow (`db/session.py`, `runtime_app/main.py:1-11`)
+  is deleted at CUTOVER — afterwards this service opens **zero DB connections**.
+- **Timeouts:** invoke = `min(X-Deadline-Ms, family)` (120/120/180/300s);
+  unary internal reads/appends keep the **50s SLO** (`transport.py:38`).
+
+## 3. Background workers (TARGET contracts)
+
+| Worker (owner: platform-workspace, gateway owns sweep only) | TARGET contract |
+|---|---|
+| Outbox relay | At-least-once `outbox_events → XADD tollma:events` (`MAXLEN ~100k`);
+  crash-between-XADD-and-mark replays — **consumers MUST dedupe on
+  `(request_id, event_id)`**. No consumer group exists today (`relay.py:17-22`);
+  introduce group + XACK + MINID trimming ONLY when a second consumer is
+  demonstrated (default: keep current + publish this contract). No NATS/Kafka. |
+| Prompt-log queue | Best-effort bounded (`maxsize`, drop-not-block, 1 retry then drop +
+  counter). Never blocks the request path; drops are counted, never secret-bearing. |
+| KB ingest | Exactly-once-claim: `kb_ingest_jobs queued→running→done\|failed` + dup-claim
+  returns existing `done` (`ingestion.py:473-496`); single-active guarded by
+  `LOCK_KB_INGEST` Valkey lock. |
+| Schedulers | APScheduler jobs + repo sync, single-active-by-Valkey-lock
+  (`tollma:lock:*`: repo-sync, scheduler, outbox, KB-ingest). Fail polarity
+  preserved exactly on split. |
+
+## 4. Sidecars (CURRENT, unchanged; TARGET = same + pooling fix)
+
+- **embd :8002** — embedding router (ST + TEI backends). **tei :80** — text-embedding
+  execution, reachable ONLY via embd (no backend contract learns TEI exists).
+- **ocr :8003** — PaddleOCR extraction, capability-gated. **laya :8001** — guardrail
+  evaluator, loopback debug affordance, never public.
+- **Qdrant :6333** — vectors only; PG owns chunk metadata; unreachable = fail-closed
+  per-request, never boot-gating.
+- **Auth:** sidecars are unauthenticated **by network isolation** (private `ml` /
+  `app-data` nets, no host ports) + `INTERNAL_EMBED_TOKEN` / `INTERNAL_OCR_TOKEN`
+  where implemented. Recorded as intentional, not a gap.
+- **Pooling fix [T, code-only]:** reuse one pooled `httpx.AsyncClient` per loop
+  (50s unary SLO, keep-alive under uvicorn 5s) instead of per-call clients
+  (`transport.py:11-61`, PT-01). No new infra.
+
+## 5. DB ownership (TARGET decisions, recorded)
+
+- **Postgres = system of record for all domains.** Owner-XOR: exactly one writer
+  per table (matrix in `DATA_OWNERSHIP.md §1`). S1 owns no tables (ledger via
+  `ledger-append`); S2 owns no tables (zero-engine after CUTOVER).
+- **No RLS decision recorded:** RLS is NOT adopted. Enforcement stays at app-level
+  (membership/owner checks + internal-auth gates). Revisit only with a
+  demonstrated cross-service bypass.
+- **Budget-scope typing fix [T]:** money is Decimal-as-string per-1M on the wire;
+  Valkey-internal micro-USD integers only; `null` = unknown/unpriced, never zero.
+  `spend_snapshot.spent_usd` is string-only (`API_CONTRACTS.md §2-§4`).
+  Owning phase: ROADMAP P0 (contract freeze covers the money-as-string wire).
+- **Conversation org-scope decision [T]:** scoped `model-entry` POST carries
+  `user_id` + `org_ids`; `org_ids` MUST equal the key's own org (`[key.org_id]`)
+  for org keys, empty for personal keys; `org_ids`-without-`user_id` → 422;
+  invisible model → 404, never global fallback (`API_CONTRACTS.md §2` caller rule).
+  Owning phase: ROADMAP P5 item 8 (org cap + owner-scope parity).
+- **Schemas:** one Postgres 17 instance; schema-per-service (`gateway`/`platform`/
+  `workspace`) + per-service Alembic chains is the TARGET; no destructive DDL
+  before dual-write validation (`DATA_OWNERSHIP.md §4`). Single head stays green.
+
+## 6. Events / queues (TARGET: keep current + consumer contract)
+
+- Keep PG outbox → Valkey Streams (`tollma:events`) as the ONLY event path.
+  Introduce a broker (Streams consumer-group, NATS, Kafka) ONLY on an
+  evidence-backed gap (a real second consumer or measured loss) — **default:
+  keep current**. The at-least-once + `(request_id, event_id)` dedupe contract
+  (§3) is the interface a future consumer codes against.
+
+## 7. Service contracts (TARGET: frozen, stable)
+
+- **24 schemas frozen** (`docs/migration/contracts/*.schema.json`,
+  `API_CONTRACTS.md §2-§3`): `request_context`, `unified_provider_request`,
+  `provider_stream_chunk/response/error`, `key_context`, `spend_snapshot`,
+  `probe`, `credential_mint/redeem/resolve`, `model_entry` (+`_post`),
+  `pricing_snapshot`, `model_list`, `budget_reservation/settlement/refund`,
+  `pool_check`, `guardrail_verdict`, `ledger_append`, `prompt_log_append`,
+  `generation_lifecycle`, `usage_record`. Additive-only within v1; breaking =
+  new major; ledger rows send no undeclared fields.
+- **CUTOVER-only URL activation plan [T]:** set `PROVIDER_RUNTIME_BASE_URL` /
+  `PLATFORM_BASE_URL` / `WORKSPACE_BASE_URL` to flip gateway→runtime/platform
+  HTTP; unset = same-process fallback. `platform-workspace` deliberately leaves
+  PLATFORM/WORKSPACE URLs unset (single uvicorn worker would self-deadlock).
+  `check_pools` / `enqueue_promptlog` HTTP-cut stays CUTOVER-only; same-process
+  is authoritative today.
+- **50s SLO kept** for unary internal calls; bounded 3-attempt retry on safe
+  codes only, never after client-visible bytes; idempotency: winner executes,
+  fingerprint mismatch → 422, in-flight dup waits 30s → 409, completed dup
+  replays with zero provider I/O.
+
+## 8. Security boundaries (TARGET)
+
+- **JWT-or-token everywhere internal:** service JWT (HS256 60s) or
+  `INTERNAL_SERVICE_TOKEN`, `X-Service-Name` allow-lists (N-01: mint =
+  gateway-only, redeem/resolve = runtime-only), `X-Request-ID` match gates.
+- **N-01 gates [T]:** caller allow-lists enforced per route family; unknown
+  callers rejected; version header carried.
+- **mTLS [T remainder]:** mTLS + `X-Service-Version` enforcement are the
+  recorded CUTOVER remainders — land them at cutover, not before.
+- **Egress pinning:** TLS terminates outside compose; providers reached via
+  pinned per-family HTTPS adapters; KEK-sealed provider credentials.
+- **KEK rotation runbook [T]:** rotation procedure + drill lands with cutover
+  (no prod KEK rotation without owner authorization before then).
+
+## 9. Deployment topology (TARGET = dev compose as-is)
+
+```mermaid
+flowchart LR
+    subgraph PUB["Loopback-only 127.0.0.1 [C, unchanged]"]
+        F3000["frontend :3000<br/>monolith profile"]
+        P8000["platform-workspace :8000<br/>[C] double-claims BACKEND_PORT"]
+        G8101["gateway-py :8101 [C prod edge]"]
+        R8102["provider-runtime :8102"]
+        R8103["gateway-rs :8103 [C shadow / T prod edge]"]
+        PG5432["postgres :5432"]
+        V6379["valkey :6379"]
+    end
+    subgraph PRIV["Internal-only, no host port [C, unchanged]"]
+        Q["qdrant :6333"]
+        E["embd :8002"]
+        T["tei :80"]
+        O["ocr :8003"]
+    end
+    G8101 -.-> R8102
+    G8101 -.-> P8000
+    R8103 -- "[T] same edges, cut over" --> R8102
+    R8103 --> P8000
 ```
 
-Monolith `backend` + compose `frontend` sit outside this diagram as the `monolith` rollback profile only (`docker-compose.yml:21-22,342-343`).
-
-## 3. Request lifecycles
-
-### 3.1 Public `/v1` chat (target)
-
-```
-client ──POST /v1/chat/completions──> S1 gateway
-  S1: authenticate API key ──> S3 key-context (cached 30s, tombstones fail closed)
-  S1: scope pin + capability/allow-list gates ──> key policy (owner→enabled→IP→allow-list→spend→pools→Valkey)
-  S1: idempotency claim (winner executes; replay returns stored outcome)   [ADR-04]
-  S1: reserve budget (Valkey) ──> 403 when readable and over budget
-  S1: deterministic guardrails in-process
-  S1 ──POST /internal/v1/invoke──> S2 ──HTTPS──> provider
-  S2 ──SSE chunks + terminal usage──> S1
-  S1: finalize costing once ──> ledger-append (S3 api_request_logs / S4 request_logs, messages)
-  S1: settle or refund ──SSE deltas + done──> client
-```
-Evidence: pipeline `CURRENT_BACKEND_ARCHITECTURE.md:34`; order `INTER_SERVICE_CONTRACTS.md:13-14`; exactly-once `ADR-04.md:5`.
-
-### 3.2 In-app chat stream (target)
-
-```
-browser ──session JWT/cookie──> S1 /api/v1/chat/* (stream · status · reattach · cancel)
-  S1: session check (Valkey + S3 user gates) + key gate + reserve
-  S1 ──> S4: create generation/message row (QUEUED)          [ADR-12]
-  S1: owns SSE session, buffer, subscriber queues, cancel flag + Valkey cancel_requested
-  S1 ──invoke──> S2 ──> provider
-  S1: finalize exactly once by (request_id, idempotency_key); partial output bills estimated actuals
-  S1: settle/refund; reattach = S1 buffer, then S4 row backfill after terminal
-```
-Evidence: `INTER_SERVICE_CONTRACTS.md:144-151,210-216`; `ADR-12.md:6`; sweeps `backend/apps/gateway_app/main.py:57-58,66-88`.
-
-### 3.3 Provider invoke
-
-```
-S1 ──POST /internal/v1/invoke──> S2
-    envelope: request_id · deadline_ms · credential_ref · service_identity · idempotency_key
-    S2: redeem credential_ref once (S3) → adapter by provider family → provider
-    S2 ──ProviderStreamChunk──> S1 (usage null until known; drain to end-of-stream)
-S1: finalize once at end-of-stream; timeout = min(remaining deadline, family timeout
-    OPENAI/CUSTOM 120s · ANTHROPIC 120s · GEMINI/VERTEX 180s · BEDROCK 300s)
-```
-Evidence: `backend/apps/runtime_app/main.py:82-83`; `INTER_SERVICE_CONTRACTS.md:37-75`; timeouts `:35`.
-
-### 3.4 Guardrail evaluation
-
-```
-S1 pre-stage: deterministic detectors + policy resolution (compiled snapshot, in-process)
-  if remote evaluator needed:
-    S1 ──POST /internal/v1/guardrail-eval──> S4
-      S4: laya :8001 | OpenAI moderation | LLM | JEV
-          per-policy evaluator_timeout_ms (default 5000) behind 12s sync bridge
-      S4 ──GuardrailVerdict {allow|warn|block, failure_action, policy_id/version}──> S1
-  action floor: evaluator block wins; monitor is log-only
-  blocking pre + bridge death ⇒ fail closed; otherwise failure_action decides
-S1 post-stage: audit only on streams (never withholds delivered bytes)
-```
-Evidence: `backend/apps/platform_app/main.py:214`; `INTER_SERVICE_CONTRACTS.md:124-132`; `ADR-08.md:5-6`; `CURRENT_BACKEND_ARCHITECTURE.md:57`.
-
-### 3.5 KB ingest
-
-```
-upload ──> S4 /api/v1/kb ──> kb_documents ──> kb_ingest_jobs
-  worker run_ingest_job:
-    raster (pypdfium2, 150 dpi, 50-page cap, 30s/page, 120s total)
-      └─> ocr :8003 (page images; PaddleOCR PP-OCRv5, threads=2, MKLDNN off)
-    chunk ──> embd :8002 ──> tei :80 (text) or sentence-transformers (fallback)
-    ──> Qdrant upsert + PG pg↔qdrant mapping (kb_chunk_embeddings)
-    ──> sweeper / purge path
-```
-Evidence: `MODULE_AND_SERVICE_INVENTORY.md:71`; `INFERENCE_ENGINE_ARCHITECTURE.md:118-126`; worker `backend/src/tollms/api/kb/ingest_worker.py:101`, started by platform-workspace (`backend/src/tollms/api/lifespan.py:75-89`, called from `backend/apps/platform_app/main.py:115`).
-
-### 3.6 Background jobs
-
-```
-platform-workspace lifespan ──> start_schedulers()
-  ├─ jobs scheduler (APScheduler, 9 jobs):
-  │    budget-holds 5m · eval-worker 5m · provider-health 24h · usage-rollup 1h
-  │    ops-cleanup · account-deletion · promptlog-cleanup · memory-sweep · retention-purge (daily)
-  └─ model-repository scheduler: startup + every 6h (lock-guarded)
-
-target outbox loop: writer tx ──outbox_events──> relay ──XADD──> Valkey Streams ──> analytics/audit
-```
-Evidence: `backend/apps/platform_app/main.py:106,115`; `backend/src/tollms/api/lifespan.py:57-63,75-89`; `backend/src/tollms/services/jobs/scheduler.py:975-1050`; relay `backend/src/tollms/services/outbox/relay.py:90`. The outbox relay and KB ingest worker already run in platform-workspace; the target loop adds the Valkey Streams consumers.
-
-## 4. Final service inventory
-
-| Service | Technology | Domain ownership | Database ownership | API | Deployment | Status | Why independent (or why not split) |
-|---|---|---|---|---|---|---|---|
-| `gateway` | Rust: Axum, Tokio, Tower, reqwest, redis, rust_decimal, jsonwebtoken (`TECH_STACK_RECOMMENDATION.md:6-20`) | S1 edge: ingress, auth/key gates, resolution cache reads, reservation, costing, deterministic guardrails, SSE framing, idempotency, breaker (`PROPOSED_MICROSERVICE_ARCHITECTURE.md:10`) | None: no direct PG; ledger via append API (`ADR-04.md:6`) | Public `/v1`, `/api/v1/gateway`, `/api/v1/chat`; consumes `/internal/v1/*` (`rust/gateway/src/lib.rs:1-21`; health `routes.rs:2967-2970`) | Dockerfile `rust/gateway/Dockerfile`; profile-gated shadow compose `gateway-rs` on loopback `:8103` (`docker-compose.yml:123-151`); no cutover (`CUTOVER_CHECKLIST.md:3,31-33`) | **SHADOW** (93 tests green, never served traffic: `FINAL_RELEASE_READINESS_REPORT.md:95`; `CUTOVER_CHECKLIST.md:3`) | Highest fan-out, stateless except Valkey; money/security-critical (`RUST_VS_PYTHON_ASSESSMENT.md:7-18`) |
-| `gateway-python-legacy` | Python FastAPI/uvicorn (`docker-compose.yml:80-112`) | Same S1 surface, retained Python implementation (`backend/apps/gateway_app/main.py:1-18`) | Currently writes ledgers in-process (`LEDGER_OWNERSHIP.md:9-13`) | `/v1/*`, `/api/v1/gateway/*`, `/api/v1/chat/*`, health (`gateway_app/main.py:134-137`) | Compose `:8101` | **LIVE** (cutover rollback path) | Coexistence until Rust parity gates pass (`CUTOVER_CHECKLIST.md:22-30`) |
-| `provider-runtime` | Python FastAPI, httpx, boto3 (Bedrock), google-auth (Vertex) (`ADR-09.md:5`) | S2: adapters, factory, dispatch, translators, cache plans, validate/discover probes (`PROPOSED_MICROSERVICE_ARCHITECTURE.md:11`) | None (`backend/apps/runtime_app/main.py:6-8`); read-only provider row until broker redeem, then none | `POST /internal/v1/invoke`, `/probe`, `/health/live|ready` (`runtime_app/main.py:67-83`) | Compose `:8102` | **LIVE** | Stateless pure function of (credential, request) → stream; isolates provider I/O (`MODULE_AND_SERVICE_INVENTORY.md:36`) |
-| `platform-workspace` | Python FastAPI, SQLAlchemy 2.x, Alembic, Pydantic v2, redis.asyncio, APScheduler, httpx (`TECH_STACK_RECOMMENDATION.md:36`) | S3 platform partition + S4 workspace/intelligence partition (`SERVICE_NAMING_AUDIT.md:13`) | Currently all 100 ORM tables in one schema; target `platform`/`workspace` schemas (`ADR-03.md:6`) | Feature REST + SSE + 7 internal seams + health (`platform_app/main.py:162-214`) | Compose `:8000` | **LIVE** | Not split yet: ADR-02 active seam (§5) |
-| `embd` | Python FastAPI + sentence-transformers, routes text to TEI (`INFERENCE_ENGINE_ARCHITECTURE.md:21-29`) | Embedding contract, model identity/lifecycle, normalization/dimension guard | None | `/v1/embeddings`, `/v1/embed`, `/v1/embed-image`, `/v1/admin/*`, `/v1/status`, `/v1/models`, `/health`, `/ready` (`:25`) | Compose internal `:8002` | **LIVE** | Already a service and ecosystem-bound (`RUST_VS_PYTHON_ASSESSMENT.md:107`) |
-| `tei` | HF Text Embeddings Inference `cpu-1.10.1`, digest-pinned (`docker-compose.yml:253-262`) | Text-embedding execution behind embd only | None | Internal `:80` | Compose internal, cache mount `:ro` | **LIVE** | Separate runtime kept behind embd, never a new backend contract (`INFERENCE_ENGINE_ARCHITECTURE.md:94-101`) |
-| `ocr` | Python FastAPI + PaddleOCR PP-OCRv5 (`INFERENCE_ENGINE_ARCHITECTURE.md:120-126`) | Document/page-image extraction | None | `/v1/extract` internal `:8003` | Compose internal | **LIVE** | Paddle-bound; already a service (`RUST_VS_PYTHON_ASSESSMENT.md:107`) |
-| `laya` | Python FastAPI checkpoint inference (`CURRENT_BACKEND_ARCHITECTURE.md:57`) | Guardrail evaluator (typed decision) | None | `POST /evaluate`, `GET /health` | Compose `:8001` (loopback debug) | **LIVE** | Checkpoint-bound; already a service (`RUST_VS_PYTHON_ASSESSMENT.md:107`) |
-| `postgres` | PostgreSQL 17 (`docker-compose.yml:2-19`) | Durable system of record (all owners) | One instance; target schema-per-service (`ADR-03.md:6`) | SQL | Compose loopback | **LIVE** | Single instance until noisy-neighbor/compliance evidence (§5) |
-| `valkey` | Valkey 8, digest-pinned (`docker-compose.yml:327-340`) | Cache, sessions, rate windows, reservations, idempotency | Key-prefix ownership (`DATABASE_AND_EVENT_OWNERSHIP.md:65`) | Redis protocol | Compose loopback | **LIVE** | Shared cache with prefix ownership; no split evidence |
-| `qdrant` | Qdrant v1.12.4 (`docker-compose.yml:185-202`) | Vector index (S4-owned) | Collection data; PG holds the point map (`DATABASE_AND_EVENT_OWNERSHIP.md:66`) | REST `:6333` internal | Compose, no host port | **LIVE** | Independent vector store; never pgvector (`TECH_STACK_RECOMMENDATION.md:54`) |
-| `backend` (monolith) | Python FastAPI monolith (`backend/src/tollms/main.py`) | Everything (legacy) | All tables | All routes | Compose `monolith` profile, `:8000` collision | **ROLLBACK-ONLY** | Retire, don't rename (`SERVICE_NAMING_AUDIT.md:15,28`) |
-| `frontend` | Next.js (`docker-compose.yml:342-359`) | Client only | None | REST + SSE to backend | Host `next dev :3000`; compose service superseded | **CLIENT** (compose profile monolith) | Consumer, not a backend service (`:59-66`) |
-
-`migrate` is a one-shot compose job (`alembic upgrade heads`), not a service (`docker-compose.yml:70-78`).
-
-## 5. Justifications
-
-**Retained services.** S1 stays because metering cannot leave the request path (fail-closed budgets) and the edge is the only stateless high-fan-out tier (`PROPOSED_MICROSERVICE_ARCHITECTURE.md:16`). S2 stays because adapters are five tested wire protocols whose Rust port is the largest cost for least gain (`RUST_VS_PYTHON_ASSESSMENT.md:20-30`; `ADR-09.md:6`). S3+S4 stay Python because the control plane is CRUD-heavy with no CPU pressure and the workspace seam is active (`RUST_VS_PYTHON_ASSESSMENT.md:43-73`). Sidecars stay because they are already independent and bound to Python-native ecosystems (`:105-107`).
-
-**Not split:**
-
-- **S3+S4 stay one deployable.** The seam is active per request: the generation driver writes `messages` + `request_logs` + prompt-log in one commit, compaction calls the gateway summarizer, and `GenerationSpec` carries 30+ cross-plane scalars (`ADR-02.md:5`). Split only on the ADR-02 trigger (deploy cadence or team size).
-- **One Postgres.** No measured noisy-neighbor or compliance evidence; database-per-service would force 2PC/sagas for money and double the backup story (`ADR-03.md:5`; `DATABASE_AND_EVENT_OWNERSHIP.md:38-42`). Schema-per-service gives ownership without that cost.
-- **One Valkey, one Qdrant.** Valkey sections already have a key registry; Qdrant is a single S4-owned vector index (`DATABASE_AND_EVENT_OWNERSHIP.md:63-67`).
-- **Sidecar set unchanged.** `embd`(+`tei`)/`ocr`/`laya` keep their HTTP contracts; TEI stays behind embd so no backend code learns it exists (`INFERENCE_ENGINE_ARCHITECTURE.md:94-101`).
-- **No Kubernetes / no service mesh.** Single team and region; Compose already encodes healthchecks, caps and loopback bindings (`ADR-10.md:5-6`).
-- **No NATS / Kafka.** No event has a second consumer today; outbound webhooks are not found (`ADR-07.md:5`; `CURRENT_BACKEND_ARCHITECTURE.md:48`). PG outbox → Valkey Streams first.
-- **No Triton.** It is a CUDA-based NGC image for a 33M-parameter model and this host has no GPU (`INFERENCE_ENGINE_ARCHITECTURE.md:147`).
-
-## 6. Ownership summary
-
-Detailed service-to-table ownership is being written in parallel as `docs/quality/architecture/SERVICE_OWNERSHIP.md` (not created here). Existing authoritative records:
-
-- Ledger writers: `docs/quality/architecture/LEDGER_OWNERSHIP.md:7-13`.
-- Model registry/catalog joins: `docs/quality/architecture/REGISTRY_OWNERSHIP.md:8-29`.
-- Target table owners S1-S4: `docs/architecture/audit/DATABASE_AND_EVENT_OWNERSHIP.md:8-36`.
-- Deployable identity: `docs/quality/architecture/SERVICE_NAMING_AUDIT.md:6-15`.
-
-## 7. Migration dependencies
-
-Order is fixed (`MIGRATION_ROADMAP.md:55-58`):
-
-1. Freeze contracts + headers (`:6-12`) → 2. S2 extraction (`:14-21`) → 3. Rust S1 (`:23-31`) → 4. Ledger + outbox (`:33-40`) → 5. S3/S4 physical split only when triggered (`:42-49`) → 6. Hardening (`:51-53`).
-
-Cross-cutting dependencies:
-
-- ADR-11 credential delivery and ADR-12 generation lifecycle are proposed, not implemented (`ADR-11.md:3`; `ADR-12.md:3`).
-- Identity renames land in atomic waves 0→3; Wave 4 defaults to SKIP; Wave 5 (frontend `BACKEND_URL` + monolith retirement) rides the traffic cutover and never lands alone (`SERVICE_NAMING_AUDIT.md:117-124`).
-- Six cutover gates remain open: failure-injection at cutover topology, rollback rehearsal, readiness-gate definition, checklist execution, load/latency harness, relay/redeem/Rust packaging (`CUTOVER_CHECKLIST.md:22-30`).
-
-## 8. Rollback requirements
-
-| Layer | Rollback | Evidence |
-|---|---|---|
-| Edge | Keep `gateway-python-legacy` serving; revert cutover default, unset base URLs; Valkey refs drain in ≤60s TTL | `CUTOVER_CHECKLIST.md:25`; `MIGRATION_ROADMAP.md:30` |
-| Monolith | Stop platform-workspace (holds :8000), then `docker compose -p tollms --profile monolith up -d backend` | `docker-compose.yml:59-66` |
-| Ledger | One-release dual-write flag; `request_id` dedupe; outbox rows drain naturally | `MIGRATION_ROADMAP.md:35-40` |
-| Schema | Additive `ALTER SCHEMA` + grants; reverse grants | `DATABASE_AND_EVENT_OWNERSHIP.md:69-71` |
-| Data safety | No destructive DDL in any phase; rollback is a Compose/env change, never a data migration | `MIGRATION_ROADMAP.md:72-74` |
-| Credentials | No broker default flip, no prod KEK rotation, no live-provider traffic without owner authorization | `CUTOVER_CHECKLIST.md:31-33` |
-
-## 9. Current vs target delta
-
-| Area | Current (VERIFIED) | Target | Gap / evidence |
-|---|---|---|---|
-| **Rust cutover** | Shadow binary with image + profile-gated compose `gateway-rs` (loopback `:8103`, `docker-compose.yml:123-151`), never served traffic (`CUTOVER_CHECKLIST.md:3`); staged gaps: empty guardrail policies `rust/gateway/src/live.rs:439-442`, org cap `None` `:298-300`, single ledger target `providers.rs:248-263`, media bytes dropped `upstream.rs:75-95`, no model owner scope `live.rs:320-329`, reserve-before-claim `routes.rs:483,799-814`, cache pricing zero `providers.rs:163-198` | Rust S1 serving `/v1` + in-app chat behind all gates | Needs gates 1-6 (`CUTOVER_CHECKLIST.md:22-30`) + parity fixes |
-| **Monolith retirement** | `backend` + compose `frontend` on the `monolith` profile (`docker-compose.yml:21-22,342-343`) | Monolith removed after cutover; frontend talks to platform-workspace | Wave 5, cutover-gated (`SERVICE_NAMING_AUDIT.md:124`) |
-| **Schema split** | One default schema, 100 ORM tables, single head `db12_index_debt_close` (31 indexes added: 29 FK + 2 `security_audit`; `backend/alembic/versions/db12_index_debt_close.py:1-3,48`) | `gateway`/`platform`/`workspace` schemas, per-service Alembic chains, no cross-schema FKs (`ADR-03.md:6`) | Not executed: no `CREATE SCHEMA`/`schema=` in `backend/alembic/**`, no `search_path` in `backend/src/tollms/db/**` |
-| **Worker completion** | Outbox relay + KB ingest worker started by platform-workspace (`lifespan.py:75-89`; `platform_app/main.py:115`); eval worker fails closed `NO_EXECUTOR` (`services/evals/worker.py:122-128`); agent runs synchronous in-request (`CURRENT_BACKEND_ARCHITECTURE.md:56`) | Relay loop deployed; KB ingest driven; live eval executor; durable agent queue + lease + worker | `MIGRATION_ROADMAP.md:44`; `CUTOVER_CHECKLIST.md:29` |
-| **Infra hardening** | Dev-grade compose; no prod overlay; backup drills pending; no KEK rotation (`FINAL_RELEASE_READINESS_REPORT.md:102-106`; `CUTOVER_CHECKLIST.md:33`) | Prod overlay, readiness gate, load harness, rollback rehearsal, credential rotation | `CUTOVER_CHECKLIST.md:22-30`; `FINAL_RELEASE_READINESS_REPORT.md:126-132` |
-
-## 10. Known UNKNOWNs
-
-- Live traffic volume and which callers actually hit `:8101` / `:8000` (not observable from files).
-- Whether the 101st live DB table is `alembic_version` (`FINAL_RELEASE_READINESS_REPORT.md:78` vs 100 ORM tables).
-- Exact provider HTTP-cut activation per request (code says it needs `credential_ref`; broker default is local).
-- TEI image `curl` availability for its healthcheck (`INFERENCE_ENGINE_ARCHITECTURE.md:168`).
-- Split trigger metric for S3/S4 remains open (`ADR-02.md:6`).
+- Dev compose as-is: 14 services, `edge` / `app-data` / `ml` nets, loopback
+  bindings, health + `depends_on` + profiles (`monolith`, `rust-gateway`).
+- **No new infra** (no K8s, no mesh, no broker, no Triton/GPU).
+  **No prod claims, no compose edits in this doc.**

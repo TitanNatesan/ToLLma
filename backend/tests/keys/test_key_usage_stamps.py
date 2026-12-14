@@ -255,104 +255,6 @@ class _BoomAdapter:
         raise RuntimeError("provider blew up")
 
 
-def test_failed_and_cancelled_never_move_stamp(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from tollms.services.gateway.adapters.base import BaseProviderAdapter, StreamChunk
-
-    user = user_factory()
-    uid = uuid.UUID(user["id"])
-    p = provider_factory("FailP")
-    m = model_factory(p["id"])
-    kid = uuid.UUID(_primary_id(client))
-
-    # Public-gateway failed streaming row: NULL tokens/cost, no stamp (existing semantics).
-    created = client.post("/api/v1/keys", json={"name": "gw-fail"})
-    assert created.status_code == 201, created.text
-    raw, gw_kid = created.json()["raw_key"], created.json()["key"]["id"]
-    from tollms.api.public_gateway import _shared as _pg_shared
-
-    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: _BoomAdapter())
-    with client.stream(
-        "POST", "/v1/chat/completions",
-        json={"model": f"{p['name']}/mock-model",
-              "messages": [{"role": "user", "content": "hi"}], "stream": True},
-        headers={"Authorization": f"Bearer {raw}"},
-    ) as resp:
-        assert resp.status_code == 200, resp.text
-        assert "error" in resp.read().decode().lower()
-    db.expire_all()
-    gw_row = db.scalar(select(ApiRequestLog).where(
-        ApiRequestLog.api_key_id == uuid.UUID(gw_kid)))
-    assert gw_row is not None and gw_row.status == "failed"
-    assert gw_row.input_tokens is None and gw_row.total_tokens is None and gw_row.cost is None
-    assert db.get(ApiKey, uuid.UUID(gw_kid)).last_used_at is None
-
-    # In-app non-streaming failure: raises, records one FAILED request row
-    # with unknown (NULL) usage — never fabricated — and leaves the stamp
-    # and the message table untouched (no assistant message is created).
-    class _ChatBoom(BaseProviderAdapter):
-        def __init__(self) -> None:
-            super().__init__(credentials={}, model_id="boom")
-
-        async def chat_stream(self, messages):  # pragma: no cover
-            raise NotImplementedError
-            yield
-
-        async def chat(self, messages):
-            raise RuntimeError("provider blew up")
-
-    from tollms.api.gateway import chat_service
-
-    monkeypatch.setattr(chat_service, "build_adapter", lambda *a, **k: _ChatBoom())
-    with pytest.raises(Exception):
-        asyncio.run(gateway_service.run_chat(
-            db, _req(p["id"], m["id"], kid), _transport(), user_id=uid))
-    db.expire_all()
-    fail_rows = db.scalars(select(RequestLog).where(RequestLog.api_key_id == kid)).all()
-    assert len(fail_rows) == 1
-    assert fail_rows[0].status == RequestStatus.FAILED.value
-    assert fail_rows[0].total_tokens is None and fail_rows[0].total_cost is None
-    assert fail_rows[0].latency_ms is not None and fail_rows[0].latency_ms >= 0
-    assert fail_rows[0].message_id is None
-    assert fail_rows[0].error_code is not None
-    assert db.get(ApiKey, kid).last_used_at is None
-
-    # In-app streaming cancel: CANCELLED row recorded, stamp still untouched.
-    class _Slow(BaseProviderAdapter):
-        def __init__(self) -> None:
-            super().__init__(credentials={}, model_id="slow")
-
-        async def chat_stream(self, messages):
-            import asyncio as _aio
-            yield StreamChunk(delta="partial ")
-            await _aio.sleep(30)
-
-        async def chat(self, messages):  # pragma: no cover
-            raise NotImplementedError
-
-    from tollms.api.gateway import stream_service
-
-    monkeypatch.setattr(stream_service, "build_adapter", lambda *a, **k: _Slow())
-
-    async def _cancel_main():
-        started = await gateway_service.start_generation(
-            db, _req(p["id"], m["id"], kid), _transport(), user_id=uid
-        )
-        await gateway_service.cancel_generation(db, started.generation_id)
-        active = generation_engine.manager.get(started.generation_id)
-        if active is not None and active.task is not None:
-            await active.task
-        return started
-
-    started = asyncio.run(_cancel_main())
-    db.expire_all()
-    clog = db.scalar(select(RequestLog).where(RequestLog.message_id == started.message_id))
-    assert clog is not None and clog.status == RequestStatus.CANCELLED.value
-    assert db.get(ApiKey, kid).last_used_at is None
-
-
 # --- 5. listing/detail basis parity + lifecycle ---------------------------------
 
 
@@ -488,12 +390,14 @@ def test_per_key_analytics_unions_ledgers_ranges_and_empty(
 
     # Errors propagate (raise, never silent-empty).
     with pytest.raises(ValidationError):
-        from tollms.api.keys import analytics as key_analytics
-        key_analytics.get_analytics(db, kid, uid, "banana")
+        from tollms.api.analytics_api.service import key_compact
+        from tollms.models.user import User
+        key_compact(db, db.get(User, uid), kid, "banana")
     assert client.get(f"/api/v1/keys/{kid}/analytics", params={"preset": "banana"}).status_code == 422
     with pytest.raises(NotFoundError):
-        from tollms.api.keys import analytics as key_analytics2
-        key_analytics2.get_analytics(db, kid, uuid.uuid4(), "last_7d")
+        from tollms.api.analytics_api.service import key_compact as key_compact2
+        from tollms.models.user import User as _User
+        key_compact2(db, _User(id=uuid.uuid4()), kid, "last_7d")
     assert client.get(f"/api/v1/keys/{uuid.uuid4()}/analytics",
                       params={"preset": "last_7d"}).status_code == 404
 

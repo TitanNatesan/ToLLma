@@ -30,7 +30,7 @@ from tollms.services.cost_estimator import (
 )
 from tollms.services.gateway.api_logs import ApiLogEntry
 from tollms.services.gateway.costing import CostBreakdown, UsageTokens
-from tollms.services.gateway.unified import UnifiedRequest
+from tollms.services.adapters.unified import UnifiedRequest
 from tollms.services.observability.events import incr_counter
 
 
@@ -105,9 +105,10 @@ async def _promptlog_capture(db: Session, prepared: _Prepared, *,
         import tollms.api.public_gateway._shared as _sh
 
         from tollms.services.observability.spans import new_span
-        # SEAM: prompt-log ledger write moves behind ledger-append
-        # when workspace defines its target (no contract yet); same-process
-        # fallback below is today's enqueue_post verbatim.
+        # SEAM: workspace prompt-log-append (POST /internal/v1/prompt-log-append,
+        # adopt on (request_id, generation_id)); same-process runs the seam
+        # in-process (committed by the seam, fail-open); the verbatim
+        # queue.enqueue_post engine stays as the fallback.
 
         ctx = prepared.ctx
         unified = prepared.unified
@@ -210,8 +211,9 @@ def _log_request(
         # reconcile on success paths) and fails the idempotency claim.
         try:
             # SEAM: platform api_request_logs (POST /internal/v1/ledger-append,
-            # target=api_request_logs); same-process fallback keeps the
-            # savepoint-isolated, caller-owned-commit semantics verbatim.
+            # target=api_request_logs) via _shared.log_request; same-process
+            # runs the ledger seam in-process (adopt-on-request_id + outbox),
+            # keeping the savepoint-isolated commit-inside semantics verbatim.
             _sh.log_request(db, entry)
             if db is None:
                 # Tests-only db=None callers (mocked log_request): keep the
@@ -236,8 +238,9 @@ def _log_request(
     else:
         try:
             # SEAM: platform api_request_logs (POST /internal/v1/ledger-append,
-            # target=api_request_logs); same-process fallback keeps the
-            # savepoint-isolated, caller-owned-commit semantics verbatim.
+            # target=api_request_logs) via _shared.log_request; same-process
+            # runs the ledger seam in-process (adopt-on-request_id + outbox),
+            # keeping the savepoint-isolated commit-inside semantics verbatim.
             _sh.log_request(db, entry)
         except Exception:
             logger.warning("public gateway: log_request failed", exc_info=True)

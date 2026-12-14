@@ -53,10 +53,9 @@ async def revoke_all(
     return RevokeAllResult(revoked=revoked)
 
 
-@router.get("/kek/status", response_model=KekStatus)
+@router.get("/kek/status", response_model=KekStatus, summary="KEK rotation status")
 def kek_status(
     db: Session = Depends(get_db), user: User = Depends(require_active_user)
 ) -> KekStatus:
     """KEK version info. Algorithm + versions only — never key material."""
-    del db, user
-    return KekStatus(**service.kek_status())
+    return KekStatus(**service.kek_status(db=db))

@@ -7,14 +7,13 @@ idempotency rides Valkey, and every spend touch reuses ``limits.py``.
 import asyncio
 import json
 import uuid
-from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 
-from tollms.api.public_gateway import service as pg_service
+from tollms.api.public_gateway import _shared as pg_service
 from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
 from tollms.core.exceptions import (
     ProviderError,
@@ -25,8 +24,8 @@ from tollms.models.api_key import ApiRequestLog
 from tollms.services import gateway as _gateway_pkg  # noqa: F401
 from tollms.services.api_keys import keys as key_engine
 from tollms.services.cache import client as cache_client
-from tollms.services.gateway import dispatch, limits, translators
-from tollms.services.gateway.adapters.base import ChatResult, StreamChunk
+from tollms.services.adapters import dispatch, translators
+from tollms.services.adapters.base import ChatResult, StreamChunk
 from tollms.services.reliability import breaker
 
 
@@ -236,80 +235,6 @@ def _pg_rows(db: Session, kid: str):
 # --- idempotency: concurrent duplicates execute once ---------------------------
 
 
-def test_concurrent_duplicate_idempotency_key_single_execution(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _require_valkey()
-    calls: list = []
-    p, raw, kid, ctx = _setup(
-        client, db, user_factory, provider_factory, model_factory, monkeypatch,
-        _FakePublicAdapter(calls),
-    )
-    maker = sessionmaker(bind=db.get_bind())
-    idem = f"idem-{uuid.uuid4().hex}"
-
-    async def _main():
-        db_a, db_b = maker(), maker()
-        try:
-            ctx_a = key_engine.authenticate(db_a, raw)
-            ctx_b = key_engine.authenticate(db_b, raw)
-            left, right = await asyncio.gather(
-                pg_service.execute_unified(db_a, ctx_a, _unified(p), _meta(), idempotency_key=idem),
-                pg_service.execute_unified(db_b, ctx_b, _unified(p), _meta(), idempotency_key=idem),
-            )
-            return left, right
-        finally:
-            db_a.close()
-            db_b.close()
-
-    left, right = _run(_main())
-    assert left.text == "Hello world" == right.text
-    assert len(calls) == 1  # single provider execution
-    db.expire_all()
-    assert len(_pg_rows(db, kid)) == 1  # single audit row (winner's)
-    assert limits.current_spend(ctx) > Decimal(0)  # billed exactly once
-
-
-def test_sequential_replay_no_double_spend(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _require_valkey()
-    calls: list = []
-    p, raw, kid, ctx = _setup(
-        client, db, user_factory, provider_factory, model_factory, monkeypatch,
-        _FakePublicAdapter(calls),
-    )
-    idem = f"idem-{uuid.uuid4().hex}"
-    first = _run(pg_service.execute_unified(db, ctx, _unified(p), _meta(), idempotency_key=idem))
-    second = _run(pg_service.execute_unified(db, ctx, _unified(p), _meta(), idempotency_key=idem))
-    assert (first.text, first.total_tokens) == (second.text, second.total_tokens)
-    assert len(calls) == 1
-    db.expire_all()
-    assert len(_pg_rows(db, kid)) == 1
-    once = limits.current_spend(ctx)
-    assert once > Decimal(0)
-
-
-def test_idempotency_key_mismatch_422(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _require_valkey()
-    p, raw, kid, ctx = _setup(
-        client, db, user_factory, provider_factory, model_factory, monkeypatch,
-        _FakePublicAdapter([]),
-    )
-    idem = f"idem-{uuid.uuid4().hex}"
-    _run(pg_service.execute_unified(db, ctx, _unified(p), _meta(), idempotency_key=idem))
-    other = translators.from_openai_chat(
-        {"model": f"{p['name']}/mock-model", "messages": [{"role": "user", "content": "different"}]}
-    )
-    with pytest.raises(ValidationError, match="different request"):
-        _run(pg_service.execute_unified(db, ctx, other, _meta(), idempotency_key=idem))
-
-
 # --- stream replay + interrupt envelope ------------------------------------------
 
 
@@ -335,45 +260,6 @@ def _data_payloads(frames):
     return out
 
 
-def test_stream_replay_reemits_without_reexecution(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _require_valkey()
-    calls: list = []
-    p, raw, kid, ctx = _setup(
-        client, db, user_factory, provider_factory, model_factory, monkeypatch,
-        _FakePublicAdapter(calls),
-    )
-    idem = f"idem-{uuid.uuid4().hex}"
-    first = _run(pg_service.execute_unified(
-        db, ctx, _unified_stream(p), _meta(), idempotency_key=idem))
-    text_first = "".join(
-        payload["choices"][0]["delta"].get("content", "")
-        for payload in _data_payloads(_collect(first.iterator))
-        if payload.get("choices")
-    )
-    assert text_first == "Hello world"
-
-    maker = sessionmaker(bind=db.get_bind())
-    db_b = maker()
-    try:
-        ctx_b = key_engine.authenticate(db_b, raw)
-        second = _run(pg_service.execute_unified(
-            db_b, ctx_b, _unified_stream(p), _meta(), idempotency_key=idem))
-    finally:
-        db_b.close()
-    text_second = "".join(
-        payload["choices"][0]["delta"].get("content", "")
-        for payload in _data_payloads(_collect(second.iterator))
-        if payload.get("choices")
-    )
-    assert text_second == "Hello world"
-    assert len(calls) == 1  # replay: zero provider I/O
-    db.expire_all()
-    assert len(_pg_rows(db, kid)) == 1
-
-
 def _unified_stream(p) -> object:
     return translators.from_openai_chat(
         {"model": f"{p['name']}/mock-model",
@@ -381,52 +267,7 @@ def _unified_stream(p) -> object:
     )
 
 
-def test_interrupt_envelope_on_sse_drop(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _require_valkey()
-    p, raw, kid, ctx = _setup(
-        client, db, user_factory, provider_factory, model_factory, monkeypatch,
-        _FakePublicAdapter([], error=RuntimeError("boom mid-stream"), stream_error=True),
-    )
-    meta = _meta()
-    result = _run(pg_service.execute_unified(db, ctx, _unified_stream(p), meta))
-    payloads = _data_payloads(_collect(result.iterator))
-    envelopes = [pl for pl in payloads if pl.get("event") == "interrupted"]
-    assert len(envelopes) == 1
-    envelope = envelopes[0]
-    assert envelope["code"] == "STREAM_INTERRUPTED"
-    assert envelope["retryable"] is True
-    assert envelope["trace_id"] == meta.request_id
-
-
 # --- kill-mid-request accounting balance -------------------------------------------
-
-
-def test_kill_mid_request_accounting_balanced(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _require_valkey()
-    calls: list = []
-    p, raw, kid, ctx = _setup(
-        client, db, user_factory, provider_factory, model_factory, monkeypatch,
-        _FakePublicAdapter(calls, error=TimeoutError("upstream timeout")),
-    )
-    baseline = limits.current_spend(ctx)
-    with pytest.raises(Exception):
-        _run(pg_service.execute_unified(db, ctx, _unified(p), _meta()))
-    # Reservation refunded through the single ledger: spend back to baseline.
-    assert limits.current_spend(ctx) == baseline
-    db.expire_all()
-    failed = [r for r in _pg_rows(db, kid) if r.status == "failed"]
-    assert len(failed) == 1
-    # Retry after the kill executes fresh (fail-marked claim / clean state).
-    with pytest.raises(Exception):
-        _run(pg_service.execute_unified(db, ctx, _unified(p), _meta()))
-    assert len(calls) == 6  # 2 kills x 3 bounded retry attempts
-    assert limits.current_spend(ctx) == baseline
 
 
 # --- reliability read endpoint --------------------------------------------------------

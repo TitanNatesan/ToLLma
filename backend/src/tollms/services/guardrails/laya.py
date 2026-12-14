@@ -5,7 +5,9 @@ import logging
 import time
 from typing import Any
 
-import httpx
+import httpx  # noqa: F401 - kept so tests can monkeypatch module.httpx.AsyncClient
+
+from tollms.services.clients.transport import pooled_client
 
 logger = logging.getLogger(__name__)
 
@@ -38,13 +40,12 @@ async def health(force: bool = False) -> dict[str, Any]:
         return dict(_health_cache["payload"])
     payload: dict[str, Any] = {"reachable": False}
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            response = await client.get(f"{laya_url()}/health")
-            if response.status_code == 200:
-                body = response.json() if response.content else {}
-                payload = {"reachable": True, **(body if isinstance(body, dict) else {})}
-            else:
-                payload = {"reachable": False, "status": response.status_code}
+        response = await pooled_client().get(f"{laya_url()}/health", timeout=5.0)
+        if response.status_code == 200:
+            body = response.json() if response.content else {}
+            payload = {"reachable": True, **(body if isinstance(body, dict) else {})}
+        else:
+            payload = {"reachable": False, "status": response.status_code}
     except Exception as exc:
         logger.warning("laya health check failed", exc_info=True)
         payload = {"reachable": False, "error": type(exc).__name__}
@@ -62,11 +63,11 @@ async def evaluate(text: str, categories: list[str] | None = None,
     started = time.monotonic()
     try:
         async with _SEMAPHORE:
-            async with httpx.AsyncClient(timeout=laya_timeout_ms(timeout_ms) / 1000) as client:
-                response = await client.post(
-                    f"{laya_url()}/evaluate",
-                    json={"text": body, "categories": categories or []},
-                )
+            response = await pooled_client().post(
+                f"{laya_url()}/evaluate",
+                json={"text": body, "categories": categories or []},
+                timeout=laya_timeout_ms(timeout_ms) / 1000,
+            )
         latency_ms = (time.monotonic() - started) * 1000
         if response.status_code == 413:
             raise ValueError("laya rejected oversize payload")

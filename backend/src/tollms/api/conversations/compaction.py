@@ -125,7 +125,7 @@ from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
 from tollms.services import generation as generation_engine
 from tollms.services.gateway import attachments as attachment_engine
-from tollms.services.gateway.adapters.base import ChatMessage, MediaPart
+from tollms.services.adapters.base import ChatMessage, MediaPart
 from tollms.services.model_repository.lookup import find_for_model
 from tollms.services.tokens import estimate_tokens
 
@@ -587,7 +587,7 @@ def _resolve_pair(
 def _build_adapter(provider: Provider, model: AIModel):
     """Provider adapter for summarization (no transport: direct call)."""
     from tollms.api.providers.service import decrypted_credentials
-    from tollms.services.gateway.factory import build_adapter
+    from tollms.services.adapters.factory import build_adapter
 
     adapter = build_adapter(provider, model, decrypted_credentials(provider), None)
     adapter.max_output_tokens = model.max_output_tokens

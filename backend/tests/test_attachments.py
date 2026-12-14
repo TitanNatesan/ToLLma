@@ -16,14 +16,14 @@ from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.gateway.service import run_chat, run_stream
 from tollms.core.config import get_settings
 from tollms.core.exceptions import NotFoundError, ValidationError
-from tollms.main import app
+from apps.platform_app.main import app
 from tollms.models.attachment import Attachment
 from tollms.services.gateway import attachments as engine
-from tollms.services.gateway.adapters.anthropic import AnthropicAdapter
-from tollms.services.gateway.adapters.base import ChatMessage, MediaPart
-from tollms.services.gateway.adapters.bedrock import BedrockAdapter
-from tollms.services.gateway.adapters.gemini import _gemini_parts
-from tollms.services.gateway.adapters.openai import OpenAIChatAdapter, OpenAIResponsesAdapter
+from tollms.services.adapters.anthropic import AnthropicAdapter
+from tollms.services.adapters.base import ChatMessage, MediaPart
+from tollms.services.adapters.bedrock import BedrockAdapter
+from tollms.services.adapters.gemini import _gemini_parts
+from tollms.services.adapters.openai import OpenAIChatAdapter, OpenAIResponsesAdapter
 
 # Valid 1x1 PNG (magic bytes pass the sniffer).
 PNG = bytes.fromhex(

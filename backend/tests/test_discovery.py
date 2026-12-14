@@ -7,11 +7,11 @@ import httpx
 import pytest
 from sqlalchemy.orm import Session
 
-from tollms.services.gateway.adapters.anthropic import AnthropicAdapter
-from tollms.services.gateway.adapters.bedrock import BedrockAdapter
-from tollms.services.gateway.adapters.gemini import GeminiAdapter, VertexAdapter
-from tollms.services.gateway.adapters.openai import CustomAdapter, OpenAIChatAdapter, OpenAIResponsesAdapter
-from tollms.services.gateway.factory import build_adapter
+from tollms.services.adapters.anthropic import AnthropicAdapter
+from tollms.services.adapters.bedrock import BedrockAdapter
+from tollms.services.adapters.gemini import GeminiAdapter, VertexAdapter
+from tollms.services.adapters.openai import CustomAdapter, OpenAIChatAdapter, OpenAIResponsesAdapter
+from tollms.services.adapters.factory import build_adapter
 from tollms.api.models.service import list_models
 from tollms.models.provider import Provider, ProviderType
 from tollms.api.providers.service import discover_provider_models, validate_provider
@@ -153,7 +153,7 @@ def test_validate_persists_but_discover_only_caches(db: Session, provider_factor
 def test_bedrock_converse_discovery_sets_converse_endpoint(
     db: Session, provider_factory, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tollms.services.gateway.adapters.base import DiscoveredModel
+    from tollms.services.adapters.base import DiscoveredModel
 
     # Personal provider via HTTP: owned row (both-null rows are rejected by
     # ck_providers_owner_scope).

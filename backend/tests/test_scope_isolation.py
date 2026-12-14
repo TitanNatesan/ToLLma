@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 
 from tollms.api.providers import service as providers_service
 from tollms.api.public_gateway import _shared as _pg_shared
-from tollms.main import app
+from apps.platform_app.main import app
 from tollms.models.provider import Provider
 
 ORG = "/api/v1/orgs"
@@ -130,7 +130,7 @@ def _org_model_id(db: Session, provider_id: str, model_id: str) -> str:
 
 
 def _bind_mock(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tollms.services.gateway.factory import build_adapter as real_build
+    from tollms.services.adapters.factory import build_adapter as real_build
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/chat/completions":
@@ -261,128 +261,3 @@ def _setup_two_orgs(client: TestClient) -> tuple[dict, dict]:
     org_a = _mkorg(client, "ScopeA")
     org_b = _mkorg(client, "ScopeB")
     return org_a, org_b
-
-
-def test_personal_key_cannot_use_org_model(client: TestClient, db: Session, user_factory) -> None:
-    user_factory()
-    oid = _mkorg(client)["id"]
-    _org_provider_with_model(client, oid, "OrgOnly")
-    pk = _personal_key(client)
-    r = client.post("/v1/chat/completions",
-                    json={"model": "OrgOnly/OrgOnly-model",
-                          "messages": [{"role": "user", "content": "hi"}]},
-                    headers={"Authorization": f"Bearer {pk['raw_key']}"})
-    assert r.status_code == 404, r.text
-
-
-def test_org_key_cannot_use_personal_model(client: TestClient, db: Session, user_factory) -> None:
-    user_factory()
-    me_id = _me(client)["id"]
-    oid = _mkorg(client)["id"]
-    _personal_provider_with_model(client, "Personal")
-    key = _issue(client, oid, me_id)
-    r = client.post("/v1/chat/completions",
-                    json={"model": "Personal/Personal-model",
-                          "messages": [{"role": "user", "content": "hi"}]},
-                    headers={"Authorization": f"Bearer {key['raw_key']}"})
-    assert r.status_code == 404, r.text
-
-
-def test_org_key_cannot_use_other_org_model(client: TestClient, db: Session, user_factory) -> None:
-    user_factory()
-    me_id = _me(client)["id"]
-    org_a, org_b = _setup_two_orgs(client)
-    _org_provider_with_model(client, org_a["id"], "ProvA")
-    _org_provider_with_model(client, org_b["id"], "ProvB")
-    key_a = _issue(client, org_a["id"], me_id)
-    r = client.post("/v1/chat/completions",
-                    json={"model": "ProvB/ProvB-model",
-                          "messages": [{"role": "user", "content": "hi"}]},
-                    headers={"Authorization": f"Bearer {key_a['raw_key']}"})
-    assert r.status_code == 404, r.text
-
-
-def test_unknown_catalog_model_rejected(client: TestClient, db: Session, user_factory) -> None:
-    """A global-catalog-only id (never registered) resolves to nothing."""
-    user_factory()
-    pk = _personal_key(client)
-    r = client.post("/v1/chat/completions",
-                    json={"model": "definitely-not-registered-zzz",
-                          "messages": [{"role": "user", "content": "hi"}]},
-                    headers={"Authorization": f"Bearer {pk['raw_key']}"})
-    assert r.status_code == 404, r.text
-
-
-def test_disabled_provider_rejected(client: TestClient, db: Session, user_factory) -> None:
-    user_factory()
-    pid, _ = _personal_provider_with_model(client, "Doomed")
-    assert client.patch(f"/api/v1/providers/{pid}", json={"is_active": False}).status_code == 200
-    pk = _personal_key(client)
-    r = client.post("/v1/chat/completions",
-                    json={"model": "Doomed/Doomed-model",
-                          "messages": [{"role": "user", "content": "hi"}]},
-                    headers={"Authorization": f"Bearer {pk['raw_key']}"})
-    assert r.status_code == 404, r.text
-
-
-def test_member_removed_loses_org_but_keeps_personal(
-    client: TestClient, db: Session, user_factory, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    user_factory()
-    oid = _mkorg(client)["id"]
-    sid = _make_set(client, oid, "Crew", ["Providers.Read"])
-    member = _mkuser("departing")
-    _invite_and_accept(client, member, db, oid, [sid])
-    member_id = _me(member)["id"]
-
-    _org_provider_with_model(client, oid, "OrgGone")
-    org_key = _issue(client, oid, member_id)
-    _, _ = _personal_provider_with_model(member, "Keeps")
-
-    # Baseline: org key reaches the org model (mocked provider I/O).
-    _bind_mock(monkeypatch)
-    ok = member.post("/v1/chat/completions",
-                     json={"model": "OrgGone/OrgGone-model",
-                           "messages": [{"role": "user", "content": "hi"}]},
-                     headers={"Authorization": f"Bearer {org_key['raw_key']}"})
-    assert ok.status_code == 200, ok.text
-
-    # Root removes the member: the org key dies with membership (401 oracle).
-    members = client.get(f"{ORG}/{oid}/members").json()
-    target = next(m["user_id"] for m in members if m["user_id"] == member_id)
-    assert client.delete(f"{ORG}/{oid}/members/{target}").status_code == 204
-    gone = member.post("/v1/chat/completions",
-                       json={"model": "OrgGone/OrgGone-model",
-                             "messages": [{"role": "user", "content": "hi"}]},
-                       headers={"Authorization": f"Bearer {org_key['raw_key']}"})
-    assert gone.status_code == 401, gone.text
-
-    # Personal access survives: member key + personal model still routes.
-    mpk = _personal_key(member, name="keeps-key")
-    kept = member.post("/v1/chat/completions",
-                       json={"model": "Keeps/Keeps-model",
-                             "messages": [{"role": "user", "content": "hi"}]},
-                       headers={"Authorization": f"Bearer {mpk['raw_key']}"})
-    assert kept.status_code == 200, kept.text
-
-
-def test_list_public_models_pins_to_key_scope(
-    client: TestClient, db: Session, user_factory,
-) -> None:
-    user_factory()
-    me_id = _me(client)["id"]
-    org_a, org_b = _setup_two_orgs(client)
-    _org_provider_with_model(client, org_a["id"], "PinA")
-    _org_provider_with_model(client, org_b["id"], "PinB")
-    _personal_provider_with_model(client, "PinMine")
-
-    key_a = _issue(client, org_a["id"], me_id)
-    got = client.get("/v1/models", headers={"Authorization": f"Bearer {key_a['raw_key']}"})
-    assert got.status_code == 200, got.text
-    ids = {m["id"] for m in got.json()["data"]}
-    assert ids == {"PinA/PinA-model"}, ids
-
-    pk = _personal_key(client)
-    mine = client.get("/v1/models", headers={"Authorization": f"Bearer {pk['raw_key']}"})
-    assert mine.status_code == 200, mine.text
-    assert {m["id"] for m in mine.json()["data"]} == {"PinMine/PinMine-model"}

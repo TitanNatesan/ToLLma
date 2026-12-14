@@ -37,7 +37,6 @@ from sqlalchemy.orm import Session
 from tollms.api.gateway import chat_service  # canonical: run_chat reads chat_service.build_adapter
 from tollms.api.gateway import stream_service as _stream_service  # canonical: start/cancel read stream_service.build_adapter
 from tollms.api.gateway.schemas import ChatRequest
-from tollms.api.public_gateway import service as pg_service
 from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
 from tollms.core.exceptions import ForbiddenError, NotFoundError
 from tollms.models.api_key import ApiKey, ApiRequestLog
@@ -48,7 +47,7 @@ from tollms.services.api_keys.keys import KeyContext, KeyPolicy
 from tollms.services.cache import client as cache_client
 from tollms.services.cache.manager import cache_get_sync
 from tollms.services.gateway import key_policy, limits
-from tollms.services.gateway.adapters.base import ChatResult, StreamChunk
+from tollms.services.adapters.base import ChatResult, StreamChunk
 
 NOW = datetime(2026, 9, 25, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -234,95 +233,7 @@ def test_expiration_chat_denied_before_dispatch(
     assert len(_chat_rows(db, kid)) == 1
 
 
-def test_expiration_public_denied_with_single_failed_row(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    user_factory()
-    p = provider_factory("ExpPub")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakePublicAdapter([]))
-    raw, kid = _make_key(client)
-
-    ok = client.post("/v1/chat/completions",
-                     json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                     headers=_auth(raw))
-    assert ok.status_code == 200, ok.text
-    assert len(_pg_rows(db, kid)) == 1
-
-    _expire_key(db, raw, kid)
-    denied = client.post("/v1/chat/completions",
-                         json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                         headers=_auth(raw))
-    assert denied.status_code == 403, denied.text
-    body = denied.json()["error"]
-    assert body["code"] == "FORBIDDEN" and "expired" in body["message"]
-    # Auth-layer denies never reach _prepare: no new audit row at all.
-    assert len(_pg_rows(db, kid)) == 1
-
-
 # --- rates: allowed / boundary / exceeded + status/body/audit ----------------
-
-@pytest.mark.parametrize("dim", ["rpm", "rph", "rpd"])
-def test_rate_windows_matrix(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch, dim: str,
-) -> None:
-    _require_valkey()
-    user_factory()
-    p = provider_factory(f"Rate{dim}")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakePublicAdapter([]))
-    raw, kid = _make_key(client)
-    _set_policy(client, kid, {dim: 1})
-
-    first = client.post("/v1/chat/completions",
-                        json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                        headers=_auth(raw))
-    assert first.status_code == 200, first.text
-
-    second = client.post("/v1/chat/completions",
-                         json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                         headers=_auth(raw))
-    assert second.status_code == 429, second.text
-    err = second.json()["error"]
-    assert err["code"] == "RATE_LIMITED" and err["message"] == dim
-    assert second.headers.get("retry-after") is not None
-
-    rows = _pg_rows(db, kid)
-    assert len(rows) == 2
-    failed = [r for r in rows if r.status == "failed"]
-    assert len(failed) == 1  # exactly one audit row, no double count
-    assert failed[0].cost is None and failed[0].total_tokens is None  # bills nothing
-    assert failed[0].error_code == "RATE_LIMITED"
-
-
-@pytest.mark.parametrize("dim,cap", [("tpm", 1), ("tpd", 1)])
-def test_token_windows_matrix(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch, dim: str, cap: int,
-) -> None:
-    _require_valkey()
-    user_factory()
-    p = provider_factory(f"Tok{dim}")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakePublicAdapter([]))
-    raw, kid = _make_key(client)
-    _set_policy(client, kid, {dim: cap})
-
-    # "hi" estimates to exactly 1 token: at-cap is allowed, the next trips.
-    assert client.post("/v1/chat/completions",
-                       json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                       headers=_auth(raw)).status_code == 200
-    denied = client.post("/v1/chat/completions",
-                         json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                         headers=_auth(raw))
-    assert denied.status_code == 429, denied.text
-    assert denied.json()["error"]["message"] == dim
-    assert denied.headers.get("retry-after") is not None
-    rows = _pg_rows(db, kid)
-    assert len([r for r in rows if r.status == "failed"]) == 1
-    assert [r for r in rows if r.status == "failed"][0].total_tokens is None
 
 
 def test_rate_boundary_exact_then_one_over(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -350,46 +261,6 @@ def test_rate_boundary_exact_then_one_over(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 # --- budgets: total/daily/monthly + boundary ---------------------------------
-
-@pytest.mark.parametrize(
-    "policy_key,reason",
-    [("max_budget_usd", "budget"), ("daily_spend_limit", "daily_spend"),
-     ("monthly_spend_limit", "monthly_spend")],
-)
-def test_budget_matrix_public(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch, policy_key: str, reason: str,
-) -> None:
-    _require_valkey()
-    user_factory()
-    p = provider_factory(f"Bud{reason}")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakePublicAdapter([]))
-    raw, kid = _make_key(client)
-
-    # Allowed while uncapped.
-    assert client.post("/v1/chat/completions",
-                       json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                       headers=_auth(raw)).status_code == 200
-
-    # One micro-dollar cap: the ~3-micro estimate no longer fits.
-    _set_policy(client, kid, {policy_key: "0.000001"})
-    denied = client.post("/v1/chat/completions",
-                         json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                         headers=_auth(raw))
-    assert denied.status_code == 403, denied.text
-    err = denied.json()["error"]
-    assert err["code"] == "FORBIDDEN" and err["message"] == reason
-    if reason in ("daily_spend", "monthly_spend"):
-        # Dated caps tell the caller when the window resets.
-        assert denied.headers.get("retry-after") is not None
-    else:
-        assert "retry-after" not in {k.lower() for k in denied.headers}
-
-    rows = _pg_rows(db, kid)
-    assert len([r for r in rows if r.status == "failed"]) == 1
-    failed = next(r for r in rows if r.status == "failed")
-    assert failed.cost is None and failed.total_tokens is None
 
 
 def test_budget_boundary_exact_cap_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -566,47 +437,6 @@ def test_gateway_client_ip_trusted_proxy() -> None:
     assert session_mod.gateway_client_ip(_req(None)) == ""
 
 
-def test_public_ip_deny_before_dispatch(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    user_factory()
-    p = provider_factory("IpDeny")
-    model_factory(p["id"])
-    adapter = _FakePublicAdapter([])
-    _bind_public(monkeypatch, adapter)
-    raw, kid = _make_key(client)
-    _set_ip_rules(client, kid, [{"type": "allow", "cidr": "1.2.3.4/32"}])
-
-    # Allowed peer passes.
-    monkeypatch.setattr(pg_service, "policy_client_ip", lambda request: "1.2.3.4")
-    ok = client.post("/v1/chat/completions",
-                     json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                     headers=_auth(raw))
-    assert ok.status_code == 200, ok.text
-
-    # Blocked peer: 403 before any provider I/O. The deny fires in the auth
-    # layer (before execute_unified), so — like expired/disabled at auth — it
-    # writes no audit row; _prepare-level denies are the ones audited once.
-    monkeypatch.setattr(pg_service, "policy_client_ip", lambda request: "9.9.9.9")
-    denied = client.post("/v1/chat/completions",
-                         json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                         headers=_auth(raw))
-    assert denied.status_code == 403, denied.text
-    assert "IP rules" in denied.json()["error"]["message"]
-    assert len(adapter._calls) == 1  # noqa: SLF001 (only the allowed call)
-    db.expire_all()
-    assert len(_pg_rows(db, kid)) == 1  # the one success; no row for the deny
-
-    # Unparseable client IP with rules present: fail-closed.
-    monkeypatch.setattr(pg_service, "policy_client_ip", lambda request: "not-an-ip")
-    closed = client.post("/v1/chat/completions",
-                         json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                         headers=_auth(raw))
-    assert closed.status_code == 403, closed.text
-    assert "IP rules" in closed.json()["error"]["message"]
-
-
 def test_chat_ip_deny_before_dispatch(
     client: TestClient, db: Session, user_factory, provider_factory, model_factory,
     monkeypatch: pytest.MonkeyPatch,
@@ -647,39 +477,17 @@ def test_model_allow_list_chat_and_public(
     m1 = model_factory(p["id"])
     m2 = model_factory(p["id"], model_id="other-model", name="Other")
     chat_calls = _bind_chat(monkeypatch, _FakeChatAdapter([]))
-    pub_adapter = _FakePublicAdapter([])
-    _bind_public(monkeypatch, pub_adapter)
     raw, kid = _make_key(client)
     _set_model_perms(client, kid, [{"provider_id": p["id"], "model_id": m1["id"]}])
 
-    # Allowed model serves on both planes (authorization is by IDs).
+    # Allowed model serves on the chat plane (authorization is by IDs).
     assert _run(chat_service.run_chat(
         db, _chat_req(p["id"], m1["id"], kid), user_id=uid)).content == "Hello world"
-    allowed = client.post("/v1/chat/completions",
-                          json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                          headers=_auth(raw))
-    assert allowed.status_code == 200, allowed.text
-    # Casing-variant identifier attempts resolve to nothing: 404, no oracle,
-    # no upstream call (never a bypass of the allow-list).
-    cased = client.post("/v1/chat/completions",
-                        json={"model": _ref(p).upper(), "messages": [{"role": "user", "content": "hi"}]},
-                        headers=_auth(raw))
-    assert cased.status_code == 404, cased.text
-
-    # Outside the allow-list: 403 on both planes, upstream never called.
+    # Outside the allow-list: 403 on the chat plane, upstream never called.
     with pytest.raises(ForbiddenError, match="model_not_allowed"):
         _run(chat_service.run_chat(db, _chat_req(p["id"], m2["id"], kid), user_id=uid))
-    denied = client.post("/v1/chat/completions",
-                         json={"model": f"{p['name']}/other-model",
-                               "messages": [{"role": "user", "content": "hi"}]},
-                         headers=_auth(raw))
-    assert denied.status_code == 403, denied.text
-    assert "model_not_allowed" in denied.text
-    assert len(chat_calls) == 1 and len(pub_adapter._calls) == 1  # noqa: SLF001
+    assert len(chat_calls) == 1  # denied before dispatch
     assert _chat_rows(db, kid) != []  # the one success only
-    rows = _pg_rows(db, kid)
-    # Resolution-failure 404s audit once too: cased miss + model deny.
-    assert len([r for r in rows if r.status == "failed"]) == 2
 
     # Endpoint-change attempt: chat-only model via the images endpoint is denied.
     media_denied = client.post("/v1/images/generations",
@@ -689,26 +497,8 @@ def test_model_allow_list_chat_and_public(
     assert "model_not_allowed" in media_denied.text
     db.expire_all()
     failed = [r for r in _pg_rows(db, kid) if r.status == "failed"]
-    assert len(failed) == 3  # cased 404 + model deny + endpoint-change deny
+    assert len(failed) == 1  # endpoint-change deny only (public chat plane removed with B1)
     assert all(r.cost is None and r.total_tokens is None for r in failed)
-
-
-def test_ambiguous_alias_rejected_without_oracle(
-    client: TestClient, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    user_factory()
-    a = provider_factory("AmbigA")
-    model_factory(a["id"])
-    b = provider_factory("AmbigB")
-    model_factory(b["id"])
-    _bind_public(monkeypatch, _FakePublicAdapter([]))
-    raw, _ = _make_key(client)
-    r = client.post("/v1/chat/completions",
-                    json={"model": "mock-model", "messages": [{"role": "user", "content": "hi"}]},
-                    headers=_auth(raw))
-    assert r.status_code == 422, r.text
-    assert "ambiguous_model" in r.text
 
 
 # --- concurrency: no overspend; fail/cancel cleanup ---------------------------
@@ -804,253 +594,6 @@ def _compat_key(client: TestClient, provider_factory, model_factory, monkeypatch
     return provider, raw, kid, calls
 
 
-def test_chat_completions_nonstream_compat(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _require_valkey()
-    user_factory()
-    p, raw, kid, calls = _compat_key(client, provider_factory, model_factory, monkeypatch, "CompatChat")
-    r = client.post("/v1/chat/completions",
-                    json={"model": _ref(p),
-                          "messages": [{"role": "system", "content": "be nice"},
-                                       {"role": "user", "content": "hi"}],
-                          "temperature": 0.2, "top_p": 0.9, "max_tokens": 16, "stop": ["END"]},
-                    headers=_auth(raw))
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["object"] == "chat.completion" and body["model"] == _ref(p)
-    assert body["choices"][0]["message"] == {"role": "assistant", "content": "Hello world"}
-    assert body["choices"][0]["finish_reason"] == "stop"
-    assert body["usage"]["total_tokens"] == 15
-    assert calls and calls[0][0] == "chat"
-    rows = _pg_rows(db, kid)
-    assert len(rows) == 1 and rows[0].status == "success"
-    assert rows[0].total_tokens == 15 and rows[0].cost is not None and rows[0].cost > 0
-    assert rows[0].is_streaming is False
-
-
-def test_chat_completions_stream_compat(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _require_valkey()
-    user_factory()
-    p, raw, kid, _ = _compat_key(client, provider_factory, model_factory, monkeypatch, "CompatChatS")
-    with client.stream("POST", "/v1/chat/completions",
-                       json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}],
-                             "stream": True},
-                       headers=_auth(raw)) as resp:
-        assert resp.status_code == 200, resp.text
-        text = resp.read().decode()
-    assert "chat.completion.chunk" in text
-    assert '"content": "Hello"' in text or '"content":"Hello"' in text
-    assert "data: [DONE]" in text
-    rows = _pg_rows(db, kid)
-    assert len(rows) == 1 and rows[0].status == "success" and rows[0].is_streaming is True
-    assert rows[0].total_tokens == 15 and rows[0].cost is not None
-
-
-def test_responses_nonstream_compat(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _require_valkey()
-    user_factory()
-    p, raw, kid, _ = _compat_key(client, provider_factory, model_factory, monkeypatch, "CompatResp")
-    r = client.post("/v1/responses",
-                    json={"model": _ref(p), "input": "hello",
-                          "instructions": "be terse", "max_output_tokens": 64,
-                          "temperature": 0.2},
-                    headers=_auth(raw))
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["object"] == "response" and body["status"] == "completed"
-    assert body["model"] == _ref(p)
-    assert body["output_text"] == "Hello world"
-    assert body["output"][0]["content"] == [{"type": "output_text", "text": "Hello world",
-                                             "annotations": []}]
-    assert body["usage"] == {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
-    rows = _pg_rows(db, kid)
-    assert len(rows) == 1 and rows[0].status == "success"
-
-
-def test_responses_stream_compat(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _require_valkey()
-    user_factory()
-    p, raw, kid, _ = _compat_key(client, provider_factory, model_factory, monkeypatch, "CompatRespS")
-    with client.stream("POST", "/v1/responses",
-                       json={"model": _ref(p), "input": "hello", "stream": True},
-                       headers=_auth(raw)) as resp:
-        assert resp.status_code == 200, resp.text
-        text = resp.read().decode()
-    assert "response.created" in text
-    assert "response.output_text.delta" in text
-    assert "response.completed" in text
-    assert '"status": "completed"' in text or '"status":"completed"' in text
-    assert "data: [DONE]" not in text  # only the OpenAI shape sends [DONE]
-    rows = _pg_rows(db, kid)
-    assert len(rows) == 1 and rows[0].status == "success" and rows[0].is_streaming is True
-
-
-def test_anthropic_nonstream_compat(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _require_valkey()
-    user_factory()
-    p, raw, kid, _ = _compat_key(client, provider_factory, model_factory, monkeypatch, "CompatAnth")
-    r = client.post("/v1/messages",
-                    json={"model": _ref(p), "max_tokens": 64,
-                          "system": "be terse",
-                          "messages": [{"role": "user", "content": "hi"}],
-                          "temperature": 0.2, "stop_sequences": ["STOP"]},
-                    headers={**_auth(raw), "anthropic-version": "2023-06-01"})
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["type"] == "message" and body["role"] == "assistant"
-    assert body["model"] == _ref(p)
-    assert body["content"] == [{"type": "text", "text": "Hello world"}]
-    assert body["stop_reason"] == "end_turn"
-    assert body["usage"] == {"input_tokens": 10, "output_tokens": 5}
-    rows = _pg_rows(db, kid)
-    assert len(rows) == 1 and rows[0].status == "success"
-
-
-def test_anthropic_stream_compat(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _require_valkey()
-    user_factory()
-    p, raw, kid, _ = _compat_key(client, provider_factory, model_factory, monkeypatch, "CompatAnthS")
-    with client.stream("POST", "/v1/messages",
-                       json={"model": _ref(p), "max_tokens": 64,
-                             "messages": [{"role": "user", "content": "hi"}],
-                             "stream": True},
-                       headers={**_auth(raw), "anthropic-version": "2023-06-01"}) as resp:
-        assert resp.status_code == 200, resp.text
-        text = resp.read().decode()
-    for event in ("message_start", "content_block_start", "content_block_delta",
-                  "content_block_stop", "message_delta", "message_stop"):
-        assert event in text, event
-    assert '"text": "Hello"' in text or '"text":"Hello"' in text
-    assert '"text": " world"' in text or '"text":" world"' in text
-    assert "data: [DONE]" not in text  # only the OpenAI shape sends [DONE]
-    rows = _pg_rows(db, kid)
-    assert len(rows) == 1 and rows[0].status == "success" and rows[0].is_streaming is True
-
-
-def test_public_stream_cancel_releases_and_logs_cancelled(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Abandoned SSE stream: exactly one cancelled row, reservation released.
-
-    Unit-level (generator aclose, as in production disconnects): deterministic,
-    no 30s sleeps, no live I/O. Mocks the upstream adapter only.
-    """
-    import time as _time
-
-    from tollms.services.gateway import translators
-    from tollms.services.gateway.adapters.base import ChatMessage
-
-    _require_valkey()
-    user_factory()
-    p = provider_factory("CompatCancel")
-    model_factory(p["id"])
-    raw, kid = _make_key(client)
-    ctx = key_engine.authenticate(db, raw)
-    assert ctx is not None
-    provider = db.get(__import__("tollms.models.provider", fromlist=["Provider"]).Provider,
-                      uuid.UUID(p["id"]))
-    from tollms.models.registered_model import AIModel
-
-    from sqlalchemy import select as _select
-
-    model = db.scalar(_select(AIModel).where(AIModel.provider_id == uuid.UUID(p["id"])))
-    assert provider is not None and model is not None
-
-    class _Slow:
-        async def chat_stream(self, messages):
-            import asyncio as _aio
-
-            yield StreamChunk(delta="partial")
-            await _aio.sleep(30)
-
-    unified = translators.from_openai_chat(
-        {"model": _ref(p), "messages": [{"role": "user", "content": "hi"}], "stream": True})
-    meta = pg_service.ClientMeta(request_id=f"cancel-{uuid.uuid4().hex[:8]}")
-    prepared = pg_service._Prepared(  # noqa: SLF001
-        ctx=ctx, meta=meta, unified=unified, provider=provider, model=model,
-        adapter=_Slow(), messages=[ChatMessage(role="user", content="hi")],
-        history_text="hi", started=_time.monotonic(),
-    )
-
-    async def _abandon():
-        gen = pg_service._stream_chat(prepared, db)  # noqa: SLF001
-        first = await gen.__anext__()
-        assert "partial" in first
-        await gen.aclose()
-
-    _run(_abandon())
-    db.expire_all()
-    cancelled = [r for r in _pg_rows(db, kid) if r.status == "cancelled"]
-    assert len(cancelled) == 1  # exactly one terminal row, no double count
-    assert cancelled[0].is_streaming is True
-    assert cancelled[0].cost is None  # no billable output on cancel
-    assert limits.current_spend(ctx) == Decimal(0)  # reservation released
-
-
-def test_upstream_errors_mapped_and_reservation_released(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _require_valkey()
-    import httpx as _httpx
-
-    user_factory()
-    p = provider_factory("CompatErr")
-    model_factory(p["id"])
-
-    # Non-streaming provider boom -> 502 PROVIDER_ERROR, one failed row.
-    monkeypatch.setattr(
-        _pg_shared, "build_adapter",
-        lambda *a, **k: _FakePublicAdapter([], error=RuntimeError("provider blew up")))
-    raw, kid = _make_key(client)
-    boom = client.post("/v1/chat/completions",
-                       json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                       headers=_auth(raw))
-    assert boom.status_code == 502, boom.text
-    assert boom.json()["error"]["code"] == "PROVIDER_ERROR"
-    rows = _pg_rows(db, kid)
-    assert len(rows) == 1 and rows[0].status == "failed"
-    assert rows[0].error_code == "PROVIDER_ERROR"
-    assert rows[0].cost is None and rows[0].total_tokens is None
-    ctx = key_engine.authenticate(db, raw)
-    assert ctx is not None and limits.current_spend(ctx) == Decimal(0)
-
-    # Streaming timeout mid-stream -> TIMEOUT frame + one failed row.
-    monkeypatch.setattr(
-        _pg_shared, "build_adapter",
-        lambda *a, **k: _FakePublicAdapter(
-            [], error=_httpx.TimeoutException("timed out", request=None)))
-    with client.stream("POST", "/v1/chat/completions",
-                       json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}],
-                             "stream": True},
-                       headers=_auth(raw)) as resp:
-        assert resp.status_code == 200, resp.text
-        text = resp.read().decode()
-    assert "TIMEOUT" in text and "data: [DONE]" in text
-    db.expire_all()
-    failed = [r for r in _pg_rows(db, kid) if r.status == "failed"]
-    assert len(failed) == 2  # one per failed request, never doubled
-    assert failed[-1].error_code == "TIMEOUT"
-
-
 # --- regression: personal/org keys, cross-owner oracle, isolation ------------
 
 def _org_setup(client: TestClient, db: Session, tag: str):
@@ -1084,23 +627,12 @@ def test_personal_and_org_keys_serve_both_planes(
     p = provider_factory("BothP")
     m = model_factory(p["id"])
     _bind_chat(monkeypatch, _FakeChatAdapter([]))
-    _bind_public(monkeypatch, _FakePublicAdapter([]))
     raw, kid = _make_key(client)
 
     ok = _run(chat_service.run_chat(db, _chat_req(p["id"], m["id"], kid), user_id=uid))
     assert ok.content == "Hello world"
-    pub = client.post("/v1/chat/completions",
-                      json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                      headers=_auth(raw))
-    assert pub.status_code == 200, pub.text
 
     oid, opid, omid, oraw, okid = _org_setup(client, db, "both")
-    org_pub = client.post(
-        "/v1/chat/completions",
-        json={"model": "OrgProvboth/org-model-both",
-              "messages": [{"role": "user", "content": "hi"}]},
-        headers=_auth(oraw))
-    assert org_pub.status_code == 200, org_pub.text
     org_chat = _run(chat_service.run_chat(
         db, ChatRequest(provider_id=uuid.UUID(opid), model_id=uuid.UUID(omid),
                         message="hi", key_id=uuid.UUID(okid)), user_id=uid))
@@ -1125,36 +657,6 @@ def test_cross_owner_key_is_404(
     assert r.status_code == 404, r.text
     # Stranger's own list never contains the owner's key.
     assert owner_kid not in [k["id"] for k in client.get("/api/v1/chat/keys").json()]
-
-
-def test_org_isolation_personal_vs_org_scope(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    user_factory()
-    p = provider_factory("IsoP")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakePublicAdapter([]))
-    personal_raw, _ = _make_key(client)
-    oid, _, _, org_raw, _ = _org_setup(client, db, "iso")
-
-    # Org key cannot reach personal providers; personal key cannot reach org rows.
-    org_on_personal = client.post(
-        "/v1/chat/completions",
-        json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-        headers=_auth(org_raw))
-    assert org_on_personal.status_code == 404, org_on_personal.text
-    personal_on_org = client.post(
-        "/v1/chat/completions",
-        json={"model": "OrgProviso/org-model-iso",
-              "messages": [{"role": "user", "content": "hi"}]},
-        headers=_auth(personal_raw))
-    assert personal_on_org.status_code == 404, personal_on_org.text
-    # Model listings are scoped the same way: each key sees only its own rows.
-    org_models = client.get("/v1/models", headers=_auth(org_raw)).json()["data"]
-    assert [m["id"] for m in org_models] == ["OrgProviso/org-model-iso"]
-    personal_models = client.get("/v1/models", headers=_auth(personal_raw)).json()["data"]
-    assert all(m["id"] != "OrgProviso/org-model-iso" for m in personal_models)
 
 
 def test_history_survives_key_provider_delete(
@@ -1192,12 +694,12 @@ def test_history_survives_key_provider_delete(
 def test_adapter_factory_intact() -> None:
     from tollms.core.exceptions import ProviderError
     from tollms.models.provider import ProviderType
-    from tollms.services.gateway.adapters.anthropic import AnthropicAdapter
-    from tollms.services.gateway.adapters.openai import (
+    from tollms.services.adapters.anthropic import AnthropicAdapter
+    from tollms.services.adapters.openai import (
         OpenAIChatAdapter,
         OpenAIResponsesAdapter,
     )
-    from tollms.services.gateway.factory import (
+    from tollms.services.adapters.factory import (
         adapter_class,
         provider_supported_endpoints,
     )
@@ -1255,23 +757,15 @@ def test_last_used_set_on_success_both_planes(
     p = provider_factory("StampBoth")
     m = model_factory(p["id"])
     chat_calls = _bind_chat(monkeypatch, _FakeChatAdapter([]))
-    _bind_public(monkeypatch, _FakePublicAdapter([]))
     chat_raw, chat_kid = _make_key(client, name="Chat stamp")
-    pub_raw, pub_kid = _make_key(client, name="Pub stamp")
     assert db.get(ApiKey, uuid.UUID(chat_kid)).last_used_at is None
 
     _run(chat_service.run_chat(db, _chat_req(p["id"], m["id"], chat_kid), user_id=uid))
     assert len(chat_calls) == 1
-    r = client.post("/v1/chat/completions",
-                    json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                    headers=_auth(pub_raw))
-    assert r.status_code == 200, r.text
     db.expire_all()
     assert db.get(ApiKey, uuid.UUID(chat_kid)).last_used_at is not None
-    assert db.get(ApiKey, uuid.UUID(pub_kid)).last_used_at is not None
     listed = {k["id"]: k for k in client.get("/api/v1/keys").json()}
     assert listed[chat_kid]["last_used_at"] is not None
-    assert listed[pub_kid]["last_used_at"] is not None
 
 
 def test_per_key_analytics_reconciles_both_ledgers(
@@ -1307,43 +801,6 @@ def test_per_key_analytics_reconciles_both_ledgers(
     endpoints = {row["endpoint"]: row for row in body["top_endpoints"]}
     assert endpoints["chat"]["requests"] == 1
     assert endpoints["/v1/chat/completions"]["requests"] == 1
-
-
-def test_denied_request_bills_nothing_and_audits_once(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _require_valkey()
-    user_factory()
-    p = provider_factory("AuditOnce")
-    model_factory(p["id"])
-    adapter = _FakePublicAdapter([])
-    _bind_public(monkeypatch, adapter)
-    raw, kid = _make_key(client)
-    before = len(_pg_rows(db, kid))
-
-    _set_policy(client, kid, {"rpm": 1})
-    assert client.post("/v1/chat/completions",
-                       json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                       headers=_auth(raw)).status_code == 200
-    denied = client.post("/v1/chat/completions",
-                         json={"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]},
-                         headers=_auth(raw))
-    assert denied.status_code == 429, denied.text
-
-    db.expire_all()
-    rows = _pg_rows(db, kid)
-    assert len(rows) == before + 2  # one success + exactly one failed row
-    failed = [r for r in rows if r.status == "failed"]
-    assert len(failed) == 1
-    assert failed[0].cost is None and failed[0].total_tokens is None
-    assert failed[0].input_tokens is None and failed[0].output_tokens is None
-    assert len(adapter._calls) == 1  # noqa: SLF001 denied before dispatch
-
-    analytics = client.get(f"/api/v1/keys/{kid}/analytics",
-                           params={"preset": "last_7d"}).json()
-    assert analytics["requests"] == before + 2  # failed traffic audited, not hidden
-    assert analytics["error_rate"] > 0
 
 
 def test_request_logs_key_created_index_declared() -> None:

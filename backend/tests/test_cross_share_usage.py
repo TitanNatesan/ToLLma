@@ -31,7 +31,7 @@ from tollms.models.conversation import Conversation
 from tollms.models.message import Message, MessageStatus, Role
 from tollms.models.request_log import RequestLog, RequestStatus
 from tollms.services import generation as generation_engine
-from tollms.services.gateway.adapters.base import BaseProviderAdapter, ChatMessage, StreamChunk
+from tollms.services.adapters.base import BaseProviderAdapter, ChatMessage, StreamChunk
 
 WINDOW = 2000  # manual compact edge: 20% = 400 tokens
 

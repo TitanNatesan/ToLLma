@@ -7,9 +7,9 @@ import httpx
 from fastapi.testclient import TestClient
 
 from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
-from tollms.services.gateway import translators
-from tollms.services.gateway.adapters.base import ChatResult
-from tollms.services.gateway.adapters.openai import OpenAIChatAdapter
+from tollms.services.adapters import translators
+from tollms.services.adapters.base import ChatResult
+from tollms.services.adapters.openai import OpenAIChatAdapter
 
 TOOLS = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
 
@@ -39,7 +39,7 @@ class _FakeToolAdapter:
         )
 
     async def chat_stream(self, messages, tools=None, tool_choice=None):
-        from tollms.services.gateway.adapters.base import StreamChunk
+        from tollms.services.adapters.base import StreamChunk
 
         yield StreamChunk(
             tool_call_delta={"index": 0, "id": "call_1", "name": "get_weather", "arguments_delta": '{"city":"SF"}'}
@@ -126,108 +126,8 @@ def test_adapter_sends_and_parses_tool_calls() -> None:
     ]
 
 
-def test_chat_completions_tool_calls_roundtrip(
-    client: TestClient, provider_factory, model_factory, monkeypatch
-) -> None:
-    provider = provider_factory("OAITool")
-    model_factory(provider["id"], model_id="tool-model", supports_tool_calling=True)
-    calls: list = []
-    _bind(monkeypatch, calls)
-    raw = _make_key(client)
-
-    response = client.post(
-        "/v1/chat/completions",
-        json={
-            "model": "OAITool/tool-model",
-            "tools": TOOLS,
-            "tool_choice": "auto",
-            "messages": [{"role": "user", "content": "weather?"}],
-        },
-        headers=_auth(raw),
-    )
-    assert response.status_code == 200, response.text
-    body = response.json()
-    choice = body["choices"][0]
-    assert choice["finish_reason"] == "tool_calls"
-    assert choice["message"]["tool_calls"] == [
-        {
-            "id": "call_1",
-            "type": "function",
-            "function": {"name": "get_weather", "arguments": '{"city":"SF"}'},
-        }
-    ]
-    assert calls and calls[0]["tools"] == TOOLS
-    assert calls[0]["tool_choice"] == "auto"
-
-
-def test_tool_result_followup_forwarded(
-    client: TestClient, provider_factory, model_factory, monkeypatch
-) -> None:
-    provider = provider_factory("OAIFollow")
-    model_factory(provider["id"], model_id="tool-model", supports_tool_calling=True)
-    calls: list = []
-    _bind(monkeypatch, calls)
-    raw = _make_key(client)
-
-    response = client.post(
-        "/v1/chat/completions",
-        json={
-            "model": "OAIFollow/tool-model",
-            "tools": TOOLS,
-            "messages": [
-                {"role": "user", "content": "weather?"},
-                {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {"name": "get_weather", "arguments": '{"city":"SF"}'},
-                        }
-                    ],
-                },
-                {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
-            ],
-        },
-        headers=_auth(raw),
-    )
-    assert response.status_code == 200, response.text
-    forwarded = calls[0]["messages"]
-    assert [message.role for message in forwarded] == ["user", "assistant", "tool"]
-    assert forwarded[1].extra["tool_calls"][0]["id"] == "call_1"
-    assert forwarded[2].extra["tool_call_id"] == "call_1"
-    assert forwarded[2].content == "sunny"
-
-
-def test_chat_completions_tool_stream_chunks(
-    client: TestClient, provider_factory, model_factory, monkeypatch
-) -> None:
-    provider = provider_factory("OAIStream")
-    model_factory(provider["id"], model_id="tool-model", supports_tool_calling=True)
-    _bind(monkeypatch, [])
-    raw = _make_key(client)
-
-    with client.stream(
-        "POST",
-        "/v1/chat/completions",
-        json={
-            "model": "OAIStream/tool-model",
-            "tools": TOOLS,
-            "messages": [{"role": "user", "content": "weather?"}],
-            "stream": True,
-        },
-        headers=_auth(raw),
-    ) as response:
-        assert response.status_code == 200, response.text
-        text = response.read().decode()
-    assert '"tool_calls"' in text
-    assert '"finish_reason": "tool_calls"' in text or '"finish_reason":"tool_calls"' in text
-    assert "data: [DONE]" in text
-
-
 def test_normalize_cross_shape_tools() -> None:
-    from tollms.services.gateway.adapters.openai import (
+    from tollms.services.adapters.openai import (
         _normalize_chat_tool_choice,
         _normalize_chat_tools,
         _normalize_responses_tool_choice,

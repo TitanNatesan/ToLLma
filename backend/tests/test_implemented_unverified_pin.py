@@ -24,7 +24,7 @@ class _CountingAdapter:
         pass
 
     async def chat(self, messages, tools=None, tool_choice=None):
-        from tollms.services.gateway.adapters.base import ChatResult
+        from tollms.services.adapters.base import ChatResult
 
         type(self).calls += 1
         return ChatResult(text="Hello", prompt_tokens=8, completion_tokens=5,

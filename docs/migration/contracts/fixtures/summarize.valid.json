@@ -1,0 +1,1 @@
+{"status":"completed","summary_message_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","tokens_before":12000,"tokens_after":800,"context_window":128000,"usage_before":0.09375,"usage_after":0.00625,"coverage_through_message_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","trigger":"manual"}

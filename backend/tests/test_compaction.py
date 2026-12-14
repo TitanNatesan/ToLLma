@@ -27,7 +27,7 @@ from tollms.models.attachment import Attachment
 from tollms.models.message import Message, MessageStatus, Role
 from tollms.services import generation as generation_engine
 from tollms.services.gateway import attachments as attachment_engine
-from tollms.services.gateway.adapters.base import ChatMessage, MediaPart
+from tollms.services.adapters.base import ChatMessage, MediaPart
 
 WINDOW = 2000  # shared window: manual 20% = 400 tokens, auto 80% = 1600
 

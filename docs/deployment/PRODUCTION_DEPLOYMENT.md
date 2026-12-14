@@ -17,14 +17,14 @@ Today (dev-grade stack):
 
 - Docker Engine with a Linux daemon and Docker Compose v2 (`README.md:76-78`).
 - Free host ports: 3000, 8000, 5432, 6379 for the default stack (`README.md:78`), plus
-  8101 (Python gateway), 8102 (provider runtime), and 8001 (Laya) which the default profile
-  also publishes; 8103 only when the shadow Rust gateway is enabled
-  (`docker-compose.yml:87,130,160,355,371,391`).
+  8101 (Rust gateway live edge), 8102 (provider runtime), and 8001 (Laya) which the default profile
+  also publishes; 8103 (Python fallback, burn-in)
+  (`docker-compose.yml:119,164,201,440,471,504`).
 - A checkout of the `rust-dev` branch.
 - `.env` created from `.env.example` (`README.md:80-84`). Never commit it.
 - Disk for: PostgreSQL data, Qdrant vectors, uploads, and model caches. Model weights
-  download on first boot into named volumes (`docker-compose.yml:252-257,331-333,356-358`);
-  the default embedding model is ~127 MB (`docker-compose.yml:255`). Full host sizing is
+  download on first boot into named volumes (`docker-compose.yml:340,416,443`);
+  the default embedding model is ~127 MB (`docker-compose.yml:317`). Full host sizing is
   **UNKNOWN** (no hardware profile is recorded in the repo).
 - `HF_TOKEN` only for gated Hugging Face models (`.env.example:321-323`).
 
@@ -57,7 +57,7 @@ production environment. Everything below describes the stack as it exists.
 
 Compose builds from these contexts: `./backend` (migrate, gateway-python-legacy,
 provider-runtime, platform-workspace, monolith backend), `./embd`, `./ocr`, `./laya`,
-`./frontend`, `./rust/gateway` (`docker-compose.yml:23,71,81,125,154,187,244,318,349,383`).
+`./frontend`, `./rust/gateway` (`docker-compose.yml:44,94,112,158,194,236,305,365,395,433,489`).
 
 ```bash
 export COMPOSE="docker compose -p tollms -f docker-compose.yml"
@@ -65,15 +65,15 @@ export COMPOSE="docker compose -p tollms -f docker-compose.yml"
 # Default-profile images (backend-derived services + sidecars)
 $COMPOSE build
 
-# Shadow Rust gateway (profile-gated)
-$COMPOSE --profile rust-gateway build gateway-rs
+# Rust gateway live edge (default profile, no gate)
+$COMPOSE build gateway
 
 # Monolith rollback images (profile-gated)
 $COMPOSE --profile monolith build backend frontend
 ```
 
 Direct build is also documented for the Rust gateway:
-`docker build -t tollms-gateway-rs:dev rust/gateway` (`rust/gateway/Dockerfile:2-3`).
+`docker build -t tollms-gateway:dev rust/gateway` (`rust/gateway/Dockerfile:2-3`).
 
 Current Dockerfile posture (not production images):
 
@@ -94,7 +94,7 @@ registry/retention policy. The Rust Dockerfile itself notes digest pinning is a 
 
 Always keep the project name `tollms` and the stock file — the container names and volumes
 are project-scoped and fixed (`docs/development/MICROSERVICE_DEVELOPMENT.md:14-19`;
-`docker-compose.yml:4,24,72,82,126,155,188,226,245,294,319,350,368,384`).
+`docker-compose.yml:17,45,95,113,159,195,237,278,306,365,396,434,467,490`).
 
 ### 4.1 Canonical split stack (current live topology)
 
@@ -103,10 +103,10 @@ $COMPOSE up -d
 ```
 
 Bare `up -d` starts `postgres`, `valkey`, `qdrant`, `embd`, `tei`, `ocr`, `laya`,
-`migrate`, `gateway-python-legacy`, `provider-runtime`, `platform-workspace`
-(`docs/development/MICROSERVICE_DEVELOPMENT.md:21-33`; `docker-compose.yml:1-398`).
+`migrate`, `gateway`, `gateway-python-legacy`, `provider-runtime`, `platform-workspace`
+(`docs/development/MICROSERVICE_DEVELOPMENT.md:21-33`; `docker-compose.yml:14-274`).
 The retired monolith `backend` and compose `frontend` carry `profiles: ["monolith"]`
-and are skipped (`docker-compose.yml:22,382`).
+and are skipped (`docker-compose.yml:43,488`).
 
 Start one service without touching the data services:
 
@@ -125,36 +125,36 @@ $COMPOSE stop platform-workspace        # releases :8000
 $COMPOSE --profile monolith up -d backend
 ```
 
-(`docs/development/MICROSERVICE_DEVELOPMENT.md:35-40`; `docker-compose.yml:52-66`)
+(`docs/development/MICROSERVICE_DEVELOPMENT.md:35-40`; `docker-compose.yml:52,243`)
 
 The compose `frontend` is paired with the monolith backend via
-`BACKEND_URL: http://backend:8000` (`docker-compose.yml:388-390`); day-to-day UI is host
-`next dev :3000` (`README.md:89`; `docker-compose.yml:59-66`).
+`BACKEND_URL: http://backend:8000` (`docker-compose.yml:497-499`); day-to-day UI is host
+`next dev :3000` (`README.md:89`; `docker-compose.yml:43-52`).
 
-### 4.3 Rust gateway shadow
+### 4.3 Rust gateway live edge
 
 ```bash
-docker compose --profile rust-gateway up -d gateway-rs
+docker compose up -d gateway
 ```
 
-(`docs/development/RUST_CUTOVER.md:16-26`; `docker-compose.yml:114-124`)
+(`docs/development/RUST_CUTOVER.md:16-24`; `docker-compose.yml:157-191`)
 
 ## 5. Startup order
 
 Compose dependency graph (`depends_on`):
 
-1. `postgres` and `valkey` become healthy (healthchecks `docker-compose.yml:14-19,374-379`).
-2. `qdrant` starts (no healthcheck, `docker-compose.yml:237-241`); `embd` and `ocr` become
-   healthy (`:279-286,339-346`); `tei` becomes healthy (`:310-315`).
+1. `postgres` and `valkey` become healthy (healthchecks `docker-compose.yml:35-40,480-485`).
+2. `qdrant` probes `GET /readyz` (`docker-compose.yml:296-301`); `embd` and `ocr` become
+   healthy (`:350-357,417-426`); `tei` becomes healthy (`:387-392`).
 3. `migrate` runs after Postgres is healthy and must exit 0
-   (`docker-compose.yml:70-78`).
+   (`docker-compose.yml:93-109`).
 4. `platform-workspace` and `gateway-python-legacy` start only after `migrate` completed
-   successfully (`docker-compose.yml:96-102,206-212`).
+   successfully (`docker-compose.yml:128-134,256-262`).
 5. `provider-runtime` waits for Postgres/Valkey/sidecars but **not** `migrate`
-   (`docker-compose.yml:169-175`) — it can boot before a migration finishes. Treat
+   (`docker-compose.yml:213-221`) — it can boot before a migration finishes. Treat
    readiness (§6) as the gate, not container start order.
-6. `gateway-rs` waits for Postgres, Valkey, `migrate`, `platform-workspace` healthy and
-   `provider-runtime` healthy (`docker-compose.yml:141-146`).
+6. `gateway` waits for Postgres, Valkey, `migrate`, `platform-workspace` healthy and
+   `provider-runtime` healthy (`docker-compose.yml:178-183`).
 
 The monolith `backend` applies migrations itself on boot (`alembic upgrade heads` in
 `backend/Dockerfile:31-38`); the split services do **not** migrate on boot
@@ -166,20 +166,20 @@ The monolith `backend` applies migrations itself on boot (`alembic upgrade heads
 
 | Service | Probe | Where |
 |---|---|---|
-| postgres | `pg_isready` | `docker-compose.yml:14-19` |
-| valkey | `valkey-cli ping` | `docker-compose.yml:374-379` |
-| qdrant | none (`healthcheck: NONE`); functional probe `GET http://qdrant:6333/collections` from the backend network | `docker-compose.yml:237-241` |
-| embd | `GET :8002/ready` | `docker-compose.yml:279-286` |
-| tei | `GET :80/health` | `docker-compose.yml:310-315` |
-| ocr | `GET :8003/ready` | `docker-compose.yml:339-346` |
-| laya | `GET :8001/health` | `docker-compose.yml:359-364` |
-| migrate | one-shot, exit 0 | `docker-compose.yml:70-78` |
-| gateway-python-legacy | `GET :8000/health/ready` | `docker-compose.yml:107-112` |
-| provider-runtime | `GET :8000/health/ready` | `docker-compose.yml:179-184` |
-| platform-workspace | `GET :8000/health/ready` | `docker-compose.yml:217-222` |
-| backend (monolith) | `GET :8000/health/ready` | `docker-compose.yml:42-50` |
-| gateway-rs | none in compose; probe from host `GET /health/live`, `/health/ready`, `/health/cache` | `docker-compose.yml:147-151`; `rust/gateway/src/routes.rs:5-6` |
-| frontend | none | `docker-compose.yml:381-398` |
+| postgres | `pg_isready` | `docker-compose.yml:35-40` |
+| valkey | `valkey-cli ping` | `docker-compose.yml:480-485` |
+| qdrant | `GET /readyz` probe | `docker-compose.yml:296-301` |
+| embd | `GET :8002/ready` | `docker-compose.yml:350-357` |
+| tei | `GET :80/health` | `docker-compose.yml:387-392` |
+| ocr | `GET :8003/ready` | `docker-compose.yml:417-426` |
+| laya | `GET :8001/health` | `docker-compose.yml:454-463` |
+| migrate | one-shot, exit 0 | `docker-compose.yml:93-109` |
+| gateway-python-legacy | `GET :8000/health/ready` | `docker-compose.yml:141-146` |
+| provider-runtime | `GET :8000/health/ready` | `docker-compose.yml:228-233` |
+| platform-workspace | `GET :8000/health/ready` | `docker-compose.yml:269-274` |
+| backend (monolith) | `GET :8000/health/ready` | `docker-compose.yml:65-73` |
+| gateway | compose `GET /health/ready` | `docker-compose.yml:186-191`; `rust/gateway/src/routes.rs:283-301` |
+| frontend | none | `docker-compose.yml:517-525` |
 
 Python apps also expose `/health` (liveness) and `/health/cache`
 (`backend/src/tollms/api/health/router.py:60-62,113-138`).
@@ -198,10 +198,10 @@ app services: the expected-head set is cached per process (`health/router.py:33`
 
 `ocr` readiness additionally stays 503 until warmup extraction succeeds and
 `OCR_CAPABILITY_CONFIRMED=true` (`.env.example:342-344`;
-`docker-compose.yml:339-346`).
+`docker-compose.yml:417-426`).
 
-`gateway-rs` `/health/ready` returns 503 unless Valkey (when caching is enabled) and the
-invoke/broker/catalog downstreams are reachable (`rust/gateway/src/routes.rs:216-255`).
+`gateway` `/health/ready` returns 503 unless Valkey (when caching is enabled) and the
+invoke/broker/catalog downstreams are reachable (`rust/gateway/src/routes.rs:283-301`).
 
 ### 6.3 Boot gates
 
@@ -213,7 +213,8 @@ invoke/broker/catalog downstreams are reachable (`rust/gateway/src/routes.rs:216
   `PROVIDER_RUNTIME_BASE_URL`/`PLATFORM_BASE_URL`/`WORKSPACE_BASE_URL` is set and
   `INTERNAL_SERVICE_TOKEN` is empty (`config.py:320-354`).
 - Rust gateway refuses to start without `SERVICE_JWT_SECRET`
-  (`rust/gateway/src/main.rs:24-29`).
+  (`rust/gateway/src/main.rs:155-158`). Required on bare `up -d` since the
+  Rust edge starts by default.
 
 ### 6.4 Release and cutover gates
 
@@ -242,7 +243,7 @@ $COMPOSE run --rm migrate alembic heads
 $COMPOSE run --rm migrate alembic check
 ```
 
-(`docker-compose.yml:70-78`; `docs/OPERATIONS.md:63-77`;
+(`docker-compose.yml:93-109`; `docs/OPERATIONS.md:63-77`;
 `docs/development/MICROSERVICE_DEVELOPMENT.md:172-179`)
 
 After migrating: restart the app services and confirm `/health/ready` returns 200 on each
@@ -253,8 +254,8 @@ After migrating: restart the app services and confirm `/health/ready` returns 20
 ## 8. TLS and reverse proxy — **REQUIRED-FOR-PROD**
 
 Today the stack is loopback-only: every published host port is bound to `127.0.0.1`
-(`docker-compose.yml:11,29,87,130,160,193,355,371,391`), and Qdrant/embd/tei/ocr publish no
-host port at all (`docker-compose.yml:230-233,250-257,288-291,324-326`). There is no TLS
+(`docker-compose.yml:26,52,119,164,201,243,440,471,504`), and Qdrant/embd/tei/ocr publish no
+host port at all (`docker-compose.yml:276-302,304-340,359-386,394-416`). There is no TLS
 termination, certificate handling, or reverse proxy in this repository.
 
 Before any real deployment:
@@ -272,9 +273,9 @@ Before any real deployment:
 
 ## 9. Secrets injection
 
-Current model: a single `.env` is loaded via `env_file` into `postgres`, `backend`,
-`migrate`, `gateway-python-legacy`, `gateway-rs`, `provider-runtime`, `platform-workspace`,
-`embd`, `ocr`, and `frontend` (`docker-compose.yml:6,25,73,83,127,156,189,246,320,387`).
+Current model: a single `.env` is loaded via `env_file` into `backend`,
+`migrate`, `gateway-python-legacy`, `gateway`, `provider-runtime`, `platform-workspace`,
+`embd`, and `ocr` (`docker-compose.yml:46,96,114,160,196,238,307,397`).
 This is intentionally broad pending per-service scoping (`.env.example:1-4`). There is no
 Docker secret, Vault, or cloud secret-manager integration in the repo.
 
@@ -288,8 +289,8 @@ Rules:
 - `INTERNAL_SERVICE_TOKEN`: 32-byte hex, generated with `secrets.token_hex(32)`
   (`docs/development/MICROSERVICE_DEVELOPMENT.md:138-161`).
 - `SERVICE_JWT_SECRET`: Rust-gateway-only, distinct trust domain from `JWT_SECRET`,
-  required at gateway-rs boot (`docs/development/RUST_CUTOVER.md:3-14`;
-  `rust/gateway/src/main.rs:24-29`).
+  required at gateway boot (`docs/development/RUST_CUTOVER.md:3-14`;
+  `rust/gateway/src/main.rs:155-158`).
 - `INTERNAL_EMBED_TOKEN` / `INTERNAL_OCR_TOKEN`: shared Bearer secrets between backend and
   sidecars; empty means data routes 401 (`.env.example:266-269,329-332`;
   `embd/src/embd/api/router.py:53-66`). These are *not* covered by `ensure_prod_secrets`,
@@ -304,36 +305,36 @@ outside the repo, per-service secret scoping, and a rotation schedule.
 
 ## 10. Resource expectations
 
-Compose caps (backstops, not measured requirements — `docker-compose.yml:30-32`):
+Compose caps (backstops, not measured requirements — `docker-compose.yml:29-32`):
 
 | Service | Memory | CPUs | Evidence |
 |---|---|---|---|
-| backend (monolith) | 4g | 2.0 | `docker-compose.yml:33-34` |
-| gateway-python-legacy | 4g | 2.0 | `docker-compose.yml:89-90` |
-| gateway-rs (shadow) | 2g | 2.0 | `docker-compose.yml:131-132` |
-| provider-runtime | 4g | 2.0 | `docker-compose.yml:162-163` |
-| platform-workspace | 4g | 2.0 | `docker-compose.yml:195-196` |
-| qdrant | 4g | 2.0 | `docker-compose.yml:235-236` |
-| embd | 2g | 2.0 | `docker-compose.yml:258-259` |
-| tei | 2g | 2.0 | `docker-compose.yml:307-308` |
-| ocr | 2g | 2.0 | `docker-compose.yml:328-329` |
-| postgres, valkey, laya, frontend, migrate | no cap | no cap | `docker-compose.yml:2-19,348-379,381-398` |
+| backend (monolith) | 4g | 2.0 | `docker-compose.yml:56` |
+| gateway-python-legacy | 4g | 2.0 | `docker-compose.yml:121` |
+| gateway (live edge) | 2g | 2.0 | `docker-compose.yml:165` |
+| provider-runtime | 4g | 2.0 | `docker-compose.yml:203` |
+| platform-workspace | 4g | 2.0 | `docker-compose.yml:245` |
+| qdrant | 4g | 2.0 | `docker-compose.yml:287` |
+| embd | 2g | 2.0 | `docker-compose.yml:320` |
+| tei | 2g | 2.0 | `docker-compose.yml:383` |
+| ocr | 2g | 2.0 | `docker-compose.yml:406` |
+| postgres, valkey, laya, frontend, migrate | see service blocks | see service blocks | `docker-compose.yml:15-40,93-109,432-485,487-525` |
 
 Notes: each deployable runs a single uvicorn worker (no `--workers` in compose commands,
 `FINAL_CODEBASE_ARCHITECTURE_AUDIT.md:150`); OCR inference is serialized through one
 Paddle instance (`FINAL_CODEBASE_ARCHITECTURE_AUDIT.md:152`); S3+S4 must stay in one
-process (`docker-compose.yml:197-205`). Aggregate host sizing remains **UNKNOWN**.
+process (`docker-compose.yml:247-255`). Aggregate host sizing remains **UNKNOWN**.
 
 ## 11. Rollback procedure
 
-### 11.1 Shadow Rust gateway (no traffic impact)
+### 11.1 Rust edge (fallback ready)
 
 ```bash
-$COMPOSE --profile rust-gateway stop gateway-rs
+$COMPOSE stop gateway
 ```
 
-No data implications; it never receives production traffic
-(`docker-compose.yml:114-122`).
+No data implications; the Python fallback on `:8103` keeps serving
+(`docker-compose.yml:111-146,157-191`).
 
 ### 11.2 Split stack → monolith
 
@@ -379,19 +380,18 @@ Pre-deploy:
 
 Deploy:
 
-- [ ] `$COMPOSE build` (and `--profile rust-gateway build gateway-rs` if deploying the
-      shadow).
+- [ ] `$COMPOSE build` (includes the Rust edge; no profile gate).
 - [ ] `$COMPOSE run --rm migrate` (fresh volumes: `up -d` runs `migrate` automatically).
 - [ ] `$COMPOSE up -d`.
-- [ ] If the Rust shadow is part of the change:
-      `$COMPOSE --profile rust-gateway up -d gateway-rs`.
+- [ ] If the Rust edge is part of the change:
+      `$COMPOSE up -d gateway`.
 
 Post-deploy:
 
-- [ ] `/health/ready` returns 200 on gateway-python-legacy (:8101), provider-runtime
-      (:8102), platform-workspace (:8000).
+- [ ] `/health/ready` returns 200 on gateway (:8101), gateway-python-legacy (:8103),
+      provider-runtime (:8102), platform-workspace (:8000).
 - [ ] `docker compose ps` shows all services healthy (Qdrant excluded by design).
-- [ ] `curl -fsS http://127.0.0.1:8103/health/live` if gateway-rs is running.
+- [ ] `curl -fsS http://127.0.0.1:8101/health/live` for the live edge.
 - [ ] Login + one chat request through the UI; KB upload if the change touches ingestion.
 - [ ] Logs reviewed (`docker compose logs --since 15m`), no secret material.
 

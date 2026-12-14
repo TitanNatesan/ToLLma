@@ -55,10 +55,10 @@ from tollms.models.message import Message
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
 from tollms.services.api_keys import keys as key_engine
-from tollms.services.gateway.adapters.base import BaseProviderAdapter, ChatMessage, ChatResult
+from tollms.services.adapters.base import BaseProviderAdapter, ChatMessage, ChatResult
 from tollms.services.gateway.costing import CostBreakdown, UsageTokens
-# Re-exported for the long-standing test patch surface (canonical home: services.gateway.factory).
-from tollms.services.gateway.factory import build_adapter as build_adapter
+# Re-exported for the long-standing test patch surface (canonical home: services.adapters.factory).
+from tollms.services.adapters.factory import build_adapter as build_adapter
 from tollms.services.reliability.idempotency import normalize_key as normalize_key
 from tollms.api.gateway.schemas import (
     ActiveGenerationRead,

@@ -19,12 +19,12 @@ from tollms.services.clients import platform
 from tollms.services.clients import provider_runtime
 from tollms.services.clients import transport
 from tollms.services.clients import workspace
-from tollms.services.gateway.adapters.base import (
+from tollms.services.adapters.base import (
     ChatMessage,
     ChatResult,
     StreamChunk,
 )
-from tollms.services.gateway.unified import UnifiedRequest
+from tollms.services.adapters.unified import UnifiedRequest
 
 
 def _unified(**kw) -> UnifiedRequest:
@@ -193,7 +193,7 @@ def test_provider_runtime_chat_stream_fallback_no_retry_after_bytes():
 
 
 def test_provider_runtime_call_endpoint_falls_back_to_dispatch(monkeypatch):
-    import tollms.services.gateway.dispatch as dispatch
+    import tollms.services.adapters.dispatch as dispatch
 
     async def _fake(adapter, endpoint, provider_key=None, **kwargs):
         return ("endpoint", endpoint, provider_key, kwargs)
@@ -253,10 +253,32 @@ def test_workspace_guardrail_fallbacks_are_verbatim(monkeypatch, db):
 
 
 def test_workspace_request_log_fallback_records(monkeypatch, db):
-    from tollms.services import request_logs as engine
+    from tollms.models.request_log import RequestLog
+    from tollms.services.ledger import seams
 
-    monkeypatch.setattr(engine, "record", lambda _db, entry: "recorded")
-    assert workspace.append_request_log(db, object()) == "recorded"
+    saved = RequestLog()
+    db.add(saved)
+    db.flush()
+    seen = {}
+
+    def _append(_db, *, target, request_id, row):
+        seen.update(target=target, request_id=request_id, row=row)
+        return False, str(saved.id)
+
+    monkeypatch.setattr(seams, "ledger_append", _append)
+    fields = (
+        "user_id", "org_id", "api_key_id", "conversation_id", "message_id",
+        "provider_id", "model_id", "request_started_at",
+        "request_completed_at", "latency_ms", "prompt_tokens",
+        "completion_tokens", "total_tokens", "cache_read_tokens",
+        "cache_write_tokens", "reasoning_tokens", "input_cost",
+        "output_cost", "total_cost", "error_code", "is_regeneration",
+        "is_streaming", "usage_estimated",
+    )
+    entry = SimpleNamespace(request_id="req-1", **dict.fromkeys(fields))
+    assert workspace.append_request_log(db, entry) is saved
+    assert seen["target"] == "request_logs"
+    assert seen["request_id"] == "req-1"
 
 
 def test_platform_key_context_round_trip():
@@ -285,8 +307,8 @@ def test_platform_key_context_round_trip():
 def test_seam_bindings_are_the_patch_surface():
     """Module-global seam names are the long-standing patch surface for
     tests — call sites must go through them, never the engines directly."""
-    from tollms.api.gateway import service as inapp
-    from tollms.api.public_gateway import service as public
+    from tollms.api.gateway import _shared as inapp
+    from tollms.api.public_gateway import _shared as public
 
     assert inapp.find_for_model is workspace.find_model_entry
     assert public.find_for_model is workspace.find_model_entry
@@ -324,27 +346,25 @@ class _Be12StreamCM:
 
 
 def _install_be12_fake_httpx(monkeypatch, *, lines=(), exc_after=None):
+    # Pooled-client contract: production calls pooled_client() once per loop,
+    # then passes the per-request timeout to the pooled client's stream().
+    # Capture that per-request timeout (never constructor state).
     captured = {"timeout": None, "client_count": 0, "stream_calls": 0}
     response = _Be12StreamResponse(lines, exc_after)
 
-    class _FakeAsyncClient:
-        def __init__(self, timeout=None, **kwargs):
-            captured["timeout"] = timeout
-            captured["client_count"] += 1
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
+    class _FakePooledClient:
         def stream(self, method, url, json=None, headers=None, **kwargs):
             captured["stream_calls"] += 1
             captured["method"] = method
             captured["url"] = url
+            captured["timeout"] = kwargs.get("timeout")
             return _Be12StreamCM(response)
 
-    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    def _fake_pooled_client():
+        captured["client_count"] += 1
+        return _FakePooledClient()
+
+    monkeypatch.setattr(transport, "pooled_client", _fake_pooled_client)
     return captured
 
 

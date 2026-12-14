@@ -105,7 +105,7 @@ def test_no_legacy_private_estimator() -> None:
     import tollms.api.gateway.tree_service as gateway_tree_service
     import tollms.api.gateway._shared as gateway_shared
     import tollms.api.prompts.service as prompts_service
-    import tollms.api.public_gateway.service as public_gateway_service
+    import tollms.api.public_gateway._shared as public_gateway_shared
     import tollms.services.gateway.costing as costing
     import tollms.services.generation as generation
     import tollms.services.kb.chunking as chunking
@@ -119,7 +119,7 @@ def test_no_legacy_private_estimator() -> None:
         gateway_stream_service,
         gateway_tree_service,
         gateway_shared,
-        public_gateway_service,
+        public_gateway_shared,
         compaction,
         prompts_service,
         chunking,
@@ -136,7 +136,7 @@ def test_all_call_sites_share_canonical_object() -> None:
     import tollms.api.gateway.tree_service as gateway_tree_service
     import tollms.api.gateway._shared as gateway_shared
     import tollms.api.prompts.service as prompts_service
-    import tollms.api.public_gateway.service as public_gateway_service
+    import tollms.api.public_gateway._shared as public_gateway_shared
     import tollms.services.gateway.costing as costing
     import tollms.services.generation as generation
     import tollms.services.kb.chunking as chunking
@@ -150,7 +150,7 @@ def test_all_call_sites_share_canonical_object() -> None:
     assert gateway_stream_service.estimate_tokens is canonical  # split home (was service.py)
     assert gateway_tree_service.estimate_tokens is canonical  # split home (was service.py)
     assert gateway_shared.estimate_tokens is canonical  # split home (was service.py)
-    assert public_gateway_service.estimate_tokens is canonical
+    assert public_gateway_shared.estimate_tokens is canonical
     assert compaction.estimate_tokens is canonical
     assert prompts_service.estimate_tokens is canonical
 
@@ -180,9 +180,9 @@ def test_compaction_assembled_uses_canonical() -> None:
 
 
 def test_public_gateway_prompt_tokens_delegates() -> None:
-    import tollms.api.public_gateway.service as public_gateway_service
-    from tollms.services.gateway.adapters.base import ChatMessage
-    from tollms.services.gateway.unified import UnifiedRequest
+    import tollms.api.public_gateway._shared as public_gateway_shared
+    from tollms.services.adapters.base import ChatMessage
+    from tollms.services.adapters.unified import UnifiedRequest
 
     unified = UnifiedRequest(
         endpoint="chat_completions",
@@ -191,7 +191,7 @@ def test_public_gateway_prompt_tokens_delegates() -> None:
         messages=[ChatMessage(role="user", content="abcdefgh")],
     )
     joined = "\n".join(m.content for m in unified.as_chat_messages())
-    assert public_gateway_service._prompt_tokens(unified) == canonical(joined) == 3
+    assert public_gateway_shared._prompt_tokens(unified) == canonical(joined) == 3
 
 
 def _zero_price_model() -> SimpleNamespace:

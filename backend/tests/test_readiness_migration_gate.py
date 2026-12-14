@@ -17,7 +17,7 @@ conftest fixtures still isolate TEST DB / Valkey DB 15 serially.
 from fastapi.testclient import TestClient
 
 from tollms.api.health import router
-from tollms.main import app
+from apps.platform_app.main import app
 
 client = TestClient(app)
 

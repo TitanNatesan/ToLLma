@@ -54,10 +54,36 @@ pub use crate::config::DEFAULT_INTERNAL_TIMEOUT_MS;
 /// over-estimates windowed spend, so it can only over-deny, never under-).
 /// The fallback logs a loud WARN at startup and on every use — it must never
 /// silently 503 at cutover.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum SpendSource {
-    BrokerSnapshot { url: String },
-    ValkeyFallback { cache: crate::store::ValkeyCache },
+    BrokerSnapshot {
+        url: String,
+    },
+    ValkeyFallback {
+        cache: crate::store::ValkeyCache,
+    },
+    /// Set-but-malformed `SPEND_SNAPSHOT_URL`: never silently falls back to
+    /// Valkey (that would mask the misconfiguration) — the spend gate fails
+    /// closed 503 at first use (see `crate::config::validate_spend_snapshot_url`).
+    Misconfigured,
+}
+
+impl std::fmt::Debug for SpendSource {
+    // m2: the snapshot URL is never Debug-printed in clear (it could carry
+    // userinfo/query) — presence + length only, like the secret redaction below.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BrokerSnapshot { url } => f
+                .debug_struct("BrokerSnapshot")
+                .field("url", &format!("set(len={})", url.len()))
+                .finish(),
+            Self::ValkeyFallback { cache } => f
+                .debug_struct("ValkeyFallback")
+                .field("cache", cache)
+                .finish(),
+            Self::Misconfigured => write!(f, "Misconfigured"),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -115,13 +141,32 @@ impl std::fmt::Debug for HttpPortsConfig {
             .field("invoke", &self.invoke)
             .field("broker", &self.broker)
             .field("catalog", &self.catalog)
-            .field("spend_snapshot_url", &self.spend_snapshot_url)
+            .field(
+                "spend_snapshot_url",
+                &self.spend_snapshot_url.as_deref().map(|_| "set"),
+            )
             .field("service_identity", &self.service_identity)
             .field("service_secret", &"<redacted>")
             .field("internal_token", &"<redacted>")
             .field("internal_timeout_ms", &self.internal_timeout_ms)
             .finish()
     }
+}
+
+/// Host for startup logging: the authority without userinfo, so credentials
+/// in a pasted `user:pass@` URL never reach structured logs (round-3 Major).
+/// Total (never panics); validation still accepts userinfo URLs — only the
+/// LOGGED value is scrubbed.
+fn snapshot_log_host(url: &str) -> &str {
+    url.split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
 }
 
 impl HttpPorts {
@@ -139,9 +184,24 @@ impl HttpPorts {
         } = cfg;
         let service_tokens = ServiceTokenSource::new(&service_secret);
         let spend_source = match spend_snapshot_url {
-            Some(url) if !url.is_empty() => {
-                tracing::info!(url = %url, "spend source: platform-workspace snapshot endpoint");
-                SpendSource::BrokerSnapshot { url }
+            Some(url) if !url.trim().is_empty() => {
+                let trimmed = url.trim().to_string();
+                if crate::config::validate_spend_snapshot_url(Some(&trimmed)).is_ok() {
+                    // m2: never log the full URL (it could carry userinfo/query) — scrubbed host + length only.
+                    let host = snapshot_log_host(&trimmed);
+                    tracing::info!(
+                        host = %host,
+                        url_len = trimmed.len(),
+                        "spend source: platform-workspace snapshot endpoint"
+                    );
+                    SpendSource::BrokerSnapshot { url: trimmed }
+                } else {
+                    tracing::warn!(
+                        "SPEND_SNAPSHOT_URL misconfigured (expected an http(s) spend-snapshot endpoint URL); \
+                         spend gate fails closed 503 until it is unset or fixed."
+                    );
+                    SpendSource::Misconfigured
+                }
             }
             _ => {
                 tracing::warn!(
@@ -256,7 +316,7 @@ impl crate::providers::KeyContextProvider for HttpPorts {
         request_id: &str,
         deadline_ms: Option<u64>,
     ) -> Result<KeyContext, AppError> {
-        if bearer.is_empty() {
+        if bearer.trim().is_empty() {
             return Err(AppError::unauthenticated("missing bearer token"));
         }
         let cache_key = Self::cache_key(bearer);
@@ -267,6 +327,8 @@ impl crate::providers::KeyContextProvider for HttpPorts {
             }
         }
         // Broker form: POST {"key_hash"} (never the raw bearer on the wire).
+        // The hash is always 64 lowercase hex (server regex ^[0-9a-f]{64}$);
+        // tombstoned keys read back as 200 null, mapped to 401 below.
         // BUG-2: §3 headers required — platform-workspace 422s headerless calls.
         let resp = self
             .apply_headers(
@@ -316,6 +378,7 @@ impl SpendProvider for HttpPorts {
     ) -> Result<Decimal, AppError> {
         match &self.spend_source {
             SpendSource::BrokerSnapshot { url } => {
+                // Major-1 decision (polarity preserved): a 200 with spent_usd "0" is a valid zero balance, not an outage signal — handled as zero, matching pools.py:286-304; the 200-zeros shape is pinned by frozen spend_snapshot.schema.json (W0-05) only; all error paths (transport/non-2xx/non-string spent_usd) stay 503, never silently flipped.
                 // platform-workspace `GET /internal/v1/spend-snapshot?scope_type=key&scope_id=…`
                 // → `{spent_usd}` Decimal-as-string. Any failure ⇒ 503.
                 let resp = self
@@ -369,6 +432,11 @@ impl SpendProvider for HttpPorts {
                     )),
                 }
             }
+            SpendSource::Misconfigured => Err(AppError::new(
+                ErrorCode::DatabaseError,
+                503,
+                "spend ledger unreachable",
+            )),
         }
     }
     async fn org_cap_usd(&self, ctx: &KeyContext) -> Result<Option<Decimal>, AppError> {
@@ -415,6 +483,187 @@ impl PoolChecker for HttpPorts {
             return Err(fail());
         }
         resp.json::<PoolVerdict>().await.map_err(|_| fail())
+    }
+}
+
+#[async_trait]
+impl crate::providers::BudgetHolds for HttpPorts {
+    async fn reserve_hold(
+        &self,
+        req: &crate::providers::BudgetReserve,
+    ) -> Result<crate::providers::BudgetHold, AppError> {
+        use crate::providers::{BudgetHold, BUDGET_SCOPES};
+        let fail = || AppError::new(ErrorCode::DatabaseError, 503, "budget broker unavailable");
+        // Fail-closed input guards with zero network on caller bugs that can
+        // never succeed: a blank idempotency key can never match the required
+        // X-Request-ID header (503, like the ledger guard); a bad scope,
+        // non-positive amount, or zero TTL is a 422 like the server.
+        if req.request_id.trim().is_empty() {
+            return Err(fail());
+        }
+        if !BUDGET_SCOPES.contains(&req.scope_type.as_str()) || req.scope_id.trim().is_empty() {
+            return Err(AppError::validation("invalid hold scope"));
+        }
+        let micros = crate::limits::to_micros(Some(&req.amount_usd));
+        if micros <= 0 {
+            return Err(AppError::validation("hold amount must be > 0"));
+        }
+        if req.ttl_seconds == Some(0) {
+            return Err(AppError::validation("ttl_seconds must be >= 1"));
+        }
+        let mut body = serde_json::json!({
+            "scope_type": req.scope_type,
+            "scope_id": req.scope_id,
+            "amount_micros": micros,
+            "request_id": req.request_id,
+        });
+        if let Some(api_key_id) = req.api_key_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            body["api_key_id"] = serde_json::Value::String(api_key_id.to_string());
+        }
+        if let Some(run_id) = req.run_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            body["run_id"] = serde_json::Value::String(run_id.to_string());
+        }
+        if let Some(ttl) = req.ttl_seconds {
+            body["ttl_seconds"] = serde_json::json!(ttl);
+        }
+        let resp = self
+            .apply_headers(
+                self.client
+                    .post(format!("{}/internal/v1/budget-reserve", self.broker))
+                    .timeout(self.call_timeout(req.deadline_ms)),
+                &req.request_id,
+                req.deadline_ms,
+            )
+            .map_err(|_| fail())?
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| fail())?;
+        let status = resp.status();
+        if status.is_success() {
+            let hold: BudgetHold = resp.json().await.map_err(|_| fail())?;
+            if hold.hold_id.trim().is_empty() || hold.status.trim().is_empty() {
+                return Err(fail());
+            }
+            return Ok(hold);
+        }
+        if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            return Err(AppError::validation("invalid budget reservation"));
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(AppError::not_found("budget hold not found"));
+        }
+        Err(fail())
+    }
+
+    async fn settle_hold(
+        &self,
+        req: &crate::providers::BudgetSettle,
+    ) -> Result<crate::providers::BudgetHold, AppError> {
+        use crate::providers::BudgetHold;
+        let fail = || AppError::new(ErrorCode::DatabaseError, 503, "budget broker unavailable");
+        if req.request_id.trim().is_empty() {
+            return Err(fail());
+        }
+        if req.hold_id.trim().is_empty() {
+            return Err(AppError::validation("invalid hold_id"));
+        }
+        if req.actual_cost_usd < Decimal::ZERO {
+            return Err(AppError::validation("actual_cost_usd must be >= 0"));
+        }
+        // Decimal STRING on the wire: a JSON float round-trip can shift the
+        // actuals by 1 micro (pool-check parity); the server owns the
+        // held -> settled row-guard, so a replayed terminal hold returns its
+        // current row here with no double-move from the edge.
+        let body = serde_json::json!({
+            "hold_id": req.hold_id,
+            "tokens": req.tokens,
+            "actual_cost_usd": req.actual_cost_usd.to_string(),
+            "request_id": req.request_id,
+        });
+        let resp = self
+            .apply_headers(
+                self.client
+                    .post(format!("{}/internal/v1/budget-settle", self.broker))
+                    .timeout(self.call_timeout(req.deadline_ms)),
+                &req.request_id,
+                req.deadline_ms,
+            )
+            .map_err(|_| fail())?
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| fail())?;
+        let status = resp.status();
+        if status.is_success() {
+            let hold: BudgetHold = resp.json().await.map_err(|_| fail())?;
+            if hold.hold_id.trim().is_empty() || hold.status.trim().is_empty() {
+                return Err(fail());
+            }
+            return Ok(hold);
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(AppError::not_found(format!(
+                "budget hold not found: {}",
+                req.hold_id
+            )));
+        }
+        if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            return Err(AppError::validation("invalid budget settlement"));
+        }
+        Err(fail())
+    }
+
+    async fn refund_hold(
+        &self,
+        req: &crate::providers::BudgetRefund,
+    ) -> Result<crate::providers::BudgetHold, AppError> {
+        use crate::providers::BudgetHold;
+        let fail = || AppError::new(ErrorCode::DatabaseError, 503, "budget broker unavailable");
+        if req.request_id.trim().is_empty() {
+            return Err(fail());
+        }
+        if req.hold_id.trim().is_empty() {
+            return Err(AppError::validation("invalid hold_id"));
+        }
+        // Full release only: no partial amount exists in
+        // `budget_refund.schema.json`, so none is sent (do not invent it).
+        let body = serde_json::json!({
+            "hold_id": req.hold_id,
+            "request_id": req.request_id,
+            "reason": req.reason.as_str(),
+        });
+        let resp = self
+            .apply_headers(
+                self.client
+                    .post(format!("{}/internal/v1/budget-refund", self.broker))
+                    .timeout(self.call_timeout(req.deadline_ms)),
+                &req.request_id,
+                req.deadline_ms,
+            )
+            .map_err(|_| fail())?
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| fail())?;
+        let status = resp.status();
+        if status.is_success() {
+            let hold: BudgetHold = resp.json().await.map_err(|_| fail())?;
+            if hold.hold_id.trim().is_empty() || hold.status.trim().is_empty() {
+                return Err(fail());
+            }
+            return Ok(hold);
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(AppError::not_found(format!(
+                "budget hold not found: {}",
+                req.hold_id
+            )));
+        }
+        if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            return Err(AppError::validation("invalid budget refund"));
+        }
+        Err(fail())
     }
 }
 
@@ -481,7 +730,9 @@ impl ModelCatalog for HttpPorts {
             },
             // Scoped resolution: an out-of-scope/unknown row is a 404 oracle
             // (API_CONTRACTS scoped model-entry) and must DENY, never fall
-            // back to a global row.
+            // back to a global row. Owner-invisible surfaces as 404 (never
+            // 403), so only 404 denies; every other status stays best-effort.
+            // A 403 (if ever returned) falls through to the best-effort fallback (proceeds unpriced as priced:false registered-model, never blocks); without row UUIDs the downstream credential-mint still fails closed 503, but this path itself emits no 503.
             Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => Err(AppError::not_found(
                 format!("model not found: {model_identifier}"),
             )),
@@ -596,9 +847,20 @@ impl LedgerSink for HttpPorts {
             LedgerTarget::ApiRequestLogs => &self.broker,
             LedgerTarget::RequestLogs => &self.catalog,
         };
-        // BUG-2/BUG-3: X-Request-ID is REQUIRED and the envelope request_id
-        // must match it (`request_logs/internal.py:367-369`); without the
-        // header platform-workspace 422s. Non-2xx ⇒ 503 before settle/record (B3).
+        // Fail-closed input guard: a blank envelope id can never match the
+        // required X-Request-ID header, so refuse locally with the same 503
+        // the server 422 maps to below.
+        if request_id.trim().is_empty() {
+            return Err(AppError::new(
+                ErrorCode::DatabaseError,
+                503,
+                "ledger unreachable",
+            ));
+        }
+        // BUG-2/BUG-3: X-Request-ID is REQUIRED (server requires match;
+        // header+envelope share request_id by construction; row content
+        // permissive ({} passes for these targets),
+        // `request_logs/internal.py:367-369`). Non-2xx ⇒ 503 before settle/record (B3).
         let resp = self
             .apply_headers(
                 self.client
@@ -634,6 +896,15 @@ impl PromptLogSink for HttpPorts {
         // (`api/request_logs/internal.py:508-542`); the gateway only ships the
         // capture payload. Callers treat Err as a warning (fail-open), but the
         // port itself reports dependency failure honestly, never Ok.
+        // A 200 with stored=false (policy-disabled workspace) is still Ok —
+        // never retry: fail-open lives at the caller by design.
+        if request_id.trim().is_empty() {
+            return Err(AppError::new(
+                ErrorCode::DatabaseError,
+                503,
+                "prompt log unreachable",
+            ));
+        }
         let resp = self
             .apply_headers(
                 self.client
@@ -961,6 +1232,28 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn snapshot_log_host_strips_userinfo() {
+        // Round-3 Major: the logged host must never contain credentials.
+        assert_eq!(
+            snapshot_log_host("http://user:pass@broker.internal/spend?next=1"),
+            "broker.internal"
+        );
+        assert_eq!(
+            snapshot_log_host("https://user:p@ss@host.internal:8443/a/b?x=1"),
+            "host.internal:8443"
+        );
+        assert_eq!(
+            snapshot_log_host("http://broker.internal/spend-snapshot"),
+            "broker.internal"
+        );
+        assert_eq!(
+            snapshot_log_host("http://broker.internal:8000/"),
+            "broker.internal:8000"
+        );
+        assert_eq!(snapshot_log_host("not-a-url"), "");
+    }
+
     /// BUG-2: every internal client sends the full §3 header set.
     #[tokio::test]
     async fn every_internal_path_carries_section3_headers() {
@@ -1148,6 +1441,69 @@ mod tests {
         assert!(!body.to_string().contains("tok\""));
     }
 
+    /// N-01: credential-mint carries the gateway service identity on every
+    /// call — dedicated pin so a future mint call-site refactor cannot drop
+    /// §3 headers silently (the generic every-path audit also covers mint).
+    #[tokio::test]
+    async fn mint_credential_ref_carries_gateway_service_identity() {
+        let (base, cap) = mock_internal().await;
+        let mut p = ports();
+        p.broker = base;
+        let cref = p
+            .mint_credential_ref(
+                "11111111-1111-4111-8111-111111111111",
+                "req-mint",
+                Some(1234),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cref.reference, "vault:s3-cred:abc");
+        let h = headers_of(&cap, "credential-mint");
+        assert_eq!(
+            h.get("x-request-id").map(String::as_str),
+            Some("req-mint"),
+            "mint must propagate the caller request id"
+        );
+        assert_eq!(
+            h.get("x-service-name").map(String::as_str),
+            Some("gateway"),
+            "mint must identify as the gateway (allow-list)"
+        );
+        assert_eq!(
+            h.get("x-service-version").map(String::as_str),
+            Some("0.1.0"),
+            "mint must carry the gateway version"
+        );
+        assert_eq!(h.get("x-deadline-ms").map(String::as_str), Some("1234"));
+        let bearer = h
+            .get("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .expect("mint bearer");
+        assert_eq!(
+            crate::service_auth::verify_service_token(bearer, "test-secret")
+                .unwrap()
+                .sub,
+            "gateway/0.1.0"
+        );
+        let body = cap
+            .hits
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(path, _, _)| path == "credential-mint")
+            .map(|(_, _, b)| b.clone())
+            .unwrap();
+        assert_eq!(
+            body.get("provider_id").and_then(|v| v.as_str()),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
+        assert_eq!(
+            body.get("request_id").and_then(|v| v.as_str()),
+            Some("req-mint")
+        );
+        assert_eq!(body.get("purpose").and_then(|v| v.as_str()), Some("invoke"));
+    }
+
     /// Batch 3h: one JWT per margin window - two internal calls reuse the
     /// cached token (≤30s of its 60s TTL), and exp never exceeds now+60.
     #[tokio::test]
@@ -1209,6 +1565,32 @@ mod tests {
         assert!(
             !cfg.contains("internal-test-token"),
             "shared token leaked: {cfg}"
+        );
+        // m2: a snapshot URL (even with userinfo/query) never reaches Debug
+        // output — presence only, never the value.
+        let mut with_url = ports();
+        with_url.spend_source = SpendSource::BrokerSnapshot {
+            url: "http://user:pass@broker.internal/spend?next=1".into(),
+        };
+        let dbg = format!("{with_url:?}");
+        assert!(
+            !dbg.contains("user:pass"),
+            "snapshot userinfo leaked: {dbg}"
+        );
+        assert!(
+            !dbg.contains("broker.internal/spend"),
+            "snapshot URL leaked: {dbg}"
+        );
+        let mut cfg_url = ports_config();
+        cfg_url.spend_snapshot_url = Some("http://user:pass@broker.internal/spend".into());
+        let dbg = format!("{cfg_url:?}");
+        assert!(
+            !dbg.contains("user:pass"),
+            "config URL userinfo leaked: {dbg}"
+        );
+        assert!(
+            !dbg.contains("broker.internal/spend"),
+            "config URL leaked: {dbg}"
         );
     }
 
@@ -1622,6 +2004,100 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.status, 503);
         let _ = base;
+    }
+
+    /// W1 QA pin: a whitespace-only bearer short-circuits locally to 401
+    /// with zero network hits (never a hash lookup on the wire).
+    #[tokio::test]
+    async fn whitespace_bearer_short_circuits_with_zero_network_hits() {
+        let (base, cap) = mock_internal().await;
+        let mut p = ports();
+        p.broker = base;
+        let err = p.key_context("   ", "req-1", None).await.unwrap_err();
+        assert_eq!(err.status, 401);
+        assert!(
+            cap.hits.lock().unwrap().is_empty(),
+            "whitespace bearer must short-circuit before any network call"
+        );
+    }
+
+    /// W1 QA pin: a blank ledger envelope id fails closed 503 with zero
+    /// network hits (it can never match the required X-Request-ID header).
+    #[tokio::test]
+    async fn blank_ledger_request_id_fails_closed_without_network() {
+        let (base, cap) = mock_internal().await;
+        let mut p = ports();
+        p.broker = base.clone();
+        p.catalog = base;
+        for target in [LedgerTarget::ApiRequestLogs, LedgerTarget::RequestLogs] {
+            let err = p
+                .ledger_append(target, "", &serde_json::json!({}), None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, 503);
+            assert_eq!(err.code, ErrorCode::DatabaseError);
+        }
+        assert!(
+            cap.hits.lock().unwrap().is_empty(),
+            "blank ledger request_id must not reach the network"
+        );
+    }
+
+    /// W1 QA pin: a blank prompt-log request id fails 503 with zero network
+    /// hits (local guard mirrors the server shape rule, not a header match:
+    /// post_prompt_log_append takes no X-Request-ID header — an empty
+    /// request_id fails shape validation server-side, min_length → 422 → 503).
+    #[tokio::test]
+    async fn blank_prompt_log_request_id_fails_without_network() {
+        let (base, cap) = mock_internal().await;
+        let mut p = ports();
+        p.catalog = base;
+        let err = p
+            .prompt_log_append("", &serde_json::json!({"request_id": ""}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, ErrorCode::DatabaseError);
+        assert!(
+            cap.hits.lock().unwrap().is_empty(),
+            "blank prompt-log request_id must not reach the network"
+        );
+    }
+
+    /// W1 QA pin: a 200 with stored=false (policy-disabled workspace) is
+    /// still Ok — never a retry. Fail-open lives at the caller by design.
+    #[tokio::test]
+    async fn prompt_log_stored_false_is_ok_without_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = axum::Router::new().route(
+            "/internal/v1/prompt-log-append",
+            axum::routing::post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({
+                        "ok": true, "request_id": "req-1",
+                        "generation_id": None::<String>, "id": None::<String>,
+                        "deduped": false, "stored": false,
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut p = ports();
+        p.catalog = format!("http://{addr}");
+        p.prompt_log_append("req-1", &serde_json::json!({"request_id": "req-1"}), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "stored=false must not retry"
+        );
     }
 
     #[tokio::test]

@@ -19,7 +19,7 @@ from tollms.api.gateway.schemas import ChatRequest
 from tollms.core.exceptions import NotFoundError
 from tollms.models.message import MessageStatus
 from tollms.services import generation as generation_engine
-from tollms.services.gateway.adapters.base import BaseProviderAdapter, StreamChunk
+from tollms.services.adapters.base import BaseProviderAdapter, StreamChunk
 
 
 class SlowAdapter(BaseProviderAdapter):

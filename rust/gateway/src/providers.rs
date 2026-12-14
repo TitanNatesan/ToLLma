@@ -123,6 +123,16 @@ impl KeyContext {
             true
         })
     }
+    /// Owner scope for durable holds (CALLER RULE): an org-scoped key reserves
+    /// under (`org`, own `org_id`); a personal key under (`user`, `user_id`).
+    /// Never the assignee's other orgs, never widened — mirrors
+    /// [`ModelEntryScope::from_key_context`].
+    pub fn budget_scope(&self) -> (String, String) {
+        match self.org_id.iter().find(|s| !s.trim().is_empty()) {
+            Some(org) => ("org".into(), org.clone()),
+            None => ("user".into(), self.user_id.clone()),
+        }
+    }
     pub fn is_expired(&self, now_rfc3339: Option<&str>) -> bool {
         // Datetime compare (Python `keys.py:140-145` parity: aware `moment <= now`).
         // String comparison is wrong across mixed offsets (`+05:00` vs `Z`).
@@ -455,6 +465,114 @@ pub trait PromptLogSink: Clone + Send + Sync + 'static {
     ) -> Result<(), AppError>;
 }
 
+// --- Budget holds (W2-01 reserve / W2-02 settle / W2-03 refund) -----------------
+//
+// Owner: platform-workspace `POST /internal/v1/budget-reserve` (201),
+// `POST /internal/v1/budget-settle` + `POST /internal/v1/budget-refund`
+// (`budget_reservation` / `budget_settlement` / `budget_refund.schema.json`,
+// `api/budgets/internal.py:139/186/228`, state machine `holds.py:35-163`).
+// The server owns the state machine (row-guard `status == "held"` + partial-UQ
+// idempotency on `request_id`); Rust NEVER writes money tables and holds NO
+// authoritative hold logic — this is an HTTP seam only, fail-closed 503 on
+// transport/timeout/malformed, honest 404/422 mapping, exact Decimal money.
+
+/// Default hold TTL seconds (`holds.py:33 DEFAULT_HOLD_TTL_SECONDS`).
+pub const BUDGET_HOLD_TTL_SECONDS: u64 = 300;
+
+/// Allowed hold scopes (`models/budgets.py:34 SCOPES`).
+pub const BUDGET_SCOPES: [&str; 4] = ["user", "org", "key", "agent"];
+
+/// `BudgetHoldOut` (`api/budgets/internal.py:95-102`): `hold_id` plus the
+/// nullable scope/amount mirrors, `status`
+/// (`held`/`settled`/`refunded`/`expired`), and `expires_at` ISO-8601.
+/// `scope_id` stays a string here so a malformed UUID surfaces as a 503,
+/// never a parse panic.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetHold {
+    pub hold_id: String,
+    #[serde(default)]
+    pub scope_type: Option<String>,
+    #[serde(default)]
+    pub scope_id: Option<String>,
+    #[serde(default)]
+    pub amount_micros: Option<i64>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+/// Refund reasons (`BudgetRefundIn.reason`, `internal.py:68`): full release
+/// only — no partial-release shape exists in the frozen schema, so none is
+/// offered here (do not invent partial semantics).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BudgetRefundReason {
+    #[default]
+    Cancel,
+    Fail,
+    Timeout,
+    Duplicate,
+}
+
+impl BudgetRefundReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::Fail => "fail",
+            Self::Timeout => "timeout",
+            Self::Duplicate => "duplicate",
+        }
+    }
+}
+
+/// W2-01 reserve (HTTP seam): the caller derives the scope via
+/// [`KeyContext::budget_scope`] (org key → `org`/own org, personal →
+/// `user`) and never widens it; the port validates the allow-list locally
+/// (422) and converts `amount_usd` to micros with the ceiling polarity of
+/// `crate::limits::to_micros` (exact-micro unchanged, sub-micro → 1).
+#[derive(Debug, Clone)]
+pub struct BudgetReserve {
+    pub scope_type: String,
+    pub scope_id: String,
+    pub amount_usd: Decimal,
+    pub request_id: String,
+    pub api_key_id: Option<String>,
+    pub run_id: Option<String>,
+    pub ttl_seconds: Option<u64>,
+    pub deadline_ms: Option<u64>,
+}
+
+/// W2-02 settle: `hold_id` plus actuals; a replayed terminal hold returns its
+/// current row (no double-move) — the caller maps `status` honestly.
+#[derive(Debug, Clone)]
+pub struct BudgetSettle {
+    pub hold_id: String,
+    pub tokens: u64,
+    pub actual_cost_usd: Decimal,
+    pub request_id: String,
+    pub deadline_ms: Option<u64>,
+}
+
+/// W2-03 refund: full release only (see [`BudgetRefundReason`]).
+#[derive(Debug, Clone)]
+pub struct BudgetRefund {
+    pub hold_id: String,
+    pub request_id: String,
+    pub reason: BudgetRefundReason,
+    pub deadline_ms: Option<u64>,
+}
+
+/// Durable-hold HTTP seam (broker-owned). One attempt per call, never an
+/// internal retry: on timeout/transport ambiguity the port returns 503 and the
+/// caller reconciles (same `request_id` replay adopts, never double-mints).
+#[async_trait]
+pub trait BudgetHolds: Clone + Send + Sync + 'static {
+    async fn reserve_hold(&self, req: &BudgetReserve) -> Result<BudgetHold, AppError>;
+    async fn settle_hold(&self, req: &BudgetSettle) -> Result<BudgetHold, AppError>;
+    async fn refund_hold(&self, req: &BudgetRefund) -> Result<BudgetHold, AppError>;
+}
+
 // --- stub (tests + local dev without platform-workspace) ----------------------------
 
 #[derive(Debug, Clone, Default)]
@@ -492,6 +610,13 @@ pub struct StubProviders {
     pub list_calls: ModelListCallLog,
     /// Recorded key-context lookups (raw credential each one used).
     pub key_calls: KeyCallLog,
+    /// Canned hold reply for the budget seam (None synthesizes an echo row
+    /// with the terminal status of the op).
+    pub budget_hold: Option<BudgetHold>,
+    /// Test seam: force a budget-seam error through the port.
+    pub budget_error: Option<AppError>,
+    /// Recorded budget calls: `reserve/settle/refund:<request_id>:<hold-or-scope>`.
+    pub budget_calls: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
 }
 
 impl StubProviders {
@@ -511,12 +636,13 @@ impl KeyContextProvider for StubProviders {
         _request_id: &str,
         _deadline_ms: Option<u64>,
     ) -> Result<KeyContext, AppError> {
+        // Live parity: trim first — blank bearers short-circuit before recording/lookup, like live.
+        if bearer.trim().is_empty() {
+            return Err(AppError::unauthenticated("missing bearer token"));
+        }
         self.key_calls.lock().await.push(bearer.to_string());
         if let Some(e) = &self.key_context_error {
             return Err(e.clone());
-        }
-        if bearer.is_empty() {
-            return Err(AppError::unauthenticated("missing bearer token"));
         }
         self.ctx
             .clone()
@@ -602,6 +728,14 @@ impl LedgerSink for StubProviders {
         row: &serde_json::Value,
         _deadline_ms: Option<u64>,
     ) -> Result<(), AppError> {
+        // Live parity (`live.rs`): a blank envelope id can never match the required X-Request-ID header — refuse locally with the same 503.
+        if request_id.trim().is_empty() {
+            return Err(AppError::new(
+                crate::error::ErrorCode::DatabaseError,
+                503,
+                "ledger unreachable",
+            ));
+        }
         // BUG-3 test seam: fail the append to prove fail-closed settle.
         if self.fail_ledger {
             return Err(AppError::new(
@@ -627,6 +761,14 @@ impl PromptLogSink for StubProviders {
         payload: &serde_json::Value,
         _deadline_ms: Option<u64>,
     ) -> Result<(), AppError> {
+        // Live parity (`live.rs`): post_prompt_log_append takes no X-Request-ID header and performs no match — a blank request id fails server shape validation (min_length → 422 → 503), so refuse locally with the same 503.
+        if request_id.trim().is_empty() {
+            return Err(AppError::new(
+                crate::error::ErrorCode::DatabaseError,
+                503,
+                "prompt log unreachable",
+            ));
+        }
         if self.fail_prompt_log {
             return Err(AppError::new(
                 crate::error::ErrorCode::DatabaseError,
@@ -639,6 +781,111 @@ impl PromptLogSink for StubProviders {
             .await
             .push((request_id.into(), payload.clone()));
         Ok(())
+    }
+}
+
+#[async_trait]
+impl BudgetHolds for StubProviders {
+    async fn reserve_hold(&self, req: &BudgetReserve) -> Result<BudgetHold, AppError> {
+        // Live parity: a blank idempotency key can never match X-Request-ID.
+        if req.request_id.trim().is_empty() {
+            return Err(AppError::new(
+                crate::error::ErrorCode::DatabaseError,
+                503,
+                "budget broker unavailable",
+            ));
+        }
+        self.budget_calls.lock().await.push(format!(
+            "reserve:{}:{}:{}",
+            req.request_id, req.scope_type, req.scope_id
+        ));
+        if let Some(e) = &self.budget_error {
+            return Err(e.clone());
+        }
+        if let Some(hold) = &self.budget_hold {
+            return Ok(hold.clone());
+        }
+        if !BUDGET_SCOPES.contains(&req.scope_type.as_str()) || req.scope_id.trim().is_empty() {
+            return Err(AppError::validation("invalid hold scope"));
+        }
+        let micros = crate::limits::to_micros(Some(&req.amount_usd));
+        if micros <= 0 {
+            return Err(AppError::validation("hold amount must be > 0"));
+        }
+        if req.ttl_seconds == Some(0) {
+            return Err(AppError::validation("ttl_seconds must be >= 1"));
+        }
+        Ok(BudgetHold {
+            hold_id: "stub-hold".into(),
+            scope_type: Some(req.scope_type.clone()),
+            scope_id: Some(req.scope_id.clone()),
+            amount_micros: Some(micros),
+            status: "held".into(),
+            expires_at: None,
+        })
+    }
+    async fn settle_hold(&self, req: &BudgetSettle) -> Result<BudgetHold, AppError> {
+        if req.request_id.trim().is_empty() {
+            return Err(AppError::new(
+                crate::error::ErrorCode::DatabaseError,
+                503,
+                "budget broker unavailable",
+            ));
+        }
+        self.budget_calls
+            .lock()
+            .await
+            .push(format!("settle:{}:{}", req.request_id, req.hold_id));
+        if let Some(e) = &self.budget_error {
+            return Err(e.clone());
+        }
+        if let Some(hold) = &self.budget_hold {
+            return Ok(hold.clone());
+        }
+        if req.hold_id.trim().is_empty() {
+            return Err(AppError::validation("invalid hold_id"));
+        }
+        if req.actual_cost_usd < Decimal::ZERO {
+            return Err(AppError::validation("actual_cost_usd must be >= 0"));
+        }
+        Ok(BudgetHold {
+            hold_id: req.hold_id.clone(),
+            scope_type: None,
+            scope_id: None,
+            amount_micros: None,
+            status: "settled".into(),
+            expires_at: None,
+        })
+    }
+    async fn refund_hold(&self, req: &BudgetRefund) -> Result<BudgetHold, AppError> {
+        if req.request_id.trim().is_empty() {
+            return Err(AppError::new(
+                crate::error::ErrorCode::DatabaseError,
+                503,
+                "budget broker unavailable",
+            ));
+        }
+        self.budget_calls
+            .lock()
+            .await
+            .push(format!("refund:{}:{}", req.request_id, req.hold_id));
+        if let Some(e) = &self.budget_error {
+            return Err(e.clone());
+        }
+        if let Some(hold) = &self.budget_hold {
+            return Ok(hold.clone());
+        }
+        if req.hold_id.trim().is_empty() {
+            return Err(AppError::validation("invalid hold_id"));
+        }
+        Ok(BudgetHold {
+            hold_id: req.hold_id.clone(),
+            scope_type: None,
+            scope_id: None,
+            amount_micros: None,
+            status: "refunded".into(),
+            expires_at: None,
+        })
     }
 }
 
@@ -779,6 +1026,18 @@ impl ModelCatalog for TestPorts {
         deadline_ms: Option<u64>,
     ) -> Result<Vec<CatalogModel>, AppError> {
         self.base.list_models(scope, deadline_ms).await
+    }
+}
+#[async_trait]
+impl BudgetHolds for TestPorts {
+    async fn reserve_hold(&self, req: &BudgetReserve) -> Result<BudgetHold, AppError> {
+        self.base.reserve_hold(req).await
+    }
+    async fn settle_hold(&self, req: &BudgetSettle) -> Result<BudgetHold, AppError> {
+        self.base.settle_hold(req).await
+    }
+    async fn refund_hold(&self, req: &BudgetRefund) -> Result<BudgetHold, AppError> {
+        self.base.refund_hold(req).await
     }
 }
 #[async_trait]

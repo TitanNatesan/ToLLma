@@ -495,7 +495,7 @@ def test_approval_comment_round_trip_shows_decision_note(
     """Approve-with-comment round-trip: the decided approval read surfaces
     the persisted decision_note (not just pending rows). Self-approval is
     denied (403), so a granted second user decides."""
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     db = agent_tables
     user = user_factory(email="approvenote@tollma.ai")

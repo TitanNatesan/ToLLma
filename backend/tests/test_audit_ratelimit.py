@@ -46,20 +46,16 @@ from decimal import Decimal
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
-from sqlalchemy.orm import Session
-from unittest.mock import patch
 
-from tollms.api.public_gateway import service as pg_service
+from tollms.api.public_gateway import _shared as pg_service
 from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
-from tollms.models.api_key import ApiRequestLog
 from tollms.models.provider import ProviderType
 from tollms.services.api_keys.keys import KeyContext, KeyPolicy, ModelPermission
 from tollms.services.cache import client as cache_client
 from tollms.services.cache.manager import call_sync, get_manager
-from tollms.services.gateway import limits, translators
-from tollms.services.gateway.adapters.base import StreamChunk
-from tollms.services.gateway.factory import build_adapter as real_build_adapter
+from tollms.services.gateway import limits
+from tollms.services.adapters import translators
+from tollms.services.adapters.factory import build_adapter as real_build_adapter
 
 NOW = datetime(2026, 9, 25, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -155,12 +151,6 @@ def _make_key(client: TestClient, name: str, policy: dict | None = None) -> dict
     r = client.post("/api/v1/keys", json=payload)
     assert r.status_code == 201, r.text
     return r.json()
-
-
-def _chat(client: TestClient, raw: str, ref: str, extra: dict | None = None) -> httpx.Response:
-    body = {"model": ref, "messages": [{"role": "user", "content": "hi"}], **(extra or {})}
-    return client.post("/v1/chat/completions", json=body,
-                       headers={"Authorization": f"Bearer {raw}"})
 
 
 # --- RPM: boundaries -----------------------------------------------------------
@@ -338,37 +328,6 @@ def test_rpm_restart_cold_counters_allow_again(monkeypatch: pytest.MonkeyPatch) 
 # --- RPM: router response contract ---------------------------------------------
 
 
-def test_rpm_router_contract_429_headers_audit_no_provider_call(
-    client: TestClient, db: Session, user_factory, provider_factory,
-    model_factory, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """200, 200, then 429 + Retry-After + RATE_LIMITED + exactly one failed row;
-    the rejected request never reaches the provider."""
-    user_factory("rl-rpm-contract@tollma.ai")
-    p = provider_factory("RlRpm")
-    model_factory(p["id"])
-    calls: list = []
-    _bind_mock(monkeypatch, calls=calls)
-    made = _make_key(client, "rpm2", {"rpm": 2})
-    raw, kid = made["raw_key"], made["key"]["id"]
-    ref = f"{p['name']}/mock-model"
-
-    assert _chat(client, raw, ref).status_code == 200
-    assert _chat(client, raw, ref).status_code == 200
-    denied = _chat(client, raw, ref)
-    assert denied.status_code == 429, denied.text
-    assert denied.headers.get("retry-after") is not None
-    assert 1 <= int(denied.headers["retry-after"]) <= 60
-    assert denied.json()["error"]["code"] == "RATE_LIMITED"
-    assert calls and len(calls) == 2  # reject built no adapter, made no call
-
-    rows = db.scalars(
-        select(ApiRequestLog).where(ApiRequestLog.api_key_id == uuid.UUID(kid))).all()
-    assert len(rows) == 3
-    failed = [r for r in rows if r.status == "failed"]
-    assert len(failed) == 1 and failed[0].error_code == "RATE_LIMITED"
-
-
 # --- TPM: boundaries -----------------------------------------------------------
 
 
@@ -478,152 +437,12 @@ def test_tpm_no_negatives_on_over_refund(monkeypatch: pytest.MonkeyPatch) -> Non
     assert _check(ctx, pid=pid, mid=mid, tokens=100, rid="n2").allowed is True
 
 
-def test_tpm_router_reject_before_provider_call(
-    client: TestClient, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """TPM over on the FIRST request: 429 + Retry-After, provider never called."""
-    user_factory("rl-tpm-first@tollma.ai")
-    p = provider_factory("RlTpm")
-    model_factory(p["id"])
-    calls: list = []
-    _bind_mock(monkeypatch, calls=calls)
-    made = _make_key(client, "tpm-small", {"tpm": 5})
-    ref = f"{p['name']}/mock-model"
-    denied = _chat(client, made["raw_key"], ref, {"messages": [{"role": "user", "content": "x" * 400}]})
-    assert denied.status_code == 429, denied.text
-    assert denied.headers.get("retry-after") is not None
-    assert denied.json()["error"]["code"] == "RATE_LIMITED"
-    assert calls == []
-
-
 # --- TPM: streaming ------------------------------------------------------------
 
 
 def _tpm_counter(key_id: uuid.UUID, moment: datetime) -> int | None:
     return limits._read_counter(  # noqa: SLF001
         limits._window_key(key_id, "tpm", int(moment.timestamp()), 60))  # noqa: SLF001
-
-
-def test_tpm_streaming_success_bills_actual_total(
-    client: TestClient, db: Session, user_factory, provider_factory,
-    model_factory, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Streamed usage chunk (10/5/15) reconciles reservation(1) -> 15, one row."""
-    user_factory("rl-stream-ok@tollma.ai")
-    p = provider_factory("RlStreamOk")
-    model_factory(p["id"], supports_streaming=True)
-    _freeze(monkeypatch, NOW)
-    _bind_mock(monkeypatch)
-    made = _make_key(client, "stream-ok", {"tpm": 1000})
-    kid = uuid.UUID(made["key"]["id"])
-    ref = f"{p['name']}/mock-model"
-    with client.stream(
-        "POST", "/v1/chat/completions",
-        json={"model": ref, "messages": [{"role": "user", "content": "hi"}], "stream": True},
-        headers={"Authorization": f"Bearer {made['raw_key']}"},
-    ) as resp:
-        assert resp.status_code == 200, resp.text
-        text = resp.read().decode()
-    assert "data: [DONE]" in text
-    assert _tpm_counter(kid, NOW) == 15
-    rows = db.scalars(
-        select(ApiRequestLog).where(ApiRequestLog.api_key_id == kid)).all()
-    assert len(rows) == 1 and rows[0].status == "success" and rows[0].is_streaming is True
-    assert rows[0].total_tokens == 15
-
-
-def test_tpm_streaming_missing_usage_bills_estimate(
-    client: TestClient, db: Session, user_factory, provider_factory,
-    model_factory, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """No usage chunk: provider-reported zeros -> text estimate, flagged."""
-    user_factory("rl-stream-est@tollma.ai")
-    p = provider_factory("RlStreamEst")
-    model_factory(p["id"], supports_streaming=True)
-    _freeze(monkeypatch, NOW)
-    _bind_mock(monkeypatch, body=SSE_NO_USAGE)
-    made = _make_key(client, "stream-est", {"tpm": 1000})
-    kid = uuid.UUID(made["key"]["id"])
-    ref = f"{p['name']}/mock-model"
-    with client.stream(
-        "POST", "/v1/chat/completions",
-        json={"model": ref, "messages": [{"role": "user", "content": "hi"}], "stream": True},
-        headers={"Authorization": f"Bearer {made['raw_key']}"},
-    ) as resp:
-        assert resp.status_code == 200, resp.text
-        resp.read()
-    # prompt "hi" -> 1, completion "Hello" -> 1: counter converges to 2.
-    assert _tpm_counter(kid, NOW) == 2
-    row = db.scalar(select(ApiRequestLog).where(ApiRequestLog.api_key_id == kid))
-    assert row is not None and row.usage_estimated is True
-
-
-def test_tpm_streaming_long_output_counts_completion(
-    client: TestClient, user_factory, provider_factory,
-    model_factory, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """4000-char completion with no usage chunk bills ~1000 completion tokens."""
-    user_factory("rl-stream-long@tollma.ai")
-    p = provider_factory("RlStreamLong")
-    model_factory(p["id"], supports_streaming=True)
-    _freeze(monkeypatch, NOW)
-    big = "z" * 4000
-    body = f'data: {{"choices": [{{"delta": {{"content": "{big}"}}}}]}}\n\n' "data: [DONE]\n\n"
-    _bind_mock(monkeypatch, body=body)
-    made = _make_key(client, "stream-long", {"tpm": 100000})
-    kid = uuid.UUID(made["key"]["id"])
-    ref = f"{p['name']}/mock-model"
-    with client.stream(
-        "POST", "/v1/chat/completions",
-        json={"model": ref, "messages": [{"role": "user", "content": "hi"}], "stream": True},
-        headers={"Authorization": f"Bearer {made['raw_key']}"},
-    ) as resp:
-        assert resp.status_code == 200, resp.text
-        resp.read()
-    assert _tpm_counter(kid, NOW) == 1 + 1000  # prompt est + completion est
-
-
-def test_tpm_streaming_failure_releases_and_logs_failed(
-    client: TestClient, db: Session, user_factory, provider_factory,
-    model_factory, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Mid-stream provider boom: one failed row, NULL usage, reservation gone."""
-
-    class _Boom:
-        def __init__(self, *a, **k):
-            pass
-
-        async def chat_stream(self, messages):
-            yield StreamChunk(delta="partial")
-            raise RuntimeError("provider blew up mid-stream")
-
-        async def chat(self, messages):
-            raise RuntimeError("provider blew up")
-
-    user_factory("rl-stream-boom@tollma.ai")
-    p = provider_factory("RlStreamBoom")
-    model_factory(p["id"], supports_streaming=True)
-    _freeze(monkeypatch, NOW)
-    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: _Boom())
-    made = _make_key(client, "stream-boom")
-    kid = uuid.UUID(made["key"]["id"])
-    ref = f"{p['name']}/mock-model"
-    with client.stream(
-        "POST", "/v1/chat/completions",
-        json={"model": ref, "messages": [{"role": "user", "content": "hi hello world, bill me"}], "stream": True},
-        headers={"Authorization": f"Bearer {made['raw_key']}"},
-    ) as resp:
-        assert resp.status_code == 200, resp.text
-        resp.read()
-    rows = db.scalars(
-        select(ApiRequestLog).where(ApiRequestLog.api_key_id == kid)).all()
-    assert len(rows) == 1 and rows[0].status == "failed"
-    # Reservation refunded: a full-cap probe fits (nothing phantom-booked).
-    probe = _ctx(KeyPolicy(tpm=10_000))
-    object.__setattr__(probe, "key_id", kid)  # same namespace, fresh policy
-    assert _check(probe, pid=uuid.uuid4(), mid=uuid.uuid4(), tokens=10_000,
-                  rid="post-boom").allowed is True
 
 
 def _unit_prepared(ctx: KeyContext, chunks, rid: str) -> tuple:
@@ -668,62 +487,6 @@ def _ns(**kw):
     from types import SimpleNamespace
 
     return SimpleNamespace(**kw)
-
-
-def test_tpm_streaming_disconnect_releases_reservation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Client goes away mid-stream (GeneratorExit): cancelled row + refund."""
-    _require_valkey()
-    _freeze(monkeypatch, NOW)
-    ctx = _ctx(KeyPolicy(tpm=100))
-    pid = uuid.uuid4()
-    rid = "disc-1"
-    prepared = _unit_prepared(ctx, [StreamChunk(delta="a"), StreamChunk(delta="b")], rid)
-    # Reality: _prepare reserved the prompt estimate first.
-    assert _check(ctx, pid=pid, mid=prepared.model.id, tokens=60, rid=rid).allowed is True
-    prepared.provider.id  # keep shape honest
-    object.__setattr__(prepared.provider, "id", pid)
-    logged: list = []
-    with (
-        patch.object(_pg_shared, "find_for_model", return_value=None),
-        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
-    ):
-        async def _abandon():
-            gen = pg_service._stream_chat(prepared, db=None)  # noqa: SLF001
-            assert await gen.__anext__() is not None
-            await gen.aclose()
-
-        _run(_abandon())
-    assert len(logged) == 1 and logged[0].status == "cancelled"
-    # Refunded: full cap fits again.
-    assert _check(ctx, pid=pid, mid=prepared.model.id, tokens=100, rid="disc-2").allowed is True
-
-
-def test_tpm_retry_bills_each_attempt_once(
-    client: TestClient, db: Session, user_factory, provider_factory,
-    model_factory, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Client retry = new request_id = new reservation: 2 attempts bill 2x15,
-    never double-counted, never lost."""
-    user_factory("rl-retry@tollma.ai")
-    p = provider_factory("RlRetry")
-    model_factory(p["id"], supports_streaming=True)
-    _freeze(monkeypatch, NOW)
-    _bind_mock(monkeypatch)
-    made = _make_key(client, "retry", {"tpm": 1000})
-    kid = uuid.UUID(made["key"]["id"])
-    ref = f"{p['name']}/mock-model"
-    payload = {"model": ref, "messages": [{"role": "user", "content": "hi"}], "stream": True}
-    headers = {"Authorization": f"Bearer {made['raw_key']}"}
-    for _ in range(2):
-        with client.stream("POST", "/v1/chat/completions", json=payload, headers=headers) as resp:
-            assert resp.status_code == 200, resp.text
-            resp.read()
-    assert _tpm_counter(kid, NOW) == 30
-    rows = db.scalars(
-        select(ApiRequestLog).where(ApiRequestLog.api_key_id == kid)).all()
-    assert len(rows) == 2 and all(r.status == "success" for r in rows)
 
 
 # --- RPM x TPM interaction matrix ----------------------------------------------

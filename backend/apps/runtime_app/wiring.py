@@ -1,20 +1,20 @@
 """provider-runtime request wiring. No adapter logic lives here — only assembly.
 
-Canonical modules used VERBATIM (never edited, never forked):
-- ``services.gateway.factory.build_adapter`` (routing + family timeouts)
-- ``services.gateway.dispatch.call_endpoint`` (non-streaming, breaker+retry)
-- ``services.gateway.unified / adapters.base`` (ChatMessage/MediaPart shapes,
+Canonical modules owned here (verbatim copies of the gateway originals):
+- ``tollms.services.adapters.factory.build_adapter`` (routing + family timeouts)
+- ``tollms.services.adapters.dispatch.call_endpoint`` (non-streaming, breaker+retry)
+- ``tollms.services.adapters.unified / adapters.base`` (ChatMessage/MediaPart shapes,
   ``as_chat_messages`` system prepend, ``_accumulate`` via ``adapter.chat``)
 - ``services.reliability.breaker`` (allow/on_success/on_failure,
   interrupted_envelope, provider_timeout)
 - ``core.exceptions.classify_provider_failure`` (error taxonomy)
 - ``services.provider_health.sanitize_validation_message`` (probe scrub)
 
-CUTOVER (file move, zero logic change): copy verbatim
-``services/gateway/adapters/**`` + ``factory.py`` + ``dispatch.py`` +
-``translators.py`` and the provider-runtime-needed half of ``services/provider_health.py``
-(``decrypted_credentials``, ``sanitize_validation_message``) into this
-package, then rewrite the ``tollms.*`` imports below to relative ones.
+CUTOVER Phase 1 landed: ``services/gateway/adapters/**`` + ``factory.py`` +
+``dispatch.py`` copied verbatim with gateway-internal imports rewritten to this
+package (plus ``caching.py``/``unified.py`` closure); the gateway originals stay
+until Phase 3 deletes them after review. ``translators.py`` stays gateway-side
+(public payloads never reach runtime) and ``provider_health`` stays shared.
 """
 
 from __future__ import annotations
@@ -34,9 +34,9 @@ from tollms.core.exceptions import (
 )
 from tollms.models.provider import Provider, ProviderType
 from tollms.models.registered_model import CHAT_ENDPOINTS
-from tollms.services.gateway.adapters.base import ChatMessage, MediaPart
-from tollms.services.gateway.factory import build_adapter
-from tollms.services.gateway.unified import UnifiedRequest
+from tollms.services.adapters.base import ChatMessage, MediaPart
+from tollms.services.adapters.factory import build_adapter
+from tollms.services.adapters.unified import UnifiedRequest
 from tollms.services.reliability import breaker as _breaker
 
 from apps.runtime_app.schemas import UnifiedProviderRequest

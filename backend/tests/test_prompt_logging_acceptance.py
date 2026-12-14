@@ -23,7 +23,7 @@ from tollms.models.organization import (
 )
 from tollms.models.prompt_logging import PromptLog, PromptLoggingSetting
 from tollms.services import generation as generation_engine
-from tollms.services.gateway.adapters.base import ChatResult, StreamChunk
+from tollms.services.adapters.base import ChatResult, StreamChunk
 from tollms.services.prompt_logging import capture as capture_engine
 
 PL = "/api/v1/prompt-logs"
@@ -31,7 +31,7 @@ ORG = "/api/v1/orgs"
 
 
 def _other(email: str) -> TestClient:
-    from tollms.main import app as _app
+    from apps.platform_app.main import app as _app
 
     c = TestClient(_app)
     r = c.post("/auth/signup", json={"email": email, "password": "Password123", "age_confirmed": True})
@@ -410,86 +410,6 @@ def test_accept_pagination_walk_stable_and_composed(client: TestClient, db: Sess
 
 
 # --- external planes: Anthropic + OpenAI correlation ----------------------------------
-
-def test_accept_anthropic_nonstream_shape_usage_and_request_correlation(
-        client: TestClient, db: Session, user_factory, provider_factory,
-        model_factory, monkeypatch) -> None:
-    user_factory()
-    p = provider_factory("AccAnth")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakeChatAdapter([]))
-    raw, kid = _make_key(client)
-    client.put(f"{PL}/settings", json={"enabled": True, "capture_input": True,
-                                       "capture_output": True})
-
-    r = client.post("/v1/messages",
-                    json={"model": "AccAnth/mock-model", "max_tokens": 64,
-                          "messages": [{"role": "user", "content": "hello anthropic"}]},
-                    headers={"Authorization": f"Bearer {raw}"})
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["type"] == "message" and body["stop_reason"] == "end_turn"
-    assert body["content"][0]["text"] == "Hello world"
-    assert body["usage"] == {"input_tokens": 10, "output_tokens": 5}
-
-    rows = _rows(db)
-    assert len(rows) == 1 and rows[0].source == "external"
-    assert rows[0].status == "completed" and rows[0].endpoint == "messages"
-    api_row = _latest_api_log(db, kid)
-    assert api_row is not None and rows[0].request_id == api_row.request_id
-
-
-def test_accept_anthropic_streaming_terminal_captures(
-        client: TestClient, db: Session, user_factory, provider_factory,
-        model_factory, monkeypatch) -> None:
-    user_factory()
-    p = provider_factory("AccAnthS")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakeChatAdapter([]))
-    raw, _ = _make_key(client)
-    client.put(f"{PL}/settings", json={"enabled": True, "capture_input": True,
-                                       "capture_output": True})
-
-    with client.stream("POST", "/v1/messages",
-                       json={"model": "AccAnthS/mock-model", "max_tokens": 64,
-                             "messages": [{"role": "user", "content": "stream me"}],
-                             "stream": True},
-                       headers={"Authorization": f"Bearer {raw}"}) as r:
-        assert r.status_code == 200, r.text
-        text = r.read().decode()
-    assert "content_block_delta" in text and "message_stop" in text
-    assert "Hello" in text  # Anthropic SSE shape preserved
-
-    rows = _rows(db)
-    assert len(rows) == 1 and rows[0].status == "completed"
-    from tollms.api.prompt_logging.settings import decrypt_body
-    assert decrypt_body(rows[0].output_cipher) == "Hello world"
-
-
-def test_accept_openai_request_id_correlation(
-        client: TestClient, db: Session, user_factory, provider_factory,
-        model_factory, monkeypatch) -> None:
-    user_factory()
-    p = provider_factory("AccCorr")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakeChatAdapter([]))
-    raw, kid = _make_key(client)
-    client.put(f"{PL}/settings", json={"enabled": True, "capture_input": True,
-                                       "capture_output": True})
-
-    r = client.post("/v1/chat/completions",
-                    json={"model": "AccCorr/mock-model",
-                          "messages": [{"role": "user", "content": "correlate me"}]},
-                    headers={"Authorization": f"Bearer {raw}"})
-    assert r.status_code == 200, r.text
-    assert r.json()["choices"][0]["message"]["content"] == "Hello world"
-
-    rows = _rows(db)
-    assert len(rows) == 1
-    api_row = _latest_api_log(db, kid)
-    assert api_row is not None
-    assert rows[0].request_id == api_row.request_id
-    assert rows[0].request_id  # non-empty correlation id
 
 
 # --- internal streaming cancel -> partial ----------------------------------------------

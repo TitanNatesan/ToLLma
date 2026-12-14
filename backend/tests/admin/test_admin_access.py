@@ -163,7 +163,7 @@ def _drive_first_sse_frame(client: TestClient, path: str) -> list[dict]:
     import asyncio
     from typing import Any
 
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     cookie = "; ".join(f"{name}={value}" for name, value in client.cookies.items())
     scope = {

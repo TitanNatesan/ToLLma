@@ -396,7 +396,7 @@ def _stub_user():
 def _router_client(monkeypatch):
     from tollms.core.deps import get_db
     from tollms.core.security import require_active_user
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     fake = _FakeEvalStore()
     me = _stub_user()  # one identity per test: fresh uuid per request 404s

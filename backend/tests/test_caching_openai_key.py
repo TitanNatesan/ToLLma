@@ -3,7 +3,7 @@
 import re
 import uuid
 
-from tollms.services.gateway import caching
+from tollms.services.adapters import caching
 
 _KEY_RE = re.compile(r"^tollma:oai:[0-9a-fA-F-]{36}:[0-9a-fA-F-]{36}$")
 

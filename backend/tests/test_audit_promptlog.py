@@ -23,7 +23,7 @@ from tollms.api.prompt_logging.settings import decrypt_body
 from tollms.models.api_key import ApiKey
 from tollms.models.prompt_logging import PromptLog, PromptLoggingSetting
 from tollms.models.request_log import RequestLog
-from tollms.services.gateway.adapters.base import ChatResult
+from tollms.services.adapters.base import ChatResult
 from tollms.services.prompt_logging import capture as capture_engine
 from tollms.services.prompt_logging import retention as retention_engine
 
@@ -197,7 +197,7 @@ def test_audit_model_conversation_switch_no_leakage(
 
 def test_audit_no_cross_user_leakage(
         client: TestClient, db: Session, user_factory) -> None:
-    from tollms.main import app as _app
+    from apps.platform_app.main import app as _app
 
     user = user_factory()
     _enable(client)
@@ -221,7 +221,7 @@ def test_audit_no_cross_user_leakage(
 
 
 def test_audit_unauthenticated_rejected() -> None:
-    from tollms.main import app as _app
+    from apps.platform_app.main import app as _app
 
     anon = TestClient(_app)
     assert anon.get(f"{PL}/settings").status_code in (401, 403)

@@ -17,7 +17,7 @@ from tollms.models.message import Message, MessageStatus
 from tollms.models.message_history import GenerationRun
 from tollms.services.clients import workspace as workspace_client
 from tollms.services.gateway import key_policy
-from tollms.services.gateway.adapters.base import ChatResult
+from tollms.services.adapters.base import ChatResult
 from tollms.services.gateway.costing import CostBreakdown, UsageTokens, calculate, is_priced, prices_for_model, pricing_pin
 from tollms.services.tokens import estimate_tokens
 

@@ -7,6 +7,8 @@
 
 A single Python 3.12 FastAPI monolith (`create_app()` in `main.py:118`), ~330 source files, ~42 API packages, ~40 model files, 15-migration single-head Alembic chain (head `325e07fea96b`), ~185 backend test files. Three auxiliary Python/FastAPI sidecars (`embd/`, `ocr/`, `laya/`) run as separate compose services and are called over HTTP. Frontend is Next.js, independent of backend internals (REST + SSE only).
 
+> **Superseded-as-live note (2026-12-13, history preserved):** the monolith described above is now the profile-gated **rollback** path (`profiles: ["monolith"]`), NOT the active edge. Live topology: Rust `gateway` on host `:8101` (live) + `gateway-python-legacy` fallback on `:8103` + `platform-workspace` on `:8000` + `provider-runtime` on `:8102` (see `docs/architecture/01_CURRENT_IMPLEMENTATION_INVENTORY.md` §3.1 + `docs/architecture/FINAL_CODEBASE_ARCHITECTURE_AUDIT.md` §§2-3; cutover wiring `docs/development/RUST_CUTOVER.md:16-24`). This file's 2026-11-24 inventory is retained as the decomposition baseline.
+
 ## 2. Layering (enforced by convention + one boundary test)
 
 Per `.opencode/rules/fastapi-backend.md` and `docs/ARCHITECTURE.md:5`:

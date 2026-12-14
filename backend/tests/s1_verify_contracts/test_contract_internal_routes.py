@@ -242,7 +242,8 @@ def test_guardrail_eval_no_policies_allows(iclient, live_key):
 def test_credential_mint_auth_matrix(iclient, live_provider, monkeypatch):
 
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "contracts-pytest-token")
-    good = {"Authorization": "Bearer contracts-pytest-token"}
+    good = {"Authorization": "Bearer contracts-pytest-token",
+            "X-Service-Name": "gateway"}
     body = {"provider_id": live_provider["id"], "request_id": RID,
             "purpose": "contracts-pytest"}
     r = iclient.post("/internal/v1/credential-mint", json=body, headers=good)
@@ -261,6 +262,22 @@ def test_credential_mint_auth_matrix(iclient, live_provider, monkeypatch):
     r = iclient.post("/internal/v1/credential-mint", json=body,
                       headers={"Authorization": "Bearer wrong"})
     assert r.status_code == 401, r.text
+    # N-01 caller gate: valid token but missing/unknown/wrong-service -> 403
+    # (gate fires before the store is touched, so the 401/503 precedence
+    # above is preserved and the ref is not burned here).
+    good_no_svc = {"Authorization": "Bearer contracts-pytest-token"}
+    denied = iclient.post("/internal/v1/credential-mint", json=body,
+                           headers=good_no_svc)
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["error"]["code"] == "FORBIDDEN"
+    evil = {"Authorization": "Bearer contracts-pytest-token",
+            "X-Service-Name": "evil/9.9"}
+    assert iclient.post("/internal/v1/credential-mint", json=body,
+                         headers=evil).status_code == 403
+    rt = {"Authorization": "Bearer contracts-pytest-token",
+          "X-Service-Name": "provider-runtime"}
+    assert iclient.post("/internal/v1/credential-mint", json=body,
+                         headers=rt).status_code == 403
     monkeypatch.delenv("INTERNAL_SERVICE_TOKEN")
     r = iclient.post("/internal/v1/credential-mint", json=body, headers=good)
     assert r.status_code == 503, r.text
@@ -268,7 +285,7 @@ def test_credential_mint_auth_matrix(iclient, live_provider, monkeypatch):
 
 def test_runtime_wire_guards_shape(monkeypatch):
     """Runtime seam guards live in tests/runtime_contract (full matrix); here only the
-    shape pins the live run proved: s1- prefix gate + fail-closed no-token."""
+    shape pins the live run proved: canonical gateway-only gate + fail-closed no-token."""
     import asyncio
 
     from fastapi import Request
@@ -276,9 +293,12 @@ def test_runtime_wire_guards_shape(monkeypatch):
     from apps.runtime_app import auth as runtime_auth
     from tollms.core.exceptions import AuthenticationError, ForbiddenError
 
-    assert runtime_auth.SERVICE_CALLER_PREFIX == "s1-"
+    assert runtime_auth.GATEWAY_CALLER_PREFIX == "gateway"
+    assert not hasattr(runtime_auth, "SERVICE_CALLER_PREFIX")
     with pytest.raises(ForbiddenError):
         runtime_auth.require_service_identity("evil/9.9")
+    with pytest.raises(ForbiddenError):
+        runtime_auth.require_service_identity("s1-gateway/0.1.0")
     runtime_auth.require_service_identity("gateway/0.1.0")  # no raise
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "contracts-pytest-token")
     with pytest.raises(AuthenticationError):

@@ -36,22 +36,21 @@ def _transport(handler) -> httpx.MockTransport:
 
 def _patch_openai(monkeypatch: pytest.MonkeyPatch, handler) -> None:
     transport = _transport(handler)
-    # NOTE: mod_engine.httpx is the shared httpx module object, so the real
-    # class must be captured before patching or the factory recurses.
-    real_client = httpx.AsyncClient
-
+    # Production validation/evaluation calls the pooled client imported into
+    # openai_moderation (``pooled_client()`` per request, pooled per loop in
+    # clients.transport), so patching httpx.AsyncClient construction no
+    # longer intercepts it. Patch the name the moderation module actually
+    # calls; return a fresh MockTransport client per invocation so it is
+    # bound to the calling loop (cache-bridge loop for validate,
+    # asyncio.run loop for evaluate). No real network.
     def factory(*a, **k):
-        # Other subsystems (cache bridge) construct their own transported
-        # clients through the same module attr; only fill in the mock when
-        # the caller did not supply one.
-        k.setdefault("transport", transport)
-        return real_client(*a, **k)
+        return httpx.AsyncClient(transport=transport)
 
-    monkeypatch.setattr(mod_engine.httpx, "AsyncClient", factory)
+    monkeypatch.setattr(mod_engine, "pooled_client", factory)
 
 
 def _verified_client(email: str) -> TestClient:
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     other = TestClient(app)
     r = other.post("/auth/signup", json={"email": email, "password": "Password123", "age_confirmed": True})

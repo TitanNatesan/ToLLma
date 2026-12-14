@@ -26,7 +26,7 @@ from tollms.core.exceptions import ConflictError
 from tollms.models.api_key import ApiKey
 from tollms.models.message import Message, MessageStatus, Role
 from tollms.services import generation as generation_engine
-from tollms.services.gateway.adapters.base import BaseProviderAdapter, StreamChunk
+from tollms.services.adapters.base import BaseProviderAdapter, StreamChunk
 
 
 class SlowAdapter(BaseProviderAdapter):

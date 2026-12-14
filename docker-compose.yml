@@ -1,10 +1,10 @@
 # ToLLma compose stack (dev-grade; production cutover NOT AUTHORIZED).
 # IN-11 port map (all host ports loopback-bound 127.0.0.1; container ports fixed):
-#   3000  frontend (compose, profile `monolith`; day-to-day UI is host `next dev :3000`)
-#   8000  platform-workspace AND backend (double-claimed by design; profile-gated,
-#         stop one before starting the other) / gateway-python-legacy container port
-#   8101  gateway-python-legacy (GATEWAY_PORT)   8102  provider-runtime (RUNTIME_PORT)
-#   8103  gateway-rs shadow (RUST_GATEWAY_PORT; profile `rust-gateway`)
+#   3000  frontend (compose; day-to-day UI is host `next dev :3000`)
+#   8000  platform-workspace (sole holder since R-1 cutover; also the fixed
+#         container port — gateway-python-legacy host is 8103, gateway host is 8101)
+#   8101  gateway (GATEWAY_PORT, Rust edge)   8102  provider-runtime (RUNTIME_PORT)
+#   8103  gateway-python-legacy fallback (GATEWAY_FALLBACK_PORT)
 #   8001  laya (fixed, loopback debugging affordance)   5432  postgres   6379  valkey
 # Internal-only (no host port): qdrant :6333, embd :8002, tei :80, ocr :8003.
 # IN-08 networks: `edge` (host-facing entrypoints) / `app-data` (postgres,
@@ -16,6 +16,7 @@ services:
     image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
     container_name: tollms-postgres
     restart: unless-stopped
+    stop_grace_period: 30s
     # IN-08: no env_file (the postgres image reads only POSTGRES_* below;
     # dropping the shared file removes 100+ unrelated vars, zero behavior change).
     environment:
@@ -38,53 +39,12 @@ services:
       retries: 5
       start_period: 2s
 
-  backend:
-    profiles: ["monolith"]
-    build: { context: ./backend, target: dev }  # IN-03: pin dev target (prod via --target prod)
-    container_name: tollms-backend
-    env_file: [ .env ]  # IN-08: broad by design for now (Settings reads ~40 vars; full split needs a boot-matrix proof)
-    networks: [ edge, app-data, ml ]  # IN-08: entrypoint + data + sidecars
-    extra_hosts: [ "host.docker.internal:host-gateway" ]
-    restart: unless-stopped
-    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
-    ports: [ "127.0.0.1:${BACKEND_PORT}:8000" ]  # ENV-11: host-publish only (container 8000 fixed)
-    # Backstop only (Stage 8): 4g / 2cpu headroom cap pending real memory
-    # profiling — deliberately generous so the write path can never OOM on
-    # the cap. Lower only with measured RSS/p95 data, never pre-emptively.
-    mem_limit: 4g
-    cpus: 2.0
-    depends_on:
-      postgres: { condition: service_healthy }
-      valkey: { condition: service_healthy }
-      qdrant: { condition: service_started }
-      embd: { condition: service_started }
-      ocr: { condition: service_started }
-    volumes: [ "./backend:/app" ]
-    healthcheck:
-      # Functional readiness (SELECT 1 on Postgres; 503 when degraded),
-      # not just process liveness. Postgres is a service_healthy dep so
-      # boot always has a reachable DB; a later outage reports unhealthy.
-      test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)\"" ]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-      start_period: 2s
-
-  # Stage-1 Python deployables (S1-07). Same build context as `backend`
+  # Stage-1 Python deployables (S1-07). Same build context as `platform-workspace`
   # (the backend image now bakes in apps/ with PYTHONPATH=/app:/app/src),
-  # same env_file, same dev bind-mount. Do NOT run these alongside `backend`
-  # + `platform-workspace` on the same host port: platform-workspace intentionally reuses
-  # BACKEND_PORT so the frontend needs no URL change at cutover; stop
-  # `backend` before starting `platform-workspace` (orchestrator cuts over after
-  # S1-08 — these services are defined but not started yet).
-  # B132: retired monolith `backend` shares host ${BACKEND_PORT}=8000 with
-  # `platform-workspace` by design, so every bare `up -d --build` failed on
-  # the `tollms-backend` bind collision and cascaded to compose `frontend`
-  # (which `depends_on backend` healthy). `backend` and compose `frontend`
-  # now carry `profiles: ["monolith"]`, so day-to-day bare `up -d` skips
-  # both (compose UI is superseded by host `next dev :3000`). Rollback /
-  # monolith opt-in: stop `platform-workspace` first (it holds :8000), then
-  # `docker compose -p tollms --profile monolith up -d backend`.
+  # same env_file, same dev bind-mount.
+  # R-1 cutover: monolith `backend` deleted; `platform-workspace` is the sole
+  # :8000 holder, so there is no bind collision and no monolith opt-in /
+  # rollback path left in compose (recover via git history if ever needed).
   # START-01: one-shot schema migration (fresh-volume self-heal). Same
   # image/env as platform-workspace; runs `alembic upgrade heads` (verbatim
   # backend/Dockerfile CMD form, plural) then exits. No ports.
@@ -94,6 +54,7 @@ services:
     env_file: [ .env ]  # IN-08: broad (Settings + alembic read DB/auth vars; split needs boot proof)
     networks: [ app-data ]  # IN-08: postgres only
     restart: "no"
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     command: [ "alembic", "upgrade", "heads" ]
     # IN-10 backstop (estimated 2026-12-10, no measured RSS yet): same image
     # as backend; 2g / 1cpu so a runaway migration can never OOM the host.
@@ -111,16 +72,17 @@ services:
     env_file: [ .env ]  # IN-08: broad by design for now (same Settings surface as backend)
     extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
+    stop_grace_period: 30s
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
-    ports: [ "127.0.0.1:${GATEWAY_PORT:-8101}:8000" ]
+    ports: [ "127.0.0.1:${GATEWAY_FALLBACK_PORT:-8103}:8000" ]
     command: [ "uvicorn", "apps.gateway_app.main:app", "--host", "0.0.0.0", "--port", "8000" ]
     mem_limit: 4g
     cpus: 2.0
     environment:
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
-      PROVIDER_RUNTIME_BASE_URL: ${PROVIDER_RUNTIME_BASE_URL:-http://provider-runtime:8000}
-      PLATFORM_BASE_URL: ${PLATFORM_BASE_URL:-http://platform-workspace:8000}
-      WORKSPACE_BASE_URL: ${WORKSPACE_BASE_URL:-http://platform-workspace:8000}
+      PROVIDER_RUNTIME_BASE_URL: ${PROVIDER_RUNTIME_BASE_URL:-}
+      PLATFORM_BASE_URL: ${PLATFORM_BASE_URL:-}
+      WORKSPACE_BASE_URL: ${WORKSPACE_BASE_URL:-}
     depends_on:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
@@ -141,24 +103,22 @@ services:
       retries: 5
       start_period: 2s
 
-  # SHADOW Rust edge gateway (rust/gateway, production Dockerfile). It does
-  # NOT receive production traffic and does NOT replace gateway-python-legacy
-  # (still the production gateway): profile-gated so a bare `up -d` never
-  # starts it. Opt in explicitly:
-  #   docker compose --profile rust-gateway up -d gateway-rs
-  # Loopback-only host port (8103) so it can never take public traffic and
-  # never collides with gateway-python-legacy (8101), provider-runtime
-  # (8102) or platform-workspace (8000). SERVICE_JWT_SECRET comes from .env
+  # LIVE Rust edge gateway (rust/gateway, production Dockerfile). Authoritative
+  # edge on host ${GATEWAY_PORT:-8101} (loopback-only); gateway-python-legacy
+  # remains as fallback on ${GATEWAY_FALLBACK_PORT:-8103}. Neither service
+  # carries a `profiles:` key, so a bare `up -d` starts both — do NOT add a
+  # profile gate without an orchestrator decision. Host 8101 never collides
+  # with the fallback (8103), provider-runtime (8102) or platform-workspace
+  # (8000). SERVICE_JWT_SECRET comes from .env
   # (shared env_file) and is required at boot (fail-closed, main.rs:24-29).
-  gateway-rs:
-    profiles: ["rust-gateway"]
+  gateway:
     build: { context: ./rust/gateway }
-    container_name: tollms-gateway-rs
+    container_name: tollms-gateway
     env_file: [ .env ]  # IN-08: broad (SERVICE_JWT_SECRET + VALKEY_* + upstream URLs; split needs boot proof)
     networks: [ edge, app-data ]  # IN-08: entrypoint + data (no sidecar access)
     restart: unless-stopped
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
-    ports: [ "127.0.0.1:${RUST_GATEWAY_PORT:-8103}:8000" ]
+    ports: [ "127.0.0.1:${GATEWAY_PORT:-8101}:8000" ]
     mem_limit: 2g
     cpus: 2.0
     stop_grace_period: 30s
@@ -181,7 +141,7 @@ services:
     # Probe curl lands in the image via the parallel Dockerfile patch; both
     # inert until the same future rebuild + recreate (container port 8000).
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health/live"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health/ready"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -193,6 +153,7 @@ services:
     env_file: [ .env ]  # IN-08: broad by design for now (same Settings surface as backend)
     extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
+    stop_grace_period: 30s
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     ports: [ "127.0.0.1:${RUNTIME_PORT:-8102}:8000" ]
     command: [ "uvicorn", "apps.runtime_app.main:app", "--host", "0.0.0.0", "--port", "8000" ]
@@ -200,9 +161,12 @@ services:
     cpus: 2.0
     environment:
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
-      PROVIDER_RUNTIME_BASE_URL: ${PROVIDER_RUNTIME_BASE_URL:-http://provider-runtime:8000}
+      PROVIDER_RUNTIME_BASE_URL: ${PROVIDER_RUNTIME_BASE_URL:-}
+      # Broker cutover REQ-P0-01 (local dev only): provider-runtime is
+      # HTTP-first — credential resolve/redeem require the platform base
+      # URL. Explicit env still wins; rollback = restore `${PLATFORM_BASE_URL:-}`.
       PLATFORM_BASE_URL: ${PLATFORM_BASE_URL:-http://platform-workspace:8000}
-      WORKSPACE_BASE_URL: ${WORKSPACE_BASE_URL:-http://platform-workspace:8000}
+      WORKSPACE_BASE_URL: ${WORKSPACE_BASE_URL:-}
     depends_on:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
@@ -231,6 +195,7 @@ services:
     env_file: [ .env ]  # IN-08: broad by design for now (same Settings surface as backend)
     extra_hosts: [ "host.docker.internal:host-gateway" ]
     restart: unless-stopped
+    stop_grace_period: 60s
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     ports: [ "127.0.0.1:${BACKEND_PORT:-8000}:8000" ]
     command: [ "uvicorn", "apps.platform_app.main:app", "--host", "0.0.0.0", "--port", "8000" ]
@@ -238,7 +203,7 @@ services:
     cpus: 2.0
     environment:
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
-      PROVIDER_RUNTIME_BASE_URL: ${PROVIDER_RUNTIME_BASE_URL:-http://provider-runtime:8000}
+      PROVIDER_RUNTIME_BASE_URL: ${PROVIDER_RUNTIME_BASE_URL:-}
       # PLATFORM/WORKSPACE (shared PLATFORM_WORKSPACE_BASE_URL)
       # intentionally UNSET here (DECOMP-SELF-001): platform-workspace hosts
       # the platform + workspace routers in-process, so the clients use same-process
@@ -330,8 +295,8 @@ services:
       EMBD_TEXT_BACKEND: ${EMBD_TEXT_BACKEND:-auto}
       HF_TOKEN: ${HF_TOKEN:-}
     volumes: [ embd_model_cache:/models ]
-    # IF-02 gate scope: the 4 python dependents (backend,
-    # gateway-python-legacy, provider-runtime, platform-workspace) order on
+    # IF-02 gate scope: the 3 python dependents (gateway-python-legacy,
+    # provider-runtime, platform-workspace) order on
     # service_started (process up ~= /health liveness), NOT on this probe.
     # /ready is 503 through the first model download + load, so a
     # service_healthy gate would wedge the whole stack behind it. This probe
@@ -458,6 +423,7 @@ services:
     image: valkey/valkey:8@sha256:3fbd2e3e4b6e85e046c1e7c215e8f79087bc0357789184305806664e320996f3
     container_name: tollms-valkey
     restart: unless-stopped
+    stop_grace_period: 30s
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     ports: [ "127.0.0.1:${VALKEY_PORT}:6379" ]
     volumes: [ valkey_data:/data ]
@@ -476,7 +442,6 @@ services:
       start_period: 2s
 
   frontend:
-    profiles: ["monolith"]  # compose UI superseded by host `next dev`; rollback together with backend
     build: { context: ./frontend, target: dev }  # IN-03: pin dev target (prod via --target prod)
     container_name: tollms-frontend
     restart: unless-stopped
@@ -486,12 +451,17 @@ services:
     # at build/dev-load); it must never receive SECRET_KEY/JWT/DB credentials.
     # Values default to today's `.env.example` entries, so dev behavior is unchanged.
     environment:
-      # INF-02: in-profile pairing — compose frontend (profiles: ["monolith"]) targets monolith backend; mixed-profile with platform-workspace must use http://platform-workspace:8000.
-      BACKEND_URL: http://backend:8000
+      # INF-02: compose frontend targets platform-workspace (R-1 cutover;
+      # monolith backend deleted). Override via BACKEND_URL in .env to repoint SSR.
+      BACKEND_URL: ${BACKEND_URL:-http://platform-workspace:8000}
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+      # R-5 carve-out: stateless-only gateway origin (attachments, key/model
+      # pickers). Generation streaming stays on :8000 (see api.ts gatewayBase;
+      # default http://localhost:8103).
+      NEXT_PUBLIC_GATEWAY_URL: ${NEXT_PUBLIC_GATEWAY_URL:-http://localhost:8103}
       NEXT_PUBLIC_APP_NAME: ${NEXT_PUBLIC_APP_NAME:-ToLLma}
       NEXT_PUBLIC_APP_DESCRIPTION: ${NEXT_PUBLIC_APP_DESCRIPTION:-Toll to your Large Language Models & Agents}
-    networks: [ edge ]  # IN-08: reaches only edge services (backend:8000)
+    networks: [ edge ]  # IN-08: reaches only edge services (platform-workspace:8000)
     ports: [ "127.0.0.1:${FRONTEND_PORT}:3000" ]
     # IN-10 backstop (estimated 2026-12-10, no measured RSS yet): 2g / 2cpu
     # headroom cap so the dev server can never OOM the host; lower only with
@@ -499,7 +469,7 @@ services:
     mem_limit: 2g
     cpus: 2.0
     depends_on:
-      backend: { condition: service_healthy }
+      platform-workspace: { condition: service_healthy }
     volumes:
       - "./frontend:/app"
       - "frontend_node_modules:/app/node_modules"

@@ -59,14 +59,16 @@ fn model_scope(provider_id: &str, model_id: &str) -> String {
 
 fn period_index(days: Option<i64>, now: &DateTime<Utc>) -> String {
     match days {
-        Some(d) if d > 0 => (now.timestamp() / (d * 86400)).to_string(),
+        // `saturating_mul`: an absurd `budget_reset_days` degrades to one
+        // giant period, never a debug-overflow panic on the request path.
+        Some(d) if d > 0 => (now.timestamp() / d.saturating_mul(86400)).to_string(),
         _ => "all".to_string(),
     }
 }
 
 fn period_ttl(days: Option<i64>) -> Option<u64> {
     match days {
-        Some(d) if d > 0 => Some(d as u64 * 86400),
+        Some(d) if d > 0 => Some(d.saturating_mul(86400) as u64),
         _ => None,
     }
 }
@@ -145,8 +147,18 @@ pub(crate) fn seconds_until_utc_month_end(now: &DateTime<Utc>) -> u64 {
 /// Unparsable → 0 (logged in Python; here: silent 0, same value).
 pub fn to_micros(amount: Option<&Decimal>) -> i64 {
     let Some(a) = amount else { return 0 };
-    let micros = *a * Decimal::from(MICROS_PER_USD);
-    micros.ceil().to_i64().unwrap_or(0).max(0)
+    // Non-positive estimates reserve nothing (Python `max(0, ...)` parity).
+    if *a <= Decimal::ZERO {
+        return 0;
+    }
+    // Saturate: a huge-but-valid amount must deny against any cap, never wrap
+    // to 0 (free). `checked_mul` also rules out the operator panic on
+    // near-`Decimal::MAX` inputs; unparsable strings stay 0 via
+    // `to_micros_str` (Python fail-open parity).
+    match a.checked_mul(Decimal::from(MICROS_PER_USD)) {
+        Some(micros) => micros.ceil().to_i64().unwrap_or(i64::MAX),
+        None => i64::MAX,
+    }
 }
 
 pub fn to_micros_str(amount: Option<&str>) -> i64 {
@@ -218,6 +230,9 @@ impl Applied {
     fn add(&mut self, key: &str, amount: i64) {
         self.items.push((key.into(), amount));
     }
+    /// Best-effort undo of this check's own increments. Non-atomic: one
+    /// `incr_by` per dimension (Python `_rollback_many` uses a single
+    /// pipeline); net effect converges — only our amounts are subtracted.
     async fn rollback<C: Cache>(&mut self, cache: &C) {
         while let Some((key, amount)) = self.items.pop() {
             cache.incr_by(&key, -amount, None).await;
@@ -285,7 +300,9 @@ async fn reserve_money<C: Cache>(
         }
         None => read_counter(cache, key)
             .await
-            .map(|cur| cur + amount <= limit),
+            // `saturating_add`: a corrupt huge counter plus a huge estimate
+            // saturates toward deny (fail-closed), never panics.
+            .map(|cur| cur.saturating_add(amount) <= limit),
     }
 }
 
@@ -311,6 +328,40 @@ fn model_override<'a>(
     model_id: &str,
 ) -> Option<&'a ModelPermission> {
     ctx.model_override(provider_id, model_id)
+}
+
+/// Python `_as_uuid` parity (`limits.py:174-182`): only well-formed UUID
+/// strings participate in the override lookup; anything else (`""`, display
+/// labels like `"default"`) is `None`, so a wildcard row never scopes limits
+/// Python would not apply.
+fn model_override_for<'a>(
+    ctx: &'a KeyContext,
+    provider_id: &str,
+    model_id: &str,
+) -> Option<&'a ModelPermission> {
+    let provider = uuid::Uuid::parse_str(provider_id).ok();
+    let model = uuid::Uuid::parse_str(model_id).ok();
+    if provider.is_none() && model.is_none() {
+        return None;
+    }
+    model_override(ctx, provider_id, model_id)
+}
+
+/// Python `_as_int` parity for reservation payloads: ints pass through,
+/// `true` is 1, JSON floats truncate, only plain integer strings parse
+/// (`int("7.9")` raises in Python, so float-strings are 0 here too),
+/// everything else is 0.
+fn as_int(v: Option<&serde_json::Value>) -> i64 {
+    match v {
+        Some(serde_json::Value::Bool(b)) => i64::from(*b),
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_u64().map(|u| u.min(i64::MAX as u64) as i64))
+            .or_else(|| n.as_f64().map(|f| f.trunc() as i64))
+            .unwrap_or(0),
+        Some(serde_json::Value::String(s)) => s.parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -353,7 +404,7 @@ async fn evaluate<C: Cache>(
             return Some(d);
         }
     }
-    let ov = model_override(ctx, provider_id, model_id);
+    let ov = model_override_for(ctx, provider_id, model_id);
     if let Some(o) = ov {
         let scope = model_scope(provider_id, model_id);
         for (dim, amount, reason) in [("rpm", 1, "model_rpm"), ("tpm", tokens, "model_tpm")] {
@@ -407,8 +458,12 @@ async fn evaluate<C: Cache>(
     {
         return Some(d);
     }
+    // Python `_evaluate_sequential` elif parity: a model budget short-circuits
+    // the org budget (the org dimension is not even reserved in that case).
+    let mut model_capped = false;
     if let Some(o) = ov {
         if o.max_budget.is_some() {
+            model_capped = true;
             if let Some(d) = check_money(
                 applied,
                 cache,
@@ -430,26 +485,33 @@ async fn evaluate<C: Cache>(
             }
         }
     }
-    if let Some(org_id) = &ctx.org_id {
-        if let Some(d) = check_money(
-            applied,
-            cache,
-            &org_spend_key(org_id),
-            org_max_spend,
-            cost_micros,
-            "org_budget",
-            None,
-        )
-        .await
-        {
-            return Some(d);
+    if !model_capped {
+        if let Some(org_id) = &ctx.org_id {
+            if let Some(d) = check_money(
+                applied,
+                cache,
+                &org_spend_key(org_id),
+                org_max_spend,
+                cost_micros,
+                "org_budget",
+                None,
+            )
+            .await
+            {
+                return Some(d);
+            }
         }
     }
     None
 }
 
 pub async fn is_overbudget<C: Cache>(cache: &C, ctx: &KeyContext) -> bool {
-    cache.get(&overbudget_key(&ctx.key_id)).await.is_some()
+    // Python `bool(value)`: missing/unreadable/empty fails open. Exact for the
+    // `Option<String>` codec (only `""` is falsy); nothing else writes this key.
+    cache
+        .get(&overbudget_key(&ctx.key_id))
+        .await
+        .is_some_and(|v| !v.is_empty())
 }
 
 pub async fn flag_overbudget<C: Cache>(
@@ -508,10 +570,7 @@ async fn pop_reservation<C: Cache>(
         .and_then(|s| serde_json::from_str(&s).ok());
     match data {
         Some(v) => (
-            (
-                v.get("tokens").and_then(|t| t.as_i64()).unwrap_or(0),
-                v.get("cost_micros").and_then(|t| t.as_i64()).unwrap_or(0),
-            ),
+            (as_int(v.get("tokens")), as_int(v.get("cost_micros"))),
             true,
         ),
         None => ((0, 0), false),
@@ -561,6 +620,13 @@ async fn post_call_budget_check<C: Cache>(
             ctx.policy.monthly_spend_limit.as_ref(),
         ),
     ];
+    // Order parity with Python `_post_call_budget_check`: org before model,
+    // so the first-trip reason matches when several caps bust at once.
+    let org_key;
+    if let Some(org_id) = &ctx.org_id {
+        org_key = org_spend_key(org_id);
+        candidates.push(("org_budget", org_key, org_max_spend));
+    }
     let model_key;
     if let Some(o) = ov {
         if o.max_budget.is_some() {
@@ -573,11 +639,6 @@ async fn post_call_budget_check<C: Cache>(
             );
             candidates.push(("model_budget", model_key, o.max_budget.as_ref()));
         }
-    }
-    let org_key;
-    if let Some(org_id) = &ctx.org_id {
-        org_key = org_spend_key(org_id);
-        candidates.push(("org_budget", org_key, org_max_spend));
     }
     let wanted: Vec<(&str, String, &Decimal)> = candidates
         .into_iter()
@@ -704,7 +765,7 @@ pub async fn record_usage<C: Cache>(
             );
         }
     }
-    let ov = model_override(ctx, provider_id, model_id).cloned();
+    let ov = model_override_for(ctx, provider_id, model_id).cloned();
     if delta_tokens != 0 {
         if let Some(o) = &ov {
             if o.tpm.is_some() {
@@ -1265,5 +1326,496 @@ mod tests {
             Decimal::ZERO,
             "spend refunded exactly once"
         );
+    }
+
+    #[test]
+    fn micros_saturates_huge_and_clamps_non_positive() {
+        // i64/u64 edges: huge-but-valid amounts saturate toward deny, never
+        // wrap to 0 (a 0 reservation would be free spend).
+        assert_eq!(
+            to_micros(Some(&Decimal::from_str("99999999999999999999").unwrap())),
+            i64::MAX
+        );
+        // `Decimal::MAX` x 1e6 overflows the operator: saturates, never panics.
+        assert_eq!(to_micros(Some(&Decimal::MAX)), i64::MAX);
+        assert_eq!(to_micros_str(Some("99999999999999999999999999")), i64::MAX);
+        assert_eq!(to_micros(Some(&Decimal::from_str("-3.5").unwrap())), 0);
+        assert_eq!(to_micros(Some(&Decimal::ZERO)), 0);
+        assert_eq!(to_micros_str(Some("-0.000001")), 0);
+    }
+
+    #[tokio::test]
+    async fn huge_estimate_denies_against_any_cap() {
+        // A saturating estimate must fail CLOSED, not reserve 0 and allow.
+        let c = MemoryCache::new();
+        let ctx = ctx_with(crate::providers::KeyPolicy {
+            max_budget_usd: Some(Decimal::from_str("5").unwrap()),
+            ..Default::default()
+        });
+        let d = check_request(
+            &c,
+            &ctx,
+            "p",
+            "m",
+            0,
+            &Decimal::from_str("9999999999999").unwrap(),
+            Some("r1"),
+            None,
+            &now(),
+        )
+        .await;
+        assert!(!d.allowed);
+        assert_eq!(d.reason.as_deref(), Some("budget"));
+        assert_eq!(d.status_code, 403);
+    }
+
+    #[tokio::test]
+    async fn negative_estimates_clamp_to_zero_and_allow() {
+        let c = MemoryCache::new();
+        let ctx = ctx_with(crate::providers::KeyPolicy {
+            rpm: Some(5),
+            max_budget_usd: Some(Decimal::from_str("5").unwrap()),
+            ..Default::default()
+        });
+        let d = check_request(
+            &c,
+            &ctx,
+            "p",
+            "m",
+            -100,
+            &Decimal::from_str("-2").unwrap(),
+            Some("r1"),
+            None,
+            &now(),
+        )
+        .await;
+        assert!(d.allowed);
+        assert_eq!(current_spend(&c, &ctx, &now()).await, Decimal::ZERO);
+        // Zero-cost estimates still enforce a readable counter past the cap.
+        let now = now();
+        c.set(
+            &spend_key(&ctx.key_id, ctx.policy.budget_reset_days, &now),
+            "6000000",
+            None,
+        )
+        .await;
+        let d = check_request(
+            &c,
+            &ctx,
+            "p",
+            "m",
+            0,
+            &Decimal::ZERO,
+            Some("r2"),
+            None,
+            &now,
+        )
+        .await;
+        assert!(!d.allowed);
+        assert_eq!(d.reason.as_deref(), Some("budget"));
+        assert_eq!(d.status_code, 403);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_checks_leave_exactly_one_reservation() {
+        // Reserve/rollback race: rpm=1, two racers, one barrier. Net is always
+        // +2 -1: exactly one allowed, window holds exactly its reservation.
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+        let c = MemoryCache::new();
+        let ctx = ctx_with(crate::providers::KeyPolicy {
+            rpm: Some(1),
+            ..Default::default()
+        });
+        let now = now();
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = vec![];
+        for i in 0..2 {
+            let (c, ctx, now, barrier) = (c.clone(), ctx.clone(), now, barrier.clone());
+            let rid = format!("r{i}");
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                check_request(
+                    &c,
+                    &ctx,
+                    "p",
+                    "m",
+                    0,
+                    &Decimal::ZERO,
+                    Some(&rid),
+                    None,
+                    &now,
+                )
+                .await
+                .allowed
+            }));
+        }
+        let mut wins = 0;
+        for h in handles {
+            wins += usize::from(h.await.unwrap());
+        }
+        assert_eq!(wins, 1, "exactly one racer wins the rpm slot");
+        let epoch = now.timestamp();
+        assert_eq!(
+            read_counter(&c, &window_key(&ctx.key_id, "rpm", epoch, 60, None)).await,
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn model_budget_win_skips_org_check() {
+        // Python `_evaluate_sequential` elif parity: a present model budget
+        // short-circuits the org budget (the org key is not even reserved).
+        let c = MemoryCache::new();
+        let provider = "44444444-4444-4444-8444-444444444444";
+        let model = "55555555-5555-4555-8555-555555555555";
+        let mut ctx = ctx_with(crate::providers::KeyPolicy::default());
+        ctx.org_id = Some("o1".into());
+        ctx.model_permissions = vec![crate::providers::ModelPermission {
+            provider_id: Some(provider.into()),
+            model_id: Some(model.into()),
+            enabled: true,
+            max_budget: Some(Decimal::from_str("100").unwrap()),
+            ..Default::default()
+        }];
+        let cap = Decimal::from_str("1").unwrap();
+        let d = check_request(
+            &c,
+            &ctx,
+            provider,
+            model,
+            0,
+            &Decimal::from_str("50").unwrap(),
+            Some("r1"),
+            Some(&cap),
+            &now(),
+        )
+        .await;
+        assert!(d.allowed);
+        assert_eq!(read_counter(&c, &org_spend_key("o1")).await, None);
+    }
+
+    #[tokio::test]
+    async fn post_call_flags_org_before_model() {
+        // Python candidate-order parity: org trips before model when both bust.
+        let c = MemoryCache::new();
+        let provider = "44444444-4444-4444-8444-444444444444";
+        let model = "55555555-5555-4555-8555-555555555555";
+        let mut ctx = ctx_with(crate::providers::KeyPolicy::default());
+        ctx.org_id = Some("o1".into());
+        ctx.model_permissions = vec![crate::providers::ModelPermission {
+            provider_id: Some(provider.into()),
+            model_id: Some(model.into()),
+            enabled: true,
+            max_budget: Some(Decimal::from(5)),
+            ..Default::default()
+        }];
+        let cap = Decimal::from(5);
+        let now = now();
+        let d = check_request(
+            &c,
+            &ctx,
+            provider,
+            model,
+            0,
+            &Decimal::ZERO,
+            Some("r1"),
+            Some(&cap),
+            &now,
+        )
+        .await;
+        assert!(d.allowed);
+        record_usage(
+            &c,
+            &ctx,
+            0,
+            &Decimal::from(6),
+            provider,
+            model,
+            Some("r1"),
+            Some(&cap),
+            &now,
+        )
+        .await;
+        let payload: serde_json::Value =
+            serde_json::from_str(&c.get(&overbudget_key("k1")).await.unwrap()).unwrap();
+        assert_eq!(
+            payload.get("reason").and_then(|r| r.as_str()),
+            Some("org_budget")
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_overbudget_flag_is_not_a_breach() {
+        // Python `bool(value)` parity: an empty flag value fails open.
+        let c = MemoryCache::new();
+        let ctx = ctx_with(crate::providers::KeyPolicy::default());
+        c.set(&overbudget_key(&ctx.key_id), "", None).await;
+        assert!(!is_overbudget(&c, &ctx).await);
+    }
+
+    #[tokio::test]
+    async fn unreadable_cache_fails_open_but_explicit_breach_fails_closed() {
+        // Disabled Valkey = every counter unreadable: estimates allow, settle
+        // never raises and reports no reservation (fail OPEN).
+        let dark = crate::store::ValkeyCache::new("redis://127.0.0.1:9/", false).unwrap();
+        let ctx = ctx_with(crate::providers::KeyPolicy {
+            rpm: Some(1),
+            max_budget_usd: Some(Decimal::from_str("1").unwrap()),
+            ..Default::default()
+        });
+        let d = check_request(
+            &dark,
+            &ctx,
+            "p",
+            "m",
+            10,
+            &Decimal::from_str("10").unwrap(),
+            Some("r1"),
+            None,
+            &now(),
+        )
+        .await;
+        assert!(d.allowed);
+        assert!(
+            !record_usage(
+                &dark,
+                &ctx,
+                10,
+                &Decimal::from_str("10").unwrap(),
+                "p",
+                "m",
+                Some("r1"),
+                None,
+                &now()
+            )
+            .await
+        );
+        // Fail CLOSED: an explicit zero cap denies before any cache touch,
+        // even with the cache dark (429 WITH Retry-After here — rate windows
+        // only; pool-breach 429s carry none, see the `routes.rs` pool gate).
+        let ctx0 = ctx_with(crate::providers::KeyPolicy {
+            rpm: Some(0),
+            ..Default::default()
+        });
+        let d = check_request(
+            &dark,
+            &ctx0,
+            "p",
+            "m",
+            0,
+            &Decimal::ZERO,
+            Some("r9"),
+            None,
+            &now(),
+        )
+        .await;
+        assert!(!d.allowed);
+        assert_eq!(d.status_code, 429);
+        assert!(d.retry_after.is_some());
+    }
+
+    #[tokio::test]
+    async fn reservation_payload_coerces_foreign_numbers() {
+        // Python `_as_int` parity: JSON floats truncate, integer strings
+        // parse, `true` is 1, float-strings/garbage are 0 — the slot still
+        // counts as found exactly once.
+        let c = MemoryCache::new();
+        let ctx = ctx_with(crate::providers::KeyPolicy::default());
+        c.set(
+            &reservation_key("k1", "p", "m", Some("r1")),
+            r#"{"tokens": 7.9, "cost_micros": "42"}"#,
+            None,
+        )
+        .await;
+        let ((t, m), found) = pop_reservation(&c, &ctx, "p", "m", Some("r1")).await;
+        assert!(found);
+        assert_eq!((t, m), (7, 42));
+        c.set(
+            &reservation_key("k1", "p", "m", Some("r2")),
+            r#"{"tokens": "7.9", "cost_micros": true}"#,
+            None,
+        )
+        .await;
+        let ((t, m), found) = pop_reservation(&c, &ctx, "p", "m", Some("r2")).await;
+        assert!(found);
+        assert_eq!((t, m), (0, 1));
+        c.set(
+            &reservation_key("k1", "p", "m", Some("r3")),
+            r#"{"tokens": "abc", "cost_micros": false}"#,
+            None,
+        )
+        .await;
+        let ((t, m), found) = pop_reservation(&c, &ctx, "p", "m", Some("r3")).await;
+        assert!(found);
+        assert_eq!((t, m), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn no_limits_allows_and_stashes_reservation() {
+        // Missing config: every dimension skipped, estimate stashed, settle
+        // proves exactly-once release via the found flag.
+        let c = MemoryCache::new();
+        let ctx = ctx_with(crate::providers::KeyPolicy::default());
+        let now = now();
+        let d = check_request(
+            &c,
+            &ctx,
+            "p",
+            "m",
+            100,
+            &Decimal::from(3),
+            Some("r9"),
+            None,
+            &now,
+        )
+        .await;
+        assert!(d.allowed);
+        assert!(
+            record_usage(
+                &c,
+                &ctx,
+                100,
+                &Decimal::from(3),
+                "p",
+                "m",
+                Some("r9"),
+                None,
+                &now
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_ids_apply_no_model_override() {
+        // Unresolved ids: a wildcard row must not scope limits (Python parity:
+        // `_as_uuid("")` is `None`, so no override lookup happens at all).
+        let c = MemoryCache::new();
+        let mut ctx = ctx_with(crate::providers::KeyPolicy::default());
+        ctx.model_permissions = vec![crate::providers::ModelPermission {
+            provider_id: None,
+            model_id: None,
+            enabled: true,
+            rpm: Some(1),
+            ..Default::default()
+        }];
+        let now = now();
+        assert!(
+            check_request(&c, &ctx, "", "", 0, &Decimal::ZERO, Some("r1"), None, &now)
+                .await
+                .allowed
+        );
+        assert!(
+            check_request(&c, &ctx, "", "", 0, &Decimal::ZERO, Some("r2"), None, &now)
+                .await
+                .allowed
+        );
+    }
+
+    #[tokio::test]
+    async fn non_uuid_ids_apply_no_model_override() {
+        // M1: display labels are not UUIDs, so Python `_as_uuid` yields `None`
+        // for both and performs no override lookup — a wildcard row must not
+        // scope limits for ("default", "m") either (previously over-denied).
+        let c = MemoryCache::new();
+        let mut ctx = ctx_with(crate::providers::KeyPolicy::default());
+        ctx.model_permissions = vec![crate::providers::ModelPermission {
+            provider_id: None,
+            model_id: None,
+            enabled: true,
+            rpm: Some(1),
+            ..Default::default()
+        }];
+        let now = now();
+        assert!(
+            check_request(
+                &c,
+                &ctx,
+                "default",
+                "m",
+                0,
+                &Decimal::ZERO,
+                Some("r1"),
+                None,
+                &now
+            )
+            .await
+            .allowed
+        );
+        assert!(
+            check_request(
+                &c,
+                &ctx,
+                "default",
+                "m",
+                0,
+                &Decimal::ZERO,
+                Some("r2"),
+                None,
+                &now
+            )
+            .await
+            .allowed
+        );
+    }
+
+    #[tokio::test]
+    async fn denials_carry_bounded_retry_after() {
+        // Rate windows: 1..=window. Money 403s: 1..=day-TTL (UTC midnight).
+        let c = MemoryCache::new();
+        let ctx = ctx_with(crate::providers::KeyPolicy {
+            rpm: Some(1),
+            daily_spend_limit: Some(Decimal::from_str("1").unwrap()),
+            ..Default::default()
+        });
+        let now = now();
+        assert!(
+            check_request(
+                &c,
+                &ctx,
+                "p",
+                "m",
+                0,
+                &Decimal::ZERO,
+                Some("r1"),
+                None,
+                &now
+            )
+            .await
+            .allowed
+        );
+        let d = check_request(
+            &c,
+            &ctx,
+            "p",
+            "m",
+            0,
+            &Decimal::ZERO,
+            Some("r2"),
+            None,
+            &now,
+        )
+        .await;
+        assert!(!d.allowed);
+        assert_eq!(d.status_code, 429);
+        assert!(d.retry_after.is_some_and(|r| (1..=60).contains(&r)));
+        let c2 = MemoryCache::new();
+        let d = check_request(
+            &c2,
+            &ctx,
+            "p",
+            "m",
+            0,
+            &Decimal::from_str("2").unwrap(),
+            Some("r1"),
+            None,
+            &now,
+        )
+        .await;
+        assert!(!d.allowed);
+        assert_eq!(d.reason.as_deref(), Some("daily_spend"));
+        assert_eq!(d.status_code, 403);
+        assert!(d.retry_after.is_some_and(|r| (1..=86400).contains(&r)));
     }
 }

@@ -186,25 +186,37 @@ def write_tombstone(key_hash: str) -> None:
             logger.warning("api key tombstone write failed")
 
 
-def _is_tombstoned(key_hash: str) -> bool:
-    """True when a revocation marker exists for this hash.
+def _is_tombstoned(key_hash: str) -> bool | None:
+    """True when a revocation marker exists, False when genuinely absent,
+    None when the read is indeterminate (transport/bridge failure).
 
-    Documented fail-closed choice: ``cache_get_sync`` returns None both when
-    the tombstone is genuinely absent and when Valkey is unreachable/disabled
-    — and that ambiguity is safe, because the compiled-context cache shares
-    the same Valkey path. When Valkey is down, the context lookup below also
-    bypasses straight to PostgreSQL, which stays authoritative (soft-deleted
-    keys are filtered, rotated hashes no longer match), so a dead key can
-    never authenticate. A present tombstone always wins (401) whenever Valkey
-    is readable, closing the invalidate-then-recache race.
+    Fail-closed: callers must deny when the result is None — a failed
+    tombstone read must never fall through to a (possibly stale) cached
+    context. The read goes through the strict bridge over the raw client:
+    ``cache_get_sync`` swallows transport failures into None, which is
+    exactly the ambiguity this closes. Cache-disabled reads as absent
+    (False): with Valkey intentionally off both caches bypass straight to
+    PostgreSQL, which stays authoritative, so there is no stale-context
+    window to close.
     """
-    from tollms.services.cache.manager import cache_get_sync
+    from tollms.core.exceptions import ServiceUnavailableError
+    from tollms.services.cache.manager import call_sync_strict, get_manager
+
+    async def _read() -> bool:
+        from tollms.core.config import get_settings
+
+        client = await get_manager().resolved_client()
+        if client is None:
+            if get_settings().cache_enabled:
+                raise ServiceUnavailableError("api key tombstone read failed")
+            return False
+        return await client.get(_tombstone_key(key_hash)) is not None
 
     try:
-        return cache_get_sync(_tombstone_key(key_hash)) is not None
+        return bool(call_sync_strict(_read()))
     except Exception:
-        logger.warning("api key tombstone read failed", exc_info=True)
-        return False
+        logger.warning("api key tombstone read failed")
+        return None
 
 
 def compile_context(key: ApiKey, owner: User | None = None) -> KeyContext:
@@ -394,7 +406,10 @@ def authenticate(db: Session, raw_key: str) -> KeyContext | None:
 
     # Tombstone first: a deleted/rotated hash stays dead even when a stale
     # compiled context is still cached (or gets re-cached in the race window).
-    if _is_tombstoned(key_hash):
+    tombstoned = _is_tombstoned(key_hash)
+    if tombstoned is None or tombstoned:
+        # Indeterminate (None) denies: the tombstone could not be read, so a
+        # cached context below may be stale (revoked-then-recached race).
         return None
 
     cached = cache_get_sync(_cache_key(key_hash))
@@ -438,6 +453,6 @@ def authenticate(db: Session, raw_key: str) -> KeyContext | None:
     return ctx
 
 
-def is_tombstoned(key_hash: str) -> bool:
+def is_tombstoned(key_hash: str) -> bool | None:
     """Public read of the revocation marker (known-id checks; raw auth uses `authenticate`)."""
     return _is_tombstoned(key_hash)

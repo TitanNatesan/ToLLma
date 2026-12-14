@@ -20,7 +20,7 @@ from tollms.api.gateway.schemas import ChatRequest
 from tollms.models.message import MessageStatus
 from tollms.models.request_log import RequestLog, RequestStatus
 from tollms.services import generation as generation_engine
-from tollms.services.gateway.adapters.base import BaseProviderAdapter, StreamChunk
+from tollms.services.adapters.base import BaseProviderAdapter, StreamChunk
 
 
 class SteadyAdapter(BaseProviderAdapter):

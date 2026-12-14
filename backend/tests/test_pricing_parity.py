@@ -26,12 +26,12 @@ from types import SimpleNamespace
 
 from tollms.api.gateway import service as internal_gateway
 from tollms.api.gateway import chat_service as _chat_service  # canonical: _finalize_usage reads chat_service.find_for_model
-from tollms.api.public_gateway import service as public_gateway
+from tollms.api.public_gateway import _shared as public_gateway
 from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: workspace.find_model_entry)
 from tollms.services import cost_estimator as ce
 from tollms.services.budgets.pools import usd_to_micros
 from tollms.services.gateway import limits
-from tollms.services.gateway.adapters.base import ChatResult
+from tollms.services.adapters.base import ChatResult
 from tollms.services.gateway.costing import (
     CostBreakdown,
     PriceSet,

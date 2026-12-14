@@ -12,7 +12,7 @@ import uuid
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from tollms.main import app
+from apps.platform_app.main import app
 from tollms.models.api_key import ApiKey, ApiKeyModelPermission
 
 ORG = "/api/v1/orgs"

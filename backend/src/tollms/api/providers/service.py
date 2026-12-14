@@ -2,6 +2,7 @@
 
 import json
 import logging
+import traceback
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -18,7 +19,7 @@ from tollms.services.cache import constants as cache_ttl
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.locks import locked
 from tollms.services.cache.manager import cache_invalidate_sync, get_manager
-from tollms.services.gateway.factory import build_adapter
+from tollms.services.adapters.factory import build_adapter
 from tollms.services.provider_health import (
     VALIDATION_MESSAGE_MAX_LENGTH as VALIDATION_MESSAGE_MAX_LENGTH,
     check_provider,
@@ -321,8 +322,13 @@ async def discover_provider_models(
             adapter = build_adapter(provider, None, creds, transport)
             discovered = await adapter.discover_models()
         except Exception as e:
-            logger.exception("provider %s discovery crashed", provider.id)
-            return DiscoveryResult(provider_id=provider.id, message=f"discovery failed: {e}")
+            # logger.exception would echo the raw traceback - and any secret the
+            # exception carries - into logs. Format it, scrub it, log that
+            # (same recipe as check_provider's validate-crash path).
+            scrubbed_trace = sanitize_validation_message(traceback.format_exc()) or "discovery crashed"
+            logger.error("provider %s discovery crashed: %s", provider.id, scrubbed_trace)
+            return DiscoveryResult(provider_id=provider.id,
+                                     message=sanitize_validation_message(f"discovery failed: {e}") or "")
     mapped = {
         m["model_id"]: m
         for m in _map(
@@ -496,7 +502,7 @@ async def draft_validate(
     intelligence (`suggested`) so the wizard's validation summary can count
     reasoning/embedding/image/audio models without registering anything.
     """
-    from tollms.services.gateway.adapters.base import DiscoveredModel
+    from tollms.services.adapters.base import DiscoveredModel
 
     if isinstance(credentials, dict):
         _guard_base_url(credentials)

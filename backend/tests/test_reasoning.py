@@ -11,8 +11,8 @@ import uuid
 
 import httpx
 
-from tollms.services.gateway.adapters.anthropic import AnthropicAdapter
-from tollms.services.gateway.adapters.base import (
+from tollms.services.adapters.anthropic import AnthropicAdapter
+from tollms.services.adapters.base import (
     THINK_CLOSE,
     THINK_OPEN,
     BaseProviderAdapter,
@@ -22,10 +22,10 @@ from tollms.services.gateway.adapters.base import (
     thinking_budget,
     thinking_params,
 )
-from tollms.services.gateway.adapters.bedrock import BedrockAdapter, bedrock_thinking_fields
-from tollms.services.gateway.adapters.gemini import GeminiAdapter, VertexAdapter
+from tollms.services.adapters.bedrock import BedrockAdapter, bedrock_thinking_fields
+from tollms.services.adapters.gemini import GeminiAdapter, VertexAdapter
 from tollms.api.gateway import stream_service
-from tollms.services.gateway.adapters.openai import OpenAIChatAdapter, OpenAIResponsesAdapter
+from tollms.services.adapters.openai import OpenAIChatAdapter, OpenAIResponsesAdapter
 
 
 def _run(adapter) -> tuple[str, list[dict]]:
@@ -608,7 +608,7 @@ def _forward_adapter(db, provider_factory, model_factory, monkeypatch, level: st
     from tollms.api.gateway import service as gateway_service
     from tollms.api.gateway.schemas import ChatRequest
     from tollms.services import generation as generation_engine
-    from tollms.services.gateway.adapters.base import StreamChunk
+    from tollms.services.adapters.base import StreamChunk
 
     captured: dict = {}
 
@@ -768,8 +768,8 @@ def test_custom_gateway_none_disables_and_level_enables() -> None:
     """NVIDIA/Groq/Mistral-style gateways ride the OpenAI-compatible path
     (ProviderType.CUSTOM -> CustomAdapter == OpenAIChatAdapter)."""
     from tollms.models.provider import ProviderType
-    from tollms.services.gateway.adapters.openai import CustomAdapter
-    from tollms.services.gateway.factory import adapter_class
+    from tollms.services.adapters.openai import CustomAdapter
+    from tollms.services.adapters.factory import adapter_class
     from types import SimpleNamespace
 
     assert CustomAdapter is OpenAIChatAdapter
@@ -873,7 +873,7 @@ def _run_chat_capture(db, provider_factory, model_factory, monkeypatch, level: s
 
     from tollms.api.gateway import chat_service as gateway_service
     from tollms.api.gateway.schemas import ChatRequest
-    from tollms.services.gateway.adapters.base import StreamChunk
+    from tollms.services.adapters.base import StreamChunk
 
     captured: dict = {}
 
@@ -919,7 +919,7 @@ def test_gateway_regen_forwards_none_level_to_adapter(
     from tollms.api.gateway import service as gateway_service
     from tollms.api.gateway.schemas import ChatRequest
     from tollms.services import generation as generation_engine
-    from tollms.services.gateway.adapters.base import StreamChunk
+    from tollms.services.adapters.base import StreamChunk
 
     captured: dict = {}
 
@@ -977,7 +977,7 @@ def test_public_translators_extract_reasoning_level() -> None:
     """All three public chat translators read the explicit string key into
     UnifiedRequest.reasoning_level; unset/blank stay None (off)."""
     from tollms.core.exceptions import ValidationError as AppValidationError
-    from tollms.services.gateway import translators
+    from tollms.services.adapters import translators
 
     import pytest as _pytest
 
@@ -1001,63 +1001,3 @@ def test_public_translators_extract_reasoning_level() -> None:
     assert translators.from_responses(responses_body).reasoning_level is None
     assert translators.from_responses(
         {**responses_body, "reasoning_level": "medium"}).reasoning_level == "medium"
-
-
-def test_public_prepare_propagates_reasoning_level(
-    client, db, user_factory, provider_factory, model_factory, monkeypatch
-) -> None:
-    """End to end over HTTP with a mocked upstream: "none" reaches the
-    adapter with no thinking requested; a real level enables on capable
-    models and 403s on incapable ones."""
-    from tollms.services.gateway.adapters.base import ChatResult
-
-    user_factory()
-    p = provider_factory("PubReason")
-    model_factory(p["id"])  # supports_reasoning defaults False
-    _reasoning_model = model_factory(p["id"], supports_reasoning=True,
-                                    **{"model_id": "reason-model", "name": "Reason"})
-
-    class _Recording:
-        reasoning_level = "unset"
-
-        async def chat(self, messages):
-            return ChatResult(text="Hello world", prompt_tokens=10,
-                              completion_tokens=5, total_tokens=15)
-
-        async def chat_stream(self, messages):
-            from tollms.services.gateway.adapters.base import StreamChunk as _Chunk
-
-            yield _Chunk(delta="Hello world", prompt_tokens=10,
-                         completion_tokens=5, total_tokens=15)
-
-    fake = _Recording()
-    from tollms.api.public_gateway import _shared as _pg_shared
-
-    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: fake)
-
-    r = client.post("/api/v1/keys", json={"name": "Reason key"})
-    assert r.status_code == 201, r.text
-    raw, _kid = r.json()["raw_key"], r.json()["key"]["id"]
-    headers = {"Authorization": f"Bearer {raw}"}
-    ref = f"{p['name']}/mock-model"
-    reason_ref = f"{p['name']}/reason-model"
-
-    ok = client.post("/v1/chat/completions",
-                     json={"model": ref, "messages": [{"role": "user", "content": "hi"}],
-                           "reasoning_level": "none"},
-                     headers=headers)
-    assert ok.status_code == 200, ok.text
-    assert fake.reasoning_level == "none"
-
-    ok = client.post("/v1/chat/completions",
-                     json={"model": reason_ref, "messages": [{"role": "user", "content": "hi"}],
-                           "reasoning_level": "high"},
-                     headers=headers)
-    assert ok.status_code == 200, ok.text
-    assert fake.reasoning_level == "high"
-
-    denied = client.post("/v1/chat/completions",
-                         json={"model": ref, "messages": [{"role": "user", "content": "hi"}],
-                               "reasoning_level": "high"},
-                         headers=headers)
-    assert denied.status_code == 403, denied.text

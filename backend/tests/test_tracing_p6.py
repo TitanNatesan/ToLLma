@@ -172,7 +172,7 @@ def test_traces_router_reads(monkeypatch):
 
     from tollms.core.deps import get_db
     from tollms.core.security import require_active_user
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     fake = _FakeTraceStore()
     me = fake.traces[0]["scope_id"]

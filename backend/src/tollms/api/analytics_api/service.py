@@ -14,7 +14,7 @@ so no double-count; in-app rows surface as endpoint ``"chat"`` with
 registry-resolved provider/model names; ``timeout``/``retry`` stay gateway-only
 approximations; chat ``"regenerated"`` folds into ``cancelled``; latency merges
 exactly via ``UNION ALL``; errors propagate, never silent-empty — same
-conventions as ``api/keys/analytics.py``). ``network`` stays gateway-only:
+conventions as the shared ``services/analytics`` engines). ``network`` stays gateway-only:
 ``request_logs`` has no IP/geo columns, so IP history, locations, devices and
 clients cannot include chat traffic (documented, not silently dropped).
 
@@ -37,6 +37,9 @@ Documented query counts per endpoint (grouped SQL only, no N+1):
   only for the ``timeseries`` dataset).
 * ``GET /api-keys/{id}/export`` — ownership + the same dataset queries,
   key-scoped (with the same chat union).
+ * ``GET /api/v1/keys/{id}/analytics`` (compact) — 13: ownership, totals
+   (+ chat union + exact latency unions), series (+ chat union), dimensions
+   (+ chat scan), top countries (gateway-only; exact per-country grouping).
 """
 
 import csv
@@ -50,6 +53,13 @@ from typing import Any, Callable, Literal
 
 from sqlalchemy.orm import Session
 
+from tollms.api.keys.schemas import (
+    AnalyticsCountryRow,
+    AnalyticsEndpointRow,
+    AnalyticsModelRow,
+    AnalyticsPoint,
+    KeyAnalytics,
+)
 from tollms.core.exceptions import NotFoundError
 from tollms.models.api_key import IpRuleType
 from tollms.models.user import User
@@ -60,6 +70,7 @@ from tollms.services.analytics import costs as costs_engine
 from tollms.services.analytics import insights as insights_engine
 from tollms.services.analytics import models as models_engine
 from tollms.services.analytics import network as network_engine
+from tollms.services.analytics import presets as preset_vocab
 from tollms.services.analytics import providers as providers_engine
 from tollms.services.analytics import timeseries as timeseries_engine
 from tollms.services.analytics import tokens as tokens_engine
@@ -247,9 +258,9 @@ def api_keys(db: Session, user: User, query: AnalyticsQuery) -> dict[str, Any]:
 def api_key_detail(db: Session, user: User, key_id: uuid.UUID, query: AnalyticsQuery) -> dict[str, Any]:
     """One owned key: totals, cost, cache savings and dimensions (5 queries)."""
     window = resolve_window(query)
+    key = _require_readable_key(db, user, key_id)
 
     def load() -> dict[str, Any]:
-        key = _require_readable_key(db, user, key_id)
         sections = _aggregate(db, window, key_id=key_id)
         return {
             "range": aggregations.window_payload(window),
@@ -268,6 +279,106 @@ def api_key_detail(db: Session, user: User, key_id: uuid.UUID, query: AnalyticsQ
     return _cached(user.id, "api-key", window, {"key_id": str(key_id)}, load)
 
 
+def key_compact(
+    db: Session, user: User, key_id: uuid.UUID, preset: str = "last_7d"
+) -> KeyAnalytics:
+    """Compact per-key roll-up for ``GET /api/v1/keys/{id}/analytics``.
+
+    Same both-ledger union, TOP-5 lists and keys presets, projected from
+    the shared ``services/analytics`` engines (the ``KeyAnalytics`` wire
+    shape is unchanged). Valkey-cached for 60s under the historical cache
+    identity.
+    """
+    _require_readable_key(db, user, key_id)
+    start, end, granularity = aggregations.resolve_keys_window(preset)
+    canonical = preset_vocab.normalize(preset, family="keys")
+    span = end - start
+    window = AnalyticsWindow(
+        start=start,
+        end=end,
+        prev_start=start - span,
+        prev_end=start,
+        preset=canonical,
+        timezone="UTC",
+        granularity=granularity,
+    )
+    digest = aggregations.content_digest(
+        [
+            "key-analytics",
+            canonical,
+            end.replace(second=0, microsecond=0).isoformat(),
+            json.dumps({"key_id": str(key_id)}, sort_keys=True),
+        ]
+    )
+    return aggregations.cached_model(
+        user.id,
+        digest,
+        KeyAnalytics,
+        lambda: _build_key_compact(db, key_id, window, canonical),
+    )
+
+
+def _build_key_compact(
+    db: Session, key_id: uuid.UUID, window: AnalyticsWindow, preset: str
+) -> KeyAnalytics:
+    """Project the shared engine payloads onto the compact TOP-5 shape.
+
+    Totals/series/models/endpoints merge both ledgers; countries stay
+    gateway-only (``request_logs`` has no geo columns) via an exact
+    per-country grouping (NULL excluded). Errors count every non-success
+    row on both ledgers.
+    """
+    current = aggregations.totals(db, window, key_id=key_id)["current"]
+    requests_total = int(current["total"])
+    errors = requests_total - int(current["success"])
+    performance = current["performance"]
+    points = timeseries_engine.series(db, window, key_id=key_id)["points"]
+    dimensions = providers_engine.dimension_rows(db, window, key_id=key_id)
+    ranked = network_engine.top_countries(db, window, key_id, limit=5)
+    return KeyAnalytics(
+        range=preset,
+        range_start=window.start,
+        range_end=window.end,
+        requests=requests_total,
+        tokens=int(current["tokens"]["total"]),
+        cost=current["cost"],
+        avg_latency_ms=performance["avg_latency_ms"],
+        p95_latency_ms=performance["p95_ms"],
+        error_rate=round(errors / requests_total, 4) if requests_total else 0.0,
+        series=[
+            AnalyticsPoint(
+                bucket=point["bucket"],
+                requests=point["requests"],
+                tokens=point["tokens"],
+                cost=point["cost"],
+                errors=point["requests"] - point["success"],
+            )
+            for point in points
+        ],
+        top_models=[
+            AnalyticsModelRow(
+                model=row["model"],
+                requests=row["requests"],
+                tokens=row["tokens"],
+                cost=row["spend"],
+            )
+            for row in models_engine.model_rows(dimensions["dimensions"], limit=5)
+        ],
+        top_endpoints=[
+            AnalyticsEndpointRow(
+                endpoint=row["endpoint"],
+                requests=row["requests"],
+                cost=row["spend"],
+            )
+            for row in aggregations.endpoint_rows(dimensions["endpoints"], requests_total, limit=5)
+        ],
+        top_countries=[
+            AnalyticsCountryRow(country=row["country"], requests=row["requests"])
+            for row in ranked
+        ],
+    )
+
+
 def api_key_timeseries(
     db: Session,
     user: User,
@@ -277,9 +388,9 @@ def api_key_timeseries(
 ) -> dict[str, Any]:
     """Bucketed request/cost/token/latency series (ownership + 3 queries)."""
     window = resolve_window(query)
+    _require_readable_key(db, user, key_id)
 
     def load() -> dict[str, Any]:
-        _require_readable_key(db, user, key_id)
         return {
             "range": aggregations.window_payload(window),
             **timeseries_engine.series(db, window, key_id=key_id, group_by=group_by),
@@ -295,9 +406,9 @@ def api_key_network(db: Session, user: User, key_id: uuid.UUID, query: Analytics
     here — documented, not silently dropped (see module docstring).
     """
     window = resolve_window(query)
+    key = _require_readable_key(db, user, key_id, with_rules=True)
 
     def load() -> dict[str, Any]:
-        key = _require_readable_key(db, user, key_id, with_rules=True)
         allow = [rule.cidr for rule in key.ip_rules if rule.type == IpRuleType.ALLOW]
         deny = [rule.cidr for rule in key.ip_rules if rule.type == IpRuleType.DENY]
         payload = network_engine.network(
@@ -311,9 +422,9 @@ def api_key_network(db: Session, user: User, key_id: uuid.UUID, query: Analytics
 def api_key_insights(db: Session, user: User, key_id: uuid.UUID, query: AnalyticsQuery) -> dict[str, Any]:
     """Insight rows for one owned key (ownership + 2 queries)."""
     window = resolve_window(query)
+    _require_readable_key(db, user, key_id)
 
     def load() -> dict[str, Any]:
-        _require_readable_key(db, user, key_id)
         sections = _aggregate(db, window, key_id=key_id, with_cost=False)
         return {
             "range": aggregations.window_payload(window),

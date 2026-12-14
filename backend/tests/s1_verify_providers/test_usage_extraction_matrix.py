@@ -7,7 +7,7 @@ Fakes only: no network, no keys.
 
 import pytest
 
-from tollms.services.gateway.adapters.base import (
+from tollms.services.adapters.base import (
     ChatMessage,
     StreamChunk,
     _accumulate_tool_call,

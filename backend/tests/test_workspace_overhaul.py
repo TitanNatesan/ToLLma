@@ -78,7 +78,7 @@ def test_audit_display_title_and_unknown_fallback(client, user_factory) -> None:
 
 def test_browser_can_read_pagination_cursor() -> None:
     """Browsers can only read X-Next-Cursor if CORS exposes it."""
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     cors = [m for m in app.user_middleware if "CORS" in str(m.cls)]
     assert cors, "CORS middleware must be registered"

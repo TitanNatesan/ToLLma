@@ -60,12 +60,32 @@ function apiBase(): string {
 }
 
 /**
+ * Gateway origin for stateless B2/media calls only (attachments, key/model
+ * pickers). Generation streaming stays on apiBase (:8000): generation state
+ * lives in the platform process's in-process registry, and :8103/:8000 are
+ * distinct processes with distinct registries — a stream created on one is
+ * invisible to the other, so refresh-reattach must hit the same registry
+ * that runs the stream. Keep gatewayBase off registry-bound calls until
+ * generation state is shared/durable.
+ */
+function gatewayBase(): string {
+  return process.env.NEXT_PUBLIC_GATEWAY_URL ?? "http://localhost:8103";
+}
+
+/**
  * Absolute backend URL for a relative API path. Use this when the raw
  * Response is needed (e.g. reading the `X-Next-Cursor` pagination header),
  * since apiRequest only returns the parsed body.
  */
 export function apiUrl(path: string): string {
   return `${apiBase()}${path}`;
+}
+
+/**
+ * Absolute gateway URL for a relative path (B2/media calls).
+ */
+export function gatewayUrl(path: string): string {
+  return `${gatewayBase()}${path}`;
 }
 
 export class ApiError extends Error {
@@ -92,17 +112,15 @@ export class ApiError extends Error {
 export type RefreshPersistMode = "both" | "store";
 
 /**
- * Single silent refresh against `/auth/refresh`. Returns whether the refresh
- * itself succeeded. The rotated session rides httpOnly cookies — a body
- * `access_token`, when present, is deliberately ignored and never stored.
- * No store reset here — callers reset only after their one retry is
- * exhausted, preserving the exact one-retry-then-reset contract.
- * Never call for `/auth/*` paths (login/signup/refresh itself): `withRefresh`
- * guards those, and the stream path only calls this on gateway routes.
+ * Single-flight guard for `/auth/refresh`: concurrent 401s share one
+ * in-flight refresh POST instead of stampeding the endpoint. Cleared on
+ * settle so a later 401 triggers a fresh refresh. Only the in-flight
+ * promise is shared — no response state is cached.
  */
-export async function refreshAccessToken(
-  _persist: RefreshPersistMode = "both",
-): Promise<{ ok: boolean; token: string | null }> {
+let inflightRefresh: Promise<{ ok: boolean; token: string | null }> | null = null;
+
+/** Refresh body: one POST; shared while in flight, never cached after settle. */
+async function doRefresh(): Promise<{ ok: boolean; token: string | null }> {
   const refreshed = await fetch(`${apiBase()}/auth/refresh`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -118,6 +136,29 @@ export async function refreshAccessToken(
     // Profile fetch failure keeps its own 401 reset path.
   }
   return { ok: true, token: null };
+}
+
+/**
+ * Single silent refresh against `/auth/refresh`. Returns whether the refresh
+ * itself succeeded. The rotated session rides httpOnly cookies — a body
+ * `access_token`, when present, is deliberately ignored and never stored.
+ * No store reset here — callers reset only after their one retry is
+ * exhausted, preserving the exact one-retry-then-reset contract.
+ * Never call for `/auth/*` paths (login/signup/refresh itself): `withRefresh`
+ * guards those, and the stream path only calls this on gateway routes.
+ * Concurrent callers share one in-flight POST (single-flight); the guard
+ * clears on settle.
+ */
+export async function refreshAccessToken(
+  _persist: RefreshPersistMode = "both",
+): Promise<{ ok: boolean; token: string | null }> {
+  if (inflightRefresh) return inflightRefresh;
+  inflightRefresh = doRefresh();
+  try {
+    return await inflightRefresh;
+  } finally {
+    inflightRefresh = null;
+  }
 }
 
 export interface WithRefreshOptions {
@@ -187,14 +228,14 @@ export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T
   return req<T>(path, init);
 }
 
-async function req<T>(path: string, init?: RequestInit, retry = true): Promise<T> {
+async function reqWithBase<T>(base: string, path: string, init?: RequestInit, retry = true): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
   // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
 
-  const res = await fetch(`${apiBase()}${path}`, {
+  const res = await fetch(`${base}${path}`, {
     cache: "no-store",
     credentials: "include", // httpOnly session cookies
     ...init,
@@ -204,7 +245,7 @@ async function req<T>(path: string, init?: RequestInit, retry = true): Promise<T
   if (res.status === 401 && retry && !path.startsWith("/auth/")) {
     // Access token may have expired mid-session: one silent refresh, then retry.
     const refreshed = await refreshAccessToken("both");
-    if (refreshed.ok) return req<T>(path, init, false);
+    if (refreshed.ok) return reqWithBase<T>(base, path, init, false);
     useAuthStore.getState().reset();
   }
   if (!res.ok) {
@@ -256,10 +297,21 @@ function parseRetryAfter(res: Response): number | null {
   return Math.max(0, Math.ceil(Number(header)));
 }
 
+async function req<T>(path: string, init?: RequestInit, retry = true): Promise<T> {
+  return reqWithBase<T>(apiBase(), path, init, retry);
+}
+
+async function gatewayReq<T>(path: string, init?: RequestInit, retry = true): Promise<T> {
+  return reqWithBase<T>(gatewayBase(), path, init, retry);
+}
+
 const get = <T,>(path: string) => req<T>(path);
 const post = <T,>(path: string, body: unknown) => req<T>(path, { method: "POST", body: JSON.stringify(body) });
 const patch = <T,>(path: string, body: unknown) => req<T>(path, { method: "PATCH", body: JSON.stringify(body) });
 const del = <T,>(path: string) => req<T>(path, { method: "DELETE" });
+const gget = <T,>(path: string) => gatewayReq<T>(path);
+const gpost = <T,>(path: string, body: unknown) =>
+  gatewayReq<T>(path, { method: "POST", body: JSON.stringify(body) });
 
 export function getLiveness(): Promise<HealthResponse> {
   return get<HealthResponse>("/health");
@@ -414,7 +466,7 @@ export function uploadChatAttachment(
 
   return new Promise<UploadedAttachment>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${apiBase()}/api/v1/chat/attachments`);
+    xhr.open("POST", `${gatewayBase()}/api/v1/chat/attachments`);
     xhr.withCredentials = true;
     xhr.upload.onprogress = (e) => {
       if (onProgress && e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total);
@@ -445,7 +497,7 @@ export function uploadChatAttachment(
 }
 
 export function attachmentContentUrl(attachmentId: string): string {
-  return `${apiBase()}/api/v1/chat/attachments/${attachmentId}/content`;
+  return `${gatewayBase()}/api/v1/chat/attachments/${attachmentId}/content`;
 }
 
 export async function streamChat(
@@ -492,7 +544,7 @@ export async function streamGeneration(generationId: string, cb: StreamCallbacks
 
 /** User stop: cancel the backend generation (partial text persists). */
 export function cancelGeneration(generationId: string): Promise<{ generation_id: string; status: string }> {
-  return post(`/api/v1/gateway/generations/${generationId}/cancel`, {});
+  return post<{ generation_id: string; status: string }>(`/api/v1/gateway/generations/${generationId}/cancel`, {});
 }
 
 /** Recovery lookup: the running generation for a conversation, if any. */
@@ -1095,9 +1147,9 @@ export const getRequestLogs = (params: { conversationId?: string; limit?: number
 
 // --- Chat API keys (BYOK composer) -------------------------------------------
 
-export const listChatKeys = () => get<ChatKey[]>("/api/v1/chat/keys");
+export const listChatKeys = () => gget<ChatKey[]>("/api/v1/chat/keys");
 export const listChatKeyModels = (keyId: string) =>
-  get<ChatKeyModel[]>(`/api/v1/chat/models?key_id=${encodeURIComponent(keyId)}`);
+  gget<ChatKeyModel[]>(`/api/v1/chat/models?key_id=${encodeURIComponent(keyId)}`);
 
 /**
  * Classify gateway key denials from the error envelope so the composer can

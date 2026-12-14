@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 
 from tollms.core import rate_limit
 from tollms.core.exceptions import TooManyRequestsError
-from tollms.main import app
+from apps.platform_app.main import app
 
 
 def _flat_routes(routes):

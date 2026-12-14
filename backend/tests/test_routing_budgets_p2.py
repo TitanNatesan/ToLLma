@@ -425,7 +425,7 @@ def test_pool_duplicate_scope_window_rejected(client: TestClient, user_factory) 
 # --- Stage 8 H3: org pool writes require Budgets.Update (404-oracle) --------
 
 def _s8_client(tag: str) -> TestClient:
-    c = TestClient(__import__("tollms.main", fromlist=["app"]).app)
+    c = TestClient(__import__("apps.platform_app.main", fromlist=["app"]).app)
     email = f"s8h3-{tag}-{uuid.uuid4().hex[:8]}@tollma.ai"
     r = c.post("/auth/signup", json={"email": email, "password": "Password123",
                                      "age_confirmed": True})

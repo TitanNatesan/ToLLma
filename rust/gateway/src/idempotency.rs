@@ -351,4 +351,66 @@ mod tests {
         let err = begin(&c, "k2", Some("idem-2"), "fp").await.unwrap_err();
         assert_eq!(err.status, 422);
     }
+    #[test]
+    fn ttl_and_limit_constants_match_python_oracle() {
+        // Pins for `services/reliability/idempotency.py:52-56` (+ routes
+        // 30s waiter): drift breaks cross-implementation replay windows.
+        assert_eq!(IN_PROGRESS_TTL, 600);
+        assert_eq!(COMPLETED_TTL, 24 * 3600);
+        assert_eq!(WAIT_TIMEOUT_SECS, 30.0);
+        assert_eq!(WAIT_INTERVAL_MS, 50);
+        assert_eq!(MAX_KEY_LENGTH, 128);
+    }
+    #[tokio::test]
+    async fn concurrent_duplicates_have_a_single_winner() {
+        // Same (key, idem-key, fingerprint) raced from 16 tasks: exactly
+        // one executes, every loser waits (never replays, never executes).
+        let c = MemoryCache::new();
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let cc = c.clone();
+            handles.push(tokio::spawn(async move {
+                begin(&cc, "kc", Some("idem-conc"), "fp")
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }));
+        }
+        let mut execute = 0;
+        let mut wait = 0;
+        let mut redis_key = String::new();
+        for h in handles {
+            let claim = h.await.unwrap();
+            redis_key = claim.redis_key.clone();
+            match claim.status {
+                ClaimStatus::Execute => execute += 1,
+                ClaimStatus::Wait => wait += 1,
+                ClaimStatus::Replay => panic!("in-flight claim must not replay"),
+            }
+        }
+        assert_eq!(execute, 1);
+        assert_eq!(wait, 15);
+        // Winner completes → every later duplicate replays, never re-reserves.
+        complete(&c, &redis_key, "fp", &serde_json::json!({"ok": true})).await;
+        let replay = begin(&c, "kc", Some("idem-conc"), "fp")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay.status, ClaimStatus::Replay);
+    }
+    #[tokio::test]
+    async fn disabled_store_fails_open_without_touching_shape_checks() {
+        // `ValkeyCache` disabled-mode (`store.rs`): outage executes without
+        // dedup, but overlong/shape-bad keys still 422 (never silent).
+        use crate::store::ValkeyCache;
+        let c = ValkeyCache::new("redis://127.0.0.1:9", false).unwrap();
+        assert!(begin(&c, "k", None, "fp").await.unwrap().is_none());
+        assert!(begin(&c, "k", Some("idem-ok"), "fp")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(begin(&c, "k", Some("bad key!"), "fp").await.is_err());
+        let long = "x".repeat(129);
+        assert!(begin(&c, "k", Some(long.as_str()), "fp").await.is_err());
+    }
 }

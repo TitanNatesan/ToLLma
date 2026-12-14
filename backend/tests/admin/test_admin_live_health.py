@@ -87,7 +87,7 @@ def _drive_first_sse_frame(client: TestClient, path: str) -> list[dict[str, Any]
     stay valid; `send` signals `http.disconnect` after the first body chunk and
     the StreamingResponse task group cancels the generator.
     """
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     cookie = "; ".join(f"{name}={value}" for name, value in client.cookies.items())
     scope = {

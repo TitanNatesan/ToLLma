@@ -5,7 +5,7 @@ import uuid
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from tollms.api.keys import analytics as key_analytics
+from tollms.api.analytics_api import service as analytics_service
 from tollms.api.keys import routing as key_routing
 from tollms.api.keys import service
 from tollms.api.keys.schemas import (
@@ -164,7 +164,7 @@ def analytics(
     user: User = Depends(require_active_user),
     _: None = Depends(rate_limit.limit("keys:analytics")),
 ) -> KeyAnalytics:
-    return key_analytics.get_analytics(db, key_id, user.id, preset)
+    return analytics_service.key_compact(db, user, key_id, preset)
 
 
 @router.get("/{key_id}/routing", response_model=RoutingConfigRead | None)

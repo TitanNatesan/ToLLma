@@ -58,7 +58,7 @@ from tollms.services import attachments as attachment_store
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.manager import get_manager
 from tollms.services.clients import workspace as workspace_client
-from tollms.services.gateway.adapters.base import ChatResult
+from tollms.services.adapters.base import ChatResult
 from tollms.services.gateway.costing import CostBreakdown
 # NOTE: estimate_tokens is re-exported from tollms.services.tokens (canonical
 # char/4 estimator); kept here so ``generation.estimate_tokens`` keeps working.
@@ -382,9 +382,10 @@ class GenerationManager(DriverMixin, FinalizeMixin):
             from tollms.services.observability.spans import new_span, resolve_trace_id
 
             span = new_span(resolve_trace_id(spec.conversation_id, spec.generation_id))
-            # SEAM: prompt-log ledger write moves behind ledger-append
-            # when workspace defines its target (no contract yet); same-process
-            # fallback below is today's enqueue_post verbatim.
+            # SEAM: workspace prompt-log-append (POST /internal/v1/prompt-log-append,
+            # adopt on (request_id, generation_id)); same-process runs the seam
+            # in-process (committed by the seam, fail-open); the verbatim
+            # queue.enqueue_post engine stays as the fallback.
             workspace_client.enqueue_promptlog(
                 db, input_text=spec.history_text, output_text=text,
                 user_id=spec.user_id, org_id=spec.org_id,
@@ -460,7 +461,8 @@ class GenerationManager(DriverMixin, FinalizeMixin):
         }
         cost = breakdown.legacy_triplet()
         # SEAM: workspace request_logs (POST /internal/v1/ledger-append,
-        # target=request_logs) via the client; same-process fallback below.
+        # target=request_logs) via the client; same-process runs the ledger
+        # seam in-process (adopt + same-txn outbox), engine stays fallback.
         workspace_client.append_request_log(
             db,
             request_log_engine.RequestLogEntry(
@@ -489,6 +491,10 @@ class GenerationManager(DriverMixin, FinalizeMixin):
                 is_streaming=True,
                 usage_estimated=estimated,
             ),
+            # The key request id keys the seam's money event (single money
+            # authority per request_id); keyless runs derive it from the
+            # generation identity inside the client.
+            request_id=getattr(spec, "key_request_id", None),
         )
 
     def _invalidate_usage(self, spec: GenerationSpec) -> None:

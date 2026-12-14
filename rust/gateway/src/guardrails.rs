@@ -36,7 +36,7 @@ fn finding(category: &str, severity: &str, confidence: f64, reason: &str) -> Fin
 macro_rules! res {
     ($($p:expr),+) => {{
         static RES: OnceLock<Vec<Regex>> = OnceLock::new();
-        RES.get_or_init(|| vec![$(Regex::new($p).unwrap()),+])
+        RES.get_or_init(|| [$($p),+].iter().filter_map(|p| Regex::new(p).ok()).collect())
     }};
 }
 
@@ -296,6 +296,10 @@ pub fn parse_json_payload(text: &str) -> (Option<serde_json::Value>, bool) {
 // --- policy model + resolution (DB rows behind a trait; pure parts here) ----
 
 /// Policy view used for pre/post decisions (resolved by the `PolicyResolver`).
+/// M1: category allow-list only — there is no rule/schema field, so
+/// structured validation (`invalid_structure` via `validate_structure`,
+/// `evaluation.py:56`) is never evaluated on the local path. Staged-only
+/// impact today; live delegates structured checks to S4.
 #[derive(Debug, Clone, Default)]
 pub struct PolicyView {
     pub name: String,
@@ -403,12 +407,18 @@ pub fn severity_rank(sev: &str) -> u8 {
 
 /// Deterministic-only evaluation of one policy over a text blob, with
 /// category allow-list filtering (`_selected_categories` parity).
-/// Remote evaluators plug in via `remote` verdicts (already category-filtered
-/// by the caller); unknown remote verdicts coerce to allow.
+/// Remote evaluators plug in via `remote` verdicts; categories are isolated
+/// here (`_in_scope_categories` parity) so out-of-scope engine signals never
+/// fire (rule-less `None` keeps match-all). Unknown remote verdicts coerce
+/// to allow.
 /// M4: `action_text` mirrors `evaluation.py:44-56` — when present, the
 /// `tool_action` finding comes from the action corpus ONLY (user content +
 /// invocation names/inputs), never from static capability declarations; every
 /// other category keeps the full-text findings.
+/// M1: structured validation is out of scope here — no schema is threaded
+/// through `PolicyView`, so `invalid_structure` never fires on this path
+/// (`validate_structure` stays a standalone helper for schema-carrying
+/// callers). Staged-only impact; live delegates to S4.
 pub fn evaluate_deterministic(
     policy: &PolicyView,
     text: &str,
@@ -441,17 +451,40 @@ pub fn evaluate_deterministic(
     let mut reasons: Vec<String> = findings.iter().map(|f| f.reason.clone()).collect();
     let mut evaluator_type = "deterministic".to_string();
     let positive = !findings.is_empty();
+    // Category isolation (`evaluation.py:_in_scope_categories`): the caller
+    // may pre-filter, but the merge re-checks so an out-of-scope signal can
+    // never raise `worst` nor mark positive. Confidence/reason still merge
+    // (Python `min` + redact-append run unconditionally).
+    let selected = policy.categories.as_ref();
+    let mut remote_positive = false;
     for r in remote {
         let verdict = match r.verdict.as_str() {
             "warn" | "block" => r.verdict.as_str(),
             _ => "allow",
         };
-        if level_rank(verdict) > level_rank(worst) {
+        let matched: Vec<String> = match selected {
+            None => r.categories.clone(),
+            Some(cats) => r
+                .categories
+                .iter()
+                .filter(|c| cats.contains(c))
+                .cloned()
+                .collect(),
+        };
+        let in_scope = selected.is_none() || !matched.is_empty();
+        if in_scope && level_rank(verdict) > level_rank(worst) {
             worst = verdict;
             evaluator_type = r.evaluator_type.clone().unwrap_or_else(|| "remote".into());
         }
+        // m1: intentional divergence — Python remote dicts carry no `positive`
+        // key (`evaluation.py:81-82`), but `GuardrailEval` does, so an
+        // in-scope positive remote also marks positive here. Unreachable live
+        // (both local callers pass an always-empty `remote`).
+        if in_scope && ((verdict == "warn" || verdict == "block") || r.positive) {
+            remote_positive = true;
+        }
         confidence = confidence.min(r.confidence);
-        categories.extend(r.categories.iter().cloned());
+        categories.extend(matched);
         if !r.reason.is_empty() {
             // m4: remote reasons are centrally redacted and capped at 200
             // chars each (`evaluation.py:90,123`); the joined reason caps at
@@ -465,6 +498,10 @@ pub fn evaluate_deterministic(
     let mut positive = positive;
     if let Some(kind) = failure {
         failure_kind = Some(kind);
+        // m3: audit-field divergence, values pinned — `evaluator_type` stays
+        // "deterministic" (not etype/"llm") and `GuardrailEval::default()`
+        // `confidence` is 0.0 (Python default 0.5). Do not change: downstream
+        // consumers may pin these. Unreachable live (local stub path only).
         if policy.failure_action == "block" {
             worst = "block";
             positive = true; // evaluator failure degrades per failure_action
@@ -484,7 +521,7 @@ pub fn evaluate_deterministic(
         reason,
         evaluator_type: Some(evaluator_type),
         failure_kind,
-        positive: positive || remote.iter().any(|r| r.positive),
+        positive: positive || remote_positive,
     }
 }
 
@@ -751,6 +788,40 @@ mod tests {
         assert_eq!(r.categories, vec!["pii"]);
     }
     #[test]
+    fn category_isolation_filters_remote_verdicts() {
+        // `_in_scope_categories` parity: an out-of-scope remote block must
+        // neither raise the verdict nor mark positive (positive control: the
+        // same signal in-scope blocks).
+        let p = PolicyView {
+            categories: Some(vec!["pii".into()]),
+            ..Default::default()
+        };
+        let out_of_scope = GuardrailEval {
+            verdict: "block".into(),
+            confidence: 0.9,
+            categories: vec!["other".into()],
+            reason: "remote signal".into(),
+            evaluator_type: Some("remote".into()),
+            positive: true,
+            ..Default::default()
+        };
+        let r = evaluate_deterministic(&p, "hello world", &[out_of_scope], None, None);
+        assert_eq!(r.verdict, "allow");
+        assert!(!r.positive);
+        let in_scope = GuardrailEval {
+            verdict: "block".into(),
+            confidence: 0.9,
+            categories: vec!["pii".into()],
+            reason: "remote signal".into(),
+            evaluator_type: Some("remote".into()),
+            positive: true,
+            ..Default::default()
+        };
+        let r = evaluate_deterministic(&p, "hello world", &[in_scope], None, None);
+        assert_eq!(r.verdict, "block");
+        assert!(r.positive);
+    }
+    #[test]
     fn bridge_fail_closed_rule() {
         // blocking pre + failure_action=block + evaluator failure ⇒ blocked
         let p = PolicyView {
@@ -841,5 +912,11 @@ mod review_tests {
         // Legacy path (no action corpus) keeps full-text behavior.
         let r = evaluate_deterministic(&p, desc, &[], None, None);
         assert!(r.positive);
+    }
+
+    #[test]
+    fn res_macro_skips_bad_literal() {
+        let bad = res!("([bad");
+        assert!(bad.is_empty());
     }
 }

@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProviderEntry",
+  "type": "object",
+  "description": "S1->S3 GET /internal/v1/provider-entry 200 body (ProviderEntryOut, api/providers/internal.py:27-31). Query provider_id uuid required (internal.py:37); one provider's non-secret facts only - credentials NEVER ride this wire (decrypted_credentials stays platform-internal; broker credential_ref envelope per ADR-11). provider_type from ProviderType (models/provider.py:22-32): OPENAI, ANTHROPIC_MESSAGES, GEMINI, VERTEX_AI, BEDROCK_CONVERSE, CUSTOM. 404-oracle when unknown/deleted (internal.py:41-42, NotFoundError standard envelope). No money fields on this wire. Money elsewhere is Decimal-as-string per-1M on the wire; micro-USD integers stay Valkey-internal (services/gateway/limits.py:17-19); null means unknown/unpriced, never zero (services/gateway/costing.py:37-46). Auth require_internal_auth (401; 503 when INTERNAL_SERVICE_TOKEN unset).",
+  "properties": {
+    "provider_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "provider_type": {
+      "type": "string",
+      "enum": [
+        "OPENAI",
+        "ANTHROPIC_MESSAGES",
+        "GEMINI",
+        "VERTEX_AI",
+        "BEDROCK_CONVERSE",
+        "CUSTOM"
+      ]
+    },
+    "is_active": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "provider_id",
+    "name",
+    "provider_type",
+    "is_active"
+  ],
+  "additionalProperties": false
+}

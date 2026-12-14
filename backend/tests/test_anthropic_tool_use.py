@@ -9,9 +9,9 @@ import httpx
 from fastapi.testclient import TestClient
 
 from tollms.api.public_gateway import _shared as gateway_shared
-from tollms.services.gateway import translators
-from tollms.services.gateway.adapters.anthropic import AnthropicAdapter
-from tollms.services.gateway.adapters.base import ChatResult
+from tollms.services.adapters import translators
+from tollms.services.adapters.anthropic import AnthropicAdapter
+from tollms.services.adapters.base import ChatResult
 
 TOOLS = [
     {
@@ -184,62 +184,8 @@ def test_adapter_sends_tools_and_blocks() -> None:
     ]
 
 
-def test_messages_endpoint_tool_use_roundtrip(
-    client: TestClient, provider_factory, model_factory, monkeypatch
-) -> None:
-    provider = provider_factory("AnthTool")
-    model_factory(provider["id"], model_id="tool-model", supports_tool_calling=True)
-    calls: list = []
-    _bind(monkeypatch, calls)
-    raw = _make_key(client)
-
-    response = client.post(
-        "/v1/messages",
-        json={
-            "model": "AnthTool/tool-model",
-            "max_tokens": 64,
-            "tools": TOOLS,
-            "messages": [{"role": "user", "content": "weather?"}],
-        },
-        headers=_auth(raw),
-    )
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["stop_reason"] == "tool_use"
-    assert {
-        "type": "tool_use",
-        "id": "toolu_1",
-        "name": "get_weather",
-        "input": {"city": "SF"},
-    } in body["content"]
-    assert calls and calls[0]["tools"] == TOOLS
-
-
-def test_no_tools_request_omits_tool_body(
-    client: TestClient, provider_factory, model_factory, monkeypatch
-) -> None:
-    provider = provider_factory("AnthPlain")
-    model_factory(provider["id"], model_id="plain-model", supports_tool_calling=True)
-    calls: list = []
-    _bind(monkeypatch, calls)
-    raw = _make_key(client)
-
-    response = client.post(
-        "/v1/messages",
-        json={
-            "model": "AnthPlain/plain-model",
-            "max_tokens": 64,
-            "messages": [{"role": "user", "content": "hi"}],
-        },
-        headers=_auth(raw),
-    )
-    assert response.status_code == 200, response.text
-    assert calls and calls[0]["tools"] is None
-    assert calls[0]["tool_choice"] is None
-
-
 def test_normalize_cross_shape_tools() -> None:
-    from tollms.services.gateway.adapters.anthropic import (
+    from tollms.services.adapters.anthropic import (
         _normalize_anthropic_tool_choice,
         _normalize_anthropic_tools,
     )

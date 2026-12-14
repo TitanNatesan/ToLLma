@@ -255,7 +255,7 @@ def _first_sse_frame_text(client: TestClient) -> str:
     import asyncio
     from typing import Any
 
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     cookie = "; ".join(f"{name}={value}" for name, value in client.cookies.items())
     scope = {

@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 import tollms.models.governance  # noqa: F401 — register tables
 from tollms.api.governance.router import router as _gov_router  # noqa: F401 — keep import parity
-from tollms.main import app
+from apps.platform_app.main import app
 
 if not any(
     getattr(r, "path", None) == "/api/v1/governance/provider-policies"

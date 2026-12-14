@@ -4,7 +4,6 @@ No network, no database: translators are pure and resolution queries are
 mocked, so these tests document the exact unified contract mapping.
 """
 
-import asyncio
 import json
 import uuid
 from decimal import Decimal
@@ -13,11 +12,11 @@ from unittest.mock import patch
 
 import pytest
 
-from tollms.api.public_gateway import service
-from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: limits.record_usage/factory.build_adapter)
+from tollms.api.public_gateway import _shared as service
 from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.models.provider import ProviderType
-from tollms.services.gateway import model_resolution, translators
+from tollms.services.gateway import model_resolution
+from tollms.services.adapters import translators
 
 DATA_URL = "data:image/png;base64,aGVsbG8="
 
@@ -433,95 +432,8 @@ def _data_events(frames):
     return events
 
 
-@pytest.mark.parametrize("response_format", ["openai", "anthropic", "responses"])
-def test_streaming_wire_shapes(response_format):
-    from tollms.services.gateway.adapters.base import StreamChunk
-
-    chunks = [
-        StreamChunk(delta="Hello"),
-        StreamChunk(delta=" world", prompt_tokens=7, completion_tokens=5, total_tokens=12),
-    ]
-    prepared = _stream_prepared(response_format, chunks)
-    recorded: list[dict] = []
-    logged: list[object] = []
-    with (
-        patch.object(_pg_shared, "find_for_model", return_value=None),
-        patch.object(_pg_shared, "record_usage", lambda *a, **k: recorded.append(k)),
-        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
-    ):
-        frames = asyncio.run(_collect_stream(service._stream_chat(prepared, db=None)))
-
-    assert len(logged) == 1
-    assert logged[0].status == "success"
-    assert logged[0].is_streaming is True
-    assert logged[0].input_tokens == 7
-    assert recorded and recorded[0]["tokens"] == 12
-
-    events = _data_events(frames)
-    if response_format == "openai":
-        kinds = [event for event, _ in events]
-        assert kinds[0] is None  # data-only frames, no event: lines
-        assert events[0][1]["object"] == "chat.completion.chunk"
-        assert events[0][1]["choices"][0]["delta"]["content"] == "Hello"
-        assert events[2][1]["choices"] == []
-        assert events[2][1]["usage"] == {
-            "prompt_tokens": 7,
-            "completion_tokens": 5,
-            "total_tokens": 12,
-        }
-        assert events[-1][1] == "[DONE]"
-    elif response_format == "anthropic":
-        assert [event for event, _ in events] == [
-            "message_start",
-            "content_block_start",
-            "content_block_delta",
-            "content_block_delta",
-            "content_block_stop",
-            "message_delta",
-            "message_stop",
-        ]
-        assert events[1][1]["content_block"]["type"] == "text"
-        assert events[2][1]["delta"] == {"type": "text_delta", "text": "Hello"}
-        assert events[5][1]["usage"]["output_tokens"] == 5
-    else:
-        assert [event for event, _ in events] == [
-            "response.created",
-            "response.output_text.delta",
-            "response.output_text.delta",
-            "response.completed",
-        ]
-        assert events[1][1]["delta"] == "Hello"
-        completed = events[3][1]["response"]
-        assert completed["status"] == "completed"
-        assert completed["usage"] == {"input_tokens": 7, "output_tokens": 5, "total_tokens": 12}
-
-
 async def _collect_stream(iterator):
     frames = []
     async for frame in iterator:
         frames.append(frame)
     return frames
-
-
-def test_streaming_failure_logs_once_and_emits_error():
-    from tollms.services.gateway.adapters.base import StreamChunk
-
-    class _Failing:
-        async def chat_stream(self, messages):
-            yield StreamChunk(delta="partial")
-            raise RuntimeError("provider error 500: boom")
-
-    prepared = _stream_prepared("openai", [])
-    prepared.adapter = _Failing()
-    logged: list[object] = []
-    with (
-        patch.object(_pg_shared, "find_for_model", return_value=None),
-        patch.object(_pg_shared, "record_usage", lambda *a, **k: None),
-        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
-    ):
-        frames = asyncio.run(_collect_stream(service._stream_chat(prepared, db=None)))
-    assert len(logged) == 1
-    assert logged[0].status == "failed"
-    assert logged[0].error_code == "PROVIDER_ERROR"
-    assert frames[-1] == "data: [DONE]\n\n"
-    assert '"error"' in frames[-2]

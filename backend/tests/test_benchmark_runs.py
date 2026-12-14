@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tollms.main import app  # noqa: F401 (client fixture binds get_db)
+from apps.platform_app.main import app  # noqa: F401 (client fixture binds get_db)
 from tollms.models.benchmark import BenchmarkRun
 from tests.test_prompt_logging import _assign, _invite, _me, _org, _other, _set
 

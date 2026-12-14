@@ -36,9 +36,9 @@ from datetime import datetime, timezone
 
 from tollms.models.provider import Provider, ProviderType
 from tollms.models.registered_model import endpoint_enum
-from tollms.services.gateway.adapters.base import ChatMessage, MediaPart
-from tollms.services.gateway.dispatch import call_endpoint
-from tollms.services.gateway.factory import build_adapter
+from tollms.services.adapters.base import ChatMessage, MediaPart
+from tollms.services.adapters.dispatch import call_endpoint
+from tollms.services.adapters.factory import build_adapter
 
 CHAT_PROMPT = "Say Hello"
 EMBED_INPUT = "hello"

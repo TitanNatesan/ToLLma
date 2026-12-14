@@ -19,7 +19,7 @@ from decimal import Decimal
 from tollms.models.message import MessageStatus
 from tollms.services.api_keys.keys import KeyContext
 from tollms.services.clients import provider_runtime as provider_runtime_client
-from tollms.services.gateway.adapters.base import (
+from tollms.services.adapters.base import (
     THINK_CLOSE,
     THINK_OPEN,
     BaseProviderAdapter,

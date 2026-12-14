@@ -1,8 +1,10 @@
 //! Circuit breaker + bounded retry port of `services/reliability/breaker.py`.
 //!
 //! Closed → open after 5 consecutive provider-caused failures; open
-//! fail-closes for 30s, then half-open admits one probe (success closes,
-//! failure re-opens). Client errors / local policy denies never trip it.
+//! fail-closes for 30s, then half-open admits one probe at a time
+//! (success closes, failure re-opens). Concurrent callers while a probe
+//! is in flight fail closed until the probe settles. Client errors /
+//! local policy denies never trip it.
 
 use crate::error::{AppError, ErrorCode};
 use std::{
@@ -92,9 +94,27 @@ struct BreakerEntry {
     failures: u32,
     state: State,
     opened_at: Option<Instant>,
+    /// Half-open probe in flight. Set when the TTL lapse admits the single
+    /// probe; cleared when the probe settles (success closes, tripping
+    /// failure re-opens, non-tripping failure releases). Serial behavior is
+    /// unchanged; concurrent `allow` calls admit exactly one probe.
+    probe_in_flight: bool,
+}
+
+impl BreakerEntry {
+    fn closed() -> Self {
+        BreakerEntry {
+            failures: 0,
+            state: State::Closed,
+            opened_at: None,
+            probe_in_flight: false,
+        }
+    }
 }
 
 /// Single-process breaker map (advisory; rebuilds from live traffic).
+/// Process restart resets to closed: the map starts empty, so post-restart
+/// calls are admitted until fresh failures re-trip it.
 #[derive(Debug, Clone, Default)]
 pub struct Breakers {
     inner: Arc<Mutex<HashMap<String, BreakerEntry>>>,
@@ -105,46 +125,51 @@ impl Breakers {
         Self::default()
     }
 
-    fn entry(&self, key: &str) -> BreakerEntry {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(key.to_string())
-            .or_insert(BreakerEntry {
-                failures: 0,
-                state: State::Closed,
-                opened_at: None,
-            })
-            .clone()
+    fn elapsed_opened(entry: &BreakerEntry) -> f64 {
+        entry
+            .opened_at
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(f64::MAX)
     }
-    fn put(&self, key: &str, e: BreakerEntry) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string(), e);
+
+    /// Release a half-open probe slot without tripping (non-provider error
+    /// settled the probe). Next `allow` may then admit the following probe,
+    /// matching the serial Python behavior where the breaker stays
+    /// half-open and the next call proceeds.
+    fn release_probe_if_half_open(&self, key: &str) {
+        let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = m.get_mut(key) {
+            if e.state == State::HalfOpen && e.probe_in_flight {
+                e.probe_in_flight = false;
+            }
+        }
     }
 
     pub fn allow(&self, key: Option<&str>) -> bool {
         let Some(k) = key else { return true };
-        let e = self.entry(k);
+        // Single critical section: check-and-claim is atomic, so concurrent
+        // callers after a TTL lapse admit exactly one half-open probe.
+        let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let e = m.entry(k.to_string()).or_insert_with(BreakerEntry::closed);
         match e.state {
             State::Closed => true,
-            State::Open | State::HalfOpen => {
-                let elapsed = e
-                    .opened_at
-                    .map(|t| t.elapsed().as_secs_f64())
-                    .unwrap_or(f64::MAX);
-                if elapsed < OPEN_TTL_SECS {
+            State::Open => {
+                if Self::elapsed_opened(e) < OPEN_TTL_SECS {
                     return false;
                 }
                 // TTL lapsed: admit one half-open probe.
-                self.put(
-                    k,
-                    BreakerEntry {
-                        state: State::HalfOpen,
-                        ..e
-                    },
-                );
+                e.state = State::HalfOpen;
+                e.probe_in_flight = true;
+                true
+            }
+            State::HalfOpen => {
+                if e.probe_in_flight {
+                    return false;
+                }
+                if Self::elapsed_opened(e) < OPEN_TTL_SECS {
+                    return false;
+                }
+                e.probe_in_flight = true;
                 true
             }
         }
@@ -152,33 +177,34 @@ impl Breakers {
 
     pub fn on_success(&self, key: Option<&str>) {
         let Some(k) = key else { return };
-        self.put(
-            k,
-            BreakerEntry {
-                failures: 0,
-                state: State::Closed,
-                opened_at: None,
-            },
-        );
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(k.to_string(), BreakerEntry::closed());
     }
 
     pub fn on_failure(&self, key: Option<&str>, err: Option<&AppError>) {
         let Some(k) = key else { return };
         if let Some(e) = err {
             if is_local_deny(e.code, e.status) {
+                self.release_probe_if_half_open(k);
                 return;
             }
             if !trips_breaker(e.code) {
+                self.release_probe_if_half_open(k);
                 return;
             }
         }
-        let mut e = self.entry(k);
-        e.failures += 1;
+        // Single critical section: read-modify-write is atomic, so
+        // concurrent failures cannot lose increments.
+        let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let e = m.entry(k.to_string()).or_insert_with(BreakerEntry::closed);
+        e.failures = e.failures.saturating_add(1);
         if e.state == State::HalfOpen || e.failures >= FAILURE_THRESHOLD {
             e.state = State::Open;
             e.opened_at = Some(Instant::now());
+            e.probe_in_flight = false;
         }
-        self.put(k, e);
     }
 
     pub fn reset(&self, key: Option<&str>) {
@@ -303,5 +329,88 @@ mod tests {
                 .await;
         }
         assert!(b.allow(Some("q")));
+    }
+    #[test]
+    fn half_open_admits_single_probe() {
+        // F2: exactly one of N contenders is admitted after the TTL lapses.
+        // Seeded directly (private fields are in-module accessible) with a
+        // lapsed `opened_at`; serial N calls prove the slot logic, and the
+        // single-lock check-and-claim in `allow` makes threaded contenders
+        // equivalent.
+        let b = Breakers::new();
+        {
+            let mut m = b.inner.lock().unwrap_or_else(|e| e.into_inner());
+            m.insert(
+                "probe-key".to_string(),
+                BreakerEntry {
+                    failures: FAILURE_THRESHOLD,
+                    state: State::HalfOpen,
+                    opened_at: Some(std::time::Instant::now() - std::time::Duration::from_secs(31)),
+                    probe_in_flight: false,
+                },
+            );
+        }
+        let admits: Vec<bool> = (0..8).map(|_| b.allow(Some("probe-key"))).collect();
+        assert_eq!(admits.iter().filter(|granted| **granted).count(), 1);
+        assert!(admits[0]);
+    }
+    #[test]
+    fn half_open_probe_released_on_non_tripping_failure() {
+        // F2: a half-open probe settling with a client/local-deny error must
+        // not trip and must release the slot so the next probe is admissible.
+        let b = Breakers::new();
+        for _ in 0..FAILURE_THRESHOLD {
+            b.on_failure(Some("rel-key"), Some(&AppError::timeout("t")));
+        }
+        assert!(!b.allow(Some("rel-key")));
+        {
+            let mut m = b.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = m.get_mut("rel-key") {
+                e.opened_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(31));
+            }
+        }
+        assert!(b.allow(Some("rel-key")));
+        assert!(!b.allow(Some("rel-key")));
+        b.on_failure(Some("rel-key"), Some(&AppError::validation("bad")));
+        {
+            let m = b.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                m.get("rel-key").expect("entry present").failures,
+                FAILURE_THRESHOLD
+            );
+        }
+        assert!(b.allow(Some("rel-key")));
+        let deny = AppError {
+            status: 429,
+            ..AppError::new(ErrorCode::RateLimited, 429, "deny")
+        };
+        b.on_failure(Some("rel-key"), Some(&deny));
+        assert!(b.allow(Some("rel-key")));
+    }
+    #[test]
+    fn failure_count_saturates_without_wrapping() {
+        // F2: `saturating_add` pins at u32::MAX and still trips (never wraps
+        // to 0 and stays closed).
+        let b = Breakers::new();
+        {
+            let mut m = b.inner.lock().unwrap_or_else(|e| e.into_inner());
+            m.insert(
+                "sat-key".to_string(),
+                BreakerEntry {
+                    failures: u32::MAX,
+                    state: State::Closed,
+                    opened_at: None,
+                    probe_in_flight: false,
+                },
+            );
+        }
+        b.on_failure(Some("sat-key"), Some(&AppError::timeout("t")));
+        {
+            let m = b.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let e = m.get("sat-key").expect("entry present");
+            assert_eq!(e.failures, u32::MAX);
+            assert_eq!(e.state, State::Open);
+        }
+        assert!(!b.allow(Some("sat-key")));
     }
 }

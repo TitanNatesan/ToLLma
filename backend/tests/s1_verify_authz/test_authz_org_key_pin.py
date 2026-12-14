@@ -1,18 +1,36 @@
-"""Org-key pin (AUTHZ gap: org-key pin).
+"""Org-key pin, seam-targeted (AUTHZ gap: org-key pin).
 
-An org-scoped key is pinned to its own org: it serves only that org's
-providers, never another org's, and dies (401/None) when the assignee loses
-ACTIVE membership. Personal keys cannot reach org providers.
+Recreated equivalent of the deleted B1-probe file: no `/v1/models` or
+`/v1/chat/completions` HTTP probes (Rust owns those edge paths now). The
+four intents are pinned at the platform seam instead:
+
+- ``key_engine.authenticate`` compiles a ``KeyContext`` whose ``org_id``
+  pins the key (``services/api_keys/keys.py``); org keys whose assignee
+  lost ACTIVE membership authenticate to None (live membership read,
+  ``_assignee_active``).
+- ``public_gateway._caller_org_ids`` derives resolution scope from the
+  context alone: personal -> [], org -> exactly [ctx.org_id]
+  (``api/public_gateway/_shared.py``).
+- ``resolve_model`` (``services/gateway/model_resolution.py``) and
+  ``_eligible_models`` (``api/gateway/_shared.py``) enforce that scope:
+  out-of-scope models are unresolvable (NotFound oracle) and ineligible.
+- The internal key-context seam (``api/keys/internal.py``,
+  ``read_key_context_by_hash``) mirrors the same membership gate.
 """
 
 import uuid
 
+import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from tollms.core.exceptions import NotFoundError
+from tollms.models.api_key import ApiKey
 from tollms.services.api_keys import keys as key_engine
+from tollms.services.gateway.model_resolution import resolve_model
 
-from ._helpers import MODELS_PROBE, auth_headers, invite_and_accept, issue_org_key, mkorg, mkuser, raw_key
+from ._helpers import invite_and_accept, issue_org_key, mkorg, mkuser, raw_key
 
 
 def _org_provider(c: TestClient, oid: str, name: str = "OrgProv") -> dict:
@@ -36,29 +54,60 @@ def _remove_member(c: TestClient, oid: str, user_id: str) -> None:
     assert r.status_code == 204, r.text
 
 
+def _login_owner(c: TestClient) -> None:
+    # A second user's signup expires the owner session held by this client
+    # (401 on owner calls thereafter — see suite failures); re-login first.
+    r = c.post("/auth/login", json={
+        "email": "pin-owner@tollma.ai", "password": "Password123"})
+    assert r.status_code == 200, r.text
+
+
+def _key_row(db: Session, raw: str) -> ApiKey:
+    return db.scalars(select(ApiKey).where(
+        ApiKey.key_hash == key_engine.hash_key(raw))).one()
+
+
+def _eligible_ids(db: Session, raw: str) -> list[str]:
+    from tollms.api.gateway import service as gw_service
+
+    key = _key_row(db, raw)
+    return [str(m.id) for m in gw_service._eligible_models(db, key, key.user_id)]
+
+
+def _caller_org_ids(ctx) -> list:
+    from tollms.api.public_gateway._shared import _caller_org_ids as pin
+
+    return pin(None, ctx)
+
+
+def _resolve(db: Session, ctx, identifier: str):
+    return resolve_model(
+        db, identifier, ctx.user_id, org_ids=_caller_org_ids(ctx) or None)
+
+
 def test_personal_key_cannot_use_org_provider(
     client: TestClient, db: Session, user_factory,
 ) -> None:
-    """Scope pin: personal key + org provider model -> 404, never 403."""
+    """Personal key: org provider is out of scope (ctx.org_id None, resolution 404-oracle)."""
     user_factory()
     oid = mkorg(client)["id"]
     prov = _org_provider(client, oid)
     model = _org_model(client, oid, prov["id"])
     raw, _ = raw_key(client)
-    r = client.get(MODELS_PROBE, headers=auth_headers(raw))
-    assert r.status_code == 200, r.text
-    ids = [entry["id"] for entry in r.json()["data"]]
-    assert all(model["model_id"] not in entry for entry in ids)
-    r = client.post("/v1/chat/completions", headers=auth_headers(raw), json={
-        "model": f"{prov['name']}/{model['model_id']}",
-        "messages": [{"role": "user", "content": "hi"}]})
-    assert r.status_code == 404, r.text
+
+    ctx = key_engine.authenticate(db, raw)
+    assert ctx is not None
+    assert ctx.org_id is None
+    assert _caller_org_ids(ctx) == []
+    assert model["id"] not in _eligible_ids(db, raw)
+    with pytest.raises(NotFoundError):
+        _resolve(db, ctx, f"{prov['name']}/{model['model_id']}")
 
 
 def test_org_key_pinned_to_own_org_models_listing(
     client: TestClient, db: Session, user_factory,
 ) -> None:
-    """Org key lists only its own org's models; other-org models never leak."""
+    """Org key eligible/resolvable set is exactly its own org's models."""
     uid = user_factory()["id"]
     oid_a = mkorg(client, "Pin A")["id"]
     prov_a = _org_provider(client, oid_a, "PinA")
@@ -69,41 +118,69 @@ def test_org_key_pinned_to_own_org_models_listing(
 
     issued = issue_org_key(client, oid_a, uid)
     org_raw = issued["raw_key"]
-    data = client.get(MODELS_PROBE, headers=auth_headers(org_raw)).json()["data"]
-    flat = " ".join(entry["id"] for entry in data)
-    assert model_a["model_id"] in flat
-    assert model_b["model_id"] not in flat
+    ctx = key_engine.authenticate(db, org_raw)
+    assert ctx is not None
+    assert ctx.org_id == uuid.UUID(oid_a)
+    assert _caller_org_ids(ctx) == [uuid.UUID(oid_a)]
+
+    eligible = _eligible_ids(db, org_raw)
+    assert model_a["id"] in eligible
+    assert model_b["id"] not in eligible
+
+    resolved = _resolve(db, ctx, f"{prov_a['name']}/{model_a['model_id']}")
+    assert str(resolved.provider.id) == prov_a["id"]
+    assert str(resolved.model.id) == model_a["id"]
+    with pytest.raises(NotFoundError):
+        _resolve(db, ctx, f"{prov_b['name']}/{model_b['model_id']}")
 
 
 def test_org_key_cannot_spend_other_org_provider(
     client: TestClient, db: Session, user_factory,
 ) -> None:
-    """Org key of org A pointed at org B's provider -> 404 oracle."""
+    """Org key of org A pointed at org B's provider: scope pin denies (404-oracle)."""
     uid = user_factory()["id"]
     oid_a = mkorg(client, "Spend A")["id"]
     oid_b = mkorg(client, "Spend B")["id"]
     prov_b = _org_provider(client, oid_b, "SpendB")
     model_b = _org_model(client, oid_b, prov_b["id"])
     issued = issue_org_key(client, oid_a, uid)
-    r = client.post("/v1/chat/completions", headers=auth_headers(issued["raw_key"]), json={
-        "model": f"{prov_b['name']}/{model_b['model_id']}",
-        "messages": [{"role": "user", "content": "hi"}]})
-    assert r.status_code == 404, r.text
+    org_raw = issued["raw_key"]
+
+    ctx = key_engine.authenticate(db, org_raw)
+    assert ctx is not None
+    assert ctx.org_id == uuid.UUID(oid_a)
+    assert _caller_org_ids(ctx) == [uuid.UUID(oid_a)]
+    assert model_b["id"] not in _eligible_ids(db, org_raw)
+    with pytest.raises(NotFoundError):
+        _resolve(db, ctx, f"{prov_b['name']}/{model_b['model_id']}")
 
 
 def test_org_membership_loss_kills_org_key(
     client: TestClient, db: Session, user_factory,
 ) -> None:
-    """Assignee removed from the org: authenticate -> None (401 class)."""
+    """Assignee removed from the org: authenticate -> None and internal seam -> None."""
+    from tollms.api.keys.internal import KeyHashIn, read_key_context_by_hash
+
     user_factory("pin-owner@tollma.ai")
     oid = mkorg(client, "Lapse Pin")["id"]
     member = mkuser("pin-lapse")
+    _login_owner(client)
     member_id = invite_and_accept(client, member, db, oid)
+    _login_owner(client)
     issued = issue_org_key(client, oid, member_id)
     org_raw = issued["raw_key"]
-    assert key_engine.authenticate(db, org_raw) is not None
-    # Root removes the member: backstop denies even a still-cached context.
+    key_hash = key_engine.hash_key(org_raw)
+
+    ctx = key_engine.authenticate(db, org_raw)
+    assert ctx is not None
+    assert ctx.org_id == uuid.UUID(oid)
+    live = read_key_context_by_hash(KeyHashIn(key_hash=key_hash), db=db)
+    assert live is not None
+    assert live.org_id == uuid.UUID(oid)
+
+    # Root removes the member: live membership backstop denies at both seams,
+    # even though the compiled context was just cached above.
+    _login_owner(client)
     _remove_member(client, oid, member_id)
-    key_engine.invalidate_context(key_engine.hash_key(org_raw))
     assert key_engine.authenticate(db, org_raw) is None
-    assert client.get(MODELS_PROBE, headers=auth_headers(org_raw)).status_code == 401
+    assert read_key_context_by_hash(KeyHashIn(key_hash=key_hash), db=db) is None

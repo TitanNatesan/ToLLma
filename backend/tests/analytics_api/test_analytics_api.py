@@ -472,9 +472,13 @@ def test_timeseries_buckets_and_stacked_grouping(
     key = _make_key(db, uid)
     now = datetime.now(timezone.utc)
 
-    _seed_log(db, key, now - timedelta(hours=1), tokens=100, cost="0.01", model="gpt-test")
-    _seed_log(db, key, now - timedelta(hours=2), tokens=50, cost="0.02", model="claude-test")
-    _seed_log(db, key, now - timedelta(hours=25), tokens=300, cost="0.03", model="gpt-test")
+    # Anchor buckets to fixed past days: now-1h/now-2h straddle UTC midnight
+    # before 02:00 UTC, splitting the latest stacked bucket (AC-27 pattern).
+    latest_day = (now - timedelta(days=1)).replace(
+        hour=10, minute=0, second=0, microsecond=0)
+    _seed_log(db, key, latest_day, tokens=100, cost="0.01", model="gpt-test")
+    _seed_log(db, key, latest_day + timedelta(hours=1), tokens=50, cost="0.02", model="claude-test")
+    _seed_log(db, key, latest_day - timedelta(days=1), tokens=300, cost="0.03", model="gpt-test")
 
     r = client.get(
         f"/api/analytics/api-keys/{key.id}/timeseries",
@@ -483,7 +487,7 @@ def test_timeseries_buckets_and_stacked_grouping(
     assert r.status_code == 200, r.text
     body = r.json()
     assert set(body) == {"range", "points", "stacked", "dual", "latency"}
-    assert len(body["points"]) == 2  # today and yesterday
+    assert len(body["points"]) == 2  # two seeded days
     assert sum(point["requests"] for point in body["points"]) == 3
     assert sum(point["tokens"] for point in body["points"]) == 450
     assert len(body["dual"]) == 2 and len(body["latency"]) == 2
@@ -695,3 +699,109 @@ def test_admin_api_keys_payload_and_dashboard_section(
     section = dashboard.json()["api_keys"]
     assert set(section) == ADMIN_KEY_KEYS
     assert section["total"] == 5 and section["top_keys"][0]["key_id"] == str(active.id)
+
+
+# --- R-6: org-assignee reads + multi-city top_countries -----------------------
+#
+# Baseline (key_compact ownership): ``_require_readable_key`` (service.py:135)
+# tries the personal-owner path first — org keys never match it
+# (apikeys.py:62 ``org_id IS NULL``) — then falls back to
+# ``organization_service.get_org_key``, which requires ACTIVE membership
+# (``require_org_member`` -> 404 oracle). ``key_compact`` checks ownership
+# BEFORE the cache lookup (service.py:292), so a membership flip to
+# suspended/removed denies even a previously cached 200.
+# Baseline (top_countries): exact per-country grouping, NULL excluded,
+# count-desc, limit 5 (network.py:189) — unlike ``locations``
+# (country/city/region groups), one country split across cities still
+# counts exactly.
+
+
+def test_org_assignee_active_reads_suspended_and_removed_404(
+    client: TestClient, db: Session, user_factory
+) -> None:
+    from tollms.models.organization import Membership, MembershipState, Organization
+
+    owner = user_factory("analytics-org-owner@tollma.ai")
+    assignee = user_factory("analytics-org-assignee@tollma.ai")  # cookie: assignee
+    owner_id, assignee_id = uuid.UUID(owner["id"]), uuid.UUID(assignee["id"])
+
+    org = Organization(
+        name=f"R6-{uuid.uuid4().hex[:6]}",
+        slug=f"r6-{uuid.uuid4().hex[:8]}",
+        root_user_id=owner_id,
+    )
+    db.add(org)
+    db.flush()
+    db.add(
+        Membership(
+            org_id=org.id,
+            user_id=owner_id,
+            is_root=True,
+            state=MembershipState.ACTIVE.value,
+        )
+    )
+    membership = Membership(
+        org_id=org.id,
+        user_id=assignee_id,
+        state=MembershipState.ACTIVE.value,
+    )
+    db.add(membership)
+    key = ApiKey(
+        user_id=assignee_id,
+        org_id=org.id,
+        name="Org key",
+        key_prefix=f"tma_sk_live_{uuid.uuid4().hex[:8]}",
+        key_hash=uuid.uuid4().hex + uuid.uuid4().hex,
+    )
+    db.add(key)
+    db.commit()
+    db.refresh(key)
+
+    url = f"/api/v1/keys/{key.id}/analytics?preset=last_7d"
+    ok = client.get(url)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["range"] == "last_7d" and ok.json()["requests"] == 0
+
+    membership.state = MembershipState.SUSPENDED.value
+    db.commit()
+    db.expire_all()
+    assert client.get(url).status_code == 404
+
+    membership.state = MembershipState.REMOVED.value
+    db.commit()
+    db.expire_all()
+    assert client.get(url).status_code == 404
+
+
+def test_key_compact_top_countries_multicity_exact_ranking(
+    client: TestClient, db: Session, user_factory
+) -> None:
+    user = user_factory("analytics-countries@tollma.ai")
+    key = _make_key(db, uuid.UUID(user["id"]), "Geo key")
+    now = datetime.now(timezone.utc)
+
+    # US split across 3 cities (6), DE across 2 cities (3), FR 1 city (1);
+    # 2 NULL-country rows count toward requests but never top_countries.
+    seeds = [
+        ("US", "New York"), ("US", "New York"), ("US", "New York"),
+        ("US", "Los Angeles"), ("US", "Los Angeles"),
+        ("US", "San Francisco"),
+        ("DE", "Berlin"), ("DE", "Berlin"),
+        ("DE", "Munich"),
+        ("FR", "Paris"),
+        (None, None), (None, None),
+    ]
+    for index, (country, city) in enumerate(seeds):
+        _seed_log(
+            db, key, now - timedelta(hours=1 + index), country=country, city=city
+        )
+
+    r = client.get(f"/api/v1/keys/{key.id}/analytics?preset=last_7d")
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["requests"] == 12
+    assert data["top_countries"] == [
+        {"country": "US", "requests": 6},
+        {"country": "DE", "requests": 3},
+        {"country": "FR", "requests": 1},
+    ]

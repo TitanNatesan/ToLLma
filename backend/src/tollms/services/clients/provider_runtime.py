@@ -93,9 +93,57 @@ def _http_ready(envelope: dict[str, Any]) -> bool:
     return base_url("provider_runtime") is not None and envelope.get("credential_ref") is not None
 
 
+def _armed() -> bool:
+    """HTTP-cut armed: provider-runtime is deployed (base URL set)."""
+    return base_url("provider_runtime") is not None
+
+
+def _fail_closed_without_ref(envelope: dict[str, Any]) -> None:
+    """Armed topology never runs provider I/O without a broker ref.
+
+    Same-process fallback stays only while no base URL is set (Stage 1).
+    Once provider-runtime is deployed, a missing credential_ref raises
+    instead of silently executing against gateway-held credentials.
+    Carve-out: v1-excluded media endpoints stay same-process until the media
+    contract lands (see ``call_endpoint``).
+    """
+    from tollms.core.exceptions import ServiceUnavailableError
+
+    if _armed() and envelope.get("credential_ref") is None:
+        raise ServiceUnavailableError(
+            "provider-runtime is armed but no credential_ref was minted"
+        )
+
+
+def _default_deadline_ms(adapter: Any) -> int:
+    """Envelope deadline when the caller sets none: adapter family timeout."""
+    try:
+        family = float(getattr(adapter, "timeout", 120.0) or 120.0)
+    except (TypeError, ValueError):
+        family = 120.0
+    return max(1, int(family * 1000))
+
+
+async def mint_invoke_ref(
+    provider_id: Any, request_id: str | None,
+) -> dict[str, Any] | None:
+    """Broker-mint one single-use credential ref for an invoke (gateway edge).
+
+    None while HTTP-cut is unarmed (Stage 1: zero behavior change, no Valkey
+    touch). Armed: mints via the platform broker; any mint failure propagates
+    so the call fails closed instead of running against gateway-held creds.
+    """
+    if not _armed() or not request_id:
+        return None
+    from tollms.services.ledger.seams import mint_credential_ref
+
+    ref, expires_at = await mint_credential_ref(provider_id, request_id=request_id)
+    return {"ref": ref, "expires_at": expires_at.isoformat()}
+
+
 def _result_from_wire(body: dict[str, Any]) -> Any:
     """§6 ProviderResponse -> ``ChatResult``. Unknown fields ignored (§2)."""
-    from tollms.services.gateway.adapters.base import ChatResult
+    from tollms.services.adapters.base import ChatResult
 
     usage = body.get("usage") or {}
     calls = body.get("tool_calls") or []
@@ -132,6 +180,8 @@ async def chat(
     """
     from tollms.services.reliability import breaker as reliability
 
+    if deadline_ms is None:
+        deadline_ms = _default_deadline_ms(adapter)
     envelope = (
         invoke_envelope(
             unified, request_id=request_id or "", deadline_ms=deadline_ms,
@@ -139,6 +189,14 @@ async def chat(
         )
         if unified is not None else None
     )
+    if envelope is not None:
+        _fail_closed_without_ref(envelope)
+    elif _armed():
+        from tollms.core.exceptions import ServiceUnavailableError
+
+        raise ServiceUnavailableError(
+            "provider-runtime is armed but no invoke envelope was built"
+        )
     if envelope is not None and _http_ready(envelope):
         body = await internal_post(
             "provider_runtime", INVOKE_PATH, request_id=envelope["request_id"],
@@ -169,6 +227,8 @@ async def chat_stream(
     Same-process fallback below is today's direct iteration verbatim — no
     retry after first byte, cancel propagates as close + Valkey flag (driver).
     """
+    if deadline_ms is None:
+        deadline_ms = _default_deadline_ms(adapter)
     envelope = (
         invoke_envelope(
             unified, request_id=request_id or "", deadline_ms=deadline_ms,
@@ -176,6 +236,14 @@ async def chat_stream(
         )
         if unified is not None else None
     )
+    if envelope is not None:
+        _fail_closed_without_ref(envelope)
+    elif _armed():
+        from tollms.core.exceptions import ServiceUnavailableError
+
+        raise ServiceUnavailableError(
+            "provider-runtime is armed but no invoke envelope was built"
+        )
     if envelope is not None and _http_ready(envelope):
         family = float(getattr(adapter, "timeout", 120.0) or 120.0)
         secs = min(family, deadline_ms / 1000.0) if deadline_ms is not None else family
@@ -197,22 +265,23 @@ async def _http_chat_stream(
 
     import httpx
 
-    from tollms.services.clients.transport import service_headers
-    from tollms.services.gateway.adapters.base import StreamChunk
+    from tollms.services.clients.transport import pooled_client, service_headers
+    from tollms.services.adapters.base import StreamChunk
 
     base = base_url("provider_runtime")
     assert base is not None
     if timeout_secs is None:
         family = 120.0
         timeout_secs = min(family, deadline_ms / 1000.0) if deadline_ms is not None else family
-    async with httpx.AsyncClient(timeout=httpx.Timeout(max(timeout_secs, 0.001))) as client:
-        async with client.stream(
-            "POST", base.rstrip("/") + INVOKE_PATH, json=envelope,
-            headers=service_headers(
-                request_id=envelope["request_id"], deadline_ms=deadline_ms,
-                idempotency_key=idempotency_key,
-            ),
-        ) as response:
+    client = pooled_client()
+    async with client.stream(
+        "POST", base.rstrip("/") + INVOKE_PATH, json=envelope,
+        headers=service_headers(
+            request_id=envelope["request_id"], deadline_ms=deadline_ms,
+            idempotency_key=idempotency_key,
+        ),
+        timeout=httpx.Timeout(max(timeout_secs, 0.001)),
+    ) as response:
             response.raise_for_status()
             async for line in response.aiter_lines():
                 if not line.startswith("data:"):
@@ -252,9 +321,9 @@ async def call_endpoint(
     ``prompt``/``media_options`` (HTTP-cut). Same-process fallback below is
     today's ``dispatch.call_endpoint`` verbatim (breaker-guarded per call).
     """
-    from tollms.services.gateway import dispatch as gateway_dispatch
+    from tollms.services.adapters import dispatch as runtime_dispatch
 
     _ = request_id  # envelope correlation rides the HTTP path in HTTP-cut.
-    return await gateway_dispatch.call_endpoint(
+    return await runtime_dispatch.call_endpoint(
         adapter, endpoint, provider_key=provider_key, **kwargs
     )

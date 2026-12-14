@@ -7,7 +7,7 @@ both host-map `BACKEND_PORT`.
 
 | Service      | App module               | Host port (default) | Container port |
 |--------------|--------------------------|---------------------|----------------|
-| `gateway-python-legacy` | `apps.gateway_app.main`  | `GATEWAY_PORT` 8101 | 8000           |
+| `gateway-python-legacy` | `apps.gateway_app.main`  | `GATEWAY_FALLBACK_PORT` 8103 | 8000           |
 | `provider-runtime` | `apps.runtime_app.main`  | `RUNTIME_PORT` 8102 | 8000           |
 | `platform-workspace`| `apps.platform_app.main` | `BACKEND_PORT` 8000 | 8000           |
 
@@ -51,7 +51,7 @@ From `backend/` (venv lives at `backend/.venv`):
 
 ```bash
 cd backend
-.venv/bin/uvicorn apps.gateway_app.main:app --port 8101 --reload
+.venv/bin/uvicorn apps.gateway_app.main:app --port 8103 --reload
 .venv/bin/uvicorn apps.runtime_app.main:app --port 8102 --reload
 .venv/bin/uvicorn apps.platform_app.main:app --port 8100 --reload
 ```
@@ -64,7 +64,7 @@ without thinking about which one owns the port.)
 From the repo root instead:
 
 ```bash
-PYTHONPATH=backend:backend/src backend/.venv/bin/python -m uvicorn apps.gateway_app.main:app --port 8101 --reload
+PYTHONPATH=backend:backend/src backend/.venv/bin/python -m uvicorn apps.gateway_app.main:app --port 8103 --reload
 ```
 
 ## Tests
@@ -109,7 +109,7 @@ $COMPOSE up -d --force-recreate gateway-python-legacy provider-runtime platform-
 ## Health
 
 ```bash
-curl -s localhost:8101/health/ready; echo   # gateway-python-legacy
+curl -s localhost:8103/health/ready; echo   # gateway-python-legacy
 curl -s localhost:8102/health/ready; echo   # provider-runtime
 curl -s localhost:8000/health/ready; echo   # platform-workspace (or monolith pre-cutover)
 $COMPOSE ps gateway-python-legacy provider-runtime platform-workspace

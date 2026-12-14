@@ -1,6 +1,7 @@
 ---
 description: Reviews changes for correctness, security, and regressions without editing anything
 mode: subagent
+model: opencode-go/muse-ember-1.1-free#max
 permissions:
   - action: edit
     resource: "*"

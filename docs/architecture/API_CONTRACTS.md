@@ -57,15 +57,16 @@ Internal auth: shared token dependency (`api/internal_auth.py:28-37`;
 |---|---|---|---|
 | `GET /internal/v1/key-context` | `api/keys/internal.py:127` | `key_context.schema.json` | S1 → S3 |
 | `POST /internal/v1/key-context` (by hash) | `api/keys/internal.py:151` | `key_context.schema.json` | S1 → S3 |
-| `POST /internal/v1/credential-mint` | `api/keys/internal.py:279` | **none** | S1 → S3 |
-| `POST /internal/v1/credential/redeem` | `api/keys/internal.py:295` | **none** | S2 → S3 |
-| `GET /internal/v1/spend-snapshot` | `api/budgets/internal.py:91` | **none** | S1 → S3 |
+| `POST /internal/v1/credential-mint` | `api/keys/internal.py:279` | `credential_mint.schema.json` | S1 → S3 |
+| `POST /internal/v1/credential/redeem` | `api/keys/internal.py:295` | `credential_redeem.schema.json` | S2 → S3 |
+| `POST /internal/v1/credential/resolve` | `api/keys/internal.py:357` | `credential_resolve.schema.json` | S2 → S3 |
+| `GET /internal/v1/spend-snapshot` | `api/budgets/internal.py:91` | `spend_snapshot.schema.json` | S1 → S3 |
 | `POST /internal/v1/budget-reserve` | `api/budgets/internal.py:115` | `budget_reservation.schema.json` | S1 → S3 |
 | `POST /internal/v1/budget-settle` | `api/budgets/internal.py:162` | `budget_settlement.schema.json` | S1 → S3 |
 | `POST /internal/v1/budget-refund` | `api/budgets/internal.py:204` | `budget_refund.schema.json` | S1 → S3 |
 | `POST /internal/v1/pool-check` | `api/budgets/internal.py:265` | `pool_check.schema.json` | S1 → S3 |
 | `GET /internal/v1/provider-entry` | `api/providers/internal.py:34` | **none** | S1 → S3 |
-| `GET/POST /internal/v1/model-entry` | `api/repository/internal.py:226,248` | `model_entry.schema.json` | S1 → S4 |
+| `GET/POST /internal/v1/model-entry` | `api/repository/internal.py:226,248` | `model_entry.schema.json` (GET alias, byte-exact) + `model_entry_post.schema.json` (POST canonical) | S1 → S4 |
 | `GET /internal/v1/pricing-snapshot` | `api/repository/internal.py:278` | `pricing_snapshot.schema.json` | S1 → S4 |
 | `POST /internal/v1/model-list` | `api/repository/internal.py:414` | `model_list.schema.json` | S1 → S4 |
 | `POST /internal/v1/ledger-append` | `api/request_logs/internal.py:361` | `ledger_append.schema.json` | S1 → S3 (`api_request_logs`) / S4 (`request_logs`, `messages`) |
@@ -73,7 +74,7 @@ Internal auth: shared token dependency (`api/internal_auth.py:28-37`;
 | `POST /internal/v1/guardrail-eval` | `api/evals/internal.py:155` | `guardrail_verdict.schema.json` | S1 → S4 |
 | `POST /internal/v1/summarize` | `api/conversations/internal.py:84` | **none** | S1 → S4 |
 | `POST /internal/v1/invoke` | `apps/runtime_app/routers/invoke.py:47` | `unified_provider_request.schema.json` | S1 → S2 |
-| `POST /internal/v1/probe` | `apps/runtime_app/routers/probe.py:37` | **none** | S1 → S2 |
+| `POST /internal/v1/probe` | `apps/runtime_app/routers/probe.py:37` | `probe.schema.json` | S1 → S2 |
 
 `provider_response`, `provider_stream_chunk` and `provider_error` are S2→S1
 response shapes, not routes (see §3).
@@ -118,7 +119,13 @@ directory — this table is the index.
 | `provider_response.schema.json` | Non-streaming result | S2 | S1 |
 | `provider_error.schema.json` | Normalized provider error | S2 | S1 |
 | `key_context.schema.json` | Key auth/policy context | S3 | S1 |
-| `model_entry.schema.json` | Model catalog entry | S4 | S1 |
+| `spend_snapshot.schema.json` | Spend snapshot 200 (`SpendSnapshotOut`; fail-open 200-zeros, string-only `spent_usd`) | S3 | S1 |
+| `probe.schema.json` | Probe request (exactly-one-carrier; response + status mapping in description) | S2 | S1 |
+| `credential_mint.schema.json` | Credential broker mint 200 (`credential_ref` + REQUIRED `expires_at`; 60s TTL) | S3 | S1/S2 |
+| `credential_redeem.schema.json` | Credential broker redeem 200 (material + `provider_type`; 404 pinned, 410 reserved) | S3 | S2 |
+| `credential_resolve.schema.json` | Credential broker resolve 200 (material + `provider_type`; 404 pinned, 410 reserved) | S3 | S2 |
+| `model_entry.schema.json` | Model catalog entry (GET alias, byte-exact) | S4 | S1 |
+| `model_entry_post.schema.json` | Model catalog entry + POST-only envelope (`pricing`, `pricing_pin`, `supports_prompt_caching`, `model_row_id`, `owner_scope`; scoped 404 vs unscoped 422 in description) | S4 | S1 |
 | `pricing_snapshot.schema.json` | Per-1M prices + pin + priced | S4 | S1 |
 | `model_list.schema.json` | Owner-scoped model list 200 response (request documented in the schema) | S4 | S1 |
 | `budget_reservation.schema.json` | Hold create | S1 | S3 |
@@ -131,14 +138,23 @@ directory — this table is the index.
 | `generation_lifecycle.schema.json` | Generation created/terminal events | S1 | S4 (proposal, `ADR-12.md:1`) |
 | `usage_record.schema.json` | `usage.recorded` outbox payload | S3/S4 writer | derived-view consumers |
 
-Fixtures: `docs/migration/contracts/fixtures/` holds 10 files (valid + edge for
+Fixtures: `docs/migration/contracts/fixtures/` holds 20 files: valid + edge for
 `key_context`, `ledger_append`, `pricing_snapshot`, `stream_chunk_sequence`,
-`unified_provider_request`). Validation result recorded 2026-11-25:
+`unified_provider_request`, `probe`, `spend_snapshot` (edge vectors carry
+expected-code annotations), plus valid-only `pool_check`, `prompt_log_append`,
+`model_list`, `credential_mint`, `credential_redeem`, `credential_resolve`.
+Validation result recorded 2026-11-25:
 10/10 schema PASS, 7/7 live-model PASS (`INTER_SERVICE_CONTRACTS.md:192`).
 2026-12-08 addition: `prompt_log_append.schema.json` +
 `fixtures/prompt_log_append.valid.json` (fixture validates against the schema).
 2026-12-08 addition: `model_list.schema.json` +
 `fixtures/model_list.valid.json` (fixture validates against the schema).
+2026-12-12 Wave 0 freeze: +6 schemas (`model_entry_post`, `probe`,
+`spend_snapshot`, `credential_mint`, `credential_redeem`,
+`credential_resolve`) and +7 fixtures (`probe` valid/edge, `spend_snapshot`
+valid/edge, `credential_mint`/`credential_redeem`/`credential_resolve` valid);
+contract-harness FIXMAP extended to 13 (the two 2026-12-08 fixtures), count
+assertions updated to 24 schemas / 13 mapped fixtures.
 
 ## 4. Wire rules (INTER_SERVICE_CONTRACTS §1-§3)
 
@@ -199,9 +215,8 @@ provider I/O and zero accounting touch (`services/reliability/idempotency.py:1-1
    strings (`routes.rs:1514-1532`); Python `ChatRequest` requires
    `provider_id`/`model_id` UUIDs (`api/gateway/schemas.py:12-27`).
 6. **Contracts without an index file** — `docs/migration/contracts/` contains
-   16 schemas and `fixtures/`, no index/README. Endpoints without any schema:
-   `credential-mint`, `credential/redeem`, `spend-snapshot`, `provider-entry`,
-   `summarize`, `probe` (§2).
+   24 schemas and `fixtures/`, no index/README. Endpoints still without any schema:
+   `provider-entry`, `summarize` (§2).
 7. **Proposal-only contracts** — credential delivery (§17) and generation
    lifecycle (§18) are explicitly NOT implemented
    (`INTER_SERVICE_CONTRACTS.md:194,210`; `ADR-11.md:1`, `ADR-12.md:1`).

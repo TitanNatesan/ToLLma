@@ -15,10 +15,10 @@ import asyncio
 
 import pytest
 
-from tollms.services.gateway import caching
-from tollms.services.gateway.adapters.base import ChatMessage
-from tollms.services.gateway.adapters import bedrock as bedrock_mod
-from tollms.services.gateway.adapters.bedrock import BedrockAdapter
+from tollms.services.adapters import caching
+from tollms.services.adapters.base import ChatMessage
+from tollms.services.adapters import bedrock as bedrock_mod
+from tollms.services.adapters.bedrock import BedrockAdapter
 
 MODEL = "anthropic.claude-haiku-4-5-20251001-v1:0"
 RESOLVED = "us.anthropic.claude-haiku-4-5-20251001-v1:0"

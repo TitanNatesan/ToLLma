@@ -8,7 +8,7 @@ visibility loggers.
 import inspect
 import logging
 
-import tollms.main as app_main
+import apps.platform_app.main as app_main
 from tollms.services.cache import keys as cache_keys
 from tollms.services.clients import platform as platform_client
 from tollms.services.clients import workspace as workspace_client
@@ -100,7 +100,7 @@ def test_visibility_loggers_exist_and_callable(caplog):
     """Startup ownership line names both schedulers + the replica policy."""
     assert callable(app_main.log_scheduler_ownership)
     assert callable(app_main.log_seam_visibility)
-    with caplog.at_level(logging.INFO, logger="tollms.main"):
+    with caplog.at_level(logging.INFO, logger="apps.platform_app.main"):
         app_main.log_scheduler_ownership()
     text = caplog.text
     assert "model-repository-sync" in text
@@ -112,7 +112,7 @@ def test_seam_visibility_logs_effective_mode_per_service(caplog, monkeypatch):
     """Seam line resolves same-process vs http-cut per service (all unset)."""
     for var in _SEAM_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
-    with caplog.at_level(logging.INFO, logger="tollms.main"):
+    with caplog.at_level(logging.INFO, logger="apps.platform_app.main"):
         app_main.log_seam_visibility()
     text = caplog.text
     assert "seam" in text.lower()
@@ -125,7 +125,7 @@ def test_seam_visibility_warns_on_cutover_only_urls(caplog, monkeypatch):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("PLATFORM_BASE_URL", "http://platform:8000")
     monkeypatch.setenv("WORKSPACE_BASE_URL", "http://workspace:8000")
-    with caplog.at_level(logging.INFO, logger="tollms.main"):
+    with caplog.at_level(logging.INFO, logger="apps.platform_app.main"):
         app_main.log_seam_visibility()
     warnings = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
     assert any("check_pools" in w and "CUTOVER" in w for w in warnings), (

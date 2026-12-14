@@ -583,8 +583,8 @@ async def run_prompt_test(
     from tollms.api.keys import service as key_service
     from tollms.api.models.service import get_model
     from tollms.models.registered_model import CHAT_ENDPOINTS
-    from tollms.services.gateway.adapters.base import ChatMessage
-    from tollms.services.gateway import dispatch as dispatch_engine
+    from tollms.services.adapters.base import ChatMessage
+    from tollms.services.adapters import dispatch as dispatch_engine
     from tollms.services.gateway.costing import UsageTokens, calculate, prices_for_model
     from tollms.services.model_repository.lookup import find_for_model
     from tollms.services.observability.spans import resolve_trace_id

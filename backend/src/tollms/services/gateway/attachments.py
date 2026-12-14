@@ -335,6 +335,8 @@ async def transcribe_audio(
 
     url = safe_join(base_url, "/audio/transcriptions")
     files = {"file": (filename, data, content_type or "audio/mpeg")}
+    from tollms.services.provider_health import sanitize_validation_message
+
     try:
         async with httpx.AsyncClient(transport=transport, timeout=180.0) as client:
             r = await client.post(
@@ -345,10 +347,16 @@ async def transcribe_audio(
             )
     except Exception as e:
         logger.exception("transcription request failed")
-        raise ProviderError(f"transcription request failed: {e}") from e
+        raise ProviderError(
+            sanitize_validation_message(f"transcription request failed: {e}")
+            or "transcription request failed"
+        ) from e
     if r.status_code >= 400:
-        logger.warning("transcription rejected (%s): %s", r.status_code, r.text[:200])
-        raise ProviderError(f"transcription failed ({r.status_code}): {r.text[:200]}")
+        logger.warning("transcription rejected (%s): %s", r.status_code, sanitize_validation_message(r.text[:200]))
+        raise ProviderError(
+            sanitize_validation_message(f"transcription failed ({r.status_code}): {r.text[:200]}")
+            or f"transcription failed ({r.status_code})"
+        )
     try:
         text = (r.json().get("text") or "").strip()
     except Exception as e:

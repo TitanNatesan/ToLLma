@@ -10,7 +10,7 @@ import uuid
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from tollms.main import app
+from apps.platform_app.main import app
 
 import tollms.models.conversation  # noqa: F401 — register tables
 import tollms.models.legal  # noqa: F401

@@ -2,14 +2,16 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "GenerationLifecycle",
   "type": "object",
-  "description": "Generation events. created fields from GenerationSpec scalars (services/generation.py:59); terminal usage/cost keys from _terminal_payload (generation.py:857). generation_id == message id; exactly-once finalize (see ADR-12).",
+  "description": "Generation events. created fields from GenerationSpec scalars (services/generation/__init__.py); terminal usage/cost keys from _terminal_payload (services/generation/finalize.py); cancel poll cadence CANCEL_POLL_EVERY_CHUNKS=25 (services/generation/driver.py). generation_id == message id; exactly-once finalize (see ADR-12). W3-04 initial state: RUNNING on chat path (stream_service.py:383-389); QUEUED exists in enum/sweep only, RUNNING frozen as chat-create state. Cancel is two-phase/best-effort: optimistic CANCELLED return + async finalize; in-process cancel event + best-effort Valkey flag polled every 25 chunks; in-flight chunks may persist; Valkey-outage flag read is false. W3-06 sweep (startup/shutdown): QUEUED/RUNNING->FAILED with reason; bulk, no idempotency check; owner rule S4 owns rows post-split, S1/Rust must not sweep, Rust never opens PG. Ledger-append target=messages is the row write; lifecycle-events are the rich event stream (row write vs rich events). W3-05 reattach/snapshot (see reattach variant): subscribe/snapshot gapless via current_buffer + subscriber registry with terminal-backfill; ADR-12 buffer-window-bounds stays open (documented, not invented). W3-03 split: completed=success/failed-outcome terminal, cancelled=client-cancel terminal, failed=explicit failure variant (completed{status:FAILED} convention also accepted).",
   "properties": {
     "event": {
       "type": "string",
       "enum": [
         "created",
         "completed",
-        "cancelled"
+        "cancelled",
+        "failed",
+        "reattach"
       ]
     }
   },
@@ -21,6 +23,7 @@
         },
         "payload": {
           "type": "object",
+          "description": "W3-02 idempotency: same client_key adopt; fingerprint mismatch on same key -> 409; same fingerprint under different key (cross-key reuse) -> 409; lookup by client_key. Sources: stream_service.py:347-365, _shared.py:924-963, router.py:117-121. client_key/idempotency_key/fingerprint are optional and additive; required envelope unchanged.",
           "properties": {
             "generation_id": {
               "type": "string",
@@ -105,6 +108,18 @@
             "cache_write_price": {
               "type": "string",
               "pattern": "^\\d+(\\.\\d+)?$"
+            },
+            "client_key": {
+              "type": "string",
+              "description": "W3-02 optional idempotency client key; same-key adopt, lookup by client_key (stream_service.py:347-365, router.py:117-121)."
+            },
+            "idempotency_key": {
+              "type": "string",
+              "description": "W3-02 optional idempotency key alias; same-key adopt semantics (_shared.py:924-963)."
+            },
+            "fingerprint": {
+              "type": "object",
+              "description": "W3-02 optional request fingerprint; mismatch on same key -> 409, cross-key reuse -> 409 (_shared.py:924-963)."
             }
           },
           "required": [
@@ -127,6 +142,7 @@
         },
         "payload": {
           "type": "object",
+          "description": "W3-03 completed=success/failed-outcome terminal (completed{status:FAILED} convention also accepted); distinct from cancelled=client-cancel terminal. attachments[] carries persisted artifact refs (finalize.py:69-93).",
           "properties": {
             "generation_id": {
               "type": "string",
@@ -328,6 +344,16 @@
             },
             "priced": {
               "type": "boolean"
+            },
+            "attachments": {
+              "type": "array",
+              "description": "W3-03 optional persisted artifact refs on terminal payloads (finalize.py:69-93).",
+              "items": {
+                "type": [
+                  "string",
+                  "object"
+                ]
+              }
             }
           },
           "required": [
@@ -354,6 +380,7 @@
         },
         "payload": {
           "type": "object",
+          "description": "W3-03 cancelled=client-cancel terminal (best-effort two-phase cancel; in-flight chunks may persist); distinct from completed=success/failed-outcome. attachments[] carries persisted artifact refs (finalize.py:69-93).",
           "properties": {
             "generation_id": {
               "type": "string",
@@ -555,6 +582,16 @@
             },
             "priced": {
               "type": "boolean"
+            },
+            "attachments": {
+              "type": "array",
+              "description": "W3-03 optional persisted artifact refs on terminal payloads (finalize.py:69-93).",
+              "items": {
+                "type": [
+                  "string",
+                  "object"
+                ]
+              }
             }
           },
           "required": [
@@ -565,6 +602,289 @@
             "usage",
             "cost",
             "usage_estimated"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "event",
+        "payload"
+      ]
+    },
+    {
+      "properties": {
+        "event": {
+          "const": "failed"
+        },
+        "payload": {
+          "type": "object",
+          "description": "W3-03 failed=explicit failure terminal variant; equivalent to completed{status:FAILED} convention. event:failed is canonical for new producers; completed{status:FAILED} accepted-for-read. Scope: driver failures only; sweep-originated failures without usage/cost are out of scope for the failed event (sweep reconciliation stays a separate concern). attachments[] carries persisted artifact refs (finalize.py:69-93).",
+          "properties": {
+            "generation_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "conversation_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "user_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
+            "provider_type": {
+              "type": "string"
+            },
+            "model_label": {
+              "type": "string"
+            },
+            "provider_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
+            "model_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
+            "org_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
+            "api_key_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
+            "run_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
+            "is_regeneration": {
+              "type": "boolean"
+            },
+            "session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "input_price": {
+              "type": "string",
+              "pattern": "^\\d+(\\.\\d+)?$"
+            },
+            "output_price": {
+              "type": "string",
+              "pattern": "^\\d+(\\.\\d+)?$"
+            },
+            "cache_read_price": {
+              "type": "string",
+              "pattern": "^\\d+(\\.\\d+)?$"
+            },
+            "cache_write_price": {
+              "type": "string",
+              "pattern": "^\\d+(\\.\\d+)?$"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "COMPLETED",
+                "CANCELLED",
+                "FAILED"
+              ]
+            },
+            "usage": {
+              "type": "object",
+              "properties": {
+                "prompt_tokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "completion_tokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "total_tokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "cache_read_tokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "cache_write_tokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "reasoning_tokens": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "cache_read_tokens",
+                "cache_write_tokens",
+                "completion_tokens",
+                "prompt_tokens",
+                "reasoning_tokens",
+                "total_tokens"
+              ],
+              "additionalProperties": false
+            },
+            "cost": {
+              "type": "object",
+              "properties": {
+                "input_cost": {
+                  "type": "string",
+                  "pattern": "^\\d+(\\.\\d+)?$"
+                },
+                "output_cost": {
+                  "type": "string",
+                  "pattern": "^\\d+(\\.\\d+)?$"
+                },
+                "total_cost": {
+                  "type": "string",
+                  "pattern": "^\\d+(\\.\\d+)?$"
+                },
+                "cache_read_cost": {
+                  "type": "string",
+                  "pattern": "^\\d+(\\.\\d+)?$"
+                },
+                "cache_write_cost": {
+                  "type": "string",
+                  "pattern": "^\\d+(\\.\\d+)?$"
+                },
+                "reasoning_cost": {
+                  "type": "string",
+                  "pattern": "^\\d+(\\.\\d+)?$"
+                }
+              },
+              "required": [
+                "cache_read_cost",
+                "cache_write_cost",
+                "input_cost",
+                "output_cost",
+                "reasoning_cost",
+                "total_cost"
+              ],
+              "additionalProperties": false
+            },
+            "usage_estimated": {
+              "type": "boolean"
+            },
+            "latency_ms": {
+              "type": "number"
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "error_code": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "finish_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pricing_version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "priced": {
+              "type": "boolean"
+            },
+            "attachments": {
+              "type": "array",
+              "description": "W3-03 optional persisted artifact refs on terminal payloads (finalize.py:69-93).",
+              "items": {
+                "type": [
+                  "string",
+                  "object"
+                ]
+              }
+            }
+          },
+          "required": [
+            "generation_id",
+            "conversation_id",
+            "request_id",
+            "status",
+            "usage",
+            "cost",
+            "usage_estimated"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "event",
+        "payload"
+      ]
+    },
+    {
+      "properties": {
+        "event": {
+          "const": "reattach"
+        },
+        "payload": {
+          "type": "object",
+          "description": "W3-05 reattach/snapshot: subscribe/snapshot gapless via current_buffer + subscriber registry with terminal-backfill; optional snapshot/offset/buffer-window resume hints; ADR-12 buffer-window-bounds stays open (documented, not invented).",
+          "properties": {
+            "generation_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "conversation_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Optional resume offset hint; bounds open per ADR-12 buffer-window-bounds."
+            },
+            "snapshot": {
+              "type": "object",
+              "description": "Optional snapshot blob hint for gapless resubscribe."
+            },
+            "buffer_window": {
+              "type": "object",
+              "description": "Optional buffer-window hint; bounds open per ADR-12 buffer-window-bounds, not invented here."
+            }
+          },
+          "required": [
+            "generation_id"
           ],
           "additionalProperties": false
         }

@@ -34,10 +34,8 @@ jobs:
         run: cp .env.example .env
       - name: Validate default profile
         run: docker compose config > /dev/null
-      - name: Validate rust-gateway profile
-        run: docker compose --profile rust-gateway config > /dev/null
 
-  rust-gateway:
+  gateway:
     name: Rust gateway (test, clippy, fmt)
     runs-on: ubuntu-latest
     defaults:

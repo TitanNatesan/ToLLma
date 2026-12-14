@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ModelEntry",
   "type": "object",
-  "description": "S4->S1 GET /internal/v1/model-entry body. Fields from AIModel (models/registered_model.py:107) merged with repository intelligence (services/model_repository/lookup.py:203 suggest_payload, per-token scaled x1M).",
+  "description": "S4->S1 model-entry body. POST /internal/v1/model-entry is canonical (scoped user_id/org_ids, unknown-or-invisible model -> 404 NOT_FOUND, org_ids without user_id -> 422; response is this entry plus the additive pricing/pricing_pin/supports_prompt_caching envelope, model_entry_post.schema.json). GET /internal/v1/model-entry is a deprecated alias, byte-exact to this file (unscoped global lookup, 422-on-unknown). Fields from AIModel (models/registered_model.py:107) merged with repository intelligence (services/model_repository/lookup.py:203 suggest_payload, per-token scaled x1M).",
   "properties": {
     "model_id": {
       "type": "string"

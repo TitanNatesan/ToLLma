@@ -7,7 +7,7 @@ import uuid
 
 from fastapi.testclient import TestClient
 
-from tollms.main import app
+from apps.platform_app.main import app
 
 ORG = "/api/v1/orgs"
 

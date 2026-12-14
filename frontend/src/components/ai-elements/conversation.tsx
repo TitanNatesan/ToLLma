@@ -113,6 +113,11 @@ export const ConversationContent = ({ className, ...props }: ConversationContent
       // working with no visual change.
       "[&>*]:[content-visibility:auto]",
       "[&>*]:[contain-intrinsic-size:auto_320px]",
+      // Terminal message is always measured exactly (no size estimate),
+      // so stick-to-bottom settles with scrollHeight gap <5px. The
+      // :last-child selector beats the rule above regardless of order.
+      "[&>*:last-child]:[content-visibility:visible]",
+      "[&>*:last-child]:[contain-intrinsic-size:none]",
       className,
     )}
     {...props}

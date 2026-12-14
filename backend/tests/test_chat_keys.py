@@ -13,7 +13,7 @@ from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.gateway import service as gateway_service
 from tollms.api.keys.service import ensure_primary_key, sync_primary_model
 from tollms.core.exceptions import ForbiddenError, NotFoundError, ValidationError
-from tollms.main import app
+from apps.platform_app.main import app
 from tollms.models.api_key import ApiKey, ApiKeyModelPermission
 from tollms.models.message import Message, Role
 from tollms.models.message_history import GenerationRun

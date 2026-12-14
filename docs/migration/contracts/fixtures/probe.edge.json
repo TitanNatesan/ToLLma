@@ -1,0 +1,1 @@
+{"provider_type":"OPENAI","credential_ref":{"ref":"vault:s3-cred:0123456789abcdef0123456789abcdef","expires_at":"2026-12-12T00:01:00+00:00"},"service_identity":"gateway/0.1.0"}

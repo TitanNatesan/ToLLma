@@ -487,9 +487,9 @@ def _maybe_await(value: Any) -> Any:
 def build_gateway_model_call(provider: Any, model: Any,
                              credentials: dict | None = None) -> Callable:
     """Default model seam: the EXISTING gateway, never a second engine."""
-    from tollms.services.gateway import dispatch
-    from tollms.services.gateway.adapters.base import ChatMessage
-    from tollms.services.gateway.factory import build_adapter
+    from tollms.services.adapters import dispatch
+    from tollms.services.adapters.base import ChatMessage
+    from tollms.services.adapters.factory import build_adapter
 
     async def _call(messages: list[dict],
                     tools: list[dict] | None = None) -> dict:

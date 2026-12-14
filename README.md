@@ -75,7 +75,7 @@ Any OpenAI-compatible base URL works as `CUSTOM` (LiteLLM, Ollama, vLLM, OpenWeb
 
 ## Installation
 
-Requirements: Docker Engine (Linux native daemon), host ports 3000 (UI), 8000 (platform API), 8101 (gateway), 8102 (provider runtime), 8001 (Laya), 5432 (Postgres), 6379 (Valkey) free — plus 8103 only with the shadow Rust gateway profile.
+Requirements: Docker Engine (Linux native daemon), host ports 3000 (UI), 8000 (platform API), 8101 (Rust gateway), 8102 (provider runtime), 8001 (Laya), 5432 (Postgres), 6379 (Valkey), 8103 (Python legacy fallback) free.
 
 ```bash
 cp .env.example .env
@@ -102,7 +102,7 @@ See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for the full workflow.
 
 ## Docker Setup
 
-Services (default profile): `postgres` (PostgreSQL 17), `valkey` (Valkey 8 cache), `qdrant` (vectors), `embd`/`tei`/`ocr`/`laya` (local inference), `migrate` (one-shot schema), `gateway-python-legacy` (edge :8101), `provider-runtime` (:8102), `platform-workspace` (:8000). Profile-gated: `backend` + `frontend` (monolith rollback), `gateway-rs` (Rust shadow :8103). Key rules:
+Services (default profile): `postgres` (PostgreSQL 17), `valkey` (Valkey 8 cache), `qdrant` (vectors), `embd`/`tei`/`ocr`/`laya` (local inference), `migrate` (one-shot schema), `gateway` (edge :8101), `gateway-python-legacy` (fallback :8103), `provider-runtime` (:8102), `platform-workspace` (:8000). Profile-gated: `backend` + `frontend` (monolith rollback). Key rules:
 
 - Container-to-container traffic uses service names (e.g. `BACKEND_URL=http://backend:8000`).
 - Browser-to-backend uses host-mapped ports (e.g. `NEXT_PUBLIC_API_URL=http://localhost:8000`).
@@ -114,7 +114,7 @@ Services (default profile): `postgres` (PostgreSQL 17), `valkey` (Valkey 8 cache
 |---|---|
 | Project | `PROJECT_NAME`, `PROJECT_DESCRIPTION`, `ENVIRONMENT`, `DEBUG` |
 | Frontend | `FRONTEND_PORT`, `NEXT_PUBLIC_API_URL`, `BACKEND_URL`, `NEXT_PUBLIC_APP_NAME` |
-| Backend | `BACKEND_PORT`, `API_V1_PREFIX`, `SECRET_KEY`, `BACKEND_CORS_ORIGINS` |
+| Backend | `BACKEND_PORT`, `SECRET_KEY`, `BACKEND_CORS_ORIGINS` |
 | Postgres | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT` |
 | Cache | `VALKEY_*`, `CACHE_ENABLED` |
 | Auth | JWT/session settings, `GOOGLE_*` OAuth, `FRONTEND_URL`, `SMTP_*` email, password-reset and verification knobs |

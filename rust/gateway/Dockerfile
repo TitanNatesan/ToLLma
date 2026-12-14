@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Rust gateway image. Build context: rust/gateway
-#   docker build -t tollms-gateway-rs:dev rust/gateway
+#   docker build -t tollms-gateway:dev rust/gateway
 # Reproducible via pinned minor base tags; digest pinning is a follow-up.
 
 FROM rust:1.100-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder

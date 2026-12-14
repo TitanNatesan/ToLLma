@@ -26,7 +26,7 @@ from tollms.core.exceptions import ApplicationException, ErrorCode, NotFoundErro
 from tollms.models.provider import Provider
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.manager import get_manager
-from tollms.services.gateway.factory import build_adapter
+from tollms.services.adapters.factory import build_adapter
 from tollms.services.observability.events import emit
 from tollms.services.orgs.membership import list_active_org_ids
 from tollms.services.provider_health import check_provider

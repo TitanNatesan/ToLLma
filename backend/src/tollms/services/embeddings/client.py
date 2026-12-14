@@ -17,6 +17,7 @@ import httpx
 import logging
 
 from tollms.core.config import get_settings
+from tollms.services.clients.transport import pooled_client
 from tollms.services.embeddings.errors import (
     EmbeddingKind,
     EmbeddingModelNotFoundError,
@@ -71,10 +72,16 @@ class EmbdClient:
         return {"Authorization": f"Bearer {self._token}"} if self._token else {}
 
     async def _get(self, path: str) -> Any:
-        async with httpx.AsyncClient(
-            transport=self._transport, timeout=self._timeout,
-        ) as client:
-            r = await client.get(f"{self._base_url}{path}", headers=self._headers())
+        if self._transport is not None:
+            # Test-only path: MockTransport injection (tester-owned tests).
+            async with httpx.AsyncClient(
+                transport=self._transport, timeout=self._timeout,
+            ) as client:
+                r = await client.get(f"{self._base_url}{path}", headers=self._headers())
+        else:
+            r = await pooled_client().get(
+                f"{self._base_url}{path}", headers=self._headers(), timeout=self._timeout
+            )
         if r.status_code == 401:
             raise EmbeddingModelUnavailableError("embd internal auth rejected (401)")
         if r.status_code >= 400:
@@ -88,12 +95,19 @@ class EmbdClient:
     async def _post(self, path: str, payload: dict[str, Any],
                     model_key: str) -> dict:
         try:
-            async with httpx.AsyncClient(
-                transport=self._transport, timeout=self._timeout,
-            ) as client:
-                r = await client.post(
+            if self._transport is not None:
+                # Test-only path: MockTransport injection (tester-owned tests).
+                async with httpx.AsyncClient(
+                    transport=self._transport, timeout=self._timeout,
+                ) as client:
+                    r = await client.post(
+                        f"{self._base_url}{path}",
+                        json=payload, headers=self._headers(),
+                    )
+            else:
+                r = await pooled_client().post(
                     f"{self._base_url}{path}",
-                    json=payload, headers=self._headers(),
+                    json=payload, headers=self._headers(), timeout=self._timeout,
                 )
         except Exception as exc:
             raise normalize_embedding_error(exc) from exc
@@ -136,12 +150,19 @@ class EmbdClient:
         if instruction is not None:
             body["instruction"] = instruction
         try:
-            async with httpx.AsyncClient(
-                transport=self._transport, timeout=self._timeout,
-            ) as client:
-                r = await client.post(
+            if self._transport is not None:
+                # Test-only path: MockTransport injection (tester-owned tests).
+                async with httpx.AsyncClient(
+                    transport=self._transport, timeout=self._timeout,
+                ) as client:
+                    r = await client.post(
+                        f"{self._base_url}/v1/embed-image",
+                        json=body, headers=self._headers(),
+                    )
+            else:
+                r = await pooled_client().post(
                     f"{self._base_url}/v1/embed-image",
-                    json=body, headers=self._headers(),
+                    json=body, headers=self._headers(), timeout=self._timeout,
                 )
         except Exception as exc:
             raise normalize_embedding_error(exc) from exc
@@ -204,12 +225,19 @@ class EmbdClient:
 
     async def _admin_post(self, path: str, payload: dict[str, Any]) -> Any:
         try:
-            async with httpx.AsyncClient(
-                transport=self._transport, timeout=self._timeout,
-            ) as client:
-                r = await client.post(
+            if self._transport is not None:
+                # Test-only path: MockTransport injection (tester-owned tests).
+                async with httpx.AsyncClient(
+                    transport=self._transport, timeout=self._timeout,
+                ) as client:
+                    r = await client.post(
+                        f"{self._base_url}{path}",
+                        json=payload, headers=self._headers(),
+                    )
+            else:
+                r = await pooled_client().post(
                     f"{self._base_url}{path}",
-                    json=payload, headers=self._headers(),
+                    json=payload, headers=self._headers(), timeout=self._timeout,
                 )
         except Exception as exc:
             raise normalize_embedding_error(exc) from exc

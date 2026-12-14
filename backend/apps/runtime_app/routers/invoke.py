@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from tollms.core.exceptions import ModelUnavailableError, ValidationError
 from tollms.models.registered_model import CHAT_ENDPOINTS
-from tollms.services.gateway.dispatch import call_endpoint
+from tollms.services.adapters.dispatch import call_endpoint
 from tollms.services.reliability import breaker as _breaker
 
 from apps.runtime_app import auth as _auth

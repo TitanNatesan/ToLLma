@@ -1,8 +1,11 @@
 """BE-09 local resolve: LocalCredentialProvider + platform resolve route.
 
-Hermetic: fake session factory for the provider row, httpx.MockTransport
-for the HTTP branch (injectable ``http_client``). No TEST DB, no Valkey,
-no network, no real secrets (canned sentinel material only).
+HTTP-only since the broker cutover (REQ-P0-01): ``provider:<uuid>`` refs
+resolve via HTTP POST /internal/v1/credential/resolve (PLATFORM_BASE_URL
+required, fail-closed 503 when unset). Hermetic: injectable ``http_client``
+(httpx.MockTransport); the constructor-compat session_factory is retained
+but unused. No TEST DB, no Valkey, no network, no real secrets (canned
+sentinel material only).
 """
 import asyncio
 import json
@@ -91,7 +94,8 @@ def _local_broker(handler):
 
 
 def _auth():
-    return {"Authorization": f"Bearer {TEST_TOKEN}"}
+    return {"Authorization": f"Bearer {TEST_TOKEN}",
+            "X-Service-Name": "provider-runtime"}
 
 
 @pytest.fixture()
@@ -181,6 +185,11 @@ def test_local_http_sends_service_auth():
     broker = _local_broker(handler)
     asyncio.run(broker.resolve(_local_ref(), request_id="r", purpose="p"))
     assert seen[0].get("authorization") == "Bearer tok"
+    # M1 wire-identity pin: resolve path must identify as provider-runtime
+    # with a version present (mirrors the redeem-path pin in
+    # test_credential_broker_http.py).
+    assert seen[0].get("x-service-name") == "provider-runtime", seen[0]
+    assert seen[0].get("x-service-version"), seen[0]
 
 
 def test_local_http_unreachable_fail_closed():
@@ -214,14 +223,22 @@ def test_local_rejects_malformed_uuid():
 
 # --- LocalCredentialProvider same-process seam ------------------------------
 
-def test_same_process_resolves_via_platform_seam(monkeypatch):
-    import tollms.services.provider_health as provider_health_mod
+def test_same_process_resolves_via_platform_seam():
+    """HTTP-only seam: platform resolve roundtrip over HTTP.
 
-    monkeypatch.setattr(
-        provider_health_mod, "decrypted_credentials",
-        lambda provider: {"api_key": SECRET_SENTINEL},
-    )
-    broker = LocalCredentialProvider(session_factory=_sessions(_provider()))
+    Cutover semantics: the row read + canonical decrypt live platform-side;
+    the runtime surfaces HTTP material verbatim. Constructor-compat:
+    session_factory retained but unused (no DB runtime-side).
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"credentials": {"api_key": SECRET_SENTINEL},
+                  "provider_type": "OPENAI", "provider_id": PID_OK},
+        )
+
+    broker = _local_broker(handler)
     resolved = asyncio.run(broker.resolve(_local_ref(), request_id="r", purpose="p"))
     assert isinstance(resolved, ResolvedCredentials)
     assert resolved.credentials == {"api_key": SECRET_SENTINEL}
@@ -230,12 +247,20 @@ def test_same_process_resolves_via_platform_seam(monkeypatch):
 
 
 def test_same_process_unknown_provider_404():
-    broker = LocalCredentialProvider(session_factory=_sessions(None))
+    """Unknown provider is a server 404 over HTTP (session seam unused, even None)."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"detail": "missing"})
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.AsyncClient(transport=transport, base_url="http://platform")
+    broker = LocalCredentialProvider(
+        session_factory=_sessions(None), platform_base_url="http://platform",
+        service_token="tok", http_client=client,
+    )
     with pytest.raises(NotFoundError):
         asyncio.run(broker.resolve(_local_ref(), request_id="r", purpose="p"))
 
-
-# --- resolve route (redeem-style) --------------------------------------------
 
 def test_resolve_route_returns_material(resolve_client):
     resp = resolve_client.post(
@@ -261,6 +286,16 @@ def test_resolve_route_unknown_provider_404(resolve_client):
     assert resp.status_code == 404, resp.text
     assert resp.json()["error"]["code"] == "NOT_FOUND"
     assert "credentials" not in resp.json()
+    # Gate-first ordering is intentional: without a provider-runtime identity
+    # the same unknown-provider payload is 403 (gate) before 404 (lookup).
+    no_svc = {"Authorization": f"Bearer {TEST_TOKEN}"}
+    denied = resolve_client.post(
+        RESOLVE_PATH,
+        json={"provider_id": str(uuid.uuid4()), "request_id": "r",
+              "purpose": "p"},
+        headers=no_svc,
+    )
+    assert denied.status_code == 403, denied.text
 
 
 def test_resolve_route_no_material_in_logs(resolve_client, caplog):
@@ -284,6 +319,45 @@ def test_resolve_route_auth_matrix(resolve_client, monkeypatch):
         RESOLVE_PATH, json=payload, headers={"Authorization": "Bearer wrong"},
     )
     assert bad.status_code == 401
+    # N-01 gate: valid token but missing/unknown/wrong-service identity -> 403
+    # (gate fires before the provider lookup, so unknown-provider + no
+    # identity is 403-before-404 by design).
+    good_no_svc = {"Authorization": f"Bearer {TEST_TOKEN}"}
+    r = resolve_client.post(RESOLVE_PATH, json=payload, headers=good_no_svc)
+    assert r.status_code == 403, r.text
+    assert r.json()["error"]["code"] == "FORBIDDEN"
+    evil = {"Authorization": f"Bearer {TEST_TOKEN}",
+            "X-Service-Name": "evil/9.9"}
+    assert resolve_client.post(
+        RESOLVE_PATH, json=payload, headers=evil).status_code == 403
+    gw = {"Authorization": f"Bearer {TEST_TOKEN}",
+          "X-Service-Name": "gateway"}
+    assert resolve_client.post(
+        RESOLVE_PATH, json=payload, headers=gw).status_code == 403
     monkeypatch.delenv("INTERNAL_SERVICE_TOKEN")
     missing = resolve_client.post(RESOLVE_PATH, json=payload, headers=_auth())
     assert missing.status_code == 503  # fail closed, never open
+
+
+def test_resolve_provider_runtime_positive_pin(resolve_client):
+    """Positive pin: provider-runtime identity resolves 200."""
+    resp = resolve_client.post(
+        RESOLVE_PATH,
+        json={"provider_id": PID_OK, "request_id": "req-positive-pin",
+              "purpose": "invoke"},
+        headers=_auth(),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["credentials"] == {"api_key": SECRET_SENTINEL}
+
+
+def test_local_unset_platform_url_fail_closed(monkeypatch):
+    """No PLATFORM_BASE_URL -> 503 fail-closed (never a local row read)."""
+    monkeypatch.delenv("PLATFORM_BASE_URL", raising=False)
+    monkeypatch.delenv("PLATFORM_WORKSPACE_BASE_URL", raising=False)
+    broker = LocalCredentialProvider(
+        session_factory=_sessions(_provider()), platform_base_url="",
+        service_token="tok",
+    )
+    with pytest.raises(ServiceUnavailableError):
+        asyncio.run(broker.resolve(_local_ref(), request_id="r", purpose="p"))

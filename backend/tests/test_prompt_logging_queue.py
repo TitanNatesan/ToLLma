@@ -167,6 +167,14 @@ def test_worker_db_down_drops_and_generation_survives(
     def _broken():
         raise RuntimeError("db down")
 
+    def _seam_down(db, **kwargs):
+        raise RuntimeError("db down")
+
+    # Seam path (enqueue_promptlog -> prompt_log_append -> capture_post commits
+    # on caller DB; queue only on seam exception): break the seam/caller path
+    # so the queue fallback engages, and break the worker factory so the
+    # fallback drops fail-open while generation still succeeds.
+    monkeypatch.setattr(capture_engine, "capture_post", _seam_down)
     promptlog_queue.configure(_broken)
 
     import asyncio

@@ -80,6 +80,7 @@ from tollms.api.conversations.internal import internal_router as summarize_inter
 from tollms.core.config import (
     effective_allowed_origins,
     ensure_internal_service_token,
+    ensure_prod_debug_off,
     ensure_prod_secrets,
     get_settings,
 )
@@ -135,9 +136,11 @@ def create_app() -> FastAPI:
     settings = get_settings()
     configure_core_ports()
     # Fail-closed boot gates (monolith mirror): prod placeholder secrets
-    # (M2) + required internal service token. Non-prod boots unchanged.
+    # (M2) + required internal service token + no debug in prod (L1).
+    # Non-prod boots unchanged.
     ensure_prod_secrets(settings)
     ensure_internal_service_token(settings)
+    ensure_prod_debug_off(settings)
     logging.basicConfig(
         level=settings.log_level,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",

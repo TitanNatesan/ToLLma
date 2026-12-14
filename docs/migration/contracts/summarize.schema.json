@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Summarize",
+  "type": "object",
+  "description": "S1->S4 POST /internal/v1/summarize 200 body (CompactResponse, api/conversations/schemas.py:189-201; handler api/conversations/internal.py:84-113). Request SummarizeRequest (internal.py:38-43): conversation_id uuid required, trigger manual|auto default manual, system_for_estimate/pending_text optional auto-only (manual ignores them, same as POST /compact). Headers X-Request-ID required and X-User-ID required service-asserted uuid from key-context (missing/blank -> 422 VALIDATION_ERROR; malformed X-User-ID -> 422; user_id=None fails closed against IDOR, internal.py:92-103). Thin wrapper over compaction compact_request/compact_conversation (two-phase: snapshot under conv lock, lock-free summarizer LLM call via the pair's own adapter, never a gateway round-trip). Auto path resolves pair + window (resolve_context_window; unknown window -> 422); nested compaction -> 422; below-threshold/oversized transcript -> 422; coverage moved mid-compact -> 409 ConflictError retryable (compaction.py:73-76). usage_before/usage_after are context-window ratios (tokens/window floats), NOT money. No money fields on this wire. Money elsewhere is Decimal-as-string per-1M on the wire; micro-USD integers stay Valkey-internal (services/gateway/limits.py:17-19); null means unknown/unpriced, never zero (services/gateway/costing.py:37-46). Auth require_internal_auth (401; 503 when INTERNAL_SERVICE_TOKEN unset).",
+  "properties": {
+    "status": {
+      "type": "string",
+      "description": "Compaction result status; completed on success."
+    },
+    "summary_message_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "tokens_before": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "tokens_after": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "context_window": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "usage_before": {
+      "type": "number",
+      "minimum": 0,
+      "description": "tokens_before/window ratio, NOT money."
+    },
+    "usage_after": {
+      "type": "number",
+      "minimum": 0,
+      "description": "tokens_after/window ratio, NOT money."
+    },
+    "coverage_through_message_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "trigger": {
+      "type": "string",
+      "enum": [
+        "manual",
+        "auto"
+      ]
+    }
+  },
+  "required": [
+    "status",
+    "summary_message_id",
+    "tokens_before",
+    "tokens_after",
+    "context_window",
+    "usage_before",
+    "usage_after",
+    "coverage_through_message_id",
+    "trigger"
+  ],
+  "additionalProperties": false
+}

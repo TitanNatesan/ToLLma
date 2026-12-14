@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from tollms.core.config import get_settings
+from tollms.services.clients.transport import pooled_client
 from tollms.core.exceptions import (
     ModelNotFoundError,
     ModelUnavailableError,
@@ -51,10 +52,16 @@ class OcrClient:
 
     async def _get(self, path: str) -> Any:
         try:
-            async with httpx.AsyncClient(
-                transport=self._transport, timeout=self._timeout,
-            ) as client:
-                r = await client.get(f"{self._base_url}{path}", headers=self._headers())
+            if self._transport is not None:
+                # Test-only path: MockTransport injection (tester-owned tests).
+                async with httpx.AsyncClient(
+                    transport=self._transport, timeout=self._timeout,
+                ) as client:
+                    r = await client.get(f"{self._base_url}{path}", headers=self._headers())
+            else:
+                r = await pooled_client().get(
+                    f"{self._base_url}{path}", headers=self._headers(), timeout=self._timeout
+                )
         except Exception as exc:
             raise classify_provider_failure(exc) from exc
         if r.status_code == 401:
@@ -78,11 +85,18 @@ class OcrClient:
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         try:
-            async with httpx.AsyncClient(
-                transport=self._transport, timeout=self._timeout,
-            ) as client:
-                r = await client.post(f"{self._base_url}/v1/extract",
-                                      json={"documents": documents}, headers=headers)
+            if self._transport is not None:
+                # Test-only path: MockTransport injection (tester-owned tests).
+                async with httpx.AsyncClient(
+                    transport=self._transport, timeout=self._timeout,
+                ) as client:
+                    r = await client.post(f"{self._base_url}/v1/extract",
+                                          json={"documents": documents}, headers=headers)
+            else:
+                r = await pooled_client().post(
+                    f"{self._base_url}/v1/extract",
+                    json={"documents": documents}, headers=headers, timeout=self._timeout,
+                )
         except Exception as exc:
             raise classify_provider_failure(exc) from exc
         if r.status_code == 404:

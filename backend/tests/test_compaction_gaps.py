@@ -27,7 +27,7 @@ from tollms.api.gateway import service as gateway_service
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.core.exceptions import ConflictError, ValidationError
 from tollms.models.message import Message, MessageStatus, Role
-from tollms.services.gateway.adapters.base import ChatMessage
+from tollms.services.adapters.base import ChatMessage
 
 WINDOW = 2000  # shared small window: manual 20% = 400 tokens, auto 80% = 1600
 

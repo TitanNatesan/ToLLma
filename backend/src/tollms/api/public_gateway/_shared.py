@@ -9,19 +9,17 @@ Same-package ONLY; cross-domain private imports stay banned.
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import inspect
 import json
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from sqlalchemy.orm import Session
 
 from tollms.core.exceptions import (
@@ -33,14 +31,13 @@ from tollms.core.exceptions import (
     ValidationError,
     classify_provider_failure,
 )
+from tollms.core.sessions import client_meta as _request_client_meta
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
 from tollms.services.api_keys.keys import KeyContext
-from tollms.services.gateway.adapters.base import (
+from tollms.services.adapters.base import (
     BaseProviderAdapter,
     ChatResult,
-    StreamChunk,
-    _accumulate_tool_call,
 )
 from tollms.services.gateway.costing import (
     CostBreakdown,
@@ -51,10 +48,13 @@ from tollms.services.gateway.costing import (
 )
 from tollms.services.gateway import key_policy
 from tollms.services.gateway import key_policy as key_policy_engine
-from tollms.services.gateway.factory import build_adapter
+# Canonical key-auth home (PY-01); re-exported here so the media router
+# keeps one same-package import surface (same object, no behavior change).
+from tollms.services.gateway.auth import api_key_required as api_key_required
+from tollms.services.adapters.factory import build_adapter
 from tollms.services.gateway.limits import LimitsDecision, check_request, record_usage as record_usage
 from tollms.services.gateway.model_resolution import ResolvedModel, resolve_model
-from tollms.services.gateway.unified import UnifiedRequest
+from tollms.services.adapters.unified import UnifiedRequest
 from tollms.services.provider_credentials import decrypted_credentials, request_revalidation
 from tollms.services.cost_estimator import (
     estimate_image_cost,
@@ -63,7 +63,6 @@ from tollms.services.cost_estimator import (
 from tollms.services.clients import provider_runtime as provider_runtime_client
 from tollms.services.clients import platform as platform_client
 from tollms.services.clients import workspace as workspace_client
-from tollms.services.reliability import breaker as reliability
 from tollms.services.reliability import idempotency as idem_store
 from tollms.services.observability.events import emit, incr_counter
 from tollms.services.tokens import estimate_tokens
@@ -91,14 +90,11 @@ log_request = platform_client.append_api_log
 MEDIA_IDEM_MAX_BYTES = _idem_mod.MEDIA_IDEM_MAX_BYTES
 _STATUS_CODES = _idem_mod._STATUS_CODES
 _idem_fingerprint = _idem_mod._idem_fingerprint
-_stored_chat_outcome = _idem_mod._stored_chat_outcome
 _stored_media_outcome = _idem_mod._stored_media_outcome
 _idem_complete = _idem_mod._idem_complete
 _idem_fail = _idem_mod._idem_fail
 _idem_wait = _idem_mod._idem_wait
-_rebuild_chat_outcome = _idem_mod._rebuild_chat_outcome
 _rebuild_media_outcome = _idem_mod._rebuild_media_outcome
-_ReplayAdapter = _idem_mod._ReplayAdapter
 _replay_stored = _idem_mod._replay_stored
 
 
@@ -118,23 +114,6 @@ _responses_usage_details = _accounting_mod._responses_usage_details
 # MEDIA_IDEM_MAX_BYTES/_STATUS_CODES: canonical home idempotency.py; re-exported above.
 
 @dataclass
-class ChatOutcome:
-    """One completed chat call (non-streaming)."""
-
-    request_id: str
-    model_identifier: str
-    provider_label: str
-    text: str
-    usage: UsageTokens
-    total_tokens: int
-    breakdown: CostBreakdown
-    latency_ms: float
-    estimated: bool
-    # Normalized tool calls [{"id", "name", "arguments"}] + provider stop reason.
-    tool_calls: list[dict[str, Any]] = field(default_factory=list)
-    finish_reason: str | None = None
-
-@dataclass
 class MediaOutcome:
     """One completed media generation (images/videos)."""
 
@@ -147,13 +126,6 @@ class MediaOutcome:
     cost: Decimal
     estimated: bool
     latency_ms: float
-
-@dataclass
-class StreamResult:
-    """An SSE body plus the media type the router should stream it with."""
-
-    iterator: AsyncIterator[str]
-    media_type: str = "text/event-stream"
 
 @dataclass
 class DeniedResult:
@@ -188,7 +160,19 @@ class ClientMeta:
     # Opaque cross-plane session grouping (client-supplied, never auth).
     session_key: str | None = None
 
-CHAT_ENDPOINTS = frozenset({"chat_completions", "responses", "messages"})
+def client_meta(request: Request) -> ClientMeta:
+    """Build ClientMeta from the incoming request (never trusted for auth)."""
+    info = _request_client_meta(request)
+    try:
+        session_key = (request.headers.get("x-tollma-session-key") or "")[:128] or None
+    except Exception:
+        session_key = None
+    return ClientMeta(
+        request_id=uuid.uuid4().hex,
+        ip_address=info.get("ip") or None,
+        user_agent=info.get("user_agent") or None,
+        session_key=session_key,
+    )
 
 
 
@@ -369,54 +353,6 @@ def _require_capability(model, endpoint: str) -> None:
     if flag is not None and not getattr(model, flag, False):
         raise ForbiddenError(f"model_not_allowed: {model.model_id} lacks {flag} for {endpoint}")
 
-_REASONING_OFF_LEVELS = frozenset({"none", "default"})
-
-def _reasoning_requested(unified: UnifiedRequest) -> bool:
-    """True when the client asked for reasoning output on this chat call."""
-    level = unified.reasoning_level or (unified.raw or {}).get("reasoning_level")
-    if isinstance(level, str) and level.strip() and level.strip().lower() not in _REASONING_OFF_LEVELS:
-        return True
-    raw = unified.raw or {}
-    for key in ("reasoning_effort", "reasoning", "thinking", "effort"):
-        value = raw.get(key)
-        if value:
-            return True
-    return False
-
-def _require_chat_capabilities(model, unified: UnifiedRequest) -> None:
-    """Gate chat features on model flags. Same 403 shape as the media gate.
-
-    Defaults keep existing callers working: text and streaming are assumed
-    unless the model opts out; tools/vision/reasoning are assumed absent
-    unless the model declares them.
-    """
-    if not getattr(model, "supports_text", True):
-        raise ForbiddenError(
-            f"model_not_allowed: {model.model_id} lacks supports_text for {unified.endpoint}"
-        )
-    # Tools gate: explicit 403, never a silent strip. Fail-open was considered
-    # and rejected: an incapable model must surface model_not_allowed here
-    # instead of a downstream provider 400. Models that serve tools declare
-    # supports_tool_calling (flipping the flag re-allows them, locked by the
-    # tool-gate hardening test); the provider always decides the final shape.
-    if unified.tools and not getattr(model, "supports_tool_calling", False):
-        raise ForbiddenError(
-            f"model_not_allowed: {model.model_id} lacks supports_tool_calling for {unified.endpoint}"
-        )
-    if any(part.kind == "image" for message in unified.messages for part in message.media):
-        if not getattr(model, "supports_vision", False):
-            raise ForbiddenError(
-                f"model_not_allowed: {model.model_id} lacks supports_vision for {unified.endpoint}"
-            )
-    if _reasoning_requested(unified) and not getattr(model, "supports_reasoning", False):
-        raise ForbiddenError(
-            f"model_not_allowed: {model.model_id} lacks supports_reasoning for {unified.endpoint}"
-        )
-    if unified.stream and not getattr(model, "supports_streaming", True):
-        raise ForbiddenError(
-            f"model_not_allowed: {model.model_id} lacks supports_streaming for {unified.endpoint}"
-        )
-
 def _caller_org_ids(db: Session, ctx: KeyContext) -> list:
     """Org scope for model resolution, pinned to the key itself.
 
@@ -450,8 +386,6 @@ def _prepare(
         raise ForbiddenError("model_not_allowed")
     _audit_route(db, ctx, meta, provider, model)
     _require_capability(model, unified.endpoint)
-    if unified.endpoint in CHAT_ENDPOINTS:
-        _require_chat_capabilities(model, unified)
     # Guardrail pre: after capability gates, before limits.check_request.
     # Blocks raise 403; warns are logged+emitted (no response metadata field).
     _guardrail_pre(db, ctx, unified, provider, model, meta)
@@ -692,11 +626,12 @@ async def execute_unified(
     unified: UnifiedRequest,
     meta: ClientMeta,
     idempotency_key: str | None = None,
-) -> ChatOutcome | MediaOutcome | StreamResult | DeniedResult:
-    """Authorize and run one public request, or return its SSE iterator.
+) -> MediaOutcome | DeniedResult:
+    """Authorize and run one public media request.
 
-    Always records one API log row: success, stream end, disconnect or failure.
-    Replays of a stored idempotent outcome return with no new audit/usage rows.
+    Always records one API log row: success or failure. Replays of a stored
+    idempotent outcome return with no new audit/usage rows. (B1 chat execution
+    was removed: the Rust gateway owns chat now; only media dispatches here.)
     """
     started = time.monotonic()
     claim: Any = None
@@ -752,188 +687,7 @@ async def execute_unified(
                 endpoint=unified.endpoint, status_code=exc.status_code,
             )
         raise
-    if unified.stream and unified.endpoint in CHAT_ENDPOINTS:
-        # Eager tool-shape check: _stream_chat recomputes the same kwargs
-        # lazily on first iteration (status already 200 there), so validate
-        # here to keep the 403 model_not_allowed shape identical to the
-        # non-streaming path.
-        _tool_kwargs(prepared.adapter.chat_stream, prepared.unified)
-        # Open breakers fail closed before SSE starts (H1): no 200 with a
-        # dead provider, and the reservation releases like any pre-byte failure.
-        if not reliability.allow(str(prepared.provider.id)):
-            from tollms.core.exceptions import ModelUnavailableError
-
-            err = ModelUnavailableError(
-                f"provider {prepared.provider_label} temporarily unavailable (circuit open)"
-            )
-            await _idem_fail(prepared)
-            _release_reservation(prepared)
-            _provider_error_event(
-                code=err.code.value, endpoint=prepared.unified.endpoint,
-                key_prefix=prepared.ctx.key_prefix,
-            )
-            _log_request(
-                db, prepared.ctx, meta, prepared.unified,
-                status="failed",
-                provider_label=prepared.provider_label,
-                model_label=prepared.model_label,
-                error_code=err.code.value,
-                latency_ms=(time.monotonic() - started) * 1000,
-                is_streaming=True,
-            )
-            raise err
-        if claim is not None:
-            async def _record(outcome: dict[str, Any]) -> None:
-                await idem_store.complete(
-                    claim.redis_key,
-                    {"fingerprint": claim.fingerprint, "outcome": outcome},
-                )
-
-            async def _drop() -> None:
-                await idem_store.fail(claim.redis_key)
-
-            return StreamResult(
-                iterator=_stream_chat(prepared, db, on_complete=_record, on_error=_drop)
-            )
-        return StreamResult(iterator=_stream_chat(prepared, db))
-    if unified.endpoint in CHAT_ENDPOINTS:
-        return await _execute_chat(db, prepared)
     return await _execute_media(db, prepared)
-
-def _tool_kwargs(method: Any, unified: UnifiedRequest) -> dict[str, Any]:
-    """Tool passthrough for adapters that declare it; older doubles keep working.
-
-    Explicit 403, never a silent strip: tools requested of an adapter with
-    no tools param (Bedrock/Gemini/Vertex chat_stream) raise the same
-    model_not_allowed ForbiddenError as the capability gate instead of
-    returning text-only success with the tools dropped.
-    """
-    try:
-        params = inspect.signature(method).parameters
-    except (TypeError, ValueError):
-        params = {}
-    if "tools" not in params:
-        if unified.tools:
-            raise ForbiddenError(
-                f"model_not_allowed: {unified.model_identifier} adapter lacks "
-                f"tools support for {unified.endpoint}"
-            )
-        return {}
-    return {"tools": unified.tools, "tool_choice": unified.tool_choice}
-
-async def _execute_chat(db: Session, prepared: _Prepared) -> ChatOutcome:
-    started = prepared.started
-    try:
-        # Inspect chat_stream (not chat): base.chat() always declares tools
-        # kwargs but forwards them only when chat_stream supports them, so
-        # checking chat would let tool-less adapters (Gemini/Vertex) slip
-        # through to a silent text-only success.
-        tool_kwargs = _tool_kwargs(prepared.adapter.chat_stream, prepared.unified)
-        # SEAM: provider execution runs through the provider-runtime client (POST
-        # /internal/v1/invoke in HTTP-cut); same-process fallback below is
-        # today's breaker-guarded adapter call verbatim.
-        result = await provider_runtime_client.chat(
-            prepared.adapter, prepared.messages,
-            provider_key=str(prepared.provider.id),
-            request_id=prepared.meta.request_id,
-            unified=prepared.unified,
-            **tool_kwargs,
-        )
-        latency_ms = (time.monotonic() - started) * 1000
-        # SEAM: workspace model-entry (GET /internal/v1/model-entry).
-        repo = find_for_model(db, prepared.provider.provider_type.value, prepared.model.model_id)
-        tokens, total, breakdown, estimated, price_pin, priced = finalize(
-            prepared.history_text, result, prepared.model, repo
-        )
-        # Ledger-first: the billing row must exist before Valkey reconciles,
-        # so a ledger failure still holds the reservation (true 0/0 refund in
-        # the except path) instead of a no-op refund after actuals.
-        _log_request(
-            db, prepared.ctx, prepared.meta, prepared.unified,
-            status="success",
-            provider_label=prepared.provider_label,
-            model_label=prepared.model_label,
-            latency_ms=latency_ms,
-            cost=breakdown.total_cost,
-            tokens=tokens,
-            total_tokens=total,
-            usage_estimated=estimated,
-            require_persisted=True,
-        )
-        _record_usage(
-            prepared.ctx, prepared.provider, prepared.model,
-            tokens=total, cost=breakdown.total_cost,
-            request_id=prepared.meta.request_id,
-            org_cap=prepared.org_cap,
-        )
-        logger.info(
-            "public gateway chat: key=%s model=%s tokens=%s cost=%s latency=%.0fms",
-            prepared.ctx.key_prefix, prepared.model_label, total, breakdown.total_cost, latency_ms,
-        )
-        # Guardrail rule: this non-streaming path withholds delivery on a
-        # blocked buffer_then_inspect verdict, so the ledger stores the same
-        # marker — never the blocked text (verdict threaded through, not
-        # re-evaluated). Streaming paths capture delivered bytes instead.
-        guard_action = _guardrail_post(db, prepared, result.text, allow_block=True,
-                                       tool_calls=result.tool_calls)
-        text = "[withheld by guardrail policy]" if guard_action == "blocked" else result.text
-        await _promptlog_capture(db, prepared, input_text=prepared.history_text,
-                           output_text=text, status="completed",
-                           latency_ms=latency_ms, tokens=tokens,
-                           estimated=estimated, total_tokens=total,
-                           cost=breakdown, pricing_version=price_pin,
-                           priced=priced,
-                           finish_reason=result.finish_reason)
-        await _idem_complete(
-            prepared,
-            _stored_chat_outcome(
-                prepared, text=text, usage=tokens, total=total,
-                breakdown=breakdown, tool_calls=result.tool_calls,
-                finish_reason=result.finish_reason, estimated=estimated,
-            ),
-        )
-        return ChatOutcome(
-            request_id=prepared.meta.request_id,
-            model_identifier=prepared.unified.model_identifier,
-            provider_label=prepared.provider_label,
-            text=text,
-            usage=tokens,
-            total_tokens=total,
-            breakdown=breakdown,
-            latency_ms=latency_ms,
-            estimated=estimated,
-            tool_calls=result.tool_calls,
-            finish_reason=result.finish_reason,
-        )
-    except Exception as exc:
-        latency_ms = (time.monotonic() - started) * 1000
-        classified = classify_provider_failure(exc)
-        await _idem_fail(prepared)
-        _release_reservation(prepared)
-        _provider_error_event(
-            code=classified.code.value, endpoint=prepared.unified.endpoint,
-            key_prefix=prepared.ctx.key_prefix,
-        )
-        _log_request(
-            db, prepared.ctx, prepared.meta, prepared.unified,
-            status="failed",
-            provider_label=prepared.provider_label,
-            model_label=prepared.model_label,
-            error_code=classified.code.value,
-            latency_ms=latency_ms,
-        )
-        await _promptlog_capture(db, prepared, input_text=prepared.history_text,
-                           output_text="", status="failed",
-                           error_code=classified.code.value,
-                           status_message=str(exc),
-                           latency_ms=latency_ms)
-        # Failure-triggered revalidation: only INVALID_CREDENTIALS / TIMEOUT /
-        # MODEL_UNAVAILABLE actually probe (throttled per provider). Never raises.
-        try:
-            await request_revalidation(db, prepared.provider.id, classified.code)
-        except Exception:
-            logger.warning("provider revalidation failed", exc_info=True)
-        raise classified from exc
 
 def _pick_options(method: Any, options: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
     parameters = inspect.signature(method).parameters
@@ -989,7 +743,7 @@ async def _execute_media(db: Session, prepared: _Prepared) -> MediaOutcome:
             is_video = False
         cost, estimated = _media_cost(db, prepared, options, payloads)
         latency_ms = (time.monotonic() - started) * 1000
-        # Ledger-first: see _execute_chat (true 0/0 refund on ledger failure).
+        # Ledger-first (true 0/0 refund on ledger failure).
         _log_request(
             db, prepared.ctx, prepared.meta, unified,
             status="success",
@@ -1077,543 +831,3 @@ async def _execute_media(db: Session, prepared: _Prepared) -> MediaOutcome:
         raise classified from exc
 
 # --- media costing (canonical home: accounting.py; re-exported above) ---
-
-
-
-# --- streaming (owned here) ---
-
-def _sse(payload: dict, event: str | None = None) -> str:
-    prefix = f"event: {event}\n" if event else ""
-    return f"{prefix}data: {json.dumps(payload, separators=(',', ':'))}\n\n"
-
-def _absorb(target: ChatResult, chunk: StreamChunk) -> None:
-    if chunk.finish_reason is not None:
-        target.finish_reason = chunk.finish_reason
-    if chunk.tool_call_delta:
-        _accumulate_tool_call(target.tool_calls, chunk.tool_call_delta)
-    if chunk.prompt_tokens is not None:
-        target.prompt_tokens = chunk.prompt_tokens
-    if chunk.completion_tokens is not None:
-        target.completion_tokens = chunk.completion_tokens
-    if chunk.total_tokens is not None:
-        target.total_tokens = chunk.total_tokens
-    if chunk.cache_read_tokens is not None:
-        target.cache_read_tokens = chunk.cache_read_tokens
-    if chunk.cache_write_tokens is not None:
-        target.cache_write_tokens = chunk.cache_write_tokens
-    if chunk.reasoning_tokens is not None:
-        target.reasoning_tokens = chunk.reasoning_tokens
-
-# --- usage details (canonical home: accounting.py; re-exported above) ---
-
-async def _stream_chat(
-    prepared: _Prepared,
-    db: Session,
-    on_complete: Any = None,
-    on_error: Any = None,
-) -> AsyncIterator[str]:
-    """Streaming chat: immediate SSE, usage from the terminal chunk, one log.
-
-    `on_complete` stores the terminal outcome (idempotent streams);
-    `on_error` marks the attempt failed. Replays (`is_replay`) re-emit stored
-    text with zero usage/accounting side effects. Mid-stream provider
-    failures after delivered bytes yield the interrupt envelope first.
-    """
-    fmt = prepared.unified.response_format or "openai"
-    created = int(time.time())
-    prefixes = {"openai": "chatcmpl-", "responses": "resp_", "anthropic": "msg_"}
-    stream_id = prefixes.get(fmt, "chatcmpl-") + uuid.uuid4().hex[:24]
-    item_id = "msg_" + uuid.uuid4().hex[:24]
-    result = ChatResult(text="")
-    logged = False
-    sequence = 0
-
-    def _delta(text: str) -> list[str]:
-        nonlocal sequence
-        if fmt == "anthropic":
-            return [
-                _sse(
-                    {
-                        "type": "content_block_delta",
-                        "index": 0,
-                        "delta": {"type": "text_delta", "text": text},
-                    },
-                    "content_block_delta",
-                )
-            ]
-        if fmt == "responses":
-            payload = {
-                "type": "response.output_text.delta",
-                "sequence_number": sequence,
-                "item_id": item_id,
-                "output_index": 0,
-                "content_index": 0,
-                "delta": text,
-            }
-            sequence += 1
-            return [_sse(payload, "response.output_text.delta")]
-        return [
-            _sse(
-                {
-                    "id": stream_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [
-                        {"index": 0, "delta": {"content": text}, "finish_reason": None}
-                    ],
-                }
-            )
-        ]
-
-    def _open() -> list[str]:
-        nonlocal sequence
-        if fmt == "anthropic":
-            return [
-                _sse(
-                    {
-                        "type": "message_start",
-                        "message": {
-                            "id": stream_id,
-                            "type": "message",
-                            "role": "assistant",
-                            "model": model,
-                            "content": [],
-                            "stop_reason": None,
-                            "stop_sequence": None,
-                            "usage": {"input_tokens": 0, "output_tokens": 0},
-                        },
-                    },
-                    "message_start",
-                ),
-                _sse(
-                    {
-                        "type": "content_block_start",
-                        "index": 0,
-                        "content_block": {"type": "text", "text": ""},
-                    },
-                    "content_block_start",
-                ),
-            ]
-        if fmt == "responses":
-            payload = {
-                "type": "response.created",
-                "sequence_number": sequence,
-                "response": {
-                    "id": stream_id,
-                    "object": "response",
-                    "created_at": created,
-                    "status": "in_progress",
-                    "model": model,
-                },
-            }
-            sequence += 1
-            return [_sse(payload, "response.created")]
-        return []
-
-    def _tool_calls() -> list[dict[str, Any]]:
-        calls = []
-        for pos, entry in enumerate(result.tool_calls):
-            call_id = entry.get("id") or (tool_blocks[pos]["id"] if pos < len(tool_blocks) else "") or f"call_{pos}"
-            calls.append({
-                "id": call_id,
-                "name": entry.get("name") or (tool_blocks[pos]["name"] if pos < len(tool_blocks) else ""),
-                "arguments": entry.get("arguments") or "",
-            })
-        return calls
-
-    def _close(tokens: UsageTokens, total: int) -> list[str]:
-        nonlocal sequence
-        if fmt == "anthropic":
-            anthropic_usage: dict[str, Any] = {
-                "input_tokens": tokens.prompt,
-                "output_tokens": tokens.completion,
-            }
-            if tokens.cache_write:
-                anthropic_usage["cache_creation_input_tokens"] = tokens.cache_write
-            if tokens.cache_read:
-                anthropic_usage["cache_read_input_tokens"] = tokens.cache_read
-            frames = []
-            if text_open:
-                frames.append(_sse({"type": "content_block_stop", "index": 0}, "content_block_stop"))
-            for pos in range(len(tool_blocks)):
-                frames.append(_sse({"type": "content_block_stop", "index": 1 + pos}, "content_block_stop"))
-            frames.extend([
-                _sse(
-                    {
-                        "type": "message_delta",
-                        "delta": {
-                            "stop_reason": "tool_use" if tool_blocks else "end_turn",
-                            "stop_sequence": None,
-                        },
-                        "usage": anthropic_usage,
-                    },
-                    "message_delta",
-                ),
-                _sse({"type": "message_stop"}, "message_stop"),
-            ])
-            return frames
-        if fmt == "responses":
-            frames = []
-            for pos, call in enumerate(_tool_calls()):
-                done = {
-                    "type": "response.function_call_arguments.done",
-                    "sequence_number": sequence,
-                    "item_id": call["id"],
-                    "output_index": pos,
-                    "arguments": call["arguments"],
-                }
-                sequence += 1
-                frames.append(_sse(done, "response.function_call_arguments.done"))
-            payload = {
-                "type": "response.completed",
-                "sequence_number": sequence,
-                "response": {
-                    "id": stream_id,
-                    "object": "response",
-                    "created_at": created,
-                    "status": "completed",
-                    "model": model,
-                    "output": [
-                        {
-                            "type": "message",
-                            "id": item_id,
-                            "status": "completed",
-                            "role": "assistant",
-                            "content": [{"type": "output_text", "text": result.text, "annotations": []}],
-                        },
-                        *[
-                            {
-                                "type": "function_call",
-                                "id": call["id"],
-                                "call_id": call["id"],
-                                "name": call["name"],
-                                "arguments": call["arguments"],
-                            }
-                            for call in _tool_calls()
-                        ],
-                    ],
-                    "usage": _responses_usage_details(tokens, total),
-                },
-            }
-            sequence += 1
-            frames.append(_sse(payload, "response.completed"))
-            return frames
-        frames = []
-        if tool_blocks:
-            reason = result.finish_reason or "tool_calls"
-            if reason == "tool_use":
-                reason = "tool_calls"
-            frames.append(_sse(
-                {
-                    "id": stream_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": reason}],
-                }
-            ))
-        frames.extend([
-            _sse(
-                {
-                    "id": stream_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [],
-                    "usage": _usage_details(tokens, total),
-                }
-            ),
-            "data: [DONE]\n\n",
-        ])
-        return frames
-
-    def _error(classified: ApplicationException) -> list[str]:
-        if fmt == "anthropic":
-            payload = {
-                "type": "error",
-                "error": {"type": "api_error", "message": classified.message},
-            }
-            return [_sse(payload, "error")]
-        if fmt == "responses":
-            payload = {"type": "error", "code": classified.code.value, "message": classified.message}
-            return [_sse(payload, "error")]
-        payload = {
-            "error": {
-                "message": classified.message,
-                "type": classified.code.value.lower(),
-                "code": classified.code.value,
-            }
-        }
-        return [_sse(payload), "data: [DONE]\n\n"]
-
-    def _tool_key(delta: dict[str, Any]) -> str:
-        if delta.get("id"):
-            return str(delta["id"])
-        index = delta.get("index")
-        return f"index:{index if index is not None else len(tool_blocks)}"
-
-    def _tool_frame(delta: dict[str, Any]) -> list[str]:
-        nonlocal sequence, text_open
-        key = _tool_key(delta)
-        is_new = key not in tool_index
-        if is_new:
-            tool_index[key] = len(tool_blocks)
-            tool_blocks.append({"id": delta.get("id") or "", "name": delta.get("name") or ""})
-        pos = tool_index[key]
-        if delta.get("id"):
-            tool_blocks[pos]["id"] = delta["id"]
-        if delta.get("name") and not tool_blocks[pos]["name"]:
-            tool_blocks[pos]["name"] = delta["name"]
-        args = delta.get("arguments_delta") or ""
-        if fmt == "anthropic":
-            frames = []
-            if is_new:
-                if text_open:
-                    frames.append(_sse({"type": "content_block_stop", "index": 0}, "content_block_stop"))
-                    text_open = False
-                frames.append(_sse(
-                    {
-                        "type": "content_block_start",
-                        "index": 1 + pos,
-                        "content_block": {
-                            "type": "tool_use",
-                            "id": tool_blocks[pos]["id"],
-                            "name": tool_blocks[pos]["name"],
-                        },
-                    },
-                    "content_block_start",
-                ))
-            if args:
-                frames.append(_sse(
-                    {
-                        "type": "content_block_delta",
-                        "index": 1 + pos,
-                        "delta": {"type": "input_json_delta", "partial_json": args},
-                    },
-                    "content_block_delta",
-                ))
-            return frames
-        if fmt == "responses":
-            frames = []
-            call_id = tool_blocks[pos]["id"] or f"call_{pos}"
-            if is_new:
-                added = {
-                    "type": "response.output_item.added",
-                    "sequence_number": sequence,
-                    "output_index": pos,
-                    "item": {
-                        "type": "function_call",
-                        "id": call_id,
-                        "call_id": call_id,
-                        "name": tool_blocks[pos]["name"],
-                        "arguments": "",
-                    },
-                }
-                sequence += 1
-                frames.append(_sse(added, "response.output_item.added"))
-            if args:
-                frames.append(_sse(
-                    {
-                        "type": "response.function_call_arguments.delta",
-                        "sequence_number": sequence,
-                        "item_id": call_id,
-                        "output_index": pos,
-                        "delta": args,
-                    },
-                    "response.function_call_arguments.delta",
-                ))
-                sequence += 1
-            return frames
-        entry: dict[str, Any] = {"index": pos}
-        if delta.get("id"):
-            entry["id"] = delta["id"]
-        function: dict[str, Any] = {}
-        if delta.get("name"):
-            function["name"] = delta["name"]
-        if args:
-            function["arguments"] = args
-        if function:
-            entry["function"] = function
-        delta_payload: dict[str, Any] = {"tool_calls": [entry]}
-        if is_new:
-            delta_payload["role"] = "assistant"
-        return [_sse(
-            {
-                "id": stream_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model,
-                "choices": [{"index": 0, "delta": delta_payload, "finish_reason": None}],
-            }
-        )]
-
-    model = prepared.unified.model_identifier
-    tool_kwargs = _tool_kwargs(prepared.adapter.chat_stream, prepared.unified)
-    tool_blocks: list[dict[str, Any]] = []
-    tool_index: dict[str, int] = {}
-    text_open = True
-    for frame in _open():
-        yield frame
-    try:
-        # SEAM: provider-runtime invoke (SSE) via the client; same-process fallback
-        # is today's direct adapter iteration verbatim (no retry after bytes).
-        async for chunk in provider_runtime_client.chat_stream(
-            prepared.adapter, prepared.messages,
-            request_id=prepared.meta.request_id,
-            unified=prepared.unified, **tool_kwargs,
-        ):
-            _absorb(result, chunk)
-            if chunk.tool_call_delta:
-                for frame in _tool_frame(chunk.tool_call_delta):
-                    yield frame
-            if chunk.delta:
-                result.text += chunk.delta
-                for frame in _delta(chunk.delta):
-                    yield frame
-        # SEAM: workspace model-entry (GET /internal/v1/model-entry).
-        repo = find_for_model(db, prepared.provider.provider_type.value, prepared.model.model_id)
-        tokens, total, breakdown, estimated, price_pin, priced = finalize(
-            prepared.history_text, result, prepared.model, repo
-        )
-        replay = prepared.is_replay
-        if not replay:
-            # Terminal success feeds the breaker (H1; replays deliver stored
-            # bytes with zero provider I/O, so they never record).
-            reliability.on_success(str(prepared.provider.id))
-            latency_ms = (time.monotonic() - prepared.started) * 1000
-            # Ledger-first: see _execute_chat (true 0/0 refund on ledger failure).
-            _log_request(
-                db, prepared.ctx, prepared.meta, prepared.unified,
-                status="success",
-                provider_label=prepared.provider_label,
-                model_label=prepared.model_label,
-                latency_ms=latency_ms,
-                cost=breakdown.total_cost,
-                tokens=tokens,
-                total_tokens=total,
-                is_streaming=True,
-                usage_estimated=estimated,
-                require_persisted=True,
-            )
-            _record_usage(
-                prepared.ctx, prepared.provider, prepared.model,
-                tokens=total, cost=breakdown.total_cost,
-                request_id=prepared.meta.request_id,
-                org_cap=prepared.org_cap,
-            )
-        else:
-            latency_ms = (time.monotonic() - prepared.started) * 1000
-        logged = True
-        logger.info(
-            "public gateway stream done: key=%s model=%s tokens=%s cost=%s latency=%.0fms",
-            prepared.ctx.key_prefix, prepared.model_label, total, breakdown.total_cost, latency_ms,
-        )
-        if not prepared.is_replay:
-            await _promptlog_capture(db, prepared, input_text=prepared.history_text,
-                               output_text=result.text, status="completed",
-                               latency_ms=latency_ms, tokens=tokens,
-                               estimated=estimated, total_tokens=total,
-                               cost=breakdown, pricing_version=price_pin,
-                               priced=priced,
-                               finish_reason=result.finish_reason)
-            # Guardrail post on streams is audit-only (delivery already happened).
-            _guardrail_post(db, prepared, result.text, allow_block=False,
-                                tool_calls=result.tool_calls)
-        if on_complete is not None:
-            await on_complete(_stored_chat_outcome(
-                prepared, text=result.text, usage=tokens, total=total,
-                breakdown=breakdown, tool_calls=result.tool_calls,
-                finish_reason=result.finish_reason, estimated=estimated,
-            ))
-        for frame in _close(tokens, total):
-            yield frame
-    except asyncio.CancelledError:
-        if on_error is not None:
-            await on_error()
-        if not logged and not prepared.is_replay:
-            _release_reservation(prepared)
-            await _promptlog_capture(
-                db, prepared, input_text=prepared.history_text,
-                output_text=result.text,
-                status="partial" if (result.text or "").strip() else "cancelled",
-                latency_ms=(time.monotonic() - prepared.started) * 1000)
-            _guardrail_post(db, prepared, result.text, allow_block=False,
-                                tool_calls=result.tool_calls)
-            _log_request(
-                db, prepared.ctx, prepared.meta, prepared.unified,
-                status="cancelled",
-                provider_label=prepared.provider_label,
-                model_label=prepared.model_label,
-                latency_ms=(time.monotonic() - prepared.started) * 1000,
-                is_streaming=True,
-            )
-        raise
-    except GeneratorExit:
-        # Client went away while suspended on yield (aclose without cancel):
-        # no frames may be emitted here, but the terminal row still applies.
-        if on_error is not None:
-            await on_error()
-        if not logged and not prepared.is_replay:
-            _release_reservation(prepared)
-            await _promptlog_capture(
-                db, prepared, input_text=prepared.history_text,
-                output_text=result.text,
-                status="partial" if (result.text or "").strip() else "cancelled",
-                latency_ms=(time.monotonic() - prepared.started) * 1000)
-            _guardrail_post(db, prepared, result.text, allow_block=False,
-                                tool_calls=result.tool_calls)
-            _log_request(
-                db, prepared.ctx, prepared.meta, prepared.unified,
-                status="cancelled",
-                provider_label=prepared.provider_label,
-                model_label=prepared.model_label,
-                latency_ms=(time.monotonic() - prepared.started) * 1000,
-                is_streaming=True,
-            )
-        raise
-    except Exception as exc:
-        classified = classify_provider_failure(exc)
-        if on_error is not None:
-            await on_error()
-        if not logged and not prepared.is_replay:
-            # Terminal provider failure feeds the breaker (H1). Cancel paths
-            # above never record: a client disconnect is not a provider signal.
-            reliability.on_failure(str(prepared.provider.id), exc)
-            _release_reservation(prepared)
-            _provider_error_event(
-                code=classified.code.value, endpoint=prepared.unified.endpoint,
-                key_prefix=prepared.ctx.key_prefix,
-            )
-            _log_request(
-                db, prepared.ctx, prepared.meta, prepared.unified,
-                status="failed",
-                provider_label=prepared.provider_label,
-                model_label=prepared.model_label,
-                error_code=classified.code.value,
-                latency_ms=(time.monotonic() - prepared.started) * 1000,
-                is_streaming=True,
-            )
-            await _promptlog_capture(
-                db, prepared, input_text=prepared.history_text,
-                output_text=result.text, status="failed",
-                error_code=classified.code.value,
-                status_message=str(exc),
-                latency_ms=(time.monotonic() - prepared.started) * 1000)
-            logged = True
-        # Failure-triggered revalidation: prepared.provider is always set here
-        # (resolved in _prepare before any I/O). Throttled; never raises.
-        try:
-            await request_revalidation(db, prepared.provider.id, classified.code)
-        except Exception:
-            logger.warning("provider revalidation failed", exc_info=True)
-        logger.warning(
-            "public gateway stream failed: key=%s model=%s error=%s",
-            prepared.ctx.key_prefix, prepared.model_label, classified.message,
-        )
-        if result.text:
-            # Bytes already delivered: the client must resume/replay instead
-            # of assuming a clean end — interrupt envelope first.
-            yield _sse(reliability.interrupted_envelope(prepared.meta.request_id))
-        for frame in _error(classified):
-            yield frame

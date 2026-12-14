@@ -1,7 +1,7 @@
 # Operations Runbook
 
 > **Status: CURRENT STATE.** This is a dev-grade Docker Compose deployment
-> (`docker-compose.yml:1-408`). All published ports are loopback-only, and there is no
+> (`docker-compose.yml:1-13`). All published ports are loopback-only, and there is no
 > production target, no TLS, and no centralized logging. Production cutover is
 > **NOT AUTHORIZED** (`docs/quality/CUTOVER_CHECKLIST.md:1-3,31-33`;
 > `docs/quality/FINAL_RELEASE_READINESS_REPORT.md:148-153`).
@@ -11,20 +11,20 @@
 
 | Service | Role | Profile | Host port | In-network address | Health probe |
 |---|---|---|---|---|---|
-| `postgres` | System of record (PG 17) | default | `127.0.0.1:5432` | `postgres:5432` | `pg_isready` (`docker-compose.yml:14-19`) |
-| `valkey` | Cache, sessions, rate windows, reservations, idempotency | default | `127.0.0.1:6379` | `valkey:6379` | `valkey-cli ping` (`:374-379`) |
-| `qdrant` | Vector index | default | none | `qdrant:6333` | none; probe `GET /collections` (`:237-241`) |
-| `embd` | Embedding runtime | default | none | `embd:8002` | `GET /ready` (`:279-286`) |
-| `tei` | Text embeddings behind embd | default | none | `tei:80` | `GET /health` (`:310-315`) |
-| `ocr` | Document extraction | default | none | `ocr:8003` | `GET /ready` (`:339-346`) |
-| `laya` | Guardrail evaluator | default | `127.0.0.1:8001` | `laya:8001` | `GET /health` (`:359-364`) |
-| `migrate` | One-shot `alembic upgrade heads` | default | none | — | exit code 0 (`:70-78`) |
-| `gateway-python-legacy` | S1 edge (live) | default | `127.0.0.1:8101` | `gateway-python-legacy:8000` | `GET /health/ready` (`:107-112`) |
-| `provider-runtime` | S2 provider I/O | default | `127.0.0.1:8102` | `provider-runtime:8000` | `GET /health/ready` (`:179-184`) |
-| `platform-workspace` | S3+S4 platform/workspace, schedulers, background pipelines | default | `127.0.0.1:8000` | `platform-workspace:8000` | `GET /health/ready` (`:217-222`) |
-| `gateway-rs` | Rust edge (**shadow only**) | `rust-gateway` | `127.0.0.1:8103` | `gateway-rs:8000` | no compose healthcheck; host-probe `/health/live`, `/health/ready`, `/health/cache` (`:147-151`; `rust/gateway/src/routes.rs:5-6`) |
-| `backend` | Monolith (rollback only) | `monolith` | `127.0.0.1:8000` | `backend:8000` | `GET /health/ready` (`:42-50`) |
-| `frontend` | Next.js UI | `monolith` | `127.0.0.1:3000` | `frontend:3000` | none (`:381-398`) |
+| `postgres` | System of record (PG 17) | default | `127.0.0.1:5432` | `postgres:5432` | `pg_isready` (`docker-compose.yml:35-40`) |
+| `valkey` | Cache, sessions, rate windows, reservations, idempotency | default | `127.0.0.1:6379` | `valkey:6379` | `valkey-cli ping` (`:480-485`) |
+| `qdrant` | Vector index | default | none | `qdrant:6333` | probe `GET /readyz` (`:296-301`) |
+| `embd` | Embedding runtime | default | none | `embd:8002` | `GET /ready` (`:350-357`) |
+| `tei` | Text embeddings behind embd | default | none | `tei:80` | `GET /health` (`:387-392`) |
+| `ocr` | Document extraction | default | none | `ocr:8003` | `GET /ready` (`:417-426`) |
+| `laya` | Guardrail evaluator | default | `127.0.0.1:8001` | `laya:8001` | `GET /health` (`:454-463`) |
+| `migrate` | One-shot `alembic upgrade heads` | default | none | — | exit code 0 (`:93-109`) |
+| `gateway-python-legacy` | Python fallback (burn-in/rollback) | default | `127.0.0.1:8103` | `gateway-python-legacy:8000` | `GET /health/ready` (`:141-146`) |
+| `provider-runtime` | S2 provider I/O | default | `127.0.0.1:8102` | `provider-runtime:8000` | `GET /health/ready` (`:228-233`) |
+| `platform-workspace` | S3+S4 platform/workspace, schedulers, background pipelines | default | `127.0.0.1:8000` | `platform-workspace:8000` | `GET /health/ready` (`:269-274`) |
+| `gateway` | Rust edge (live) | default | `127.0.0.1:8101` | `gateway:8000` | compose healthcheck `GET /health/ready` (`:186-191`; `rust/gateway/src/routes.rs:283-301`) |
+| `backend` | Monolith (rollback only) | `monolith` | `127.0.0.1:8000` | `backend:8000` | `GET /health/ready` (`:65-73`) |
+| `frontend` | Next.js UI | `monolith` | `127.0.0.1:3000` | `frontend:3000` | none (`:517-525`) |
 
 Topology: `docs/architecture/TOLLMA_TARGET_ARCHITECTURE.md:19-53`;
 `docs/architecture/FINAL_CODEBASE_ARCHITECTURE_AUDIT.md:23-66`.
@@ -40,9 +40,9 @@ $COMPOSE stats --no-stream
 
 # Host-facing health (loopback)
 curl -fsS http://127.0.0.1:8000/health/ready   # platform-workspace (or monolith)
-curl -fsS http://127.0.0.1:8101/health/ready   # gateway-python-legacy
+curl -fsS http://127.0.0.1:8103/health/ready   # gateway-python-legacy
 curl -fsS http://127.0.0.1:8102/health/ready   # provider-runtime
-curl -fsS http://127.0.0.1:8103/health/live    # gateway-rs (shadow)
+curl -fsS http://127.0.0.1:8101/health/live    # gateway (live edge)
 curl -fsS http://127.0.0.1:8001/health         # laya
 
 # Internal-only services (from inside their own container)
@@ -65,13 +65,13 @@ $COMPOSE logs --since 30m -f <service>
 2. `$COMPOSE logs --tail=200 <service>`.
 3. Frequent causes:
    - readiness 503 from a migration-head mismatch → §3.2;
-   - `gateway-rs` exits 1 without `SERVICE_JWT_SECRET` and restarts
-     (`docs/development/RUST_CUTOVER.md:32-36`; `rust/gateway/src/main.rs:24-29`);
+   - `gateway` exits 1 without `SERVICE_JWT_SECRET` and restarts
+     (`docs/development/RUST_CUTOVER.md:31-35`; `rust/gateway/src/main.rs:155-158`);
    - `ocr` stuck unready until warmup succeeds and `OCR_CAPABILITY_CONFIRMED=true`
      (`.env.example:342-344`);
-   - `embd` unready while the model downloads on first boot (`docker-compose.yml:279-286`);
+   - `embd` unready while the model downloads on first boot (`docker-compose.yml:350-357`);
    - port collision between `backend` and `platform-workspace` (both `:8000`,
-     `docker-compose.yml:52-66`);
+     `docker-compose.yml:52,243`);
    - dependency unhealthy cascade via `depends_on` conditions.
 4. Fix the cause, then `$COMPOSE up -d --force-recreate <service>`.
 
@@ -117,7 +117,7 @@ Never hand-edit `alembic_version`.
   guards fail closed (`backend/src/tollms/core/config.py:114-115`); some paths fail open
   with the Postgres backstop by design
   (`docs/quality/FINAL_RELEASE_READINESS_REPORT.md:64-67`).
-- Action: `$COMPOSE restart valkey`. AOF replays (`docker-compose.yml:373`). Forced
+- Action: `$COMPOSE restart valkey`. AOF replays (`docker-compose.yml:472`). Forced
   re-login is benign (`BACKUP_RESTORE.md:11-15`).
 
 ### 3.5 Provider outage
@@ -155,7 +155,7 @@ docker system df
 docker volume ls
 ```
 
-- Logs are capped at 10 MB × 3 files per service (`docker-compose.yml:13` and 12 more
+- Logs are capped at 10 MB × 3 files per service (`docker-compose.yml:34` and 13 more
   services), so logs are rarely the cause.
 - Usual culprits: PostgreSQL data, Qdrant index, model caches, backups.
 - `embd` refuses downloads/switches below `EMBD_MIN_FREE_GB` (default 5)
@@ -203,8 +203,8 @@ Started only by `platform-workspace` via `start_background_pipelines`
 ## 6. Log locations
 
 - Every service writes stdout/stderr to Docker's `json-file` driver, capped at
-  `max-size: 10m`, `max-file: 3` (`docker-compose.yml:13,28,86,129,159,192,229,249,296,
-  323,352,370,386`).
+  `max-size: 10m`, `max-file: 3` (`docker-compose.yml:34,51,99,118,163,200,242,281,
+  311,372,401,437,470,492`).
 - Read with `$COMPOSE logs <service>`; add `--since`, `--tail`, `-f`.
 - There is no file-based log directory, no log aggregation, and no metrics/tracing backend
   in this repository. **UNKNOWN / REQUIRED-FOR-PROD:** centralized logging and alerting.
@@ -216,7 +216,7 @@ Started only by `platform-workspace` via `start_background_pipelines`
 |---|---|---|
 | SEV-1 | Data loss, Postgres down/corrupt, secret exposure, public outage | Stop writers, preserve evidence, restore from backup, rotate exposed secrets through the approved runbook |
 | SEV-2 | Edge/readiness red on a live service, provider outage, queue stuck | Follow §3, restart the affected service, verify readiness |
-| SEV-3 | Cache degraded, single sidecar unready, shadow gateway down | Fix during business hours; the shadow has no traffic impact |
+| SEV-3 | Cache degraded, single sidecar unready, fallback gateway down | Fix during business hours; the live edge still serves |
 
 Owner authorizations still required (do not self-authorize): production credential
 rotation, traffic cutover / Rust gateway deploy / broker-default flip, and the
@@ -241,11 +241,11 @@ $COMPOSE run --rm migrate alembic check    # no drift
 $COMPOSE up -d --force-recreate gateway-python-legacy provider-runtime platform-workspace
 # 6. Verify
 curl -fsS http://127.0.0.1:8000/health/ready
-curl -fsS http://127.0.0.1:8101/health/ready
+curl -fsS http://127.0.0.1:8103/health/ready
 curl -fsS http://127.0.0.1:8102/health/ready
 ```
 
-(`docs/OPERATIONS.md:63-77`; `docker-compose.yml:70-78`;
+(`docs/OPERATIONS.md:63-77`; `docker-compose.yml:93-109`;
 `docs/development/MICROSERVICE_DEVELOPMENT.md:172-179`)
 
 ### 8.2 Rebuild after Dockerfile/dependency changes
@@ -261,7 +261,7 @@ $COMPOSE up -d --force-recreate gateway-python-legacy provider-runtime platform-
 ### 8.3 Other maintenance
 
 - Air-gap/model prep: `$COMPOSE run --rm ocr python scripts/prepull_models.py`
-  (`docker-compose.yml:331-333`; `docs/development/MICROSERVICE_DEVELOPMENT.md:163-170`).
+  (`docker-compose.yml:412`; `docs/development/MICROSERVICE_DEVELOPMENT.md:163-170`).
 - Credential (KEK) rotation: only via `docs/development/CREDENTIAL_ROTATION.md` with the
   approval gates signed; the key is frozen on `v1` today.
 - Release security checklist: `docs/security/devsecops/RELEASE_CHECKLIST.md:3-13`.

@@ -190,7 +190,7 @@ def _mkuser(tag: str, app) -> TestClient:
 def test_create_org_from_slug_and_cross_org_404(
     client: TestClient, db: Session, user_factory
 ) -> None:
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     user_factory()
     _seed(db)
@@ -289,7 +289,7 @@ def _org_with_member(client: TestClient, app, db):
 def test_org_validate_and_discover_perm_gates(
     client: TestClient, db: Session, user_factory
 ) -> None:
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     user_factory()
     oid, member = _org_with_member(client, app, db)
@@ -309,7 +309,7 @@ def test_org_validate_and_discover_perm_gates(
 def test_org_credential_update_requires_rotate(
     client: TestClient, db: Session, user_factory
 ) -> None:
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     user_factory()
     oid, member = _org_with_member(client, app, db)
@@ -342,7 +342,7 @@ def test_org_credential_update_requires_rotate(
 def test_conversation_invalid_refs_404(
     client: TestClient, user_factory, provider_factory, model_factory
 ) -> None:
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     user_factory()
     p = provider_factory("CP")

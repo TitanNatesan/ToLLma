@@ -16,13 +16,13 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from tollms.api.public_gateway import service as pg_service
+from tollms.api.public_gateway import _shared as pg_service
 from tollms.api.public_gateway import _shared as pg_shared
 from tollms.models.provider import ProviderType
-from tollms.services.gateway import caching
-from tollms.services.gateway.adapters.base import ChatMessage
-from tollms.services.gateway.adapters.openai import OpenAIChatAdapter
-from tollms.services.gateway.unified import UnifiedRequest
+from tollms.services.adapters import caching
+from tollms.services.adapters.base import ChatMessage
+from tollms.services.adapters.openai import OpenAIChatAdapter
+from tollms.services.adapters.unified import UnifiedRequest
 
 _KEY_RE = re.compile(r"^tollma:oai:[0-9a-fA-F-]{36}:[0-9a-fA-F-]{36}$")
 

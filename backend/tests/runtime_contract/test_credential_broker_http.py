@@ -120,8 +120,9 @@ def platform_client(monkeypatch, fake_manager):
         yield client
 
 
-def _auth():
-    return {"Authorization": f"Bearer {TEST_TOKEN}"}
+def _auth(service="gateway"):
+    return {"Authorization": f"Bearer {TEST_TOKEN}",
+            "X-Service-Name": service}
 
 
 def _mint(platform_client, request_id="req-http-1", provider_id=PROVIDER_ID_HTTP):
@@ -129,7 +130,7 @@ def _mint(platform_client, request_id="req-http-1", provider_id=PROVIDER_ID_HTTP
         MINT_PATH,
         json={"provider_id": provider_id, "request_id": request_id,
               "purpose": "invoke"},
-        headers=_auth(),
+        headers=_auth("gateway"),
     )
     assert resp.status_code == 200, resp.text
     return resp.json()
@@ -143,7 +144,7 @@ def _redeem(platform_client, ref, request_id, expires_at=None):
         REDEEM_PATH,
         json={"credential_ref": ref, "request_id": request_id,
               "purpose": "invoke"},
-        headers=_auth(),
+        headers=_auth("provider-runtime"),
     )
 
 
@@ -190,8 +191,21 @@ def test_http_mint_redeem_via_runtime_client_e2e(platform_client, fake_manager):
     ref, expires_at = minted["credential_ref"], minted["expires_at"]
 
     def handler(request: httpx.Request) -> httpx.Response:
+        # M1 wire-identity pin: runtime client must send provider-runtime +
+        # version; forwarder relays verbatim with no default (absent stays
+        # absent so the platform gate 403s instead of masking the regression).
+        assert request.headers.get("x-service-name") == "provider-runtime", (
+            dict(request.headers))
+        assert request.headers.get("x-service-version"), dict(request.headers)
         payload = json.loads(request.content)
-        fwd = platform_client.post(REDEEM_PATH, json=payload, headers=_auth())
+        fwd_headers = {"Authorization": f"Bearer {TEST_TOKEN}"}
+        if "x-service-name" in request.headers:
+            fwd_headers["X-Service-Name"] = request.headers["x-service-name"]
+        if "x-service-version" in request.headers:
+            fwd_headers["X-Service-Version"] = request.headers[
+                "x-service-version"]
+        fwd = platform_client.post(REDEEM_PATH, json=payload,
+                                   headers=fwd_headers)
         return httpx.Response(status_code=fwd.status_code, json=fwd.json())
 
     http_client = httpx.AsyncClient(
@@ -387,8 +401,37 @@ def test_http_redeem_auth_matrix(platform_client, monkeypatch):
         REDEEM_PATH, json=payload, headers={"Authorization": "Bearer wrong"},
     )
     assert bad.status_code == 401
+    # N-01 gate: valid token but missing/unknown/wrong-service identity -> 403
+    # (gate fires before the store is touched, so the ref is not burned).
+    good_no_svc = {"Authorization": f"Bearer {TEST_TOKEN}"}
+    r = platform_client.post(REDEEM_PATH, json=payload, headers=good_no_svc)
+    assert r.status_code == 403, r.text
+    assert r.json()["error"]["code"] == "FORBIDDEN"
+    evil = {"Authorization": f"Bearer {TEST_TOKEN}",
+            "X-Service-Name": "evil/9.9"}
+    assert platform_client.post(
+        REDEEM_PATH, json=payload, headers=evil).status_code == 403
+    gw = _auth("gateway")  # mint-only identity on redeem -> 403
+    assert platform_client.post(
+        REDEEM_PATH, json=payload, headers=gw).status_code == 403
+    # m2: gate-before-store — the 403s above did not burn the ref, so the
+    # same ref redeems 200 with the correct provider-runtime identity.
+    ok = platform_client.post(
+        REDEEM_PATH, json=payload, headers=_auth("provider-runtime"))
+    assert ok.status_code == 200, ok.text
+    assert "credentials" in ok.json()
     monkeypatch.delenv("INTERNAL_SERVICE_TOKEN")
     missing = platform_client.post(
-        REDEEM_PATH, json=payload, headers=_auth(),
+        REDEEM_PATH, json=payload, headers=_auth("provider-runtime"),
     )
     assert missing.status_code == 503  # fail closed, never open
+
+
+def test_http_gateway_mint_provider_runtime_redeem_positive_pin(platform_client):
+    """Positive pin: gateway mints 200, provider-runtime redeems 200."""
+    minted = _mint(platform_client, request_id="req-positive-pin")
+    assert minted["credential_ref"].startswith(CREDENTIAL_REF_PREFIX)
+    resp = _redeem(platform_client, minted["credential_ref"],
+                   "req-positive-pin")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["credentials"] == {"api_key": SECRET_SENTINEL}

@@ -9,7 +9,6 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 
-import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -34,6 +33,7 @@ from tollms.services.email import (
     send_password_reset_email,
     send_verification_email,
 )
+from tollms.services.clients.transport import pooled_client
 from tollms.services.observability.events import emit
 
 logger = logging.getLogger(__name__)
@@ -569,11 +569,11 @@ async def exchange_google_code(code: str, code_verifier: str | None = None) -> d
     }
     if code_verifier:
         data["code_verifier"] = code_verifier
-    async with httpx.AsyncClient(timeout=10) as client:
-        response = await client.post(
-            "https://oauth2.googleapis.com/token",
-            data=data,
-        )
+    response = await pooled_client().post(
+        "https://oauth2.googleapis.com/token",
+        data=data,
+        timeout=10,
+    )
     if response.status_code != 200:
         logger.warning("google token exchange failed: %s", response.status_code)
         raise AuthenticationError("google login failed")
@@ -582,11 +582,11 @@ async def exchange_google_code(code: str, code_verifier: str | None = None) -> d
 
 async def fetch_google_userinfo(access_token: str) -> dict:
     """Google access token -> profile. Split for test monkeypatching."""
-    async with httpx.AsyncClient(timeout=10) as client:
-        response = await client.get(
-            "https://www.googleapis.com/oauth2/v3/userinfo",
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
+    response = await pooled_client().get(
+        "https://www.googleapis.com/oauth2/v3/userinfo",
+        headers={"Authorization": f"Bearer {access_token}"},
+        timeout=10,
+    )
     if response.status_code != 200:
         raise AuthenticationError("google login failed")
     return response.json()

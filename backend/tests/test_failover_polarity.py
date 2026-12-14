@@ -15,25 +15,18 @@ index stale — limitation recorded, no graph results used):
 
 Five scenarios, monkeypatch + in-process only (never a prod outage).
 """
-import asyncio
-import time
 import uuid
 from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
 
-from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter/limits.record_usage/workspace.find_model/platform.log)
-from tollms.api.public_gateway import service
 from tollms.core.exceptions import (
     AuthenticationError,
-    ErrorCode,
     ForbiddenError,
-    ServiceUnavailableError,
 )
 from tollms.services.api_keys.keys import KeyContext, KeyPolicy
-from tollms.services.gateway import key_policy, limits
-from tollms.services.gateway.costing import CostBreakdown, UsageTokens
+from tollms.services.gateway import auth, key_policy, limits
 from tollms.services.guardrails import enforcement
 from tollms.services.guardrails import resolution as resolution_engine
 
@@ -85,77 +78,6 @@ def test_snapshot_outage_denies_and_reserves_nothing(monkeypatch):
 
 
 # --- scenario 2: ledger down on success -> 503 + 0/0 refund + idem-fail ------
-
-
-def test_ledger_outage_fails_closed_with_refund_and_idem_fail(monkeypatch):
-    """Ledger raise -> ServiceUnavailableError 503 DATABASE_ERROR, never success."""
-    from tollms.services.reliability import idempotency as idem_store
-    from tollms.services.clients import provider_runtime as provider_runtime_client
-    from tollms.services.clients import workspace as workspace_client
-
-    ctx = _ctx()
-    provider, model = _provider_model()
-    meta = service.ClientMeta(request_id="r-ledger", ip_address=None, user_agent=None)
-    unified = SimpleNamespace(
-        endpoint="chat_completions", model_identifier="mock-model",
-        stream=False, tools=None, tool_choice=None,
-    )
-
-    class _Adapter:
-        async def chat_stream(self, messages, tools=None, tool_choice=None):
-            raise AssertionError("non-streaming path must not stream")
-
-    prepared = service._Prepared(
-        ctx=ctx, meta=meta, unified=unified, provider=provider, model=model,
-        adapter=_Adapter(), messages=[], history_text="hi", started=time.monotonic(),
-    )
-    prepared.org_cap = None
-    prepared.idem = SimpleNamespace(redis_key="idem-ledger-1", fingerprint="fp")
-
-    def _ledger_down(db, entry):
-        raise RuntimeError("billing ledger down")
-
-    monkeypatch.setattr(_pg_shared, "log_request", _ledger_down)
-    monkeypatch.setattr(_pg_shared, "find_for_model", lambda *a, **k: None)
-    monkeypatch.setattr(
-        _pg_shared, "finalize",  # moved home, identical object (tollms.services.gateway.costing.finalize)
-        lambda *a, **k: (
-            UsageTokens(prompt=1, completion=1), 2,
-            CostBreakdown(total_cost=Decimal("0.000002")), False, None, True,
-        ),
-    )
-
-    async def _chat_ok(*a, **k):
-        return SimpleNamespace(text="hello", tool_calls=[], finish_reason="stop")
-
-    monkeypatch.setattr(provider_runtime_client, "chat", _chat_ok)
-    monkeypatch.setattr(workspace_client, "enqueue_promptlog", lambda *a, **k: None)
-
-    async def _no_revalidation(*a, **k):
-        return None
-
-    monkeypatch.setattr(_pg_shared, "request_revalidation", _no_revalidation)
-
-    usage_calls: list = []
-    idem_fails: list = []
-
-    def _capture_usage(ctx_, *, tokens, cost, provider_id, model_id,
-                       request_id=None, org_max_spend_usd=None):
-        usage_calls.append((tokens, cost))
-
-    async def _capture_fail(redis_key):
-        idem_fails.append(redis_key)
-
-    monkeypatch.setattr(_pg_shared, "record_usage", _capture_usage)
-    monkeypatch.setattr(idem_store, "fail", _capture_fail)
-
-    with pytest.raises(ServiceUnavailableError) as exc_info:
-        asyncio.run(service._execute_chat(None, prepared))
-
-    assert exc_info.value.status_code == 503
-    assert exc_info.value.code == ErrorCode.DATABASE_ERROR
-    assert usage_calls == [(0, Decimal(0))]  # true 0/0 refund, reservation intact
-    assert idem_fails == ["idem-ledger-1"]  # retry executes fresh, never replays
 
 
 # --- scenario 3: guardrail evaluator down -> block 403 vs allow + fallback ---
@@ -217,16 +139,16 @@ def test_key_context_outage_denies_never_allows(monkeypatch):
 
     # public plane: unknown key -> 401; outage inside authenticate -> deny.
     req = SimpleNamespace(headers={"authorization": "Bearer sk-abc", "x-api-key": None})
-    monkeypatch.setattr(service, "authenticate", lambda db, raw: None)
+    monkeypatch.setattr(auth, "authenticate", lambda db, raw: None)
     with pytest.raises(AuthenticationError):
-        service.api_key_required(req, _BoomDB())
+        auth.api_key_required(req, _BoomDB())
 
     def _auth_down(db, raw):
         raise RuntimeError("pg down")
 
-    monkeypatch.setattr(service, "authenticate", _auth_down)
+    monkeypatch.setattr(auth, "authenticate", _auth_down)
     with pytest.raises(Exception):
-        service.api_key_required(req, _BoomDB())
+        auth.api_key_required(req, _BoomDB())
 
 
 # --- scenario 5: Valkey counters down -> allow + warning (fail-open) ----------

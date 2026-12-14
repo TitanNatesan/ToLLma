@@ -6,7 +6,7 @@ import tollms.models.governance  # noqa: F401  (register tables; Wave 3 wires mo
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from tollms.main import app
+from apps.platform_app.main import app
 from tollms.api.governance.router import router as _gov_router
 
 if not any(

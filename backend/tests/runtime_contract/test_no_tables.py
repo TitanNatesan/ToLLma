@@ -49,34 +49,44 @@ def test_no_provider_table_touch_runtime_side():
     sources = _sources()
     model_imports = [name for name, text in sources.items()
                      if "tollms.models.provider" in text]
-    # Adjudicated residual (reviewer BE-09 APPROVED, Info 2): wiring.py's
-    # import is transient-only (in-memory adapter shim, zero I/O) and must
-    # die at CUTOVER with the same-process fallbacks. Pinned, not blessed
-    # blindly: the shim file itself must stay free of any table touch.
-    assert set(model_imports) <= {"wiring.py"}, (
+    # Adjudicated residuals (reviewer BE-09 APPROVED, Info 2; P1-02 Phase 1):
+    # wiring.py's import is transient-only (in-memory adapter shim, zero I/O);
+    # factory.py's import is routing-only (Provider/ProviderType annotations +
+    # ProviderType-keyed routing dict, zero I/O -- verified: no db.get,
+    # SessionLocal, decrypted_credentials, or mapped_column in the file).
+    # Both exemptions die at CUTOVER with the same-process fallbacks.
+    # Pinned, not blessed blindly: each exempted file must stay free of any
+    # table touch (row read, canonical decrypt, session creation).
+    assert set(model_imports) <= {"wiring.py", "factory.py"}, (
         f"provider model import runtime-side: {model_imports}"
     )
-    if "wiring.py" in model_imports:
-        shim = sources["wiring.py"]
-        assert "db.get(" not in shim, "wiring.py shim performs a row read"
-        assert "decrypted_credentials(" not in shim, (
-            "wiring.py shim touches the canonical decrypt path"
-        )
-        assert "SessionLocal" not in shim, (
-            "wiring.py shim creates a session (must die at CUTOVER)"
-        )
+    for shim_name in ("wiring.py", "factory.py"):
+        if shim_name in model_imports:
+            shim = sources[shim_name]
+            assert "db.get(" not in shim, f"{shim_name} performs a row read"
+            assert "decrypted_credentials(" not in shim, (
+                f"{shim_name} touches the canonical decrypt path"
+            )
+            assert "SessionLocal" not in shim, (
+                f"{shim_name} creates a session (must die at CUTOVER)"
+            )
     direct_gets = [name for name, text in sources.items() if "db.get(" in text]
     assert not direct_gets, f"direct db.get runtime-side: {direct_gets}"
 
 
 def test_credential_seam_has_no_platform_imports():
-    """WEAK-2: the seam must call through ``read_provider_material``.
+    """WEAK-2 (cutover): the seam is HTTP-only -- no row read, no decrypt.
 
     BE-09: the providers row model and the canonical decrypt live
-    platform-side. ``credentials.py`` must import neither ``Provider``
-    (tollms.models.provider) nor ``decrypted_credentials`` itself.
+    platform-side behind POST /internal/v1/credential/{redeem,resolve}.
+    ``credentials.py`` must import neither ``Provider``
+    (tollms.models.provider) nor ``decrypted_credentials`` nor
+    ``read_provider_material`` itself. HTTP markers (PLATFORM_BASE_URL,
+    httpx, ``_resolve_via_http``) must be present.
     """
     seam = (APP_DIR / "credentials.py").read_text()
     assert "tollms.models.provider" not in seam
     assert "decrypted_credentials" not in seam
-    assert "read_provider_material" in seam
+    assert "read_provider_material" not in seam
+    assert "PLATFORM_BASE_URL" in seam
+    assert "_resolve_via_http" in seam

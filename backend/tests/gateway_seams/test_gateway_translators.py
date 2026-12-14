@@ -8,7 +8,7 @@ documented allow-list. None of these may slip through to an adapter.
 import pytest
 
 from tollms.core.exceptions import ValidationError
-from tollms.services.gateway import translators
+from tollms.services.adapters import translators
 
 
 def test_body_must_be_object():

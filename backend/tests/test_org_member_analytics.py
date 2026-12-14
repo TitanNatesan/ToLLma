@@ -16,24 +16,29 @@ ORG = "/api/v1/orgs"
 
 
 def _seed_member_traffic(db: Session, oid: str, member_id: str, key_id: str) -> None:
-    now = datetime.now(timezone.utc)
+    # Anchor inside current UTC day: now-2h crosses midnight before 02:00 UTC,
+    # splitting trend/date-range (AC-27). Fixed 10:00/11:00/12:00 UTC same day.
+    day_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    t10 = day_start + timedelta(hours=10)
+    t11 = day_start + timedelta(hours=11)
+    t12 = day_start + timedelta(hours=12)
     db.add(RequestLog(user_id=uuid.UUID(member_id), org_id=uuid.UUID(oid),
                       api_key_id=uuid.UUID(key_id), total_tokens=100,
                       prompt_tokens=60, completion_tokens=40,
                       cache_read_tokens=10, cache_write_tokens=5,
                       total_cost=Decimal("0.5"), status="success",
-                      created_at=now - timedelta(hours=2)))
+                      created_at=t10))
     db.add(RequestLog(user_id=uuid.UUID(member_id), org_id=uuid.UUID(oid),
                       api_key_id=None, total_tokens=50,
                       prompt_tokens=30, completion_tokens=20,
                       total_cost=Decimal("0.1"), status="failed",
-                      created_at=now - timedelta(hours=1)))
+                      created_at=t11))
     db.add(ApiRequestLog(request_id=f"ma-{uuid.uuid4().hex[:8]}",
                          user_id=uuid.UUID(member_id), org_id=uuid.UUID(oid),
                          api_key_id=uuid.UUID(key_id), endpoint="chat_completions",
                          status="success", model="mock", provider="mockprov",
                          input_tokens=20, output_tokens=10, total_tokens=30,
-                         cost=Decimal("0.25"), created_at=now))
+                         cost=Decimal("0.25"), created_at=t12))
     # Personal-key traffic must not leak in.
     db.add(RequestLog(user_id=uuid.UUID(member_id), org_id=None,
                       total_tokens=999, total_cost=Decimal("9"), status="success"))

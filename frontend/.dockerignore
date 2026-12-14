@@ -12,6 +12,8 @@ yarn-error.log*
 # IN-03: never bake local secrets or test output into the image context.
 .env
 .env.*
+*.pem
+*.key
 coverage
 playwright-report
 test-results

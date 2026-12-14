@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ModelEntryPost",
+  "type": "object",
+  "description": "S4->S1 POST /internal/v1/model-entry 200 body (api/repository/internal.py:337-372). Canonical scoped lookup; the flat entry (same core as model_entry.schema.json) plus the additive POST-only envelope: pricing {input,output,cache_read,cache_write,reasoning} (same derivation as pricing_snapshot), pricing_pin, supports_prompt_caching (explicit upstream flag, never inferred). Request ModelEntryPostRequest (internal.py:323-335): provider_type, a model/model_id label (either key accepted, model wins), optional owner scope user_id (uuid) + org_ids (array<uuid>); scope absent -> historical global lookup, byte-identical to the GET. Scoped 404-oracle: unknown or owner-invisible model -> 404 NOT_FOUND, never a global fallback (internal.py:130-137,193-196); org_ids without user_id -> 422 VALIDATION_ERROR (internal.py:348-349); missing/blank X-Request-ID -> 422. The scoped-404 vs unscoped-422 distinction is an HTTP-status distinction, not a body shape, so no fixture covers it (documented here). Response additions (POST only): model_row_id uuid-string|null (null only on the repository-only fallback, unreachable when scoped), owner_scope user:<uuid>|org:<uuid>|system (internal.py:93-102). CALLER RULE (security): org_ids MUST be exactly the key's own org ([key.org_id]) for org-scoped keys, empty/omitted for personal keys (api/public_gateway/_shared.py:425-435,449-453). Live traffic is POST-only (rust/gateway live.rs:463, Python services/clients/workspace.py:39-44); the GET is a deprecated alias.",
+  "properties": {
+    "model_id": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "provider_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "provider_type": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "primary_endpoint": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "supported_endpoints": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "input_price": {
+      "type": "string",
+      "pattern": "^\\d+(\\.\\d+)?$"
+    },
+    "output_price": {
+      "type": "string",
+      "pattern": "^\\d+(\\.\\d+)?$"
+    },
+    "cache_read_price": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^\\d+(\\.\\d+)?$"
+    },
+    "cache_write_price": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^\\d+(\\.\\d+)?$"
+    },
+    "context_window": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "max_output_tokens": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "repository_model_key": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "pricing_pin": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "priced": {
+      "type": "boolean"
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "boolean"
+      }
+    },
+    "model_row_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid",
+      "description": "POST-only. AIModel row id; null only on the repository-only fallback, unreachable when scoped."
+    },
+    "owner_scope": {
+      "type": "string",
+      "description": "POST-only. user:<uuid>, org:<uuid> or system."
+    },
+    "pricing": {
+      "type": "object",
+      "description": "POST-only nested envelope the gateway client reads (.get(\"pricing\")).",
+      "properties": {
+        "input": {
+          "type": "string"
+        },
+        "output": {
+          "type": "string"
+        },
+        "cache_read": {
+          "type": "string"
+        },
+        "cache_write": {
+          "type": "string"
+        },
+        "reasoning": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "input",
+        "output",
+        "cache_read",
+        "cache_write",
+        "reasoning"
+      ],
+      "additionalProperties": false
+    },
+    "supports_prompt_caching": {
+      "type": "boolean",
+      "description": "POST-only. Explicit upstream flag, never inferred."
+    }
+  },
+  "required": [
+    "model_id",
+    "name",
+    "input_price",
+    "output_price",
+    "priced"
+  ],
+  "additionalProperties": false
+}

@@ -50,9 +50,9 @@ from tollms.services.cost_estimator import (
     video_resolution,
 )
 from tollms.services.gateway import attachments as attachment_engine
-from tollms.services.gateway import caching as caching_engine
+from tollms.services.adapters import caching as caching_engine
 from tollms.services.gateway import key_policy
-from tollms.services.gateway.adapters.base import (
+from tollms.services.adapters.base import (
     BaseProviderAdapter,
     ChatMessage,
     MediaPart,
@@ -524,7 +524,8 @@ def _require_chat_key(db: Session, key_id: uuid.UUID | None, user_id: uuid.UUID 
         raise NotFoundError("api key not found")
     if _key_expired(key, datetime.now(timezone.utc)):
         raise NotFoundError("api key not found")
-    if key_engine.is_tombstoned(key.key_hash):
+    tombstoned = key_engine.is_tombstoned(key.key_hash)
+    if tombstoned is None or tombstoned:  # fail-closed: None = indeterminate read -> deny
         raise NotFoundError("api key not found")
     return key
 
@@ -744,7 +745,7 @@ def validated_reasoning_level(model: AIModel, level: str | None) -> str | None:
     """
     if not level:
         return None
-    from tollms.services.gateway.adapters.base import REASONING_OFF_LEVELS
+    from tollms.services.adapters.base import REASONING_OFF_LEVELS
 
     if level in REASONING_OFF_LEVELS:
         return level  # explicit off survives every catalog option kind below

@@ -139,7 +139,7 @@ def _ow_adapter(pid: str, emb_mid: str, db):
     from tollms.api.providers import service as providers_service
     from tollms.models.provider import Provider
     from tollms.models.registered_model import AIModel
-    from tollms.services.gateway.factory import build_adapter
+    from tollms.services.adapters.factory import build_adapter
     provider = db.get(Provider, _u.UUID(pid))
     model = db.get(AIModel, _u.UUID(emb_mid))
     return build_adapter(provider, model,
@@ -446,8 +446,8 @@ def test_wf_e_agent_live_llm_tool_approval(client, db, user_factory) -> None:
     from tollms.models.provider import Provider
     from tollms.models.registered_model import AIModel
     from tollms.services.agents import executor
-    from tollms.services.gateway.adapters.base import ChatMessage
-    from tollms.services.gateway.factory import build_adapter
+    from tollms.services.adapters.base import ChatMessage
+    from tollms.services.adapters.factory import build_adapter
     from tollms.services.tools import registry as registry_engine
     from tollms.services.tools.registry import TransportResponse
     tag = uuid.uuid4().hex[:8]
@@ -593,8 +593,8 @@ def test_wf_f_memory_eval_traces_live(client, db, user_factory) -> None:
     from tollms.models.provider import Provider
     from tollms.models.registered_model import AIModel
     from tollms.api.providers import service as providers_service
-    from tollms.services.gateway.factory import build_adapter
-    from tollms.services.gateway.adapters.base import ChatMessage
+    from tollms.services.adapters.factory import build_adapter
+    from tollms.services.adapters.base import ChatMessage
     from tollms.api.evals import service as eval_service
     from tollms.api.evals.schemas import RunCreate
     from tollms.services.evals.runner import CaseOutcome

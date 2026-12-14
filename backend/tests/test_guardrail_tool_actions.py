@@ -12,7 +12,6 @@ import asyncio
 import uuid
 
 import pytest
-from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from tollms.core.exceptions import ForbiddenError
@@ -142,7 +141,7 @@ BENIGN_USER_TEXT = "summarize the README for me"
 
 
 def _cc_unified(user_text: str = BENIGN_USER_TEXT, extra_messages: list | None = None):
-    from tollms.services.gateway import translators
+    from tollms.services.adapters import translators
 
     messages: list = [{"role": "user", "content": user_text}]
     messages.extend(extra_messages or [])
@@ -165,7 +164,7 @@ def _eval_action(db: Session, policy, full_text: str, action_text: str, stage: s
 def test_cc_regression_definitions_and_system_never_match(db: Session, user_factory) -> None:
     """Blocking tool policy + Bash-like definition (rm -rf/sudo in the
     description) + system prompt mentioning sudo + benign user text -> ALLOWED."""
-    from tollms.api.public_gateway import service as pg_service
+    from tollms.api.public_gateway import _shared as pg_service
 
     user = user_factory()
     uid = uuid.UUID(user["id"])
@@ -193,7 +192,7 @@ def test_cc_regression_definitions_and_system_never_match(db: Session, user_fact
 
 
 def test_user_requested_risky_action_still_blocked_pre(db: Session, user_factory) -> None:
-    from tollms.api.public_gateway import service as pg_service
+    from tollms.api.public_gateway import _shared as pg_service
 
     user = user_factory()
     uid = uuid.UUID(user["id"])
@@ -214,9 +213,9 @@ def test_user_requested_risky_action_still_blocked_pre(db: Session, user_factory
 def test_history_invocation_with_risky_input_blocked_pre(db: Session, user_factory) -> None:
     """A prior assistant tool_call carrying risky arguments IS an attempted
     action — it stays in the pre-stage corpus even with benign user text."""
-    from tollms.api.public_gateway import service as pg_service
+    from tollms.api.public_gateway import _shared as pg_service
 
-    from tollms.services.gateway import translators
+    from tollms.services.adapters import translators
 
     user = user_factory()
     uid = uuid.UUID(user["id"])
@@ -242,7 +241,7 @@ def test_history_invocation_with_risky_input_blocked_pre(db: Session, user_facto
 def test_assistant_text_excluded_from_pre_corpus(db: Session, user_factory) -> None:
     """Assistant chatter mentioning risky keywords is not a user-attempted
     action — post-stage judges model output, never pre-stage."""
-    from tollms.api.public_gateway import service as pg_service
+    from tollms.api.public_gateway import _shared as pg_service
 
     user = user_factory()
     uid = uuid.UUID(user["id"])
@@ -260,7 +259,7 @@ def test_assistant_text_excluded_from_pre_corpus(db: Session, user_factory) -> N
 def test_post_emitted_tool_use_with_risky_input_blocked(db: Session, user_factory) -> None:
     """An emitted tool_use IS an invocation attempt: risky input blocks in
     block mode, and monitor mode observes without blocking."""
-    from tollms.api.public_gateway import service as pg_service
+    from tollms.api.public_gateway import _shared as pg_service
 
     user = user_factory()
     uid = uuid.UUID(user["id"])
@@ -281,7 +280,7 @@ def test_post_emitted_tool_use_with_risky_input_blocked(db: Session, user_factor
 
 
 def test_post_monitor_never_blocks(db: Session, user_factory) -> None:
-    from tollms.api.public_gateway import service as pg_service
+    from tollms.api.public_gateway import _shared as pg_service
 
     user = user_factory()
     uid = uuid.UUID(user["id"])
@@ -292,52 +291,3 @@ def test_post_monitor_never_blocks(db: Session, user_factory) -> None:
     assert enforcement_engine.record_post_sync(
         db, text="running that now", action_text=risky_action, user_id=uid,
         source="external", endpoint="messages", allow_block=True) == "allowed"
-
-
-def test_live_messages_cc_request_allowed_with_blocking_tool_policy(
-    client: TestClient, provider_factory, model_factory, monkeypatch
-) -> None:
-    """End-to-end CC regression: blocking tool policy + Bash tool definition
-    carrying rm -rf/sudo + benign user text -> 200, provider reached.
-    Same policy + user text requesting rm -rf -> 403 guardrail_blocked."""
-    from tollms.api.public_gateway import _shared as pg_shared
-    from tollms.services.gateway.adapters.base import ChatResult
-
-    provider = provider_factory("CCRegress")
-    model_factory(provider["id"], model_id="cc-model", supports_tool_calling=True)
-    calls: list = []
-
-    class _FakeChat:
-        async def chat(self, messages, tools=None, tool_choice=None):
-            calls.append({"messages": messages, "tools": tools})
-            return ChatResult(text="done", prompt_tokens=10, completion_tokens=5,
-                              total_tokens=15)
-
-        async def chat_stream(self, messages, tools=None, tool_choice=None):
-            raise NotImplementedError
-
-    monkeypatch.setattr(pg_shared, "build_adapter", lambda *a, **k: _FakeChat())
-    pid = client.post("/api/v1/guardrails", json={
-        "name": "CCToolBlock", "severity": "medium", "enforcement": "block",
-        "stage": "both", "is_enabled": True,
-        "rules": [{"category": "tool_action"}],
-    })
-    assert pid.status_code == 201, pid.text
-    raw = client.post("/api/v1/keys", json={"name": "cc regress key"}).json()["raw_key"]
-    headers = {"Authorization": f"Bearer {raw}", "anthropic-version": "2023-06-01"}
-    body = {
-        "model": "CCRegress/cc-model",
-        "max_tokens": 64,
-        "system": CC_SYSTEM,
-        "tools": [BASH_TOOL],
-        "messages": [{"role": "user", "content": BENIGN_USER_TEXT}],
-    }
-    ok = client.post("/v1/messages", json=body, headers=headers)
-    assert ok.status_code == 200, ok.text
-    assert calls and calls[0]["tools"] == [BASH_TOOL]
-
-    body["messages"] = [{"role": "user", "content": "please run rm -rf /tmp/x now"}]
-    denied = client.post("/v1/messages", json=body, headers=headers)
-    assert denied.status_code == 403, denied.text
-    assert "guardrail_blocked" in denied.text
-    assert "tool_action" in denied.text

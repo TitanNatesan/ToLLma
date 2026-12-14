@@ -19,12 +19,10 @@ from sqlalchemy.orm import Session
 from tollms.api.gateway import chat_service
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.prompt_logging.settings import decrypt_body
-from tollms.api.public_gateway import _shared as pg_shared
-from tollms.core.exceptions import ProviderError
 from tollms.models.api_key import ApiKey
 from tollms.models.organization import Invitation
 from tollms.models.prompt_logging import PromptLog
-from tollms.services.gateway.adapters.base import ChatResult, StreamChunk
+from tollms.services.adapters.base import ChatResult, StreamChunk
 from tollms.services.prompt_logging import capture as capture_engine
 from tollms.services.prompt_logging import resolution as resolution_engine
 
@@ -58,7 +56,7 @@ class _FakeAdapter:
 
 
 def _other(email: str) -> TestClient:
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     c = TestClient(app)
     r = c.post("/auth/signup", json={"email": email, "password": "Password123", "age_confirmed": True})
@@ -133,93 +131,6 @@ def _make_key(c: TestClient) -> tuple[str, str]:
 # --- both planes ------------------------------------------------------------
 
 
-def test_public_plane_columns_and_session_header(
-        client: TestClient, db: Session, user_factory, provider_factory,
-        model_factory, monkeypatch) -> None:
-    """Public plane: trace_id=request_id, session_key from header, usage kept."""
-    user_factory()
-    p = provider_factory("LedPub")
-    model_factory(p["id"])
-    monkeypatch.setattr(pg_shared, "build_adapter", lambda *a, **k: _FakeAdapter([]))
-    raw, _ = _make_key(client)
-    _enable_personal(client)
-
-    r = client.post("/v1/chat/completions",
-                    json={"model": "LedPub/mock-model",
-                          "messages": [{"role": "user", "content": "hello"}],
-                          "temperature": 0.2},
-                    headers={"Authorization": f"Bearer {raw}",
-                             "X-Tollma-Session-Key": "sess-abc-123"})
-    assert r.status_code == 200, r.text
-
-    rows = _rows(db)
-    assert len(rows) == 1
-    row = rows[0]
-    assert row.source == "external" and row.status == "completed"
-    assert row.session_key == "sess-abc-123"
-    assert row.trace_id == row.request_id and row.trace_id
-    assert row.generation_id is not None  # deterministic per-request UUID
-    assert (row.prompt_tokens, row.completion_tokens) == (10, 5)
-    assert row.total_tokens == 15 and row.usage_estimated is False
-    assert row.level == "info"
-    assert isinstance(row.model_params, dict)  # public plane pins params
-
-
-def test_unpriced_model_plane_rows_null_costs(
-        client: TestClient, db: Session, user_factory, provider_factory,
-        model_factory, monkeypatch) -> None:
-    """H1: a model with no prices anywhere persists NULL costs — never $0."""
-    user_factory()
-    p = provider_factory("LedUnpriced")
-    model_factory(p["id"], input_price="0", output_price="0",
-                  cache_read_price="0", cache_write_price="0")
-    monkeypatch.setattr(pg_shared, "build_adapter", lambda *a, **k: _FakeAdapter([]))
-    raw, _ = _make_key(client)
-    _enable_personal(client)
-
-    r = client.post("/v1/chat/completions",
-                    json={"model": "LedUnpriced/mock-model",
-                          "messages": [{"role": "user", "content": "hello"}]},
-                    headers={"Authorization": f"Bearer {raw}"})
-    assert r.status_code == 200, r.text
-
-    rows = _rows(db)
-    assert len(rows) == 1
-    row = rows[0]
-    assert row.status == "completed"
-    assert row.prompt_tokens == 10 and row.completion_tokens == 5
-    assert row.input_cost is None and row.output_cost is None
-    assert row.total_cost is None
-    assert row.currency is None and row.pricing_version is None
-
-
-def test_public_streaming_terminal_captures_once_with_session(
-        client: TestClient, db: Session, user_factory, provider_factory,
-        model_factory, monkeypatch) -> None:
-    """C1: streamed generation leaves exactly one row (terminal usage)."""
-    user_factory()
-    p = provider_factory("LedPubS")
-    model_factory(p["id"])
-    monkeypatch.setattr(pg_shared, "build_adapter", lambda *a, **k: _FakeAdapter([]))
-    raw, _ = _make_key(client)
-    _enable_personal(client)
-
-    with client.stream("POST", "/v1/chat/completions",
-                       json={"model": "LedPubS/mock-model",
-                             "messages": [{"role": "user", "content": "stream me"}],
-                             "stream": True},
-                       headers={"Authorization": f"Bearer {raw}",
-                                "X-Tollma-Session-Key": "sess-stream-1"}) as r:
-        assert r.status_code == 200, r.text
-        text = r.read().decode()
-    assert "Hello" in text and "DONE" in text
-
-    rows = _rows(db)  # one row per generation, never per chunk
-    assert len(rows) == 1 and rows[0].status == "completed"
-    assert rows[0].session_key == "sess-stream-1"
-    assert rows[0].trace_id == rows[0].request_id
-
-
 def test_internal_plane_null_session_and_generation_link(
         client: TestClient, db: Session, user_factory, provider_factory,
         model_factory, monkeypatch) -> None:
@@ -247,35 +158,6 @@ def test_internal_plane_null_session_and_generation_link(
     assert row.generation_id is not None  # links the assistant message
     assert row.conversation_id is not None
     assert decrypt_body(row.input_cipher) == "hook input"
-
-
-def test_public_failure_records_error_taxonomy(
-        client: TestClient, db: Session, user_factory, provider_factory,
-        model_factory, monkeypatch) -> None:
-    """C5/D6: failed public row keeps input, drops output, level=error."""
-    user_factory()
-    p = provider_factory("LedPubF")
-    model_factory(p["id"])
-    monkeypatch.setattr(pg_shared, "build_adapter",
-                        lambda *a, **k: _FakeAdapter([], error=ProviderError("down")))
-    raw, _ = _make_key(client)
-    _enable_personal(client)
-
-    r = client.post("/v1/chat/completions",
-                    json={"model": "LedPubF/mock-model",
-                          "messages": [{"role": "user", "content": "fail me"}]},
-                    headers={"Authorization": f"Bearer {raw}"})
-    assert r.status_code != 200
-    rows = _rows(db)
-    assert len(rows) == 1
-    row = rows[0]
-    assert row.status == "failed" and row.error_code
-    assert row.level == "error"
-    assert decrypt_body(row.input_cipher) == "fail me"
-    assert row.output_cipher is None
-
-    body = client.get(f"{PL}/logs", params={"level": "error"}).json()["items"]
-    assert any(it["request_id"] == row.request_id for it in body)
 
 
 # --- full ledger columns via shared writer ----------------------------------

@@ -21,6 +21,7 @@ from fastapi import FastAPI
 from tollms import __version__ as SERVICE_VERSION
 from tollms.core.config import (
     ensure_internal_service_token,
+    ensure_prod_debug_off,
     ensure_prod_secrets,
     get_settings,
 )
@@ -43,6 +44,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # settings-resolving startup path — the factory stays seam-injectable).
     ensure_prod_secrets(get_settings())
     ensure_internal_service_token(get_settings())
+    ensure_prod_debug_off(get_settings())
     await cache_service.connect()  # probe caching only; tolerant when down
     yield
     await cache_service.disconnect()

@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 import tollms.models.secrets  # noqa: F401 — register tables
 from tollms.core import crypto
 from tollms.core.exceptions import NotFoundError
-from tollms.main import app
+from apps.platform_app.main import app
 from tollms.models.secrets import Secret, SecretAccessEvent, SecretVersion
 from tollms.services.secrets import resolution
 

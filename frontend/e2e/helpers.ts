@@ -2,6 +2,8 @@
 import { expect, type APIRequestContext, type Page } from "@playwright/test";
 
 export const API = "http://localhost:8000";
+// B2 gateway (Wave 2 moved routes: chat/keys, chat/models, gateway/chat).
+export const GATEWAY = "http://localhost:8103";
 // Backend runs in a container; the mock LLM runs on the host.
 export const MOCK_URL = "http://host.docker.internal:4899";
 

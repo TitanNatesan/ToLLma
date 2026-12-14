@@ -20,7 +20,7 @@ from tollms.api.gateway import service as gateway_service
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.keys import service as key_service
 from tollms.core.exceptions import ForbiddenError, NotFoundError
-from tollms.main import app
+from apps.platform_app.main import app
 from tollms.models.api_key import ApiKey, ApiKeyModelPermission, ApiRequestLog
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel

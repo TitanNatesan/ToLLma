@@ -197,16 +197,18 @@ def test_invoke_auth_matrix(runtime_client, monkeypatch, auth_headers):
     assert unconfigured.status_code == 503  # fail closed, never open
 
 
-def test_invoke_identity_gate_accepts_canonical_and_legacy(runtime_client, auth_headers):
-    for ok_identity in ("gateway/0.1.0", "s1-gateway/0.1.0"):  # renamed + legacy-for-one-release
-        resp = runtime_client.post("/internal/v1/invoke",
-                               json=invoke_body(service_identity=ok_identity),
-                               headers=auth_headers)
-        assert resp.status_code == 200, (ok_identity, resp.text)
+def test_invoke_identity_gate_accepts_canonical_rejects_legacy(runtime_client, auth_headers):
+    """Canonical gateway accepted; s1- legacy now 403 (canonical-only)."""
     resp = runtime_client.post("/internal/v1/invoke",
-                           json=invoke_body(service_identity="evil/9.9"),
-                           headers=auth_headers)
-    assert resp.status_code == 403, resp.text
+                               json=invoke_body(service_identity="gateway/0.1.0"),
+                               headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    for bad_identity in ("s1-gateway/0.1.0", "evil/9.9"):
+        resp = runtime_client.post("/internal/v1/invoke",
+                               json=invoke_body(service_identity=bad_identity),
+                               headers=auth_headers)
+        assert resp.status_code == 403, (bad_identity, resp.text)
+        assert resp.json()["error"]["code"] == "FORBIDDEN"
 
 
 def test_health_endpoints_need_no_auth_or_db(runtime_client):

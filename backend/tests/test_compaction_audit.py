@@ -33,7 +33,7 @@ from tollms.api.conversations.service import (
 )
 from tollms.core.exceptions import ValidationError
 from tollms.models.message import Message, Role
-from tollms.services.gateway.adapters.base import ChatMessage, MediaPart
+from tollms.services.adapters.base import ChatMessage, MediaPart
 
 WINDOW = 2000  # manual 20% = 400 tokens, auto 80% = 1600 tokens
 
@@ -165,7 +165,7 @@ def _openai_chat_sse(text="ok"):
 
 def test_t1_openai_chat_substitution_and_tool_pairing():
     """OpenAI Chat: system/summary order, no SUMMARY role, tool pair intact."""
-    from tollms.services.gateway.adapters.openai import OpenAIChatAdapter
+    from tollms.services.adapters.openai import OpenAIChatAdapter
 
     captured: list[dict] = []
 
@@ -195,7 +195,7 @@ def test_t1_openai_chat_substitution_and_tool_pairing():
 
 def test_t1_openai_responses_substitution_and_function_items():
     """OpenAI Responses: input items ordered, function_call pair preserved."""
-    from tollms.services.gateway.adapters.openai import OpenAIResponsesAdapter
+    from tollms.services.adapters.openai import OpenAIResponsesAdapter
 
     captured: list[dict] = []
     sse = (
@@ -233,7 +233,7 @@ def test_t1_openai_responses_substitution_and_function_items():
 def test_t1_anthropic_system_merge_and_tool_blocks():
     """Anthropic: both systems merge into one system string (order kept);
     tool_use/tool_result blocks survive; no SUMMARY role leaks."""
-    from tollms.services.gateway.adapters.anthropic import AnthropicAdapter
+    from tollms.services.adapters.anthropic import AnthropicAdapter
 
     captured: list[dict] = []
     sse = (
@@ -275,7 +275,7 @@ def test_t1_anthropic_system_merge_and_tool_blocks():
 def test_t1_gemini_text_only_mapping_no_summary_leak():
     """Gemini: systems fold to user turns in order; text preserved; tool
     envelopes are text-only by design (dropped, never misrouted)."""
-    from tollms.services.gateway.adapters.gemini import GeminiAdapter
+    from tollms.services.adapters.gemini import GeminiAdapter
 
     captured: list[dict] = []
     sse = (
@@ -306,7 +306,7 @@ def test_t1_gemini_text_only_mapping_no_summary_leak():
 
 def test_t1_vertex_shares_gemini_body_contract():
     """Vertex uses the same _gemini_body wire shape: order + roles hold."""
-    from tollms.services.gateway.adapters.gemini import _gemini_body
+    from tollms.services.adapters.gemini import _gemini_body
 
     body = _gemini_body(_substituted_context())
     roles = [c["role"] for c in body["contents"]]
@@ -324,7 +324,7 @@ def test_t1_bedrock_converse_system_and_tool_blocks(monkeypatch):
     toolUse/toolResult blocks preserved; history toolUse redeclares toolConfig."""
     import boto3
 
-    from tollms.services.gateway.adapters.bedrock import BedrockAdapter
+    from tollms.services.adapters.bedrock import BedrockAdapter
 
     events = [
         {"contentBlockDelta": {"delta": {"text": "ok"}, "contentBlockIndex": 0}},
@@ -372,7 +372,7 @@ def test_t1_bedrock_converse_system_and_tool_blocks(monkeypatch):
 def test_t1_custom_gateway_matches_openai_chat_shape():
     """Custom OpenAI-compatible gateways route by base_url and serialize
     exactly like OpenAI Chat (same class, gateway base URL, key optional)."""
-    from tollms.services.gateway.adapters.openai import CustomAdapter, OpenAIChatAdapter
+    from tollms.services.adapters.openai import CustomAdapter, OpenAIChatAdapter
 
     assert CustomAdapter is OpenAIChatAdapter
     captured: list[dict] = []

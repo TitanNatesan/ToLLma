@@ -1,6 +1,6 @@
 // Reload persistence: the last model selection must survive a hard refresh.
 // Route-stubbed (no provider/LLM/backend egress for chat data): the page shell
-// comes from the dev server; every localhost:8000 call is fulfilled in-page.
+// comes from the dev server; every localhost:8000/:8103 call is fulfilled in-page.
 // Covers the live-bug shape: persisted tollma-chat carries provider/model/draft
 // while tollma-chat-key has no serving key yet (pre-BYOK selection), so the
 // composer must re-bind the persisted model to its serving key once key data
@@ -111,7 +111,7 @@ async function installStubs(page: Page, opts: { holdKeyModels?: boolean } = {}):
           releaseKeyModels = resolve;
         })
       : null;
-  await page.route("http://localhost:8000/**/*", async (route: Route) => {
+  const handler = async (route: Route) => {
     const req = route.request();
     const url = new URL(req.url());
     const path = url.pathname;
@@ -159,7 +159,10 @@ async function installStubs(page: Page, opts: { holdKeyModels?: boolean } = {}):
       });
     if (method === "GET") return route.fulfill({ json: [] });
     return route.fulfill({ json: {} });
-  });
+  };
+  // Platform (:8000) + B2/media (:8103, Wave 2 moved routes) share this stub.
+  await page.route("http://localhost:8000/**/*", handler);
+  await page.route("http://localhost:8103/**/*", handler);
   return { streamPayloads, releaseKeyModels };
 }
 

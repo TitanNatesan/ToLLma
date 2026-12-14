@@ -1,16 +1,19 @@
 """Pytest fixtures: isolated tollms_test database on the compose postgres."""
 
+import hashlib
 import os
 import uuid
 
 # Test Valkey isolation: the dev server and live users share Valkey DB 0
 # (sessions, verify nonces, cache), and the compose environment pins
-# VALKEY_DB=0, so setdefault would be a no-op. Force the whole suite onto
-# DB 15 (unless explicitly given another non-zero DB): the per-test
-# `tollma:*` flush stays hermetic within the suite but can never delete
-# live dev state.
-if os.environ.get("VALKEY_DB", "0") == "0":
-    os.environ["VALKEY_DB"] = "15"
+# VALKEY_DB=0, so setdefault would be a no-op. An explicit non-zero
+# VALKEY_DB always wins. Otherwise derive the DB (stable 1..15) from the
+# test database name, so an isolated TOLLMS_TEST_DB run never forces the
+# shared DB 15: parallel runs get distinct Valkey DBs by construction.
+if not os.environ.get("VALKEY_DB") or os.environ["VALKEY_DB"] == "0":
+    _test_db = os.environ.get("TOLLMS_TEST_DB", "tollms_test")
+    _digest = hashlib.sha256(_test_db.encode()).hexdigest()
+    os.environ["VALKEY_DB"] = str(1 + int(_digest, 16) % 15)
 
 import pytest
 from fastapi.testclient import TestClient
@@ -20,7 +23,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from tollms.core.config import get_settings
 from tollms.core.deps import get_db
 from tollms.db.base import Base
-from tollms.main import app
+from apps.platform_app.main import app as platform_app
 
 
 def _test_db_name() -> str:
@@ -72,10 +75,11 @@ def client(db: Session):
     def _override():
         yield db
 
-    app.dependency_overrides[get_db] = _override
-    with TestClient(app) as c:
+    # Boot the platform app (superset of the retired monolith surface).
+    platform_app.dependency_overrides[get_db] = _override
+    with TestClient(platform_app) as c:
         yield c
-    app.dependency_overrides.clear()
+    platform_app.dependency_overrides.clear()
 
 
 @pytest.fixture(autouse=True)

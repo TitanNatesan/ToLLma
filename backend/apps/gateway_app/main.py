@@ -8,8 +8,8 @@ Standalone FastAPI app serving ONLY the gateway surface:
 * ``/api/v1/chat/attachments`` (``api.attachments``) — session-auth uploads
   (mounted so the edge chat composer can upload where it generates; BE-16)
 
-Everything else (admin, keys, budgets, agents, kb, ...) stays on the monolith
-until its owning service deploys. Run with::
+Everything else (admin, keys, budgets, agents, kb, ...) lives on platform-workspace
+(monolith deleted, R-1 cutover). Run with::
 
     PYTHONPATH=backend:backend/src uvicorn apps.gateway_app.main:app --port 8000
 
@@ -35,6 +35,7 @@ from tollms.api.public_gateway.router import router as public_gateway_router
 from tollms.core.config import (
     effective_allowed_origins,
     ensure_internal_service_token,
+    ensure_prod_debug_off,
     ensure_prod_secrets,
     get_settings,
 )
@@ -96,9 +97,11 @@ def create_gateway_app() -> FastAPI:
     settings = get_settings()
     configure_core_ports()
     # Fail-closed boot gates (monolith mirror): prod placeholder secrets
-    # (M2) + required internal service token. Non-prod boots unchanged.
+    # (M2) + required internal service token + no debug in prod (L1).
+    # Non-prod boots unchanged.
     ensure_prod_secrets(settings)
     ensure_internal_service_token(settings)
+    ensure_prod_debug_off(settings)
     logging.basicConfig(
         level=settings.log_level,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",

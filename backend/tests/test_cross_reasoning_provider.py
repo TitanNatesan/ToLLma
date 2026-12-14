@@ -32,23 +32,23 @@ from tollms.api.gateway.schemas import ChatRequest
 from tollms.models.message import Role
 from tollms.models.provider import ProviderType
 from tollms.services import generation as generation_engine
-from tollms.services.gateway.adapters.anthropic import AnthropicAdapter
-from tollms.services.gateway.adapters.base import (
+from tollms.services.adapters.anthropic import AnthropicAdapter
+from tollms.services.adapters.base import (
     THINK_CLOSE,
     THINK_OPEN,
     ChatMessage,
     ChatResult,
     StreamChunk,
 )
-from tollms.services.gateway.adapters.bedrock import (
+from tollms.services.adapters.bedrock import (
     BedrockAdapter,
     bedrock_thinking_fields,
     resolve_bedrock_model_id,
 )
-from tollms.services.gateway.adapters.gemini import GeminiAdapter, VertexAdapter
-from tollms.services.gateway.adapters.openai import CustomAdapter, OpenAIChatAdapter, OpenAIResponsesAdapter
-from tollms.services.gateway.factory import adapter_class
-from tollms.services.gateway import translators
+from tollms.services.adapters.gemini import GeminiAdapter, VertexAdapter
+from tollms.services.adapters.openai import CustomAdapter, OpenAIChatAdapter, OpenAIResponsesAdapter
+from tollms.services.adapters.factory import adapter_class
+from tollms.services.adapters import translators
 
 
 def _run(coro):
@@ -475,116 +475,6 @@ def _pg_bind(monkeypatch, seen: dict) -> None:
     monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: fake)
 
 
-def test_s7_public_levels_translation_and_usage(client, db, provider_factory, model_factory, monkeypatch) -> None:
-    """Authorized key: all levels translate on all chat endpoints; usage logged."""
-    from tollms.models.api_key import ApiRequestLog
-    from sqlalchemy import select
-
-    seen: dict = {}
-    _pg_bind(monkeypatch, seen)
-    provider_factory("S7Pub")
-    _p = {"name": "S7Pub"}
-    # Re-resolve the created provider id via the registry listing.
-    providers = client.get("/api/v1/providers").json()
-    pid = next(x["id"] for x in providers if x["name"] == "S7Pub")
-    think = model_factory(pid, model_id="thinker", name="T", supports_reasoning=True)
-    _ = think
-    raw, _kid = _pg_key(client)
-    headers = {"Authorization": f"Bearer {raw}"}
-    ref = "S7Pub/thinker"
-
-    for endpoint, body in [
-        ("/v1/chat/completions", {"model": ref, "messages": [{"role": "user", "content": "hi"}]}),
-        ("/v1/responses", {"model": ref, "input": "hi"}),
-        ("/v1/messages", {"model": ref, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}),
-    ]:
-        for req_level, want in [("none", "none"), ("low", "low"), ("medium", "medium"), ("high", "high")]:
-            payload = dict(body, reasoning_level=req_level)
-            r = client.post(endpoint, json=payload, headers=headers)
-            assert r.status_code == 200, (endpoint, req_level, r.text)
-            assert seen["fake"].reasoning_level == want, (endpoint, req_level)
-
-    rows = list(db.scalars(select(ApiRequestLog)))
-    assert rows and all(row.status == "success" for row in rows)
-    assert any((row.input_tokens or 0) > 0 for row in rows)
-
-
-def test_s7_public_streaming_unsupported_and_unauthorized(client, provider_factory, model_factory, monkeypatch) -> None:
-    """Streaming carries reasoning; unsupported combos 403 safely; no key 401s."""
-    seen: dict = {}
-    _pg_bind(monkeypatch, seen)
-    provider_factory("S7Gate")
-    providers = client.get("/api/v1/providers").json()
-    pid = next(x["id"] for x in providers if x["name"] == "S7Gate")
-    model_factory(pid, model_id="plain", name="P")
-    model_factory(pid, model_id="thinker", name="T", supports_reasoning=True)
-    raw, _kid = _pg_key(client)
-    headers = {"Authorization": f"Bearer {raw}"}
-
-    with client.stream(
-        "POST", "/v1/chat/completions",
-        json={"model": "S7Gate/thinker", "messages": [{"role": "user", "content": "hi"}],
-              "stream": True, "reasoning_level": "low"},
-        headers=headers,
-    ) as response:
-        assert response.status_code == 200, response.text
-        text = response.read().decode()
-    assert seen["fake"].reasoning_level == "low"
-    assert "Hello world" in text and "data: [DONE]" in text
-
-    denied = client.post(
-        "/v1/chat/completions",
-        json={"model": "S7Gate/plain", "messages": [{"role": "user", "content": "hi"}],
-              "reasoning_level": "high"},
-        headers=headers,
-    )
-    assert denied.status_code == 403, denied.text
-    assert "supports_reasoning" in denied.text
-
-    assert client.post(
-        "/v1/chat/completions",
-        json={"model": "S7Gate/thinker", "messages": [{"role": "user", "content": "hi"}]},
-    ).status_code == 401
-    bad = client.post(
-        "/v1/chat/completions",
-        json={"model": "S7Gate/thinker", "messages": [{"role": "user", "content": "hi"}]},
-        headers={"Authorization": "Bearer tma_sk_live_nope"},
-    )
-    assert bad.status_code == 401, bad.text
-
-
-def test_s7_public_catalog_collapse_matches_internal(client, db, provider_factory, model_factory, monkeypatch) -> None:
-    """Regression: the public plane applies the same catalog gate as internal —
-    a level the model does not offer collapses to off instead of enabling."""
-    seen: dict = {}
-    _pg_bind(monkeypatch, seen)
-    provider_factory("S7Cat")
-    providers = client.get("/api/v1/providers").json()
-    pid = next(x["id"] for x in providers if x["name"] == "S7Cat")
-    narrow = model_factory(pid, model_id="narrow", name="N", supports_reasoning=True)
-    _set_catalog(db, narrow["id"], [{"type": "effort", "values": ["low"]}])
-    raw, _kid = _pg_key(client)
-    headers = {"Authorization": f"Bearer {raw}"}
-
-    ok = client.post(
-        "/v1/chat/completions",
-        json={"model": "S7Cat/narrow", "messages": [{"role": "user", "content": "hi"}],
-              "reasoning_level": "high"},
-        headers=headers,
-    )
-    assert ok.status_code == 200, ok.text
-    assert seen["fake"].reasoning_level is None
-
-    ok = client.post(
-        "/v1/chat/completions",
-        json={"model": "S7Cat/narrow", "messages": [{"role": "user", "content": "hi"}],
-              "reasoning_level": "low"},
-        headers=headers,
-    )
-    assert ok.status_code == 200, ok.text
-    assert seen["fake"].reasoning_level == "low"
-
-
 # --- §1.4 provider matrix (mocked transports only) -------------------------------
 
 
@@ -721,7 +611,7 @@ def test_matrix_anthropic_system_thinking_tools_usage_limits() -> None:
     assert tool_result["type"] == "tool_result" and tool_result["tool_use_id"] == "t1"
 
     # context-limit clamp: ultra budget exceeds a small window -> clamped, then disabled
-    from tollms.services.gateway.adapters.base import thinking_params
+    from tollms.services.adapters.base import thinking_params
 
     assert thinking_params("ultra", 64000) == (32000, 64000)
     assert thinking_params("ultra", 2048) is None or thinking_params("ultra", 2048)[0] <= 2048

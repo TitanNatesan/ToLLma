@@ -5,7 +5,7 @@ Pure units — no DB, no network. Unsupported models stay byte-identical
 only emit request changes for plans that need body cooperation.
 """
 
-from tollms.services.gateway import caching
+from tollms.services.adapters import caching
 
 
 def test_unsupported_or_unknown_disables():

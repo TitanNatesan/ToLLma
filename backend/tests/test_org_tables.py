@@ -8,7 +8,7 @@ from decimal import Decimal
 
 from fastapi.testclient import TestClient
 
-from tollms.main import app
+from apps.platform_app.main import app
 from tollms.models.api_key import ApiRequestLog
 from tollms.models.organization import AuditLog, Invitation
 from tollms.models.request_log import RequestLog

@@ -14,11 +14,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from tollms.core.exceptions import ForbiddenError
-from tollms.models.api_key import ApiRequestLog
 from tollms.services.api_keys import keys as key_engine
-from tollms.services.gateway.adapters.base import ChatResult, StreamChunk
+from tollms.services.adapters.base import ChatResult, StreamChunk
 
-from ._helpers import auth_headers, raw_key
+from ._helpers import raw_key
 
 
 class _FakeAdapter:
@@ -42,7 +41,7 @@ def _bind(monkeypatch: pytest.MonkeyPatch) -> list:
     # service.build_adapter is _shared.build_adapter — but only _shared's
     # binding is read at call time), leaking to real DNS egress.
     from tollms.api.public_gateway import _shared as pg_shared
-    from tollms.services.gateway import factory as gateway_factory
+    from tollms.services.adapters import factory as gateway_factory
 
     assert pg_shared.build_adapter is gateway_factory.build_adapter
     adapter = _FakeAdapter([])
@@ -56,49 +55,6 @@ def _ref(p: dict) -> str:
 
 def _body(p: dict) -> dict:
     return {"model": _ref(p), "messages": [{"role": "user", "content": "hi"}]}
-
-
-def test_public_zero_budget_denies_before_dispatch(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    user_factory()
-    p = provider_factory("ZeroB")
-    model_factory(p["id"])
-    calls = _bind(monkeypatch)
-    raw, kid = raw_key(client, name="Zero", policy={"max_budget_usd": "0"})
-    denied = client.post("/v1/chat/completions", json=_body(p), headers=auth_headers(raw))
-    assert denied.status_code == 403, denied.text
-    assert calls == []  # denied-before-dispatch: no upstream call
-    rows = list(db.scalars(select(ApiRequestLog).where(
-        ApiRequestLog.api_key_id == uuid.UUID(kid))))
-    assert [row.status for row in rows] == ["failed"]  # deny audited once
-
-
-def test_public_stored_spend_denies_when_valkey_cold(
-    client: TestClient, db: Session, user_factory, provider_factory, model_factory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Cold Valkey counters must not reopen an exhausted key: the Postgres
-    stored-spend fallback denies first. (Flush also kills the test session;
-    every assertion after it is key-authed.)"""
-    from tollms.services.cache.manager import cache_invalidate_sync
-
-    user_factory()
-    p = provider_factory("ColdB")
-    model_factory(p["id"])
-    calls = _bind(monkeypatch)
-    raw, kid = raw_key(client, name="Cold")
-    assert client.post("/v1/chat/completions", json=_body(p),
-                       headers=auth_headers(raw)).status_code == 200
-    assert len(calls) == 1
-    # Spend the key down, then drop the Valkey counters out from under it.
-    assert client.put(f"/api/v1/keys/{kid}/policy",
-                      json={"max_budget_usd": "0.00000001"}).status_code == 200
-    cache_invalidate_sync("tollma:*")
-    denied = client.post("/v1/chat/completions", json=_body(p), headers=auth_headers(raw))
-    assert denied.status_code == 403, denied.text
-    assert len(calls) == 1  # still no second upstream call
 
 
 def test_chat_plane_enforces_same_budget_truth(

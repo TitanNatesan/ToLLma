@@ -12,7 +12,7 @@ import httpx
 from fastapi.testclient import TestClient
 
 from tollms.api.public_gateway import _shared as gateway_shared  # moved-home seam (identical: factory.build_adapter)
-from tollms.services.gateway.factory import build_adapter as real_build_adapter
+from tollms.services.adapters.factory import build_adapter as real_build_adapter
 
 SSE_BODY = (
     'data: {"choices": [{"delta": {"content": "Hello"}}]}\n\n'
@@ -62,101 +62,6 @@ def _auth(raw_key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {raw_key}"}
 
 
-def test_openai_chat_completions_shape(
-    client: TestClient, provider_factory, model_factory, monkeypatch
-) -> None:
-    provider = provider_factory("MockSDK")
-    model_factory(provider["id"])
-    _bind_mock(monkeypatch)
-    raw_key = _make_key(client)
-
-    response = client.post(
-        "/v1/chat/completions",
-        json={"model": "MockSDK/mock-model", "messages": [{"role": "user", "content": "hi"}]},
-        headers=_auth(raw_key),
-    )
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["object"] == "chat.completion"
-    assert body["choices"][0]["message"]["content"] == "Hello world"
-    assert body["choices"][0]["finish_reason"] == "stop"
-    assert body["usage"]["total_tokens"] == 15
-
-
-def test_anthropic_messages_shape(
-    client: TestClient, provider_factory, model_factory, monkeypatch
-) -> None:
-    provider = provider_factory("MockSDK")
-    model_factory(provider["id"])
-    _bind_mock(monkeypatch)
-    raw_key = _make_key(client)
-
-    response = client.post(
-        "/v1/messages",
-        json={
-            "model": "MockSDK/mock-model",
-            "max_tokens": 64,
-            "messages": [{"role": "user", "content": "hi"}],
-        },
-        headers={**_auth(raw_key), "anthropic-version": "2023-06-01"},
-    )
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["type"] == "message"
-    assert body["role"] == "assistant"
-    assert body["content"][0]["text"] == "Hello world"
-    assert body["usage"]["input_tokens"] == 10
-    assert body["usage"]["output_tokens"] == 5
-
-
-def test_models_lists_allowed_models(
-    client: TestClient, provider_factory, model_factory
-) -> None:
-    provider = provider_factory("MockSDK")
-    model_factory(provider["id"])
-    raw_key = _make_key(client)
-
-    response = client.get("/v1/models", headers=_auth(raw_key))
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["object"] == "list"
-    assert "MockSDK/mock-model" in [item["id"] for item in body["data"]]
-
-
-def test_me_returns_key_identity(
-    client: TestClient, provider_factory, model_factory
-) -> None:
-    provider = provider_factory("MockSDK")
-    model_factory(provider["id"])
-    raw_key = _make_key(client)
-
-    response = client.get("/v1/me", headers=_auth(raw_key))
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["object"] == "api_key"
-    assert body["model_count"] == 1
-    assert "MockSDK/mock-model" in body["models"]
-
-
-def test_ambiguous_model_alias_rejected(
-    client: TestClient, provider_factory, model_factory, monkeypatch
-) -> None:
-    first = provider_factory("MockA")
-    model_factory(first["id"])
-    second = provider_factory("MockB")
-    model_factory(second["id"])
-    _bind_mock(monkeypatch)
-    raw_key = _make_key(client)
-
-    response = client.post(
-        "/v1/chat/completions",
-        json={"model": "mock-model", "messages": [{"role": "user", "content": "hi"}]},
-        headers=_auth(raw_key),
-    )
-    assert response.status_code == 422, response.text
-    assert "ambiguous_model" in response.text
-
-
 def test_image_capability_denied_for_chat_model(
     client: TestClient, provider_factory, model_factory
 ) -> None:
@@ -195,39 +100,6 @@ def test_image_generation_allowed_for_capable_model(
     assert response.json()["data"][0]["b64_json"] == base64.b64encode(PNG_BYTES).decode()
 
 
-def test_openai_sse_stream_shape(
-    client: TestClient, provider_factory, model_factory, monkeypatch
-) -> None:
-    provider = provider_factory("MockSDK")
-    model_factory(provider["id"])
-    _bind_mock(monkeypatch)
-    raw_key = _make_key(client)
-
-    with client.stream(
-        "POST",
-        "/v1/chat/completions",
-        json={
-            "model": "MockSDK/mock-model",
-            "messages": [{"role": "user", "content": "hi"}],
-            "stream": True,
-        },
-        headers=_auth(raw_key),
-    ) as response:
-        assert response.status_code == 200, response.text
-        assert "text/event-stream" in response.headers["content-type"]
-        text = response.read().decode()
-    assert "chat.completion.chunk" in text
-    assert "data: [DONE]" in text
-
-
-def test_missing_key_is_unauthenticated(client: TestClient) -> None:
-    response = client.post(
-        "/v1/chat/completions",
-        json={"model": "x/y", "messages": [{"role": "user", "content": "hi"}]},
-    )
-    assert response.status_code == 401, response.text
-
-
 CACHED_SSE_BODY = (
     'data: {"choices": [{"delta": {"content": "Hello"}}]}\n\n'
     'data: {"choices": [{"delta": {}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "prompt_tokens_details": {"cached_tokens": 8}}}\n\n'
@@ -249,39 +121,3 @@ def _bind_cached_mock(monkeypatch) -> None:
         return real_build_adapter(provider, model, credentials, transport)
 
     monkeypatch.setattr(gateway_shared, "build_adapter", fake_build_adapter)
-
-
-def test_openai_chat_usage_surfaces_cached_tokens(
-    client: TestClient, provider_factory, model_factory, monkeypatch
-) -> None:
-    provider = provider_factory("MockCache")
-    model_factory(provider["id"])
-    _bind_cached_mock(monkeypatch)
-    raw_key = _make_key(client)
-
-    response = client.post(
-        "/v1/chat/completions",
-        json={"model": "MockCache/mock-model", "messages": [{"role": "user", "content": "hi"}]},
-        headers=_auth(raw_key),
-    )
-    assert response.status_code == 200, response.text
-    usage = response.json()["usage"]
-    assert usage["prompt_tokens"] == 10
-    assert usage["prompt_tokens_details"] == {"cached_tokens": 8}
-
-
-def test_openai_chat_usage_omits_cache_details_without_hits(
-    client: TestClient, provider_factory, model_factory, monkeypatch
-) -> None:
-    provider = provider_factory("MockNoCache")
-    model_factory(provider["id"])
-    _bind_mock(monkeypatch)
-    raw_key = _make_key(client)
-
-    response = client.post(
-        "/v1/chat/completions",
-        json={"model": "MockNoCache/mock-model", "messages": [{"role": "user", "content": "hi"}]},
-        headers=_auth(raw_key),
-    )
-    assert response.status_code == 200, response.text
-    assert "prompt_tokens_details" not in response.json()["usage"]

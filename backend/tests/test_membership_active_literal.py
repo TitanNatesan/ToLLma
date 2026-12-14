@@ -181,7 +181,7 @@ def test_orgs_list_active_org_ids_binds_lowercase_active() -> None:
 # - tollms/services/evals/worker.py:371 (grant team-membership check)
 #
 # Out of scope (different domain, correctly left uppercase):
-# - tollms/services/gateway/adapters/bedrock.py:332
+# - tollms/services/adapters/bedrock.py:349
 #   (``p.get("status") == "ACTIVE"`` -- AWS inference-profile status, not
 #   Membership.state)
 # ---------------------------------------------------------------------------
@@ -198,7 +198,7 @@ SWEPT_ORM_REL = [
     "tollms/api/prompts/service.py",
 ]
 WORKER_REL = "tollms/services/evals/worker.py"
-BEDROCK_REL = "tollms/services/gateway/adapters/bedrock.py"
+BEDROCK_REL = "tollms/services/adapters/bedrock.py"
 
 _RAW_UPPER_RE = re.compile(r"""state\s*=\s*['"]ACTIVE['"]""")
 _RAW_LOWER = "state = 'active'"
@@ -318,7 +318,7 @@ def test_worker_active_member_binds_lowercase_active() -> None:
 
 
 def test_bedrock_aws_status_literal_is_out_of_scope() -> None:
-    """bedrock.py:332 stays uppercase: AWS status domain, not Membership.state."""
+    """bedrock.py:349 stays uppercase: AWS status domain, not Membership.state."""
     source = _read_src(BEDROCK_REL)
     assert 'p.get("status") == "ACTIVE"' in source, (
         "bedrock AWS inference-profile status check must remain (sanity pin)"

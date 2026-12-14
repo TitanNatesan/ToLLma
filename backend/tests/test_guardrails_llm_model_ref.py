@@ -28,7 +28,7 @@ class _FakeAdapter:
 
 def _patched(db: Session, monkeypatch, seen: dict):
     import tollms.db.session as session_mod
-    import tollms.services.gateway.factory as factory_mod
+    import tollms.services.adapters.factory as factory_mod
 
     monkeypatch.setattr(session_mod, "SessionLocal", lambda: db)
     monkeypatch.setattr(

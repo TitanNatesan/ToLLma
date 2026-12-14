@@ -8,7 +8,7 @@ import uuid
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
-from tollms.main import app
+from apps.platform_app.main import app
 from tollms.models.agents import AgentRun, AgentStep
 from tollms.models.secrets import SecretAccessEvent, SecretVersion
 from tollms.models.tools import Tool, ToolCredential

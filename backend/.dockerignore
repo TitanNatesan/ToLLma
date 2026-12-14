@@ -15,5 +15,7 @@ htmlcov
 # context (prod stage copies from this context; dev uses a bind mount).
 .env
 .env.*
+*.pem
+*.key
 *.log
 storage/

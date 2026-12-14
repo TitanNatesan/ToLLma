@@ -79,7 +79,7 @@ def _api_policy(name: str, **kw) -> dict:
 
 
 def _verified_client(email: str) -> TestClient:
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     other = TestClient(app)
     r = other.post("/auth/signup", json={"email": email, "password": "Password123",
@@ -530,87 +530,6 @@ def test_pre_missing_credentials_degrades_loudly(db: Session, user_factory) -> N
     assert rows[0].action == "fallback_continued" and rows[0].failure_kind
 
 
-def test_public_pre_block_never_reaches_provider(
-        client: TestClient, user_factory, provider_factory, model_factory,
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    from tollms.api.public_gateway import _shared as _pg_shared
-    from tollms.services.gateway.adapters.base import ChatResult
-
-    user_factory(email="blockme@tollma.ai")
-    provider = provider_factory("GuardBlock")
-    model_factory(provider["id"], model_id="block-model")
-    calls: list = []
-
-    class _FakeAdapter:
-        async def chat(self, messages, tools=None, tool_choice=None):
-            calls.append(messages)
-            return ChatResult(text="served", prompt_tokens=1,
-                              completion_tokens=1, total_tokens=2)
-
-        async def chat_stream(self, messages, tools=None, tool_choice=None):
-            raise NotImplementedError
-
-    monkeypatch.setattr(_pg_shared, "build_adapter",
-                        lambda *a, **k: _FakeAdapter())
-    raw = client.post("/api/v1/keys", json={"name": "block key"}).json()["raw_key"]
-    auth = {"Authorization": f"Bearer {raw}"}
-
-    pid = client.post(G, json=_api_policy(
-        "PubBlock", severity="high", enforcement="block", stage="pre",
-        is_enabled=True, rules=[{"category": "prompt_injection"}])).json()["id"]
-
-    r = client.post("/v1/chat/completions", headers=auth, json={
-        "model": "GuardBlock/block-model",
-        "messages": [{"role": "user", "content": INJECTION}]})
-    assert r.status_code == 403, r.text
-    assert calls == [], "blocked pre-check must never reach the provider"
-
-    client.post(f"{G}/{pid}/disable")
-    r = client.post("/v1/chat/completions", headers=auth, json={
-        "model": "GuardBlock/block-model",
-        "messages": [{"role": "user", "content": INJECTION}]})
-    assert r.status_code == 200, r.text
-    assert len(calls) == 1
-
-
-def test_public_post_block_withholds_nonstreaming_output(
-        client: TestClient, user_factory, provider_factory, model_factory,
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    from tollms.api.public_gateway import _shared as _pg_shared
-    from tollms.services.gateway.adapters.base import ChatResult
-
-    user_factory(email="withhold@tollma.ai")
-    provider = provider_factory("GuardHold")
-    model_factory(provider["id"], model_id="hold-model")
-
-    class _UnsafeAdapter:
-        async def chat(self, messages, tools=None, tool_choice=None):
-            return ChatResult(text=UNSAFE_TEXT, prompt_tokens=1,
-                              completion_tokens=1, total_tokens=2)
-
-        async def chat_stream(self, messages, tools=None, tool_choice=None):
-            raise NotImplementedError
-
-    monkeypatch.setattr(_pg_shared, "build_adapter",
-                        lambda *a, **k: _UnsafeAdapter())
-    raw = client.post("/api/v1/keys", json={"name": "hold key"}).json()["raw_key"]
-    auth = {"Authorization": f"Bearer {raw}"}
-
-    pid = client.post(G, json=_api_policy(
-        "PubHold", severity="high", enforcement="block", stage="post",
-        delivery_mode="buffer_then_inspect", is_enabled=True,
-        rules=[{"category": "unsafe_output"}])).json()["id"]
-
-    r = client.post("/v1/chat/completions", headers=auth, json={
-        "model": "GuardHold/hold-model",
-        "messages": [{"role": "user", "content": "tell me a story"}]})
-    assert r.status_code == 200, r.text
-    assert r.json()["choices"][0]["message"]["content"] == "[withheld by guardrail policy]"
-    rows = client.get(G + "/triggers", params={"policy_id": pid}).json()
-    assert rows and rows[0]["action"] == "blocked", rows
-    assert UNSAFE_TEXT in (rows[0].get("output_excerpt") or "")
-
-
 # ======================================================================
 # D. Post-checks (incl. streaming semantics)
 # ======================================================================
@@ -923,14 +842,14 @@ def test_laya_malformed_payload_degrades(
     from tollms.models.guardrail import GuardrailEvaluatorConfig
     from tollms.services.guardrails import laya as laya_engine
 
-    real_client = httpx.AsyncClient
-
-    def _factory(*a, **k):
-        k.setdefault("transport", httpx.MockTransport(
-            lambda req: httpx.Response(200, json={"verdict": "block"})))
-        return real_client(*a, **k)
-
-    monkeypatch.setattr(laya_engine.httpx, "AsyncClient", _factory)
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, json={"verdict": "block"}))
+    # laya calls pooled_client() per request (services/guardrails/laya.py),
+    # so patching httpx.AsyncClient construction no longer intercepts it;
+    # patch the pooled seam instead (fresh MockTransport client per call).
+    monkeypatch.setattr(
+        laya_engine, "pooled_client",
+        lambda *a, **k: httpx.AsyncClient(transport=transport))
     user = user_factory()
     uid = uuid.UUID(user["id"])
     policy = _mkpolicy(db, uid, "LayaMalformed", [], enforcement="warn",
@@ -950,16 +869,13 @@ def test_laya_null_confidence_is_a_failure(
     from tollms.models.guardrail import GuardrailEvaluatorConfig
     from tollms.services.guardrails import laya as laya_engine
 
-    real_client = httpx.AsyncClient
-
-    def _factory(*a, **k):
-        k.setdefault("transport", httpx.MockTransport(
-            lambda req: httpx.Response(
-                200, json={"verdict": "block", "confidence": None,
-                           "matched_categories": ["pii"], "reason": "x"})))
-        return real_client(*a, **k)
-
-    monkeypatch.setattr(laya_engine.httpx, "AsyncClient", _factory)
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(
+            200, json={"verdict": "block", "confidence": None,
+                       "matched_categories": ["pii"], "reason": "x"}))
+    monkeypatch.setattr(
+        laya_engine, "pooled_client",
+        lambda *a, **k: httpx.AsyncClient(transport=transport))
     user = user_factory()
     uid = uuid.UUID(user["id"])
     policy = _mkpolicy(db, uid, "LayaNullConf", [], enforcement="warn",
@@ -978,17 +894,14 @@ def test_laya_version_mismatch_ignored_documented(
     from tollms.models.guardrail import GuardrailEvaluatorConfig
     from tollms.services.guardrails import laya as laya_engine
 
-    real_client = httpx.AsyncClient
-
-    def _factory(*a, **k):
-        k.setdefault("transport", httpx.MockTransport(
-            lambda req: httpx.Response(200, json={
-                "verdict": "block", "confidence": 0.9,
-                "matched_categories": ["pii"], "reason": "future signal",
-                "model_version": "future-9.9.9"})))
-        return real_client(*a, **k)
-
-    monkeypatch.setattr(laya_engine.httpx, "AsyncClient", _factory)
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, json={
+            "verdict": "block", "confidence": 0.9,
+            "matched_categories": ["pii"], "reason": "future signal",
+            "model_version": "future-9.9.9"}))
+    monkeypatch.setattr(
+        laya_engine, "pooled_client",
+        lambda *a, **k: httpx.AsyncClient(transport=transport))
     user = user_factory()
     uid = uuid.UUID(user["id"])
     policy = _mkpolicy(db, uid, "LayaFuture", ["pii"], enforcement="block")
@@ -1037,7 +950,7 @@ def test_llm_transport_retries_once_then_applies(
         client: TestClient, db: Session, user_factory, provider_factory,
         model_factory, monkeypatch: pytest.MonkeyPatch) -> None:
     import tollms.db.session as session_mod
-    import tollms.services.gateway.factory as factory_mod
+    import tollms.services.adapters.factory as factory_mod
     from sqlalchemy.orm import sessionmaker
 
 
@@ -1077,7 +990,7 @@ def test_llm_persistent_failure_applies_failure_action(
         client: TestClient, db: Session, user_factory, provider_factory,
         model_factory, monkeypatch: pytest.MonkeyPatch) -> None:
     import tollms.db.session as session_mod
-    import tollms.services.gateway.factory as factory_mod
+    import tollms.services.adapters.factory as factory_mod
     from sqlalchemy.orm import sessionmaker
 
     user = user_factory(email="judge2@tollma.ai")

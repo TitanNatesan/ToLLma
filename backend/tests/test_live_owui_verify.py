@@ -146,14 +146,14 @@ def test_live_03_stream_partial_chunks_before_terminal(db: Session, owui_provide
     from tollms.api.providers import service as providers_service
     from tollms.models.provider import Provider
     from tollms.models.registered_model import AIModel
-    from tollms.services.gateway.factory import build_adapter
+    from tollms.services.adapters.factory import build_adapter
 
     provider = db.get(Provider, _uuid.UUID(owui_provider["id"]))
     model = db.get(AIModel, _uuid.UUID(owui_model["id"]))
     adapter = build_adapter(provider, model, providers_service.decrypted_credentials(provider))
 
     async def _collect():
-        from tollms.services.gateway.adapters.base import ChatMessage
+        from tollms.services.adapters.base import ChatMessage
 
         chunks, first_ms, t0 = [], None, time.monotonic()
         async for c in adapter.chat_stream([ChatMessage(role="user", content="Count to 5 slowly.")]):
@@ -255,7 +255,7 @@ def test_live_06_negative_paths(db: Session, client, owui_provider, owui_model, 
     from tollms.api.gateway import service as gateway_service
     from tollms.models.provider import Provider
     from tollms.models.registered_model import AIModel
-    from tollms.services.gateway.factory import build_adapter
+    from tollms.services.adapters.factory import build_adapter
 
     # a. invalid key: validation fails closed, never raises.
     bad = client.post("/api/v1/providers/draft-validate", json={
@@ -290,13 +290,13 @@ def test_live_06_negative_paths(db: Session, client, owui_provider, owui_model, 
     print(f"neg wrong-typed-messages (provider tolerance): http={r2.status_code} body={r2.text[:60]!r}")
 
     # d. timeout shape: client-side, zero server cost.
-    from tollms.services.gateway.adapters.openai import OpenAIChatAdapter
+    from tollms.services.adapters.openai import OpenAIChatAdapter
 
     onesie = OpenAIChatAdapter(
         credentials={"base_url": base, "api_key": key},
         model_id=CHAT_MODEL, timeout=0.0001,
     )
-    from tollms.services.gateway.adapters.base import ChatMessage as _CM
+    from tollms.services.adapters.base import ChatMessage as _CM
 
     with pytest.raises(RuntimeError) as texc:
         _run(onesie.chat([_CM(role="user", content="hi")]))
@@ -306,7 +306,7 @@ def test_live_06_negative_paths(db: Session, client, owui_provider, owui_model, 
     # e. interrupted stream: partial text survives; adapter reusable after.
     provider = db.get(Provider, _uuid.UUID(owui_provider["id"]))
     model = db.get(AIModel, _uuid.UUID(owui_model["id"]))
-    from tollms.services.gateway.adapters.base import ChatMessage
+    from tollms.services.adapters.base import ChatMessage
 
     from tollms.api.providers import service as _psvc
 
@@ -364,7 +364,7 @@ def test_live_08_embeddings_probe(db: Session, owui_provider, model_factory) -> 
     from tollms.api.providers import service as providers_service
     from tollms.models.provider import Provider
     from tollms.models.registered_model import AIModel
-    from tollms.services.gateway.factory import build_adapter
+    from tollms.services.adapters.factory import build_adapter
 
     emodel = model_factory(
         owui_provider["id"], model_id=EMBED_MODEL, name=EMBED_MODEL,

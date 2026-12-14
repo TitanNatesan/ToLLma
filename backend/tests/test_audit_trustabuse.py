@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.main import app
+from apps.platform_app.main import app
 
 import tollms.models.api_key  # noqa: F401
 import tollms.models.attachment  # noqa: F401

@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SpendSnapshot",
+  "type": "object",
+  "description": "S3->S1 GET /internal/v1/spend-snapshot 200 body (SpendSnapshotOut, api/budgets/internal.py:39-45). Dual-ledger SUM + OPEN-holds math for one scope (pools.py:286 spend_snapshot_micros): spent_micros = ledger_micros + open_holds_micros; settled rows are audit-only and excluded. Fail-open 200-zeros: a snapshot read failure returns all-zero micros (never breaks the spend gate; fail polarity lives in the caller). spent_usd is string-only, verbatim str(Decimal(spent_micros)/1_000_000) (internal.py:133) - e.g. 6000 -> \"0.006\", 0 -> \"0\", 1 -> \"0.000001\"; never a JSON number. Inputs are ceil-micros integers upstream. Unknown scope_type -> 422 VALIDATION_ERROR (internal.py:124); malformed scope_id -> 422. Fixture order in spend_snapshot.valid.json: [normal, settled-excluded variant, empty, boundary]. Error/timeout/malformed vectors live in spend_snapshot.edge.json with expected-code annotations (not schema instances). Auth require_internal_auth (401; 503 when INTERNAL_SERVICE_TOKEN unset).",
+  "properties": {
+    "scope_type": {
+      "type": "string",
+      "enum": [
+        "user",
+        "org",
+        "key",
+        "agent"
+      ],
+      "description": "SCOPES (models/budgets.py:34)."
+    },
+    "scope_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "spent_micros": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "ledger_micros + open_holds_micros, verbatim."
+    },
+    "spent_usd": {
+      "type": "string",
+      "pattern": "^\\d+(\\.\\d+)?$",
+      "description": "String-only. Verbatim str(Decimal(spent_micros)/1_000_000); never a JSON number."
+    },
+    "ledger_micros": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Ledger actuals in-window; settled rows are audit-only and excluded."
+    },
+    "open_holds_micros": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "OPEN holds only."
+    }
+  },
+  "required": [
+    "scope_type",
+    "scope_id",
+    "spent_micros",
+    "spent_usd",
+    "ledger_micros",
+    "open_holds_micros"
+  ],
+  "additionalProperties": false
+}

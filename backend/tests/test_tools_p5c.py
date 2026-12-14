@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from tollms.main import app
+from apps.platform_app.main import app
 from tollms.models.agents import AgentApproval
 from tollms.models.secrets import SecretAccessEvent
 from tollms.models.tools import ToolInvocation

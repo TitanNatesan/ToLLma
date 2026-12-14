@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from tollms.services.api_keys import keys as key_engine
 
-from ._helpers import MODELS_PROBE, auth_headers, mkuser, raw_key
+from ._helpers import mkuser, raw_key
 
 
 def test_failed_login_logs_carry_no_password(
@@ -62,22 +62,8 @@ def test_key_material_never_rereturned(
         client.get("/api/v1/keys"),
         client.get(f"/api/v1/keys/{kid}"),
         client.patch(f"/api/v1/keys/{kid}", json={"description": "d"}),
-        client.get(f"{MODELS_PROBE}", headers=auth_headers("tma_sk_live_" + "0" * 48)),
     ):
         assert raw not in r.text and key_hash not in r.text, r.text[:500]
-
-
-def test_safe_error_shape_leaks_no_material(
-    client: TestClient, db: Session, user_factory,
-) -> None:
-    user_factory("redact-e@tollma.ai")
-    raw, _ = raw_key(client)
-    r = client.get(MODELS_PROBE, headers=auth_headers(raw[:-8]))
-    assert r.status_code == 401, r.text
-    body = r.json()
-    assert set(body["error"]) >= {"code", "message", "retryable", "timestamp"}
-    assert raw not in r.text
-    assert "Traceback" not in r.text
 
 
 def test_cross_user_key_rows_excluded_from_list(

@@ -59,16 +59,51 @@ pub struct InvokeRequest {
     pub response_format: String,
 }
 
+/// Log-safe message view: role + content length + media fingerprints, never
+/// text. `MediaPart`'s own `Debug` already redacts bytes; `extra` (wire tool
+/// payloads) is length-only.
+struct DebugMessages<'a>(&'a [InvokeMessage]);
+
+impl std::fmt::Debug for DebugMessages<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut list = f.debug_list();
+        for m in self.0 {
+            list.entry(&DebugMessage(m));
+        }
+        list.finish()
+    }
+}
+
+struct DebugMessage<'a>(&'a InvokeMessage);
+
+impl std::fmt::Debug for DebugMessage<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let extra_len = serde_json::to_string(&self.0.extra)
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        f.debug_struct("InvokeMessage")
+            .field("role", &self.0.role)
+            .field("content_len", &self.0.content.chars().count())
+            .field("media", &self.0.media)
+            .field("extra_len", &extra_len)
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for InvokeRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // `raw` is the full ingress body (data-URL media included): never
-        // printed. Messages redact media through `MediaPart`'s Debug.
+        // printed. `messages`/`system`/`prompt` are lengths/fingerprints only —
+        // prompt text must never reach a log line.
         f.debug_struct("InvokeRequest")
             .field("endpoint", &self.endpoint)
             .field("model_identifier", &self.model_identifier)
-            .field("messages", &self.messages)
+            .field("messages", &DebugMessages(&self.messages))
             .field("stream", &self.stream)
-            .field("system", &self.system)
+            .field(
+                "system_len",
+                &self.system.as_ref().map(|s| s.chars().count()),
+            )
             .field("max_tokens", &self.max_tokens)
             .field("temperature", &self.temperature)
             .field("top_p", &self.top_p)
@@ -76,7 +111,7 @@ impl std::fmt::Debug for InvokeRequest {
             .field("tools", &self.tools)
             .field("tool_choice", &self.tool_choice)
             .field("reasoning_level", &self.reasoning_level)
-            .field("prompt", &self.prompt)
+            .field("prompt_len", &self.prompt.chars().count())
             .field("media_options", &self.media_options)
             .field("raw", &"<redacted>")
             .field("request_id", &self.request_id)
@@ -91,12 +126,24 @@ impl std::fmt::Debug for InvokeRequest {
 
 /// Short-lived single-use broker ref (§17): opaque, bound to request_id,
 /// never the secret, never persisted outside the in-flight span.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// `Debug` redacts the ref: it never reaches a log line.
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct CredentialRef {
     #[serde(rename = "ref")]
     pub reference: String,
     #[serde(default)]
     pub expires_at: Option<String>,
+}
+
+impl std::fmt::Debug for CredentialRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redaction contract: the opaque ref never reaches a log line.
+        // `expires_at` is not secret and stays visible for expiry debugging.
+        f.debug_struct("CredentialRef")
+            .field("ref", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 fn empty_json_object() -> serde_json::Value {
@@ -444,6 +491,23 @@ impl ReqwestUpstream {
 
     /// Fail fast (429 + `Retry-After`) when every permit is in flight —
     /// queueing unbounded streams would just move the pile-up in-process.
+    /// W2-06: fail-closed 422 when `credential_ref` is missing/blank — before
+    /// any network I/O, same `VALIDATION_ERROR` code the server path surfaces
+    /// for a missing ref. Single-use refs are minted per attempt upstream
+    /// (`routes.rs`); an invoke without one is never sent.
+    fn require_credential_ref(req: &InvokeRequest) -> Result<(), AppError> {
+        let ok = req
+            .credential_ref
+            .as_ref()
+            .map(|c| !c.reference.trim().is_empty())
+            .unwrap_or(false);
+        if ok {
+            Ok(())
+        } else {
+            Err(AppError::validation("credential_ref is required"))
+        }
+    }
+
     fn acquire_upstream_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, AppError> {
         self.inflight.clone().try_acquire_owned().map_err(|_| {
             AppError::new(
@@ -460,6 +524,7 @@ impl ReqwestUpstream {
         req: &InvokeRequest,
         timeout_secs: f64,
     ) -> Result<reqwest::Response, AppError> {
+        Self::require_credential_ref(req)?;
         // Service JWT when configured, else the shared token; fail closed
         // before sending: no credential ⇒ 503, never an unauthenticated
         // request on the wire.
@@ -555,6 +620,14 @@ pub fn classify_upstream_error(status: i64, text: &str) -> AppError {
             }
         }
     }
+    if status == 403 || status == 404 {
+        // W2-06: redeem failures (expired / already-redeemed / unknown as 404,
+        // request-bound 403) fail-closed as 502 MODEL_NOT_FOUND — never edge
+        // 403/404, never retry with the same single-use ref. Fixed message:
+        // never echo server text that could carry the ref.
+        return AppError::model_not_found("credential ref invalid or expired")
+            .with_provider(Some(status), None);
+    }
     // Proxy backend status codes unchanged on internal calls: surface
     // the body, keep the provider signal on provider_status.
     classify_provider_failure(text, Some(status)).with_provider(Some(status), None)
@@ -573,6 +646,7 @@ impl StreamUpstream for ReqwestUpstream {
         req: &InvokeRequest,
         timeout_secs: f64,
     ) -> Result<ChunkStream, AppError> {
+        Self::require_credential_ref(req)?;
         let permit = self.acquire_upstream_permit()?;
         let resp = self.post(req, timeout_secs).await?;
         let byte_stream = resp
@@ -659,6 +733,7 @@ impl StreamUpstream for ReqwestUpstream {
         req: &InvokeRequest,
         timeout_secs: f64,
     ) -> Result<ChatResultData, AppError> {
+        Self::require_credential_ref(req)?;
         let _permit = self.acquire_upstream_permit()?;
         let resp = self
             .post(
@@ -761,6 +836,41 @@ mod tests {
         assert!(!format!("{:?}", fp).contains("c2VjcmV0"));
     }
     #[test]
+    fn invoke_request_debug_redacts_prompt_system_and_message_text() {
+        // M3: prompt/system/message bodies are lengths only — no content.
+        let req = InvokeRequest {
+            system: Some("canary-system-phrase".into()),
+            prompt: "canary-prompt-phrase".into(),
+            messages: vec![InvokeMessage {
+                role: "user".into(),
+                content: "canary-message-phrase".into(),
+                extra: serde_json::json!({"canary": "canary-extra-phrase"}),
+                media: vec![MediaPart {
+                    kind: "image".into(),
+                    mime_type: "image/png".into(),
+                    data_b64: "c2VjcmV0LWJ5dGVz".into(),
+                    filename: String::new(),
+                }],
+            }],
+            ..Default::default()
+        };
+        let dbg = format!("{req:?}");
+        for canary in [
+            "canary-system-phrase",
+            "canary-prompt-phrase",
+            "canary-message-phrase",
+            "canary-extra-phrase",
+            "c2VjcmV0LWJ5dGVz",
+        ] {
+            assert!(!dbg.contains(canary), "content leaked: {dbg}");
+        }
+        // Lengths/fingerprints stay for debugging.
+        assert!(dbg.contains("prompt_len"));
+        assert!(dbg.contains("system_len"));
+        assert!(dbg.contains("content_len"));
+        assert!(dbg.contains("len"));
+    }
+    #[test]
     fn invoke_request_debug_redacts_raw_and_media_bytes() {
         let req = InvokeRequest {
             raw: serde_json::json!({
@@ -782,6 +892,93 @@ mod tests {
         assert!(!dbg.contains("c2VjcmV0LWJ5dGVz"), "bytes leaked: {dbg}");
         assert!(dbg.contains("<redacted>"));
         assert!(dbg.contains("media_options"));
+    }
+    #[test]
+    fn credential_ref_debug_never_logs_the_ref() {
+        // W2-06: the opaque ref is never log-visible; expires_at stays for
+        // expiry debugging.
+        let cref = CredentialRef {
+            reference: "vault:s3-cred:super-secret-abc123".into(),
+            expires_at: Some("2026-11-27T00:05:00+00:00".into()),
+        };
+        let dbg = format!("{cref:?}");
+        assert!(!dbg.contains("super-secret-abc123"), "ref leaked: {dbg}");
+        assert!(!dbg.contains("vault:s3-cred"), "ref leaked: {dbg}");
+        assert!(
+            dbg.contains("<redacted>"),
+            "redaction marker missing: {dbg}"
+        );
+        assert!(
+            dbg.contains("2026-11-27"),
+            "expires_at stays visible: {dbg}"
+        );
+        // The invoke Debug view inherits the redaction.
+        let req = InvokeRequest {
+            credential_ref: Some(cref),
+            ..Default::default()
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("super-secret-abc123"), "ref leaked: {dbg}");
+        assert!(
+            dbg.contains("<redacted>"),
+            "redaction marker missing: {dbg}"
+        );
+        // The wire body still carries the opaque ref (server needs it).
+        let wire = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            wire["credential_ref"]["ref"],
+            "vault:s3-cred:super-secret-abc123"
+        );
+    }
+    #[test]
+    fn redeem_failures_map_to_model_not_found_fail_closed() {
+        // W2-06: expired / already-redeemed / unknown (404) and request-bound
+        // (403) never surface as edge 403/404 and never retry with the same
+        // single-use ref.
+        for status in [403, 404] {
+            let e = classify_upstream_error(
+                status,
+                r#"{"success":false,"error":{"code":"NOT_FOUND","message":"credential ref unknown, expired, or already redeemed","retryable":false}}"#,
+            );
+            assert_eq!(e.status, 502, "status={status}");
+            assert_eq!(
+                e.code,
+                crate::error::ErrorCode::ModelNotFound,
+                "status={status}"
+            );
+            assert!(!e.retryable, "same ref must never retry: status={status}");
+            assert_eq!(e.provider_status, Some(status));
+            assert!(
+                !e.message.contains("vault:"),
+                "ref must not echo: {}",
+                e.message
+            );
+        }
+        // Missing ref guards locally with the server-path code (422
+        // VALIDATION_ERROR), never retryable.
+        for req in [
+            InvokeRequest::default(),
+            InvokeRequest {
+                credential_ref: Some(CredentialRef {
+                    reference: "   ".into(),
+                    expires_at: None,
+                }),
+                ..Default::default()
+            },
+        ] {
+            let e = ReqwestUpstream::require_credential_ref(&req).unwrap_err();
+            assert_eq!(e.status, 422);
+            assert_eq!(e.code, crate::error::ErrorCode::ValidationError);
+            assert!(!e.retryable);
+        }
+        let ok = InvokeRequest {
+            credential_ref: Some(CredentialRef {
+                reference: "vault:s3-cred:abc".into(),
+                expires_at: None,
+            }),
+            ..Default::default()
+        };
+        assert!(ReqwestUpstream::require_credential_ref(&ok).is_ok());
     }
     #[test]
     fn tool_call_fragments_accumulate_by_id() {
@@ -1012,6 +1209,10 @@ mod live_shape_tests {
             model_identifier: "openai/m".into(),
             request_id: "req-sat".into(),
             deadline_ms: 5000,
+            credential_ref: Some(CredentialRef {
+                reference: "vault:s3-cred:sat".into(),
+                expires_at: Some("2026-11-27T00:05:00+00:00".into()),
+            }),
             service_identity: "gateway/0.1.0".into(),
             response_format: "openai".into(),
             ..Default::default()
@@ -1051,6 +1252,47 @@ mod live_shape_tests {
         assert_eq!(
             headers.get("authorization").map(String::as_str),
             Some("Bearer internal-test-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_credential_ref_fails_422_before_network() {
+        // W2-06: every invoke carries credential_ref; a missing/blank ref
+        // fails closed locally with the server-path code (422
+        // VALIDATION_ERROR) before any network I/O — unary and streaming.
+        let (base, hits) = mock_upstream().await;
+        let upstream = ReqwestUpstream::new(&base, "internal-test-token");
+        for mut req in [
+            InvokeRequest {
+                credential_ref: None,
+                ..invoke()
+            },
+            InvokeRequest {
+                credential_ref: Some(CredentialRef {
+                    reference: "   ".into(),
+                    expires_at: None,
+                }),
+                ..invoke()
+            },
+        ] {
+            // Unary: 422, nothing sent.
+            let err = upstream.invoke_once(&req, 5.0).await.unwrap_err();
+            assert_eq!(err.status, 422);
+            assert_eq!(err.code, crate::error::ErrorCode::ValidationError);
+            assert!(!err.retryable);
+            // Streaming: same 422, nothing sent.
+            req.stream = true;
+            let err = upstream
+                .invoke_stream(&req, 5.0)
+                .await
+                .map(|_| ())
+                .unwrap_err();
+            assert_eq!(err.status, 422);
+            assert_eq!(err.code, crate::error::ErrorCode::ValidationError);
+        }
+        assert!(
+            hits.lock().unwrap().is_empty(),
+            "missing ref must never reach the wire"
         );
     }
 

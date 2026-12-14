@@ -19,6 +19,10 @@ RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 
 COPY src/ ./src/
 COPY scripts/ ./scripts/
 
+RUN useradd -m -s /usr/sbin/nologin embd \
+    && mkdir -p /models && chown -R embd:embd /srv/embd /models
+USER embd
+
 EXPOSE 8002
 
 # Internal-only service: Bearer auth via INTERNAL_EMBED_TOKEN (env).

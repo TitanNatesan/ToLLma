@@ -479,48 +479,6 @@ def test_idempotency_replay_scoped_and_key_shape() -> None:
     assert fp_a != fp_b and len(fp_a) == 64
 
 
-def test_idempotency_gateway_replay_no_double_spend(client: TestClient, user_factory, monkeypatch) -> None:
-    import httpx
-
-    from tollms.api.public_gateway import _shared as gw_service
-
-    user_factory(_email("idemgw"))
-    p = client.post("/api/v1/providers", json={"name": "IdemP", "provider_type": "CUSTOM",
-                                                "credentials": {"base_url": "http://mock"}})
-    assert p.status_code == 201, p.text
-    m = client.post("/api/v1/models", json={"provider_id": p.json()["id"], "model_id": "m",
-                                             "name": "M", "endpoint_type": "chat_completions",
-                                             "input_price": "1", "output_price": "2"})
-    assert m.status_code == 201, m.text
-    key = client.post("/api/v1/keys", json={"name": "idem-key"}).json()
-    calls = {"n": 0}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls["n"] += 1
-        body = ('data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m",'
-                '"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
-        return httpx.Response(200, content=body.encode(), headers={"content-type": "text/event-stream"})
-
-    from tollms.services.gateway.factory import build_adapter as real_build
-
-    transport = httpx.MockTransport(handler)
-    monkeypatch.setattr(gw_service, "build_adapter",
-                        lambda provider, model, credentials: real_build(provider, model, credentials, transport))
-    headers = {"Authorization": f"Bearer {key['raw_key']}", "Idempotency-Key": f"p25-{UID()}"}
-    body = {"model": "IdemP/m", "messages": [{"role": "user", "content": "hi"}]}
-    r1 = client.post("/v1/chat/completions", json=body, headers=headers)
-    assert r1.status_code == 200, r1.text
-    r2 = client.post("/v1/chat/completions", json=body, headers=headers)
-    assert r2.status_code == 200, r2.text
-    assert calls["n"] == 1, f"replay must not re-dial provider, got {calls['n']} calls"
-    # different fingerprint under the same key is rejected, never executed
-    r3 = client.post("/v1/chat/completions",
-                     json={"model": "IdemP/m", "messages": [{"role": "user", "content": "different"}]},
-                     headers=headers)
-    assert r3.status_code == 422, r3.text
-    assert calls["n"] == 1
-
-
 def test_budget_hold_lifecycle(db) -> None:
     import uuid as _uuid
     from decimal import Decimal
@@ -566,49 +524,6 @@ def test_audit_immutable_no_mutation_routes(client: TestClient, user_factory) ->
         assert r.status_code in (404, 405), (method, r.status_code, r.text)
     r = client.get("/api/v1/security/audit")
     assert r.status_code == 403, r.text  # non-admin cannot even read
-
-
-def test_expired_and_revoked_keys_rejected(client: TestClient, user_factory, db) -> None:
-    import uuid as _uuid
-    from datetime import datetime, timedelta, timezone
-
-    from tollms.models.api_key import ApiKey
-
-    _user = user_factory(_email("keylife"))
-    p = client.post("/api/v1/providers", json={"name": "KL", "provider_type": "CUSTOM",
-                                                "credentials": {"base_url": "http://mock"}})
-    assert p.status_code == 201, p.text
-    m = client.post("/api/v1/models", json={"provider_id": p.json()["id"], "model_id": "m",
-                                             "name": "M", "endpoint_type": "chat_completions",
-                                             "input_price": "1", "output_price": "2"})
-    assert m.status_code == 201, m.text
-    key = client.post("/api/v1/keys", json={"name": "short-lived"}).json()
-    raw = key["raw_key"]
-    key_id = key["key"]["id"]
-    hdr = {"Authorization": f"Bearer {raw}"}
-    assert client.get("/v1/models", headers=hdr).status_code == 200
-    # expire the key in place, then read-back must deny
-    row = db.get(ApiKey, _uuid.UUID(key_id))
-    row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
-    db.commit()
-    # key contexts are cached (CONTEXT_TTL_SECONDS by design): drop the cache
-    # to simulate post-TTL reads, then the expired row must deny.
-    from tollms.services.cache import keys as cache_keys
-    from tollms.services.cache.manager import cache_invalidate_sync
-    cache_invalidate_sync(cache_keys.section_pattern("apikey"))
-    assert client.get("/v1/models", headers=hdr).status_code in (401, 403), "expired key must be denied"
-    # revoked (soft-deleted) key is dead too
-    key2 = client.post("/api/v1/keys", json={"name": "doomed"}).json()
-    hdr2 = {"Authorization": f"Bearer {key2['raw_key']}"}
-    assert client.get("/v1/models", headers=hdr2).status_code == 200
-    assert client.delete(f"/api/v1/keys/{key2['key']['id']}").status_code == 204
-    assert client.get("/v1/models", headers=hdr2).status_code == 401
-    # rotated key kills the old material
-    key3 = client.post("/api/v1/keys", json={"name": "rot"}).json()
-    old = key3["raw_key"]
-    rot = client.post(f"/api/v1/keys/{key3['key']['id']}/rotate")
-    assert rot.status_code == 200, rot.text
-    assert client.get("/v1/models", headers={"Authorization": f"Bearer {old}"}).status_code == 401
 
 
 def test_deletion_purge_read_back(client: TestClient, user_factory, db) -> None:

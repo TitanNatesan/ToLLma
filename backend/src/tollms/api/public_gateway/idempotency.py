@@ -11,16 +11,15 @@ imports stay banned.
 from __future__ import annotations
 
 import logging
-import time
 from decimal import Decimal
 from typing import Any
 
 from sqlalchemy.orm import Session
 
+from tollms.core.exceptions import ValidationError
+
 from tollms.services.api_keys.keys import KeyContext
-from tollms.services.gateway.costing import CostBreakdown, UsageTokens
-from tollms.services.gateway.model_resolution import ResolvedModel, resolve_model
-from tollms.services.gateway.unified import UnifiedRequest
+from tollms.services.adapters.unified import UnifiedRequest
 from tollms.services.reliability import idempotency as idem_store
 
 
@@ -32,9 +31,7 @@ logger = logging.getLogger(__name__)
 # Real objects are reached via deferred `import _shared` inside functions.
 _Prepared = Any
 ClientMeta = Any
-ChatOutcome = Any
 MediaOutcome = Any
-StreamResult = Any
 
 
 MEDIA_IDEM_MAX_BYTES = 256 * 1024
@@ -81,43 +78,6 @@ def _idem_fingerprint(unified: UnifiedRequest) -> str:
         "messages": messages,
         "raw": unified.raw,
     })
-
-
-def _stored_chat_outcome(
-    prepared: _Prepared,
-    *,
-    text: str,
-    usage: UsageTokens,
-    total: int,
-    breakdown: CostBreakdown,
-    tool_calls: list[dict[str, Any]] | None,
-    finish_reason: str | None,
-    estimated: bool,
-) -> dict[str, Any]:
-    return {
-        "kind": "chat",
-        "text": text,
-        "usage": {
-            "prompt": usage.prompt, "completion": usage.completion,
-            "cache_read": usage.cache_read, "cache_write": usage.cache_write,
-            "reasoning": usage.reasoning,
-        },
-        "total": total,
-        "cost": {
-            "input": str(breakdown.input_cost), "output": str(breakdown.output_cost),
-            "total": str(breakdown.total_cost),
-            "cache_read": str(breakdown.cache_read_cost),
-            "cache_write": str(breakdown.cache_write_cost),
-            "reasoning": str(breakdown.reasoning_cost),
-        },
-        "tool_calls": [dict(call) for call in (tool_calls or [])],
-        "finish_reason": finish_reason,
-        "estimated": bool(estimated),
-        "model_identifier": prepared.unified.model_identifier,
-        "endpoint": prepared.unified.endpoint,
-        "provider_label": prepared.provider_label,
-        "model_label": prepared.model_label,
-    }
 
 
 def _stored_media_outcome(prepared: _Prepared, outcome: MediaOutcome) -> dict[str, Any]:
@@ -175,41 +135,6 @@ async def _idem_wait(claim: Any) -> dict[str, Any]:
     return stored
 
 
-def _rebuild_chat_outcome(stored: dict[str, Any], meta: ClientMeta) -> ChatOutcome:
-    import tollms.api.public_gateway._shared as _sh
-
-    usage_d = stored.get("usage") or {}
-    usage = UsageTokens(
-        prompt=int(usage_d.get("prompt") or 0),
-        completion=int(usage_d.get("completion") or 0),
-        cache_read=int(usage_d.get("cache_read") or 0),
-        cache_write=int(usage_d.get("cache_write") or 0),
-        reasoning=int(usage_d.get("reasoning") or 0),
-    )
-    cost_d = stored.get("cost") or {}
-    breakdown = CostBreakdown(
-        input_cost=Decimal(str(cost_d.get("input") or 0)),
-        output_cost=Decimal(str(cost_d.get("output") or 0)),
-        total_cost=Decimal(str(cost_d.get("total") or 0)),
-        cache_read_cost=Decimal(str(cost_d.get("cache_read") or 0)),
-        cache_write_cost=Decimal(str(cost_d.get("cache_write") or 0)),
-        reasoning_cost=Decimal(str(cost_d.get("reasoning") or 0)),
-    )
-    return _sh.ChatOutcome(
-        request_id=meta.request_id,
-        model_identifier=str(stored.get("model_identifier") or ""),
-        provider_label=str(stored.get("provider_label") or ""),
-        text=str(stored.get("text") or ""),
-        usage=usage,
-        total_tokens=int(stored.get("total") or (usage.prompt + usage.completion)),
-        breakdown=breakdown,
-        latency_ms=0.0,
-        estimated=bool(stored.get("estimated")),
-        tool_calls=list(stored.get("tool_calls") or []),
-        finish_reason=stored.get("finish_reason"),
-    )
-
-
 def _rebuild_media_outcome(stored: dict[str, Any], meta: ClientMeta) -> MediaOutcome:
     import base64 as _b64
 
@@ -228,65 +153,18 @@ def _rebuild_media_outcome(stored: dict[str, Any], meta: ClientMeta) -> MediaOut
     )
 
 
-class _ReplayAdapter:
-    """Re-emits a stored chat outcome as provider chunks (stream replays).
-
-    Lets replays reuse the exact SSE frame builders with zero provider I/O.
-    """
-
-    def __init__(self, stored: dict[str, Any]) -> None:
-        self._stored = stored
-        self.max_output_tokens = None
-        self.reasoning_level = None
-        self.prompt_cache = None
-
-    async def chat_stream(self, messages, tools=None, tool_choice=None):  # noqa: ANN001, ANN201
-        from tollms.services.gateway.adapters.base import StreamChunk as _Chunk
-
-        for position, call in enumerate(self._stored.get("tool_calls") or []):
-            yield _Chunk(tool_call_delta={
-                "index": position,
-                "id": call.get("id") or f"call_{position}",
-                "name": call.get("name") or "",
-                "arguments_delta": call.get("arguments") or "",
-            })
-        text = self._stored.get("text") or ""
-        if text:
-            yield _Chunk(delta=text)
-        usage = self._stored.get("usage") or {}
-        yield _Chunk(
-            delta="",
-            prompt_tokens=int(usage.get("prompt") or 0),
-            completion_tokens=int(usage.get("completion") or 0),
-            total_tokens=int(self._stored.get("total") or 0),
-        )
-
-
 async def _replay_stored(
     db: Session,
     ctx: KeyContext,
     unified: UnifiedRequest,
     meta: ClientMeta,
     stored: dict[str, Any],
-) -> ChatOutcome | MediaOutcome | StreamResult:
-    """Rebuild a stored idempotent outcome with zero provider I/O and zero
+) -> MediaOutcome:
+    """Rebuild a stored media outcome with zero provider I/O and zero
     accounting touch (the winner's reservation + audit row stay the single
-    record). Streaming replays re-emit the stored text as fresh SSE."""
-    import tollms.api.public_gateway._shared as _sh
-
+    record). (B1 chat execution was removed: the Rust gateway owns chat now;
+    only media replays here.)"""
     outcome = idem_store.replay_response(stored)
-    if unified.stream and unified.endpoint in _sh.CHAT_ENDPOINTS and outcome.get("kind") == "chat":
-        resolved: ResolvedModel = resolve_model(
-            db, unified.model_identifier, ctx.user_id, org_ids=_sh._caller_org_ids(db, ctx) or None,
-        )
-        provider, model = resolved.provider, resolved.model
-        replayed = _sh._Prepared(
-            ctx=ctx, meta=meta, unified=unified, provider=provider, model=model,
-            adapter=_ReplayAdapter(outcome), messages=[], history_text="",
-            started=time.monotonic(), is_replay=True,
-        )
-        replayed.org_cap = _sh._org_cap_usd(db, ctx)
-        return _sh.StreamResult(iterator=_sh._stream_chat(replayed, db))
     if outcome.get("kind") == "media":
         return _rebuild_media_outcome(outcome, meta)
-    return _rebuild_chat_outcome(outcome, meta)
+    raise ValidationError(f"unsupported stored outcome kind: {outcome.get('kind')!r}")

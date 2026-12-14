@@ -5762,3 +5762,246 @@ Implementation Summary: general lane diagnosed holder (platform-workspace on :80
 Files Changed: none (runtime-only; compose file untouched).
 Testing Performed: config -q exit 0; 11 Up healthy + migrate Exited 0; probes all 200 (platform :8000 /health+/ready, legacy :8101, runtime :8102/live+/ready, gateway-rs :8103 x3, laya :8001/health+/ready); zero port-collision lines; stale containers proved gone.
 Architecture Notes: :8000 double-claim backend vs platform-workspace is intentional profile-gated rollback design (B132); frontend monolith-profiled (compose UI rollback-only, daily UI host :3000). Bare `up` = data plane; `--profile monolith` = legacy pair; `--profile rust-gateway` adds shadow. Isolated single `down -v` was user-explicit; no further destructive ops.
+
+## 2026-12-13 - Autonomous Rust gateway migration mission (orchestrator)
+
+Requirement: execute the complete 41-requirement Rust gateway migration (Waves 0–5) as one continuous autonomous mission: freeze contracts, harden Rust edge, complete money-path + credentials, freeze generation lifecycle contracts, rehearse locally, prep cutover (no prod) — then reconcile the full mission against evidence.
+Implementation Summary: Wave 0 froze 24 schemas/20 fixtures (POST-canonical model-entry, pool-check OPEN/CLOSED polarity table, enqueue-vs-append vocabulary, new probe/spend/credential schemas; reviewer APPROVE + harness 9/0 QA PASS). Wave 1 hardened all 11 Rust ports + differential (whitespace/key-hash guards, scoped-404 deny, ledger fail-closed, prompt-log fail-open, guardrail no-double-eval, limits elif/UUID-gate, idempotency, sat_add/sat_mul_div costing, SSE/translate parity, single-flight breaker + empty-stream settle fix; every item review-APPROVE + QA PASS, suite grew 208→266/0, clippy 0, fmt clean). Wave 2 money-path: hold ports (reserve/settle/refund, inert, security APPROVE) + hold e2e (14 Rust + 9 Python HTTP tests) + credential-redeem verified-no-diff (62/3 isolated DB, 6/6 negatives) + invoke credential_ref hardening (Debug redaction, local 422, 403/404→502; security APPROVE). Wave 3 lifecycle contracts expanded (failed/reattach branches, adopt-409 fields, sweep owner rule; proposal-pin holds) + 6 frozen fixtures. Wave 4 local rehearsal on rebuilt shadow (3/3 codes+words-only with gate-3-OPEN caveat, provenance recorded; rollback runbook PARTIAL with timed drill deferred to owner window; canary bounds documented as not-performed; accounting evidence from test-pinned rows with live-silence stated). Wave 5: KEEP legacy decision (inventory APPROVED), readiness assessment NOT READY (no prod target, gates 1/2/3/5/6 open), deployment appendix (all prod steps REQUIRED-ABSENT), MANUAL_ACCEPTANCE_TEST_PLAN.md (32+7 owner-executed checks). Mission reconciliation 2026-12-13: repo rust-dev @ e14f52a unchanged (zero commits), 50+ files staged (+5.6k/−156, diff-check clean), secret scan clean, first-hand gates 266/0 + 23/23 + clippy 0 + fmt clean.
+Files Changed: docs/migration/contracts/** (24 schemas, 26 fixtures), docs/quality/** (audit, evidence×2, canary bounds, rollback + deployment runbook, legacy inventory+decision, final report, acceptance plan, resume, tracker), rust/gateway/src/** (11 modules), rust/gateway/tests/{differential,hold_lifecycle}.rs, backend/tests/{s1_verify_contracts FIXMAP 25, s1_verify_money/test_money_holds_http.py}. Nothing committed (explicit-auth rule); frontend untouched.
+Testing Performed: Rust full suite 266/0 (first-hand), contracts harness 23/23 (first-hand), clippy 0, fmt clean; per-requirement reviewer APPROVE + independent QA PASS recorded in tracker with session IDs; 4 no-diff/no-change verdicts (W2-05, probe firewall, LocalProvider default, sweep TTL-heal) each security-reviewed.
+Architecture Notes: fail-closed spend vs fail-open chat-gate split (P1/P2/P5 OPEN, P6/P7/P8 CLOSED); money exactly-once lives server-side (row-guard + outbox UQ), edge never duplicates; Rust stateless (null generation_ids; Python owns lifecycle rows); relay at-least-once (append exactly-once); sweep proof-of-life is liveness-only; shadow loopback-only, profile-gated, rebuilt same-day from staged tree. Standing owner items only: commit/push auth, prod target + cutover auth (none exists), optional restart-timing window, manual acceptance execution.
+
+## 2026-12-13 - ToLLma service connection architecture doc (Mermaid x5)
+
+Requirement: complete source-verified Mermaid service architecture (5 diagrams + 15-section doc at docs/architecture/TOLLMA_SERVICE_CONNECTION_ARCHITECTURE.md); docs-only, no app/behavior changes.
+Implementation Summary: orchestrator ran 4 parallel read-only explore sweeps (compose/infra, backend+Rust gateway, data ownership, frontend+externals), prompt-scoped general drafted the doc, reviewer + validator checked it, general applied 9 fixes (3 Major: removed invented gateway-py->Qdrant edge, broke false Diagram-D chains, split merged P8000 deploy node; 6 Minor: HTTP scheme labels, reattach /api/v1 prefix, port scope, runtime PG-borrow qualifier, §15 ranges, legends; plus 21->20 migration-count drift), reviewer re-APPROVE + Mermaid re-PASS.
+Files Changed: docs/architecture/TOLLMA_SERVICE_CONNECTION_ARCHITECTURE.md only (untracked, unstaged, uncommitted). No backend/frontend/rust/compose/env changes by this task.
+Testing Performed: Mermaid static validation 5/5 PASS (fences balanced, subgraph/end paired, all edge endpoints resolve; mermaid-cli 12.2.0 render blocked by container browser sandbox — parse-level evidence only); service/port/protocol spot-checks vs compose+config+clients PASS; independent reviewer APPROVE (no Blockers).
+Architecture Notes: 14 compose services; Rust gateway Valkey-only (no PG/Qdrant/S3); no S3 in data path; gateway-py has no Qdrant path (depends_on is boot ordering); :8000 double-claim backend vs platform-workspace is profile-gated by design; frontend browser->platform :8000 + server health via BACKEND_URL, SSE via fetch getReader/EventSource, no WebSocket.
+
+## 2026-12-13 - ToLLma architecture quality review + target docs (6 docs)
+
+Requirement: quality assessment (2A-2H), findings register, target architecture, 6 docs + 10 diagrams; design/docs only, no code/schema/contract/infra changes.
+Implementation Summary: orchestrator ran 5 parallel read-only evidence sweeps (boundaries+comms, data via db agent, jobs/events, security+reliability, perf+observability), 3 parallel prompt-scoped general writers (quality+failures, target+roadmap, ownership pair), reviewer + Mermaid validator in parallel, one 8-nit fix batch, final reviewer confirm. All file:line evidenced; Implemented/Partial/Profile-gated/Planned/Unverified/Deprecated kept; connection doc untouched.
+Files Changed: docs/architecture/TOLLMA_ARCHITECTURE_QUALITY_REVIEW.md, TOLLMA_TARGET_ARCHITECTURE.md, TOLLMA_SERVICE_OWNERSHIP.md, TOLLMA_DATA_OWNERSHIP.md, TOLLMA_FAILURE_MODES.md, TOLLMA_ARCHITECTURE_ROADMAP.md (working tree only, unstaged, uncommitted). No app/compose/env changes.
+Testing Performed: Mermaid 13 blocks across 6 docs PASS (fences balanced, endpoints resolve, diff-check clean); reviewer APPROVE (no Blocker/Major) then nit-fix confirm APPROVE (8/8).
+Architecture Notes: 16 findings (9 defects: 1 High DATA-02 runtime SessionLocal borrow + 7 Medium + 1 Low; 7 improvements); hybrid Python/Rust kept (strangle); outbox at-least-once no-consumer no-DLQ + P4 trigger; promptlog best-effort; single-process registries documented-not-implemented; no RLS (app-level-only); no OTEL/no-/metrics; KEK frozen; per-call AsyncClient gaps (embd/Qdrant); roadmap P0-P7 + Deferred section; no prod-readiness claims.
+
+## 2026-12-13 - Rust-first transformation mission Stage C Wave 1a (staged, reviewed)
+
+Requirement: open implementation with dependency-ready non-owner-approval requirements (REQ-P0-07, REQ-P0-04 tests, REQ-P2-03); owner-approval items held (P0-01/P0-03/P0-06/P2-05/P3-01/P3-04).
+Implementation Summary: general schematized provider-entry + summarize (4 new contract files, money-as-string wire recorded); tester added test_key_tombstone_races.py 7/7 + wired harness maps 24→26/27 (23/23 green); backend routed all per-call httpx.AsyncClient through pooled_client() (transport accessor + 7 files, timeouts/semaphores/patch-points preserved, 19 green incl. 1 self-fixed indent). Reviewer APPROVE (no Blocker/Major; 1 minor test-coupled-to-internals accepted, 2 info). 14 files selectively staged, uncommitted.
+Files Changed (staged): docs/migration/contracts/{provider_entry,summarize}.schema.json + fixtures (2); backend/tests/s1_verify_contracts/test_contract_schemas.py (maps), test_key_tombstone_races.py (new); backend/src clients/transport.py, clients/provider_runtime.py, guardrails/{openai_moderation,jev,laya}.py, ocr/client.py, embeddings/client.py, api/auth/service.py.
+Testing Performed: tombstone 7/7 isolated DB; contracts 23/23 (26 schemas/27 fixtures); pooling scope 19/19; touch-area regression dispatched serially.
+Architecture Notes: REQ-P0-07 exit (fixtures green, contracts diff limited to 2 new schemas); BE-12 now green in owned paths (pool constructor + test MockTransport branches only remain); B1/B2 scope and ADR-05 single-head rules held.
+
+## 2026-12-13 - Rust-first transformation mission Stage C Wave 1b (staged, reviewed)
+
+Requirement: REQ-P2-04 header audit + gap closure (dependency-ready, non-owner-approval).
+Implementation Summary: backend plumbed deadline_ms/idempotency_key (keyword-only, default None) through platform + workspace HTTP-cut wrappers (key-context, ledger-appends, model-entry, guardrail-eval); provider_runtime already green; CUTOVER-only/no-HTTP-branch callers correctly excluded with reasons; confirmed SSE terminal-usage drain + media-cap semantics (report-only, no change); 28 green. Reviewer APPROVE (no findings; 1 pre-existing out-of-scope note).
+Files Changed (staged): backend/src/tollms/services/clients/platform.py, workspace.py (header params only; same-process byte-identical).
+Testing Performed: internal-auth-gates + contract-internal-routes 28/28 isolated DB.
+Architecture Notes: same-process polarity untouched; Idempotency-Key deliberately NOT defaulted from request_id (distinct semantics; ledger dedupe keys on envelope request_id).
+
+## 2026-12-13 - Rust-first transformation mission Stage C Wave 2 (staged, reviewed)
+
+Requirement: REQ-P1-04 evidence + REQ-P2-06/P2-01 contract doc (dependency-ready, non-owner-approval).
+Implementation Summary: tester ran settle/refund suites 55/55 (double-settle + race single-winner pins, no new file needed); general wrote 11_OUTBOX_CONSUMER_CONTRACT.md (stream, dedupe, single-producer, MONEY_TYPES, shutdown/replay + pinning appendix); reviewer CHANGES-REQUIRED (promptlog row contradicted gateway lifespan + 3 nits) → general fixed 4/4 → reviewer APPROVE. 09 tracker: 7 Status cells evidence-backed (P0-07, P0-04, P2-03, P2-04, P1-04, P2-06, P2-01).
+Files Changed (staged): docs/architecture/11_OUTBOX_CONSUMER_CONTRACT.md (new), 09_ARCHITECTURE_TRANSFORMATION_REQUIREMENTS.md (status cells).
+Testing Performed: s1_verify_money + routing_budgets_p2 55/55 isolated DB.
+Architecture Notes: no parallel TI; worker pinning ratified (promptlog per-deployable in-process; relay+ingest platform-only; sweep gateway+monolith); P4 trigger = demonstrated second consumer; fixture nuance: 27 mapped in harness, 1 extra unmapped on disk by design.
+
+## 2026-12-13 - Rust-first transformation mission Wave B3 P0-01 cutover (staged, reviewed)
+
+Requirement: REQ-P0-01 broker cutover (owner-authorized; read-path only, no schema change).
+Implementation Summary: backend flipped runtime credential seam to HTTP-only (deleted _resolve_same_process ×2; fail-closed 503 unset URL; constructor-compat kept; N-01 already gate-before-store, untouched; gateway C-02 left open); compose sets provider-runtime PLATFORM_BASE_URL default (local dev; explicit wins; legacy/platform untouched). Tester migrated 9 same-process pins → HTTP semantics +2 new 503 pins + N-01 matrix 14→16 with gate-before-store/burn-order proofs (52 + 91 green). Reviewer APPROVE (8/8 checks; stage-src-after-tests guidance followed; whitespace gate caught + fixed). Zero-PG proven by grep + green no-tables suite.
+Files Changed (staged): backend/apps/runtime_app/credentials.py, db/session.py (comment), docker-compose.yml (1 env default), runtime_contract tests (3 files), test_internal_auth_gates.py (matrix+2 tests). 09 tracker: P0-01 + P2-05 evidence-backed.
+Testing Performed: pre 41+24; post HTTP 45; full scope 78 (9 expected fallout) → pins migrated → 52 + 91 green, isolated DBs.
+Architecture Notes: rollback = compose default revert + report patch (no schema involvement; refs TTL ≤60s); gateway mint+forward (C-02) remains open; transient Provider shim + postgres depends_on retained as harmless follow-ups.
+
+## 2026-12-13 - Rust-first transformation mission Waves B4-B5 (staged, in flight)
+
+Requirement: REQ-P0-05 ledger-first (money half), readiness-gate proposal (owner sign-off pending).
+Implementation Summary: backend audit found owned seams already ledger-first (no owned-path edit; bypassing W3-W6 callers identified, money half W3/W4 in follow-up with widened scope, P1-03 W5/W6 excluded); general drafted 12_READINESS_GATE_DEFINITION.md (13 probes, thresholds, 8-item injection list, load criteria, blank signer); reviewer CHANGES-REQUIRED (stale head pin + 2 medium + 3 low) → general fixed 6/6 → reviewer APPROVE as proposal-only.
+Files Changed (staged): docs/architecture/12_READINESS_GATE_DEFINITION.md (proposal, unsigned).
+Testing Performed: outbox + money suites 44/44 (zero-diff reconcile trivially holds; counts asserted by suites).
+Architecture Notes: MONEY-002 two-commit window deliberately not restructured (polarity pinned); P0-05 follow-up scoped to W3/W4 money writers only.
+
+## 2026-12-13 - Rust-first transformation mission Wave B6 P0-05 routed (staged, reviewed)
+
+Requirement: REQ-P0-05 completion (W3/W4 money writers through ledger seams).
+Implementation Summary: backend routed append_api_log/append_request_log (+generation request_id + accounting comments) through ledger_append (adopt-on-id, owner-XOR, fallbacks intact, shapes identical); 44/44 both runs; tester independently verified 48/48 (single-row + money-once pins); reviewer APPROVE (7 checks incl. no-polarity-flip, owner-XOR, no-double-write, W5/W6 untouched, no schema change; ship W3+W4 together). Staged 4 files; 09 tracker now 12/22 evidence-backed.
+Files Changed (staged): services/clients/platform.py, services/clients/workspace.py, services/generation/__init__.py, api/public_gateway/accounting.py.
+Testing Performed: s1_outbox + s1_verify_money 44/44 (implementer) and 48/48 incl. request-logs (independent).
+Architecture Notes: duplicate request_ids now adopt (single row) by design; W5/W6 prompt-log (P1-03) dispatched next with stale chat_service SEAM comments refresh included.
+
+## 2026-12-13 - Rust-first transformation mission Wave B7 P1-03 routed (staged, reviewed)
+
+Requirement: REQ-P1-03 (W5 prompt-log through seam + stale comment refresh).
+Implementation Summary: backend routed enqueue_promptlog through prompt_log_append (adopt, policy-skip, fail-open; queue only on seam exception; vocabulary subset; CUTOVER HTTP untouched); refreshed generation/accounting/chat_service SEAM comments; 144 green + 1 stale worker-path test; tester migrated stale test to break seam+worker (145/145); reviewer APPROVE (7 gates incl. no-double-capture, fail-open, vocabulary, CUTOVER, comments, no-schema, stale-test attribution). Staged 5 files; 09 tracker 13/22 evidence-backed.
+Testing Performed: scheduler-ownership 9/9; promptlog sweep 144+1 → migrated 145/145 isolated DBs.
+Architecture Notes: queue is fallback-only now; W5 CUTOVER HTTP still dormant by design.
+
+## 2026-12-13 - Rust-first transformation mission Wave B9 narrowing (staged, reviewed)
+
+Requirement: phase-3 unblock (a)+(b) + chat() symmetry (follow-up advisory).
+Implementation Summary: backend rewired provider_runtime imports to runtime-owned classes + retargeted call_endpoint fallback to runtime dispatch + mirrored armed elif in chat(); tester migrated 4 class-identity pins (135/135); reviewer APPROVE (5/5: field-identical, zero gateway imports, fallback preserved, elif mirrored, identity matched).
+Files Changed (staged): services/clients/provider_runtime.py, gateway_seams/test_gateway_seams.py.
+Testing Performed: runtime_contract + gateway_seams 131+4 → migrated 135/135 isolated DBs.
+Architecture Notes: provider_runtime.py now has ZERO tollms.services.gateway imports; phase-3 delete still NO-GO (gateway api layers live until B1 retirement P3-04); stale base.py comments + UnifiedRequest test import recorded as comment-only follow-ups.
+
+## 2026-12-14 - Rust-first transformation: seam relocation + cycle-break (staged, reviewed)
+
+Requirement: fix services→api layering inversion exposed by R-3 move (own debt, not pin-away).
+Implementation Summary: backend moved seam cores verbatim to services/ledger/seams.py (440 lines; stdlib+SQLAlchemy+core.exceptions+services.* only); api/internal.py are thin delegates (signatures/contracts/N-01 unchanged); clients retargeted; reviewer APPROVE (6/6: verbatim, identical contracts, N-01 in api, identity-preserving re-exports, no layering violation, polarity preserved). Backend extracted sanitizer to core/sanitize.py (stdlib-only), re-export shim in provider_health, retargeted exceptions.py + 3 adapters; 107/107 (boundaries + redaction).
+Files Changed (staged): services/ledger/ (new), api/{request_logs,keys}/internal.py, clients/{platform,workspace,provider_runtime}.py, core/sanitize.py (new), services/provider_health.py, core/exceptions.py, adapters/{openai,anthropic,gemini}.py, public_gateway/{_shared,service,router}.py.
+Testing Performed: boundary suites now green; s1_outbox + money + runtime_contract + gateway_seams + gateway + public_gateway 327 + re-export 47; boundaries+redaction 107/107. All isolated DBs, serial.
+Architecture Notes: api→services direction restored everywhere on seams; core imports zero tollms.services (comments excepted); stale docstrings (cycle descriptions, base.py comments) recorded as docs-only follow-ups; UnifiedRequest test import + runtime adapters provider_health import recorded as consistency follow-ups.
+
+## 2026-12-14 - Rust-first transformation: R-3 complete (staged, verified)
+
+Requirement: R-3 import boundary (zero service.* imports outside canonical homes).
+Implementation Summary: backend moved 5 logic names home (client_meta/key_identity/list_public_models → _shared; translators → direct services import (pinned); api_key_required stays wrapper by boundary rule); router retargeted (9 sites; service import kept for execute_unified/outcome types/UnifiedRequest/api_key_required); tester migrated 11 test files import-only + 2 mixed (wrapper kept), 3 files intentionally untouched (seam check, wrapper seams, re-export check); 261/261.
+Files Changed (staged): public_gateway/{_shared,service,router}.py + 13 test files.
+Testing Performed: gateway + public_gateway 151 + boundaries 5 (2 pass, 3 pre-existing fallout → fixed by relocation) + patch suites 261/261.
+Architecture Notes: gate grep clean (zero non-allowed service.* imports); service.py remains as thin shim until B1 retirement; 02 audit caller-list corrected by evidence (router.py:18 sole SRC importer).
+
+## 2026-12-14 - Rust-first transformation: local mission C2 parity + B1 scope (in flight)
+
+Requirement: §4-5 B1 retirement prep; differential parity; R-3 shim.
+Evidence so far: rust 290/290 + clippy 0 + fmt clean; chat-plane parity via dedicated suites; media 422 stubs declared delta; SSE non-ASCII delta declared.
+B1 scope plan (9 items, ALL BLOCKED with named evidence): B1 exec (media + live differential + ledger proof missing), router/service (inherits + R-3 gate), M-01 shim (R-3 import-boundary job), phase-3 copies (byte-diff done, broker-armed proof, zero legacy importers), R-5 mounts (sole-B2-owner proof), media (NO replacement — carve-out: keep Python media or product drop decision), R-6 analytics (C-12 live + migration + alias), R-7 governance (projection + parity + audit), R-1 monolith (2-release proof + drill + re-point).
+In flight: tester differential run; backend R-3 src import migration (service.py stays; test patch surface next).
+
+## 2026-12-14 - Rust-first transformation: B1 flipped + Wave 2 + bench (staged, live-verified)
+
+Requirement: local B1 cutover + naming Waves 0-2 + load evidence.
+ADR-16 → review fixes → APPROVE. Wave 1 rename staged + live (orphan resolved, tollms-gateway healthy, shadow 4/4). Wave 2 dual-accept removed + pins migrated (49/49) + APPROVE, staged. Flip: Option A port swap executed (Rust :8101, Python :8103 fallback started-by-default); reviewer CHANGES-REQUIRED (header, var names, profile narrative, doc refs) → fixed (GATEWAY_FALLBACK_PORT, default-both, MICROSERVICE + RUST_CUTOVER + harness docs) → re-confirm APPROVE except 3 line-refs → fixed. Tester verified flip (differential 3/3, smoke :8101 incl. 422 carve-out, 156 pytest) + found auth-order MISMATCH → Rust fixed (401-first, 291/291) → live re-probe PASS all routes → staged. Bench: 2400 rows raw numbers, no claims. 09: P0-06/P1-01/P3-04 IN_PROGRESS.
+Architecture Notes: media stays Python (carve-out, Rust 422); :8000 mounts + B2 untouched; RUST_GATEWAY_PORT retired; burn-in running.
+Active: backend B1 chat-execution deletion §5.1 (media/B2 kept).
+
+## 2026-12-14 - Rust-first transformation: B1 edge flipped live (staged, verified)
+
+Requirement: local B1 cutover (Option A port swap; authorized; no prod).
+Implementation: Rust gateway → :8101 default profile (service+container renamed Wave 1); Python gateway-python-legacy → :8103 fallback (started by default, burn-in); harnesses repointed; docs swapped. Reviewer CHANGES-REQUIRED (header, var names, profile narrative, missed docs, stale refs) → fixed (GATEWAY_FALLBACK_PORT introduced, default-both narrative, MICROSERVICE refs, RUST_CUTOVER + harness docs) → APPROVE on re-confirm except 3 line-refs → fixed.
+Verification: differential 3/3 (design-aware /ready); smoke :8101 (me/models/chat 404-shape/SSE-404/401s) + media 422 vs :8000 404-path; 156 pytest green; auth-order MISMATCH found (Py 401 vs Rs 422) → Rust fixed (auth-first, 291/291 + clippy/fmt) → live re-probe PASS all 4 routes; :8101/:8103/:8000/:8102 healthy; StartedAt proofs.
+Files Changed (staged): compose, .env.example, 5 docs, bench + diff harnesses, rust routes + api tests, ADR-16, Wave 1+2 sets.
+Architecture Notes: media carve-out (Python serves media, Rust 422); :8000 platform mounts + B2 untouched, zero frontend hits; RUST_GATEWAY_PORT retired → GATEWAY_FALLBACK_PORT; shadow concept retired; burn-in running with fallback oracle live.
+
+## 2026-12-14 - Rust-first transformation: Waves 0-2 rename complete (staged, live, reviewed)
+
+Requirement: §6 canonical naming (local; Waves 0-2; Wave 3+ rides B1 cutover).
+Wave 0: ADR-16 (5 divergences) → CHANGES-REQUIRED (timeline, paths, gates) → fixed → APPROVE.
+Wave 1: gateway-rs→gateway, 9 lines + 22 prose refs; compose parses; reviewer APPROVE; orphan held :8103 → removed → tollms-gateway Up healthy, shadow 4/4 green, legacy/platform untouched; staged.
+Wave 2: s1-/runtime dual-accept removed (2 files), N-01 gate-first preserved; 37+2 pins migrated (49/49); reviewer APPROVE; staged; 09 P3-02 IN_PROGRESS.
+Architecture Notes: profile rust-gateway kept; aliases kept till B1 retirement; docs/quality + memory annotate-only; ADR history mentions intentionally kept; :8000 double-claim untouched.
+
+## 2026-12-14 - Rust-first transformation: Waves 0+1 rename complete (staged, live-verified)
+
+Requirement: §6 canonical naming (local scope; no prod).
+Wave 0: ADR-16 decision record (5 divergences resolved with tree evidence) → reviewer CHANGES-REQUIRED (timeline, paths, gates) → fixed 8/8 → APPROVE.
+Wave 1: gateway-rs→gateway (compose service+container+comment, Dockerfile tag, .env.example comment, config.rs comment, shadow test pin, README) + 22 live prose refs (deployment ×20 incl. 13 PRODUCTION_DEPLOYMENT, development ×2); profiles/ports/networks/legacy untouched; compose parses both profiles; reviewer APPROVE (6 gates); zero-hit grep in owned files.
+Live: orphan tollms-gateway-rs held :8103 → tester STOPPED correctly → orphan removed → `tollms-gateway` Up healthy :8103; legacy/platform StartedAt unchanged; provider-runtime healthy (recreated once by compose, documented); shadow isolation 4/4 green.
+Staged: compose, Dockerfile, .env.example, config.rs comment, shadow test, README, 4 prose docs, ADR-16.
+Architecture Notes: profile `rust-gateway` kept; aliases kept till B1 retirement; docs/quality + memory annotate-only; historical ADR mentions intentionally kept.
+
+## 2026-12-14 - Rust-first transformation: differential fixed, harness approved (staged)
+
+Requirement: local readiness evidence; P0-06 gate data.
+Findings: tester differential 2/3 — py /health/ready 503 was stale-container artifact (expected db12 vs live sec05; containers Up 23h); rs 200 probe-based. Real divergence class: readiness semantics differ by design (migration-gated vs probes).
+Actions: general restarted gateway-python-legacy + platform-workspace ONLY (StartedAt 11:09:37/38Z, both healthy, expected==live sec05; no other containers, no volumes/data touched); rewrote diff_edges.sh /ready to design-aware per-edge contracts (py 200+keys+expected==live; rs 200+4 keys); re-run 3/3 PASS exit 0. Reviewer APPROVE (4/4: contracts correct, no weakening, equality untouched, loopback guard intact). Staged.
+Architecture Notes: readiness-semantics difference is by design (documented in harness header); catalog_seeded correctly excluded from py gate.
+
+## 2026-12-14 - Rust-first transformation: local-deployment mission baseline (record checkpoint, no commit)
+
+Requirement: §2 starting-state preservation + discrepancy check before modifying anything.
+Baseline: branch rust-dev @ e14f52a (686603d, f15414f); staged 59 files (migration sec05, runtime copies ×9, src hunks, 9 test files, contracts 8 schemas+13 fixtures, docs 09/03/12, quality/bench/rust tests); unstaged 77 files (+6426/-1779: compose, Dockerfiles, pyproject/uv.lock, gateway/platform apps, src hunks incl. adapters/generation/guardrails, tests, rust src, frontend manifests); untracked 27 (16 arch docs + 11 quality docs). No resets/clean/commits; recoverable = this record + `git status/diff` (no commit checkpoint per §14).
+Discrepancy: 11/12 claims CONFIRMED (HTTP-only seam, 9 copies, zero gateway imports, W3/W4/W5 markers, sec05 sole head of 21, 7 tombstone tests, kek drill, no-tables pin, BE-12 migrated tests, 09 statuses, 12 readiness doc); 1 nuance (28 fixtures on disk vs 27 mapped — extra generation_lifecycle.edge.json intentionally unmapped, harness iterates FIXMAP only).
+Environment clarification: NO production exists; prod-gated items convert to local readiness; local cutover/retirement/rename/cleanup explicitly authorized; commits/pushes remain prohibited; user data/DBs/credentials preserved.
+
+## 2026-12-13 - Rust-first transformation mission Wave B8 P1-02 phases 1+2 (staged, reviewed)
+
+Requirement: REQ-P1-02 adapter-unit move (runtime factory = one factory; gateway call sites → seam callers).
+Implementation Summary: backend copied 9 modules verbatim (import-only deltas) into apps/runtime_app; wiring/invoke re-pointed; gateway non-stream sites thread credential_ref (fail-closed); reviewer CHANGES-REQUIRED (B1 streaming fail-open hole + M1 invariant carve-out + phase-3 NO) → backend closed with central armed-guard + doc carve-out (option b; unarmed byte-identical) → reviewer APPROVE; tester adjudicated no-tables pin (extended + per-file guards, 71/71) and migrated 5 BE-12 timeout tests to pooled contract (72/72); adapter scope 231/231.
+Files Changed (staged): 9 new runtime files + wiring/invoke/__init__/provider_runtime/_shared/chat_service + test_no_tables + gateway_seams tests.
+Testing Performed: runtime_contract 70-71; gateway_seams 64→72; adapter scope 231; all isolated DBs.
+Architecture Notes: phase-3 delete GATED NO pending byte-diff evidence + HTTP-cut contract proof (tester pack running); chat() elif symmetry recorded as follow-up; BE-12 reds were test-contract drift, now migrated.
+
+## 2026-12-13 - Rust-first transformation mission Waves 3-4 + owner gate (staged)
+
+Requirement: continue Stage C with dependency-ready work (REQ-P1-05, REQ-P2-02); owner-approval items held.
+Implementation Summary: backend audited Python idempotency vs Rust read-only — already converged (TTLs, fingerprint, claim-first, wire format), no edit, 11+5 green; gaps G1 (joint fail-quirk pinned both sides), G2 (rust-side transient), G3 (cosmetic) recorded as residuals. Backend verified schedulers no-defect (distinct locks, coalesce/max_instances, single-active contract, 12/12) — no rewrite per pinning policy; _cleanup_job unlocked-but-idempotent recorded. 09 tracker: P1-05 + P2-02 evidence-backed (9/22 total). Staged: 01-11 architecture docs (reviewed) + all wave outputs; uncommitted, no pushes.
+Files Changed (staged): docs/architecture/01..11 (01,02,03,04,05,06,07,08,09,10,11).
+Testing Performed: valkey fault matrix idem cells 11/11 + reliability idem subset 5/5; scheduler ownership 12/12.
+Architecture Notes: remaining code is owner-gated (P0-01 broker cutover, P0-03 KEK drill, P0-06 gates, P2-05 Vertex spike, P3-01/P3-04 removals) or blocked behind it (P0-05, P1-01, P1-02 traffic flip, P3-02 Wave 5); FINAL_* docs (Phase 10) + destructive cleanup (Phase 9) correctly deferred until post-cutover reality exists.
+
+## 2026-12-14 - Agent config: ember model + .agents/skills source
+
+Requirement: user-directed — tester/reviewer/debugger(/explorer) use ember 1.1 free; orchestrator to consider agents from /.agents/skills.
+Implementation Summary: resolved model ID via websearch → `opencode-go/muse-ember-1.1-free` (opencode-go provider catalog); set `model: opencode-go/muse-ember-1.1-free` in .opencode/agents/tester.md, reviewer.md, debugger.md (unstaged worktree edits, no commit). explore is a builtin with no config file — model passed per-dispatch on explicitly requested runs instead. No `/.agents/skills` at repo/home/root; found repo `.agents/skills/` (137 skills, `name:` matches dir). Orchestrator policy from here: consult `.agents/skills/` when dispatching — backend→fastapi+fba, frontend→vercel-react-best-practices+shadcn, tester→webapp-testing, reviewer→web-design-guidelines (UI), debugger→agent-browser; pass as skill mandates in dispatch prompts.
+Architecture Notes: free-tier quirk reported upstream (early turn termination) — gates stay strict; if review/test evidence comes back thin, re-run rather than lower the bar; if the provider rejects the model ID, report exact error, do not guess another.
+
+2026-12-14 - Agent config: max reasoning variant. User ordered max thinking/reasoning on ember. OpenCode mechanism = model variant suffix (`model#variant` per docs; variants come from catalog metadata, unknown names fail resolution; known bug class: agent-level variant silently not applied on some versions). Set `model: opencode-go/muse-ember-1.1-free#max` in tester/reviewer/debugger configs. Verification = next spawn of each agent: success confirms resolution; thin/shallow output suggests the variant-drop bug → then report, do not silently accept. Explore (builtin, no file) gets the same `model` value passed per-dispatch on explicitly requested runs.
+
+## 2026-12-14 - Integrity incident: blanket staging + EOF whitespace (contained)
+
+Requirement: protect verified work; enforce no-`git-add-.`/no-commit governance.
+Findings: index held 237 files (+30041/-8725) incl. add -A-style sweep (bench CSVs, D deletions) no orchestrator command ordered. All EOF `diff --check` errors trace to staged-hunk trailing blank lines. Prime suspect: in-flight B1 tester (ember #max first run; test_streaming_usage.py:176 error appeared mid-flight, file it owns).
+Actions: `git reset` mixed (worktree preserved, nothing committed/discarded) → index clean; fixed service.py EOF via script (edit tool normalizes trailing newlines; src file, no active writer) → check clean for it. Test-file EOF fixes DEFERRED until B1 tester lands (no edits under an active writer).
+Rule: stage only explicit verified paths; full-index `git diff --cached --stat` review before every stage; treat unauthorized `git add` as incident.
+Architecture Notes: R-6 set staged earlier remains valid? NO — reset cleared it too; must re-stage with everything else after audit. Nothing is staged right now; all work lives in worktree only.
+
+## 2026-12-14 - R-5 reversal: streaming stays :8000 (registry locality)
+
+Requirement: R-5 platform mount removal — REFUTED by e2e evidence, carved out.
+Evidence: moving streamChat/reattach/cancel/generation to :8103 split the in-memory generation registry across processes (:8103 runs stream, :8000 probe misses) → refresh-reattach stuck "running" (generation.spec.ts:54 twice-consecutive). Debugger proved probe route is workspace-owned (correct on :8000) and the ONLY defect was my routing call, not the probe.
+Decision: registry-bound calls (6 streaming/generation endpoints) REVERT to :8000 (single registry via platform mounts); stateless calls stay :8103 (attachments upload+content, chat keys/models picker). Platform B2 mounts STAY — they are necessary (single-registry mechanism), not unnecessary. R-5 closed as carve-out with evidence, not as removal.
+Architecture Notes: orchestrator overrode frontend inventory recommendation (:8101 streaming — wrong, Rust has no B2 stream routes) and corrected to :8103, then evidence forced the final correction to :8000-for-stateful. B2 streaming consolidation requires shared/durable generation state — queued as future work, not this mission.
+
+## 2026-12-14 - Integrity incident: corrected attribution + re-staging posture
+
+Requirement: accuracy about the blanket-staging incident; safe path back to a clean staged index.
+Correction: the "rogue subagent" theory is unproven — the environment itself auto-stages worktree changes (observed: index repopulated to 255 files with zero orchestrator `git add`; `git diff --cached` mirrors worktree). Treat ALL index content as unreviewed-by-default regardless of who/what staged it; the review+test evidence per wave is what qualifies content, not index presence.
+Actions since: 13 EOF blank lines stripped in worktree (service.py + 12 test files via script; edit tool cannot express trailing-newline-only edits); `git diff --cached --check` clean; restored `test_authz_org_key_pin.py` from HEAD (its staged deletion was unjustified on sight — live N-01-adjacent coverage; verification run dispatched, KEEP vs PRUNE pending its result); `test_anthropic_tool_streaming.py` deletion HELD as justified (imports deleted B1 `service` shim; Rust sse_bytes/sse_formats + tool_use suites cover parity).
+Architecture Notes: index clean-check passes; re-stage ONLY explicitly verified sets (R-6 set, frontend fixes, phase-3 consolidation, B1 deletion bundle) after the org-key-pin verdict + R-5 e2e repoint land. Auto-staging means `git status` review happens at verification time, not staging time.
+
+## 2026-12-14 - Final push: full-suite gate + R-1 conftest switch (in flight)
+
+Requirement: §6 full regression on current tree; R-1 test migration (conftest → platform app).
+Findings banked: debugger proved Valkey-DB15 cross-process flush pollution (NOT session-store defects) + genuine tombstone fail-open (fixed + approved + fault-injection test green) — serial discipline now enforced (one test executor, private Valkey DBs); full suite baseline 2898 passed / 14 failed + 1 collection error (all triaged: stale pins/imports/test-paths fixed, session cluster = pollution, guardrail mock drift = pooled contract); conftest safety analysis: platform lifespan boots ZERO threads/schedulers under pytest AND removes monolith's two real-dev-DB sweeps per boot; bare-TestClient override placement is the one structural hazard → dual-override solution.
+In flight: (1) full backend regression on final tree; (2) conftest platform switch + L-list retarget + absence-test rebind + FULL suite proof (tester, serial, isolated DB + derived Valkey).
+Architecture Notes: 09 statuses to flip after green: R-6 complete, tombstone closed, R-1 in-progress detail; FINAL docs + cleanup + final report after R-1 + compose cutover + monolith deletion.
+
+## 2026-12-14 - Final push: full-suite gate + R-1 conftest switch (in flight)
+
+Requirement: §6 full regression on current tree; R-1 test migration (conftest → platform app).
+Findings banked: debugger proved Valkey-DB15 cross-process flush pollution (NOT session-store defects) + genuine tombstone fail-open (fixed + approved + fault-injection test green) — serial discipline now enforced (one test executor, private Valkey DBs); full suite baseline 2898 passed / 14 failed + 1 collection error (all triaged: stale pins/imports/test-paths fixed, session cluster = pollution, guardrail mock drift = pooled contract); conftest safety analysis: platform lifespan boots ZERO threads/schedulers under pytest AND removes monolith's two real-dev-DB sweeps per boot; bare-TestClient override placement is the one structural hazard → dual-override solution.
+In flight: (1) full backend regression on final tree; (2) conftest platform switch + L-list retarget + absence-test rebind + FULL suite proof (tester, serial, isolated DB + derived Valkey).
+Architecture Notes: 09 statuses to flip after green: R-6 complete, tombstone closed, R-1 in-progress detail; FINAL docs + cleanup + final report after R-1 + compose cutover + monolith deletion.
+
+## 2026-12-14 - Orchestration rule: serialize ALL test execution
+
+Requirement: debugger proved shared-Valkey-DB15 cross-process flush pollution (conftest forces DB15; autouse per-test `tollma:*` flush) caused the session-expired cluster, XFF non-429s, tombstone window, verify-422s — NOT session-store defects. My parallel test-running dispatches caused it.
+Rule (binding): NEVER run two test-executing subagents concurrently. ONE at a time; each names its isolated TOLLMS_TEST_DB; each sets a PRIVATE VALKEY_DB (never default 0/shared 15) unless the task is single-process. Tester to harden conftest (derive Valkey DB from TEST_DB). Genuine defect found alongside: tombstone fail-open on transport failure (keys.py:189-207) → backend fix dispatched (strict bridge, deny on failure).
+
+## 2026-12-14 - Burn-in data points #2+#3 (green, no divergence)
+
+Requirement: §9 local burn-in evidence.
+Data point #2: general re-ran diff_edges.sh — 3/3 PASS, StartedAt unchanged, Valkey uptime monotonic.
+Data point #3: same harness — 3/3 PASS (`/health`, `/health/ready` design-aware, `/health/cache`); all ports 200; all 11 containers `running` with pre/post identical StartedAt (gateway 12:35, legacy 12:15, platform 11:09, valkey/postgres/embd/ocr from 03:42, qdrant/tei/laya from 12-12). Zero P1 divergence across all three runs. Soak continues; 24h window unattested (honest gap).
+
+## 2026-12-14 - Unconditional autonomous mission: execution ledger established
+
+Requirement: mission orders complete Rust-first transformation, monolith retirement, Wave3 renames, full verification, no stopping at waves.
+Ledger (verified against repo, file:line evidence banked):
+- Monolith: backend/src/tollms/main.py (41 public mounts :142-186, lifespan :79-94 with dev-DB sweep, middleware :123-140); platform_app identical 41 + 7 internal seams :224-230, lifespan without sweep (A-03) + background pipelines; gateway_app 5 routers; runtime_app invoke+probe Valkey-only. No router obsolete. Only 4 test files still import tollms.main (conftest :27, _helpers :7, absence :16, boundary :21).
+- Compose: platform :8000 live, backend profile monolith double-claims 8000, Rust gateway :8101 (no profiles key — bare up starts it, comment stale), fallback :8103, runtime :8102; stale shadow/profile/port-swap comments :148-156, BACKEND_URL hardcoded :499, NEXT_PUBLIC_GATEWAY_URL missing from compose/env.
+- Test isolation: conftest boots platform_app :84 with dual override :82-83, Valkey derived 1..15 from TEST_DB hash :13-16; zero SessionLocal() in tests; dev-DB risks mitigated (bare clients need fixture, lifespan sweep avoided by design).
+- Naming: Wave3 closed (rust/gateway exists, zero s1-gateway/gateway-rs in active tree); BACKEND_URL active deferred to cutover S1-08; API_V1_PREFIX defined but unread (removal candidate); shadow zero active code; legacy/temp/migration hits are compat/features not debt.
+- Docs: monolith-as-active staleness = 1 file (audit/CURRENT_BACKEND_ARCHITECTURE.md:8); port swap staleness systemic 8101↔8103 in 6+ docs + compose comment + test comment; FINAL 14-manifest missing (21 candidates found).
+Dispatched (serial-test-safe): tester R-6 edge tests (pytest), backend R-1 ownership map (read-only), general Wave3 inventory (read-only), reviewer R-1 plan (read-only), general compose truth pass (config-only). Index 338 files, --check clean.
+Architecture Notes: R-1 deletion gated on tester R-6 green + reviewer approval; then migrate 4 test files → delete main.py + backend service + Dockerfile CMD → compose cutover → verification.
+Reviewer verdict (R-1): REJECT single-step deletion; CONDITIONAL PASS sequenced: B1 test migration (helpers→platform, absence delete/rewrite, parity golden-set, then drop dual override, then delete main.py) → B2 frontend retarget (depends_on + BACKEND_URL → platform-workspace) → atomic service-delete + Dockerfile CMD switch → M3/M4 compose/env corrections → delete tollms/main.py; gateway-python-legacy RETAINED as sweep owner (M1). Ownership map banked: platform (identity/money/trust/fleet-config), workspace (conversations/KB/agents/guardrails/evals/prompts), gateway Rust target (driver/stream), runtime (probe/invoke); schedulers/pipelines/sweep single-owner pinned. Wave3: BACKEND_URL name preserved (value repoint Wave5), API_V1_PREFIX zero consumers (needs mount proof), shadow/rust-gateway profile sweeps safe.
+R-6 edge: 17/19 green, 2 red = REAL BLOCKER (authz inside cached loader bypassed up to 60s TTL: service.py:263 vs aggregations.py:489-490; compact :292 correct pattern, export :572 unaffected) → backend hoist-fix dispatched, tester re-run pending. Frontend BACKEND_URL already single-resolver (tsc 0, 23 vitest green).
+AC-06 CLOSED: backend hoist (4 surfaces) verified 2/2 + 36/36 green; tester authoritative 36/36 EXIT 0; reviewer APPROVE (no Blocker/Major; authz cost on hits accepted, with_rules preserved, no caching regression, export/compact untouched). DB single head, metadata 1:1, KEK additive, R-1 file-scope safe.
+R-1 COMPLETE: B1 4-file test migration (34+11+36 green) → monolith main.py DELETED + Dockerfile CMD→platform_app (import 0, py_compile 0) → compose backend service DELETED + frontend→platform-workspace (config 0, ports unique) → .env + comments truth. Frontend BACKEND_URL already single-resolver (tsc 0, 724 vitest, build 0). AC-15: API_V1_PREFIX/BACKEND_HOST/FRONTEND_HOST removed (boot ok), 4 CSVs deleted + ignored, gateway docstring fixed, CSV index cleaned. REGRESSION-2: 2945/0 green (second midnight fix in analytics_api). REGRESSION-3: 2945/0 green over cleaned tree. Burn-in #4: 3/3 PASS, no restarts. Alembic check: No new ops, 56 routes, boot ok. Security: no local Blocker, 7 prod-blockers gated (no prod env), M5 refresh single-flight fixed (23 tests green). Stale sweep: CLEAN except CI profile (fixed, YAML ok). FINAL docs: 6 files implementation truth, 09 R-1/R-6/tombstone COMPLETE. E2E running (300 tests).

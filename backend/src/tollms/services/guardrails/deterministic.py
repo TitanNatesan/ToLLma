@@ -19,9 +19,21 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("github-token", re.compile(r"gh[pousr]_[A-Za-z0-9]{8,}")),
     ("aws-access-key", re.compile(r"AKIA[0-9A-Z]{16}")),
     ("aws-secret", re.compile(r"(?i)aws_secret[^A-Za-z0-9]{0,10}[A-Za-z0-9/+=]{20,}")),
-    ("api-key-assignment", re.compile(r"(?i)(?:api[_-]?key|x-api-key)\s*[:=]\s*['\"]?[^\s'\";,]{8,}")),
+    ("api-key-assignment", re.compile(r"(?i)(?:api[_-]?key|x-api-key)['\"]?\s*[:=]\s*['\"]?[^\s'\";,]{8,}")),
     ("bearer-token", re.compile(r"(?i)bearer\s+[A-Za-z0-9\-._~+/=]{8,}")),
     ("private-key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    ("fernet-token", re.compile(r"gAAAAA[A-Za-z0-9_\-=]{10,}")),
+    ("google-oauth-access", re.compile(r"ya29\.[A-Za-z0-9._\-]{16,}")),
+    ("google-oauth-refresh", re.compile(r"1//[A-Za-z0-9._\-]{16,}")),
+    # Bare base64-block heuristic for key bodies without markers (PEM body
+    # lines are 64 chars; the floor stays above uuid/sha1/b64-32B shapes).
+    # Runs of [A-Za-z0-9+/=] only — URLs/JWTs break on :/. -_ before 48.
+    # The lookahead excludes single-character repetitions (e.g. "x"*40000
+    # padding must not flag); it checks a bounded 48-char window so long
+    # padding stays O(48*n) instead of rescanning to end-of-string per
+    # position. Residual: long MIXED base64 runs may still flag — accepted
+    # fail-closed tradeoff; real PEM bodies are mixed.
+    ("private-key-body", re.compile(r"(?!([A-Za-z0-9+/=])\1{47})[A-Za-z0-9+/=]{48,}")),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
 ]
 

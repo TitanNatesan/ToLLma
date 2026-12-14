@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from tollms.api.memory import service as memory_service
 from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.core.deps import get_db
-from tollms.main import app
+from apps.platform_app.main import app
 from tollms.models.embedding_mappings import MemoryFactEmbedding
 from tollms.models.embedding_models import EmbeddingModel
 from tollms.models.memory import MemoryFact

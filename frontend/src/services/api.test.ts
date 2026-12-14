@@ -10,6 +10,7 @@ import {
 
 const originalBackendUrl = process.env.BACKEND_URL;
 const originalApiUrl = process.env.NEXT_PUBLIC_API_URL;
+const originalGatewayUrl = process.env.NEXT_PUBLIC_GATEWAY_URL;
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -22,6 +23,11 @@ afterEach(() => {
     process.env.NEXT_PUBLIC_API_URL = originalApiUrl;
   } else {
     delete process.env.NEXT_PUBLIC_API_URL;
+  }
+  if (originalGatewayUrl !== undefined) {
+    process.env.NEXT_PUBLIC_GATEWAY_URL = originalGatewayUrl;
+  } else {
+    delete process.env.NEXT_PUBLIC_GATEWAY_URL;
   }
 });
 
@@ -48,7 +54,10 @@ describe("api client", () => {
         c.close();
       },
     });
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(stream)));
+    const fetchMock = vi.fn().mockResolvedValue(new Response(stream));
+    vi.stubGlobal("fetch", fetchMock);
+    delete process.env.BACKEND_URL;
+    process.env.NEXT_PUBLIC_API_URL = "http://localhost:8000";
     const deltas: string[] = [];
     let meta: unknown = null;
     let done: unknown = null;
@@ -62,6 +71,7 @@ describe("api client", () => {
         onError: () => {},
       },
     );
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("http://localhost:8000/api/v1/gateway/stream");
     expect(meta).toMatchObject({ conversation_id: "c1" });
     expect(deltas.join("")).toBe("Hello world");
     expect(done).toMatchObject({ done: true });
@@ -221,6 +231,7 @@ describe("uploadChatAttachment (XHR progress)", () => {
   });
 
   it("reports real upload progress and resolves the upload", async () => {
+    process.env.NEXT_PUBLIC_GATEWAY_URL = "http://localhost:8103";
     vi.stubGlobal("XMLHttpRequest", FakeXHR);
     const fractions: number[] = [];
     const result = await uploadChatAttachment(
@@ -232,7 +243,7 @@ describe("uploadChatAttachment (XHR progress)", () => {
     expect(fractions).toEqual([0.5, 1]);
     const xhr = FakeXHR.instances[0];
     expect(xhr.method).toBe("POST");
-    expect(xhr.url).toContain("/api/v1/chat/attachments");
+    expect(xhr.url).toBe("http://localhost:8103/api/v1/chat/attachments");
     expect(xhr.withCredentials).toBe(true);
   });
 

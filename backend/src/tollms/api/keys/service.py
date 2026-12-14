@@ -4,7 +4,7 @@ All key SQL and validation live here; generation, hashing and context caching
 stay in the reusable engine (`services.api_keys.keys`). Raw keys are returned
 to the caller exactly once and never persisted. Every mutation drops the
 engine's compiled-context cache entry so the gateway cannot serve stale
-permissions. (Per-key analytics live in `api/keys/analytics.py`.)
+permissions. (Per-key analytics live in `api/analytics_api/service.py::key_compact`.)
 """
 
 import ipaddress

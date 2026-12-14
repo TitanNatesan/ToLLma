@@ -23,7 +23,7 @@ ORG = "/api/v1/orgs"
 
 
 def _other(email: str) -> TestClient:
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     c = TestClient(app)
     r = c.post("/auth/signup", json={"email": email, "password": "Password123", "age_confirmed": True})

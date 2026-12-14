@@ -190,6 +190,14 @@ fn content_text(content: Option<&Value>, field: &str) -> Result<String, AppError
                         let block_type = block.get("type").and_then(|v| v.as_str());
                         match block_type {
                             Some("image_url") | Some("input_image") => {} // media parts
+                            // PARITY NOTES vs `_content_text` (comment only, no change):
+                            // (a) more permissive: `text`-or-`content` fallback keeps
+                            // untyped `{"content":"hi"}` blocks Python drops (it reads
+                            // `text` only); (b) stricter: the TEXT_BLOCK_TYPES gate
+                            // drops unknown typed blocks (`{"type":"foo","text":"hi"}`)
+                            // that Python's else-branch keeps via `block.get("text")`.
+                            // Neither direction has a failing vector; tightening either
+                            // way would be a behavior change, so both stay as-is.
                             _ => {
                                 if let Some(Value::String(t)) =
                                     block.get("text").or_else(|| block.get("content"))
@@ -375,9 +383,16 @@ fn responses_item(item: &Value, index: usize) -> Result<Option<InvokeMessage>, A
         }
         _ => {}
     }
-    let role = match obj.get("role").and_then(|v| v.as_str()) {
-        Some(r) if !r.trim().is_empty() => r.trim().to_string(),
-        None => "user".to_string(),
+    // Python `role = item.get("role") or "user"`: missing, null, and ""
+    // coerce to "user"; whitespace and non-empty-hostile values still 422.
+    // INTENTIONAL STRICTNESS (no oracle change): other falsy non-strings
+    // (`0`/`False`/`[]`/`{}`) fall through Python's `or` to `"user"`, but
+    // Rust 422s them like any non-string — a mistyped role is surfaced
+    // verbatim instead of silently becoming `"user"`.
+    let role = match obj.get("role") {
+        None | Some(Value::Null) => "user".to_string(),
+        Some(Value::String(s)) if s.is_empty() => "user".to_string(),
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
         _ => {
             return Err(AppError::validation(format!(
                 "input[{index}].role must be a string"
@@ -406,6 +421,11 @@ pub fn from_responses(payload: &Value) -> Result<TranslatedRequest, AppError> {
     let body = body_of(payload)?;
     let model = required_str(body, "model")?;
     let messages = match body.get("input") {
+        // Verbatim 422 parity: absent/null is "input is required"; a present
+        // but misshapen value (incl. an empty list) is "must be ...".
+        None | Some(Value::Null) => {
+            return Err(AppError::validation("input is required"));
+        }
         Some(Value::String(s)) => vec![InvokeMessage {
             role: "user".into(),
             content: s.clone(),
@@ -667,6 +687,52 @@ mod tests {
         })
     }
 
+    #[test]
+    fn responses_input_absent_is_required_verbatim() {
+        // Python `_responses`: missing/null input is "input is required";
+        // a present but misshapen value keeps "must be ...".
+        for body in [
+            serde_json::json!({"model": "m"}),
+            serde_json::json!({"model": "m", "input": null}),
+        ] {
+            let e = from_responses(&body).unwrap_err();
+            assert_eq!(e.message, "input is required");
+        }
+        let e = from_responses(&serde_json::json!({"model": "m", "input": 42})).unwrap_err();
+        assert_eq!(
+            e.message,
+            "input must be a string or a non-empty list of items"
+        );
+        let e = from_responses(&serde_json::json!({"model": "m", "input": []})).unwrap_err();
+        assert_eq!(
+            e.message,
+            "input must be a string or a non-empty list of items"
+        );
+    }
+    #[test]
+    fn responses_blank_role_coerces_to_user() {
+        // Python `item.get("role") or "user"`: "" coerces; whitespace and
+        // non-string still 422 with the verbatim message.
+        // Missing, explicit null, and "" all coerce to "user".
+        let mut body = responses_body();
+        body["input"] = serde_json::json!([{"content": "hi"}]);
+        let t = from_responses(&body).unwrap();
+        assert_eq!(t.messages[0].role, "user");
+        for role in [serde_json::Value::Null, serde_json::json!("")] {
+            let mut body = responses_body();
+            body["input"] = serde_json::json!([{"role": role, "content": "hi"}]);
+            let t = from_responses(&body).unwrap();
+            assert_eq!(t.messages[0].role, "user");
+        }
+        let mut body = responses_body();
+        body["input"] = serde_json::json!([{"role": "   ", "content": "hi"}]);
+        let e = from_responses(&body).unwrap_err();
+        assert!(e.message.contains("input[0].role must be a string"));
+        let mut body = responses_body();
+        body["input"] = serde_json::json!([{"role": 42, "content": "hi"}]);
+        let e = from_responses(&body).unwrap_err();
+        assert!(e.message.contains("input[0].role must be a string"));
+    }
     #[test]
     fn translators_emit_dict_media_options_never_null() {
         // BUG-5: provider-runtime `media_options: dict` 422s on explicit null.

@@ -7,6 +7,7 @@ in-process (identical semantics); each function is marked with its target
 """
 
 import logging
+import uuid
 from typing import Any
 
 from tollms.services.clients.transport import base_url, internal_post, run_blocking
@@ -18,7 +19,9 @@ LEDGER_APPEND_PATH = "/internal/v1/ledger-append"
 GUARDRAIL_EVAL_PATH = "/internal/v1/guardrail-eval"
 
 
-def find_model_entry(db: Any, provider_type: str, model_label: str) -> Any | None:
+def find_model_entry(
+    db: Any, provider_type: str, model_label: str, *, deadline_ms: int | None = None,
+) -> Any | None:
     """Repository intelligence for one model (per-token prices, pin, flags).
 
     SEAM: ``GET /internal/v1/model-entry`` (§9; miss ⇒ gateway uses
@@ -28,11 +31,13 @@ def find_model_entry(db: Any, provider_type: str, model_label: str) -> Any | Non
     from tollms.services.model_repository.lookup import find_for_model
 
     if base_url("workspace") is not None:
-        return _http_model_entry(provider_type, model_label)
+        return _http_model_entry(provider_type, model_label, deadline_ms=deadline_ms)
     return find_for_model(db, provider_type, model_label)
 
 
-def _http_model_entry(provider_type: str, model_label: str) -> Any | None:
+def _http_model_entry(
+    provider_type: str, model_label: str, *, deadline_ms: int | None = None,
+) -> Any | None:
     """HTTP-cut transport. Unreached until workspace deploys (no base URL in same-process)."""
     from types import SimpleNamespace
 
@@ -40,6 +45,7 @@ def _http_model_entry(provider_type: str, model_label: str) -> Any | None:
         internal_post(
             "workspace", MODEL_ENTRY_PATH, request_id=f"model-entry:{model_label}",
             payload={"provider_type": provider_type, "model": model_label},
+            deadline_ms=deadline_ms,
         )
     )
     if not body:
@@ -65,19 +71,64 @@ def _http_model_entry(provider_type: str, model_label: str) -> Any | None:
     )
 
 
-def append_request_log(db: Any, entry: Any) -> Any:
+def append_request_log(
+    db: Any, entry: Any, *, request_id: str | None = None,
+    deadline_ms: int | None = None,
+    idempotency_key: str | None = None,
+) -> Any:
     """One ``request_logs`` row (success/cancel/fail, streaming or not — §13).
 
     SEAM: ``POST /internal/v1/ledger-append`` with
-    ``target=request_logs``. Same-process fallback below is today's
-    ``request_logs.record`` verbatim (caller owns the commit).
+    ``target=request_logs``. Same-process runs the ledger seam in-process
+    (adopt-on-``message_id`` + same-txn ``usage.recorded`` outbox staging,
+    committed by the seam). On seam failure the session is rolled back and
+    the seam retried once (row + money together); a second failure returns
+    None — never a moneyless row.
     """
-    from tollms.services import request_logs as request_log_engine
-
     if base_url("workspace") is not None:
-        _http_append("request_logs", _request_log_row(entry), entry)
+        _http_append(
+            "request_logs", _request_log_row(entry), entry,
+            deadline_ms=deadline_ms, idempotency_key=idempotency_key,
+        )
         return None
-    return request_log_engine.record(db, entry)
+    from tollms.services.ledger.seams import ledger_append
+    from tollms.models.request_log import RequestLog
+
+    rid = (
+        request_id
+        or getattr(entry, "request_id", None)
+        or str(getattr(entry, "message_id", "") or getattr(entry, "conversation_id", "") or "")
+    )
+    try:
+        _, row_id = ledger_append(
+            db, target="request_logs", request_id=rid, row=_request_log_row(entry),
+        )
+    except Exception:
+        logger.warning("workspace append_request_log: ledger-append failed, retrying on clean session", exc_info=True)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        try:
+            _, row_id = ledger_append(
+                db, target="request_logs", request_id=rid, row=_request_log_row(entry),
+            )
+        except Exception:
+            # Fail-open for the request path, loud for the ledger: no row
+            # without its money event is ever written silently. The gap is
+            # visible (missing row + this warning), never a silent
+            # ledger-without-money inconsistency.
+            logger.warning(
+                "workspace append_request_log: retry failed (no ledger row written)", exc_info=True,
+            )
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return None
+    if row_id is None:
+        return None
+    return db.get(RequestLog, uuid.UUID(row_id))
 
 
 def _request_log_row(entry: Any) -> dict[str, Any]:
@@ -110,7 +161,10 @@ def _request_log_row(entry: Any) -> dict[str, Any]:
     }
 
 
-def _http_append(target: str, row: dict[str, Any], entry: Any) -> None:
+def _http_append(
+    target: str, row: dict[str, Any], entry: Any, *, deadline_ms: int | None = None,
+    idempotency_key: str | None = None,
+) -> None:
     """HTTP-cut transport. Unreached until workspace deploys (no base URL in same-process)."""
     request_id = getattr(entry, "request_id", None) or str(
         getattr(entry, "message_id", "") or getattr(entry, "conversation_id", "")
@@ -119,11 +173,12 @@ def _http_append(target: str, row: dict[str, Any], entry: Any) -> None:
         internal_post(
             "workspace", LEDGER_APPEND_PATH, request_id=request_id,
             payload={"target": target, "request_id": request_id, "row": row},
+            deadline_ms=deadline_ms, idempotency_key=idempotency_key,
         )
     )
 
 
-def guardrail_pre(db: Any, *args: Any, **kwargs: Any) -> Any:
+def guardrail_pre(db: Any, *args: Any, deadline_ms: int | None = None, **kwargs: Any) -> Any:
     """Pre-stage guardrail gate: blocks raise, warns log, failures fail per
     ``failure_action`` (§12). Never changes usage counters.
 
@@ -134,11 +189,11 @@ def guardrail_pre(db: Any, *args: Any, **kwargs: Any) -> Any:
     from tollms.services.guardrails import enforcement as guardrail_enforcement
 
     if base_url("workspace") is not None:
-        return _http_guardrail("pre", *args, **kwargs)
+        return _http_guardrail("pre", *args, deadline_ms=deadline_ms, **kwargs)
     return guardrail_enforcement.check_pre_sync(db, *args, **kwargs)
 
 
-def guardrail_post(db: Any, *args: Any, **kwargs: Any) -> Any:
+def guardrail_post(db: Any, *args: Any, deadline_ms: int | None = None, **kwargs: Any) -> Any:
     """Post-stage guardrail audit: never raises, never withholds on streams,
     never touches usage counters (§12).
 
@@ -148,11 +203,13 @@ def guardrail_post(db: Any, *args: Any, **kwargs: Any) -> Any:
     from tollms.services.guardrails import enforcement as guardrail_enforcement
 
     if base_url("workspace") is not None:
-        return _http_guardrail("post", *args, **kwargs)
+        return _http_guardrail("post", *args, deadline_ms=deadline_ms, **kwargs)
     return guardrail_enforcement.record_post_sync(db, *args, **kwargs)
 
 
-def _http_guardrail(stage: str, *args: Any, **kwargs: Any) -> Any:
+def _http_guardrail(
+    stage: str, *args: Any, deadline_ms: int | None = None, **kwargs: Any,
+) -> Any:
     """HTTP-cut transport. Unreached until workspace deploys (no base URL in same-process)."""
     payload = {"stage": stage}
     for key in (
@@ -167,7 +224,7 @@ def _http_guardrail(stage: str, *args: Any, **kwargs: Any) -> Any:
         internal_post(
             "workspace", GUARDRAIL_EVAL_PATH,
             request_id=str(kwargs.get("request_id") or "guardrail"),
-            payload=payload,
+            payload=payload, deadline_ms=deadline_ms,
         )
     )
     return body.get("action", "allowed")
@@ -176,12 +233,33 @@ def _http_guardrail(stage: str, *args: Any, **kwargs: Any) -> Any:
 def enqueue_promptlog(db: Any, **kwargs: Any) -> str | None:
     """Immutable prompt-log ledger write (fail-open, never content-logging).
 
-    SEAM: the prompt-log write moves behind ``ledger-append`` when the
-    workspace owner defines its target (no contract yet — CUTOVER). CUTOVER-only:
-    ignores WORKSPACE_BASE_URL even when set — a startup warning is logged when
-    the URL is set so the silent-ignore is visible. Same-process
-    fallback below is today's ``queue.enqueue_post`` verbatim.
+    SEAM: ``POST /internal/v1/prompt-log-append`` (adopt on
+    ``(request_id, generation_id)``; policy-disabled stores nothing).
+    Same-process runs the prompt-log seam in-process (adopt + capture
+    engine, committed by the seam); the verbatim
+    ``queue.enqueue_post`` engine stays as the fallback (fail-open).
+    CUTOVER-only: ignores WORKSPACE_BASE_URL even when set — a startup
+    warning is logged when the URL is set so the silent-ignore is visible.
     """
-    from tollms.services.prompt_logging import queue as promptlog_queue
+    try:
+        from tollms.services.ledger.seams import prompt_log_append
 
-    return promptlog_queue.enqueue_post(db, **kwargs)
+        _, _, stored = prompt_log_append(db, payload=dict(kwargs))
+        if stored:
+            return "stored"
+        return "skipped"
+    except Exception:
+        logger.warning(
+            "workspace enqueue_promptlog: prompt-log-append seam failed, queue fallback",
+            exc_info=True,
+        )
+    try:
+        from tollms.services.prompt_logging import queue as promptlog_queue
+
+        return promptlog_queue.enqueue_post(db, **kwargs)
+    except Exception:
+        logger.warning(
+            "workspace enqueue_promptlog: queue fallback failed (fail-open)",
+            exc_info=True,
+        )
+        return "skipped"

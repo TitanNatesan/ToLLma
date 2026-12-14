@@ -204,6 +204,17 @@ class FileNotSupportedError(ValidationError):
     code = ErrorCode.FILE_NOT_SUPPORTED
 
 
+def _scrub_provider_text(text: str) -> str:
+    """Redact secret material from live provider error text (M2).
+
+    Lazy import: ``provider_health`` imports the gateway factory, which
+    imports this module — a top-level import would cycle.
+    """
+    from tollms.core.sanitize import sanitize_validation_message
+
+    return sanitize_validation_message(text) or ""
+
+
 def classify_provider_failure(exc: BaseException) -> ApplicationException:
     """Map an adapter/transport failure onto the provider error taxonomy."""
     if isinstance(exc, ApplicationException):
@@ -213,11 +224,11 @@ def classify_provider_failure(exc: BaseException) -> ApplicationException:
     status = getattr(getattr(exc, "response", None), "status_code", None)
 
     if status in (401, 403) or "invalid api key" in text or "unauthorized" in text or "authentication" in text:
-        return InvalidCredentialsError(str(exc))
+        return InvalidCredentialsError(_scrub_provider_text(str(exc)))
     if status == 404 or "model not found" in text or "does not exist" in text:
-        return ModelNotFoundError(str(exc))
+        return ModelNotFoundError(_scrub_provider_text(str(exc)))
     if status == 429 or "rate limit" in text or "too many requests" in text:
-        return RateLimitedError(str(exc))
+        return RateLimitedError(_scrub_provider_text(str(exc)))
     # Transport timeouts do not always carry "timeout" in their message
     # (e.g. httpx.TimeoutException raised with an empty message), so match the
     # exception class name too. asyncio.TimeoutError is already a TimeoutError.
@@ -227,14 +238,21 @@ def classify_provider_failure(exc: BaseException) -> ApplicationException:
         or "timed out" in text
         or "timeout" in type(exc).__name__.lower()
     ):
-        return ProviderTimeoutError(str(exc) or type(exc).__name__)
+        return ProviderTimeoutError(_scrub_provider_text(str(exc) or type(exc).__name__))
     if status is not None and 500 <= int(status) < 600:
-        return ModelUnavailableError(str(exc))
-    return ProviderError(str(exc))
+        return ModelUnavailableError(_scrub_provider_text(str(exc)))
+    return ProviderError(_scrub_provider_text(str(exc)))
 
 
 def register_handlers(app: FastAPI) -> None:
     def _payload(exc: ApplicationException) -> JSONResponse:
+        # Belt-and-braces: provider-family messages may carry live upstream
+        # text built outside classify_provider_failure — scrub again at the
+        # wire envelope. Codes, statuses, and retryability are untouched.
+        if isinstance(exc, ProviderError):
+            payload = exc.to_payload()
+            payload["error"]["message"] = _scrub_provider_text(exc.message)
+            return JSONResponse(status_code=exc.status_code, content=payload)
         return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
 
     @app.exception_handler(ApplicationException)

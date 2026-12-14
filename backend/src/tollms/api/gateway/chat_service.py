@@ -73,9 +73,10 @@ from tollms.services.api_keys import keys as key_engine
 from tollms.services.clients import provider_runtime as provider_runtime_client
 from tollms.services.clients import workspace as workspace_client
 from tollms.services.gateway import key_policy
-from tollms.services.gateway.adapters.base import ChatMessage, ChatResult
+from tollms.services.adapters.base import ChatMessage, ChatResult
 from tollms.services.gateway.costing import CostBreakdown, UsageTokens, finalize
-from tollms.services.gateway.factory import build_adapter
+from tollms.services.adapters.factory import build_adapter
+from tollms.services.adapters.unified import UnifiedRequest
 from tollms.services.generation.runs import make_generation_run
 from tollms.services.observability.events import emit, incr_counter
 from tollms.services.provider_credentials import decrypted_credentials, request_revalidation
@@ -153,9 +154,10 @@ async def _promptlog_capture(
         from tollms.services.observability.spans import new_span, resolve_trace_id
 
         span = new_span(resolve_trace_id(conversation_id, generation_id, request_id))
-        # SEAM: prompt-log ledger write moves behind ledger-append
-        # when workspace defines its target (no contract yet); same-process
-        # fallback below is today's enqueue_post verbatim.
+        # SEAM: workspace prompt-log-append (POST /internal/v1/prompt-log-append,
+        # adopt on (request_id, generation_id)); same-process runs the seam
+        # in-process (committed by the seam, fail-open); the verbatim
+        # queue.enqueue_post engine stays as the fallback.
         workspace_client.enqueue_promptlog(
             db, input_text=input_text, output_text=output_text, user_id=user_id,
             org_id=org_id, api_key_id=getattr(api_key, "id", None),
@@ -344,10 +346,19 @@ async def run_chat(
         # SEAM: provider execution runs through the provider-runtime client (POST
         # /internal/v1/invoke in HTTP-cut); same-process fallback below is
         # today's breaker-guarded adapter call verbatim.
+        unified = UnifiedRequest(
+            endpoint=model.primary_endpoint or "chat_completions",
+            model_identifier=f"{provider.provider_type.value.lower()}/{model.model_id}",
+            messages=list(history),
+        )
         result = await provider_runtime_client.chat(
             adapter, history,
             provider_key=str(provider.id),
             request_id=request_id,
+            unified=unified,
+            credential_ref=await provider_runtime_client.mint_invoke_ref(
+                provider.id, request_id,
+            ),
         )
         latency_ms = (time.monotonic() - start) * 1000
         # SEAM: workspace model-entry (GET /internal/v1/model-entry).
@@ -417,8 +428,9 @@ async def run_chat(
         # stage the stamp here and let the single commit below persist it.
         conv.updated_at = datetime.now(timezone.utc)
         # SEAM: workspace request_logs (POST /internal/v1/ledger-append,
-        # target=request_logs); same-process fallback keeps the caller-owned
-        # commit semantics verbatim.
+        # target=request_logs); same-process runs the ledger seam in-process
+        # (adopt-on-message_id + same-txn usage.recorded outbox, committed by
+        # the seam); the verbatim request_logs.record engine stays as fallback.
         workspace_client.append_request_log(
             db,
             request_log_engine.RequestLogEntry(
@@ -522,7 +534,9 @@ async def run_chat(
             except Exception:
                 failed_org_id = None
             # SEAM: workspace request_logs (POST /internal/v1/ledger-append,
-            # target=request_logs); same-process fallback is verbatim.
+            # target=request_logs); same-process runs the ledger seam in-process
+            # (adopt-on-message_id + same-txn usage.recorded outbox, committed by
+            # the seam); the verbatim request_logs.record engine stays as fallback.
             workspace_client.append_request_log(
                 db,
                 request_log_engine.RequestLogEntry(

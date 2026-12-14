@@ -167,7 +167,7 @@ def _bind_success(monkeypatch: pytest.MonkeyPatch) -> None:
     import httpx
 
     from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
-    from tollms.services.gateway.factory import build_adapter as real_build
+    from tollms.services.adapters.factory import build_adapter as real_build
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/chat/completions":
@@ -189,168 +189,12 @@ def _make_key(client: TestClient, **overrides) -> dict:
     return r.json()
 
 
-def test_rate_limit_deny_emits_and_counts(
-    client: TestClient, user_factory, provider_factory, model_factory,
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    user_factory("obs-rpm@tollma.ai")
-    provider = provider_factory("ObsRpm")
-    model_factory(provider["id"])
-    _bind_success(monkeypatch)
-    created = _make_key(client, policy={"rpm": 1})
-    raw = created["raw_key"]
-    ref = "ObsRpm/mock-model"
-    headers = {"Authorization": f"Bearer {raw}"}
-    body = {"model": ref, "messages": [{"role": "user", "content": "hi"}]}
-
-    first = client.post("/v1/chat/completions", json=body, headers=headers)
-    assert first.status_code == 200, first.text
-
-    caplog.clear()
-    with caplog.at_level(logging.INFO, logger="tollms.events"):
-        denied = client.post("/v1/chat/completions", json=body, headers=headers)
-    assert denied.status_code == 429, denied.text
-
-    evs = _events(caplog, "gateway.denied")
-    assert len(evs) >= 1, f"expected gateway.denied, got {_events(caplog)}"
-    reasons = [str(e.get("reason", "")) for e in evs]
-    assert any("rpm" in reason for reason in reasons), reasons
-
-    value, key = _metric_get("gateway.denied", {"reason": "rpm"})
-    assert value is not None, f"counter missing at {key}"
-    assert int(value) >= 1
-
-
-def test_budget_deny_emits_and_counts(
-    client: TestClient, user_factory, provider_factory, model_factory,
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    user_factory("obs-budget@tollma.ai")
-    provider = provider_factory("ObsBudget")
-    model_factory(provider["id"])
-    _bind_success(monkeypatch)
-    created = _make_key(client, policy={"max_budget_usd": "0"})
-    raw = created["raw_key"]
-    ref = "ObsBudget/mock-model"
-    headers = {"Authorization": f"Bearer {raw}"}
-    body = {"model": ref, "messages": [{"role": "user", "content": "hello world, this is a longer prompt to ensure cost"}]}
-
-    caplog.clear()
-    with caplog.at_level(logging.INFO, logger="tollms.events"):
-        denied = client.post("/v1/chat/completions", json=body, headers=headers)
-    assert denied.status_code == 403, denied.text
-
-    evs = _events(caplog, "gateway.denied")
-    assert len(evs) >= 1
-    reasons = [str(e.get("reason", "")) for e in evs]
-    assert any("budget" in reason for reason in reasons), reasons
-
-    value, key = _metric_get("gateway.denied", {"reason": "budget"})
-    assert value is not None, f"counter missing at {key}"
-    assert int(value) >= 1
-
-
-def test_public_auth_deny_emits(client: TestClient, user_factory, caplog: pytest.LogCaptureFixture) -> None:
-    user_factory("obs-authdeny@tollma.ai")
-
-    caplog.clear()
-    with caplog.at_level(logging.INFO, logger="tollms.events"):
-        missing = client.get("/v1/models")
-    assert missing.status_code == 401, missing.text
-    evs = _events(caplog, "gateway.denied")
-    assert len(evs) >= 1
-    assert evs[-1].get("reason") == "auth"
-
-    caplog.clear()
-    with caplog.at_level(logging.INFO, logger="tollms.events"):
-        bad = client.get("/v1/models", headers={"Authorization": "Bearer tma_sk_live_invalid"})
-    assert bad.status_code == 401, bad.text
-    evs = _events(caplog, "gateway.denied")
-    assert len(evs) >= 1
-    assert evs[-1].get("reason") == "auth"
-
-    value, key = _metric_get("gateway.denied", {"reason": "auth"})
-    assert value is not None, f"counter missing at {key}"
-    assert int(value) >= 1
-
-
-def test_public_capability_deny_emits(
-    client: TestClient, user_factory, provider_factory, model_factory,
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    user_factory("obs-cap@tollma.ai")
-    provider = provider_factory("ObsCap")
-    model_factory(provider["id"], model_id="plain-model")
-    _bind_success(monkeypatch)
-    raw = _make_key(client)["raw_key"]
-    headers = {"Authorization": f"Bearer {raw}"}
-
-    caplog.clear()
-    with caplog.at_level(logging.INFO, logger="tollms.events"):
-        denied = client.post(
-            "/v1/chat/completions",
-            json={
-                "model": "ObsCap/plain-model",
-                "messages": [{"role": "user", "content": "hi"}],
-                "tools": [{"type": "function", "function": {"name": "f"}}],
-            },
-            headers=headers,
-        )
-    assert denied.status_code == 403, denied.text
-    assert "supports_tool_calling" in denied.text
-    evs = _events(caplog, "gateway.denied")
-    assert len(evs) >= 1
-    assert evs[-1].get("reason") == "capability"
-
-
-def test_public_provider_failure_emits_code(
-    client: TestClient, user_factory, provider_factory, model_factory,
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
-
-    user_factory("obs-perr@tollma.ai")
-    provider = provider_factory("ObsPerr")
-    model_factory(provider["id"])
-    raw = _make_key(client)["raw_key"]
-
-    class _Boom:
-        def __init__(self, *a, **k):
-            pass
-
-        async def chat(self, messages):
-            raise RuntimeError("boom")
-
-        async def chat_stream(self, messages):
-            raise RuntimeError("boom")
-            yield  # pragma: no cover
-
-    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: _Boom())
-
-    caplog.clear()
-    with caplog.at_level(logging.INFO, logger="tollms.events"):
-        r = client.post(
-            "/v1/chat/completions",
-            json={"model": "ObsPerr/mock-model", "messages": [{"role": "user", "content": "hi"}]},
-            headers={"Authorization": f"Bearer {raw}"},
-        )
-    assert r.status_code in (500, 502), r.text
-    evs = _events(caplog, "gateway.provider_error")
-    assert len(evs) >= 1, f"expected gateway.provider_error, got {_events(caplog)}"
-    assert evs[-1].get("code") == "PROVIDER_ERROR"
-
-    # Counter labels are sanitized lowercase by incr_counter.
-    value, key = _metric_get("gateway.provider_error", {"code": "provider_error"})
-    assert value is not None, f"counter missing at {key}"
-    assert int(value) >= 1
-
-
 def test_ui_provider_failure_emits_code(
     client: TestClient, user_factory, provider_factory, model_factory,
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tollms.api.gateway import chat_service as ui_service
-    from tollms.services.gateway.adapters.base import BaseProviderAdapter
+    from tollms.services.adapters.base import BaseProviderAdapter
 
     user_factory("obs-uiperr@tollma.ai")
     provider = provider_factory("ObsUiPerr")

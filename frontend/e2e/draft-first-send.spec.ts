@@ -3,7 +3,7 @@
 // streams. Stubs the backend at the network layer (no provider/egress):
 // the persisted conversation read truthfully returns the user row mid-stream,
 // which used to overlap the optimistic echo and render twice.
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 
 const TEXT = "stubbed first message";
 
@@ -63,7 +63,7 @@ const SSE_MID_STREAM =
 // exactly the window the duplicate lived in.
 async function installStubs(page: Page) {
   const counts = { mint: 0, stream: 0, path: 0, tree: 0 };
-  await page.route("http://localhost:8000/**/*", async (route) => {
+  const handler = async (route: Route) => {
     const req = route.request();
     const url = new URL(req.url());
     const path = url.pathname;
@@ -135,7 +135,10 @@ async function installStubs(page: Page) {
       });
     if (method === "GET") return route.fulfill({ json: [] });
     return route.fulfill({ json: {} });
-  });
+  };
+  // Platform (:8000) + B2/media (:8103, Wave 2 moved routes) share this stub.
+  await page.route("http://localhost:8000/**/*", handler);
+  await page.route("http://localhost:8103/**/*", handler);
   return counts;
 }
 

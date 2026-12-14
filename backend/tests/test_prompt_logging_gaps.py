@@ -25,7 +25,7 @@ from tollms.models.organization import (
 )
 from tollms.models.prompt_logging import PromptLog
 from tollms.services import generation as generation_engine
-from tollms.services.gateway.adapters.base import BaseProviderAdapter, ChatResult, StreamChunk
+from tollms.services.adapters.base import BaseProviderAdapter, ChatResult, StreamChunk
 
 PL = "/api/v1/prompt-logs"
 ORG = "/api/v1/orgs"
@@ -38,7 +38,7 @@ def _me(c: TestClient) -> dict:
 
 
 def _other(email: str) -> TestClient:
-    from tollms.main import app as _app
+    from apps.platform_app.main import app as _app
 
     c = TestClient(_app)
     r = c.post("/auth/signup", json={"email": email, "password": "Password123", "age_confirmed": True})
@@ -184,128 +184,10 @@ def test_gap_org_purge_before_cutoff_and_audit(client: TestClient, db: Session, 
 # --- external plane: OpenAI Responses shape preservation with logging ----------
 
 
-def test_gap_responses_nonstream_shape_and_row(
-        client: TestClient, db: Session, user_factory, provider_factory,
-        model_factory, monkeypatch) -> None:
-    user_factory()
-    p = provider_factory("GapResp")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakeChatAdapter([]))
-    raw, _ = _make_key(client)
-    client.put(f"{PL}/settings", json={"enabled": True, "capture_input": True,
-                                       "capture_output": True})
-
-    r = client.post("/v1/responses",
-                    json={"model": "GapResp/mock-model", "input": "hello responses"},
-                    headers={"Authorization": f"Bearer {raw}"})
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["object"] == "response" and body["status"] == "completed"
-    assert body["output_text"] == "Hello world"
-    assert body["output"][0]["content"] == [{"type": "output_text",
-                                             "text": "Hello world", "annotations": []}]
-    assert body["usage"] == {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
-
-    rows = _rows(db)
-    assert len(rows) == 1 and rows[0].source == "external"
-    assert rows[0].endpoint == "responses" and rows[0].status == "completed"
-    assert decrypt_body(rows[0].input_cipher) == "hello responses"
-    assert decrypt_body(rows[0].output_cipher) == "Hello world"
-
-
-def test_gap_responses_streaming_shape_and_row(
-        client: TestClient, db: Session, user_factory, provider_factory,
-        model_factory, monkeypatch) -> None:
-    user_factory()
-    p = provider_factory("GapRespS")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakeChatAdapter([]))
-    raw, _ = _make_key(client)
-    client.put(f"{PL}/settings", json={"enabled": True, "capture_input": True,
-                                       "capture_output": True})
-
-    with client.stream("POST", "/v1/responses",
-                       json={"model": "GapRespS/mock-model", "input": "hello",
-                             "stream": True},
-                       headers={"Authorization": f"Bearer {raw}"}) as resp:
-        assert resp.status_code == 200, resp.text
-        text = resp.read().decode()
-    assert "response.created" in text
-    assert "response.output_text.delta" in text
-    assert "response.completed" in text
-    assert "data: [DONE]" not in text  # only the OpenAI chat shape sends [DONE]
-
-    rows = _rows(db)
-    assert len(rows) == 1 and rows[0].status == "completed"
-    assert rows[0].endpoint == "responses"
-    assert decrypt_body(rows[0].output_cipher) == "Hello world"
-
-
 # --- external plane fail-open ---------------------------------------------------
 
 
-def test_gap_external_fail_open_on_persistence_failure(
-        client: TestClient, db: Session, user_factory, provider_factory,
-        model_factory, monkeypatch) -> None:
-    """Storage outage in capture never breaks the public response (still 200)."""
-    user_factory()
-    p = provider_factory("GapOpen")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakeChatAdapter([]))
-    raw, _ = _make_key(client)
-    client.put(f"{PL}/settings", json={"enabled": True, "capture_input": True,
-                                       "capture_output": True})
-
-    from tollms.services.prompt_logging import capture as capture_engine
-
-    async def _boom(*a, **k):
-        raise RuntimeError("storage down")
-
-    monkeypatch.setattr(capture_engine, "capture_post_async", _boom)
-    r = client.post("/v1/chat/completions",
-                    json={"model": "GapOpen/mock-model",
-                          "messages": [{"role": "user", "content": "hi"}]},
-                    headers={"Authorization": f"Bearer {raw}"})
-    assert r.status_code == 200, r.text
-    assert r.json()["choices"][0]["message"]["content"] == "Hello world"
-
-
 # --- input-only / output-only via live requests ----------------------------------
-
-
-def test_gap_live_input_only_and_output_only(
-        client: TestClient, db: Session, user_factory, provider_factory,
-        model_factory, monkeypatch) -> None:
-    user_factory()
-    p = provider_factory("GapFlags")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakeChatAdapter([]))
-    raw, _ = _make_key(client)
-
-    def _live(content: str) -> object:
-        r = client.post("/v1/chat/completions",
-                        json={"model": "GapFlags/mock-model",
-                              "messages": [{"role": "user", "content": content}]},
-                        headers={"Authorization": f"Bearer {raw}"})
-        assert r.status_code == 200, r.text
-        return _rows(db)[-1]
-
-    client.put(f"{PL}/settings", json={"enabled": True, "capture_input": True,
-                                       "capture_output": False})
-    row_in = _live("flag-in")
-    assert decrypt_body(row_in.input_cipher) == "flag-in"
-    assert row_in.output_cipher is None
-
-    client.put(f"{PL}/settings", json={"enabled": True, "capture_input": False,
-                                       "capture_output": True})
-    row_out = _live("flag-out")
-    assert row_out.input_cipher is None
-    assert decrypt_body(row_out.output_cipher) == "Hello world"
-
-    listed = client.get(f"{PL}/logs").json()["items"]
-    by_req = {row["id"]: row for row in listed}
-    assert by_req[str(row_in.id)]["fields"] == ["input"]
-    assert by_req[str(row_out.id)]["fields"] == ["output"]
 
 
 # --- internal streaming cancel -> partial via the real driver ---------------------

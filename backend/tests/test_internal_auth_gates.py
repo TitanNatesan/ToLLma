@@ -1,11 +1,12 @@
-"""SEC-01 negative-auth suite: all 14 /internal/v1 routes require the service token.
+"""SEC-01 negative-auth suite: all 16 /internal/v1 routes require the service token.
 
 Baseline (backend bundle, never test without a baseline — test.md):
 - ``backend/src/tollms/api/internal_auth.py:28-36``: empty
   ``INTERNAL_SERVICE_TOKEN`` -> 503 fail-closed (``ServiceUnavailableError``,
   ``core/exceptions.py:179-183``); mismatch -> 401 (``AuthenticationError``,
   ``core/exceptions.py:104-106``); valid Bearer or X-Internal-Token passes.
-- 14 gated routes: keys 3 (``api/keys/internal.py:125,149,277``), budgets 4
+- 16 gated routes: keys 5 (``api/keys/internal.py`` key-context GET/POST,
+-   credential-mint, credential/redeem, credential/resolve), budgets 4
   (``api/budgets/internal.py:91,115,157,197``), providers 1
   (``api/providers/internal.py:34``), repository 3
   (``api/repository/internal.py:226,248,278``), request_logs 1
@@ -68,7 +69,7 @@ def gates_client(db: Session) -> TestClient:
 
 
 def _matrix(uid: str) -> list:
-    """All 14 routes with valid-shaped payloads; the 3rd item is the exact
+    """All 16 routes with valid-shaped payloads; the 3rd item is the exact
     status a correctly-authed call must return (200 / 201 / 404-oracle /
     422-validation-oracle for unknown-model lookups)."""
     hold = str(uuid.uuid4())
@@ -80,7 +81,16 @@ def _matrix(uid: str) -> list:
          {"json": {"key_hash": "0" * 64}}, 200),
         ("POST", "/internal/v1/credential-mint",
          {"json": {"provider_id": prov, "request_id": RID,
-                   "purpose": "sec01"}}, 200),
+                   "purpose": "sec01"},
+          "headers": {"X-Service-Name": "gateway"}}, 200),
+        ("POST", "/internal/v1/credential/redeem",
+         {"json": {"credential_ref": "vault:s3-cred:" + "a" * 32,
+                   "request_id": RID, "purpose": "sec01"},
+          "headers": {"X-Service-Name": "provider-runtime"}}, 404),
+        ("POST", "/internal/v1/credential/resolve",
+         {"json": {"provider_id": prov, "request_id": RID,
+                   "purpose": "sec01"},
+          "headers": {"X-Service-Name": "provider-runtime"}}, 404),
         ("GET", "/internal/v1/spend-snapshot",
          {"params": {"scope_type": "user", "scope_id": uid}}, 200),
         ("POST", "/internal/v1/budget-reserve",
@@ -135,7 +145,7 @@ def test_no_token_401_all_routes(
     """Server configured, no credentials -> 401 on every route."""
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TOKEN)
     uid = user_factory()["id"]
-    assert len(_matrix(uid)) == 14
+    assert len(_matrix(uid)) == 16
     for method, path, kwargs, _ in _matrix(uid):
         r = _call(gates_client, method, path, kwargs)
         assert r.status_code == 401, (method, path, r.status_code, r.text)
@@ -190,7 +200,7 @@ def test_x_internal_token_header_equivalence(
         "/internal/v1/credential-mint",
         json={"provider_id": str(uuid.uuid4()), "request_id": RID,
               "purpose": "sec01"},
-        headers={"X-Internal-Token": TOKEN},
+        headers={"X-Internal-Token": TOKEN, "X-Service-Name": "gateway"},
     )
     assert r.status_code == 200, r.text
     assert r.json()["credential_ref"].startswith("vault:s3-cred:")
@@ -230,8 +240,10 @@ def _mint_body() -> dict:
 
 
 def _mint(client: TestClient, headers: dict):
+    base = {"X-Service-Name": "gateway"}
+    base.update(headers or {})
     return client.post("/internal/v1/credential-mint", json=_mint_body(),
-                       headers=headers)
+                       headers=base)
 
 
 def _service_jwt(
@@ -386,6 +398,194 @@ def test_shared_token_still_accepted_with_service_secret_configured(
                     {"X-Internal-Token": TOKEN}):
         r = _mint(gates_client, headers)
         assert r.status_code == 200, (headers, r.status_code, r.text)
+
+
+def test_mint_caller_gate_403(
+    gates_client: TestClient, user_factory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N-01 gate: mint requires gateway/s1- identity; missing or unknown -> 403.
+
+    401/503 precedence preserved (require_internal_auth runs first)."""
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TOKEN)
+    user_factory()
+    good = {"Authorization": f"Bearer {TOKEN}"}
+    # no X-Service-Name -> 403 (gate fires, ref never minted)
+    # NOTE: bypass _mint helper here (it defaults to gateway); raw post
+    # carries auth only.
+    r = gates_client.post("/internal/v1/credential-mint", json=_mint_body(),
+                          headers=good)
+    assert r.status_code == 403, r.text
+    assert r.json()["error"]["code"] == "FORBIDDEN"
+    # unknown service -> 403
+    evil = {"Authorization": f"Bearer {TOKEN}", "X-Service-Name": "evil/9.9"}
+    r = _mint(gates_client, evil)
+    assert r.status_code == 403, r.text
+    # wrong-service (provider-runtime is redeem-only) -> 403 on mint
+    rt = {"Authorization": f"Bearer {TOKEN}",
+          "X-Service-Name": "provider-runtime/1.0"}
+    r = _mint(gates_client, rt)
+    assert r.status_code == 403, r.text
+    # 401 precedence: gateway identity but no/wrong token still 401
+    gw_only = {"X-Service-Name": "gateway"}
+    r = _mint(gates_client, gw_only)
+    assert r.status_code == 401, r.text
+    r = _mint(gates_client, {"Authorization": "Bearer wrong",
+                             "X-Service-Name": "gateway"})
+    assert r.status_code == 401, r.text
+
+
+def test_redeem_caller_gate_403_and_gate_before_store(
+    gates_client: TestClient, user_factory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N-01: redeem accepts provider-runtime callers only; gate before store.
+
+    401/503 precedence preserved (require_internal_auth runs first). The
+    wrong-service 403s must not burn the ref: a correct-identity redeem with
+    a mismatched request_id still yields 403 binding (not 404), proving the
+    ref survived the gate.
+    """
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TOKEN)
+    user_factory()
+    minted = gates_client.post(
+        "/internal/v1/credential-mint",
+        json={"provider_id": str(uuid.uuid4()), "request_id": RID,
+              "purpose": "sec01"},
+        headers={"Authorization": f"Bearer {TOKEN}",
+                 "X-Service-Name": "gateway"},
+    )
+    assert minted.status_code == 200, minted.text
+    ref = minted.json()["credential_ref"]
+    payload = {"credential_ref": ref, "request_id": RID, "purpose": "sec01"}
+    good = {"Authorization": f"Bearer {TOKEN}"}
+    # no X-Service-Name -> 403 (gate fires, ref never consumed)
+    r = gates_client.post("/internal/v1/credential/redeem", json=payload,
+                          headers=good)
+    assert r.status_code == 403, r.text
+    assert r.json()["error"]["code"] == "FORBIDDEN"
+    # unknown service -> 403
+    evil = {"Authorization": f"Bearer {TOKEN}", "X-Service-Name": "evil/9.9"}
+    r = gates_client.post("/internal/v1/credential/redeem", json=payload,
+                          headers=evil)
+    assert r.status_code == 403, r.text
+    # wrong-service (gateway is mint-only) -> 403 on redeem
+    gw = {"Authorization": f"Bearer {TOKEN}",
+          "X-Service-Name": "gateway/0.1.0"}
+    r = gates_client.post("/internal/v1/credential/redeem", json=payload,
+                          headers=gw)
+    assert r.status_code == 403, r.text
+    # 401 precedence: provider-runtime identity but no/wrong token still 401
+    r = gates_client.post(
+        "/internal/v1/credential/redeem", json=payload,
+        headers={"X-Service-Name": "provider-runtime"})
+    assert r.status_code == 401, r.text
+    r = gates_client.post(
+        "/internal/v1/credential/redeem", json=payload,
+        headers={"Authorization": "Bearer wrong",
+                 "X-Service-Name": "provider-runtime"})
+    assert r.status_code == 401, r.text
+    # gate-before-store: the 403s above did not burn the ref -- correct
+    # identity with a mismatched request_id yields 403 binding (entry found),
+    # not 404.
+    rt = {"Authorization": f"Bearer {TOKEN}",
+          "X-Service-Name": "provider-runtime/1.0"}
+    bad_binding = {"credential_ref": ref, "request_id": "sec01-wrong",
+                   "purpose": "sec01"}
+    r = gates_client.post("/internal/v1/credential/redeem", json=bad_binding,
+                          headers=rt)
+    assert r.status_code == 403, r.text
+    # the binding violation burned the single-use ref: correct redeem now 404s
+    r = gates_client.post("/internal/v1/credential/redeem", json=payload,
+                          headers=rt)
+    assert r.status_code == 404, r.text
+    assert "credentials" not in r.json()
+    # 503 precedence: token unset -> fail closed even with correct identity
+    monkeypatch.delenv("INTERNAL_SERVICE_TOKEN")
+    r = gates_client.post("/internal/v1/credential/redeem", json=payload,
+                          headers=rt)
+    assert r.status_code == 503, r.text
+
+
+def test_resolve_caller_gate_403_and_gate_first(
+    gates_client: TestClient, user_factory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N-01: resolve accepts provider-runtime callers only; gate before lookup.
+
+    Gate-first ordering is intentional: without a provider-runtime identity
+    the unknown-provider payload is 403 (gate) before 404 (lookup).
+    """
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TOKEN)
+    user_factory()
+    payload = {"provider_id": str(uuid.uuid4()), "request_id": RID,
+               "purpose": "sec01"}
+    good = {"Authorization": f"Bearer {TOKEN}"}
+    # no X-Service-Name -> 403 (gate fires before the provider lookup)
+    r = gates_client.post("/internal/v1/credential/resolve", json=payload,
+                          headers=good)
+    assert r.status_code == 403, r.text
+    assert r.json()["error"]["code"] == "FORBIDDEN"
+    # unknown service -> 403
+    evil = {"Authorization": f"Bearer {TOKEN}", "X-Service-Name": "evil/9.9"}
+    r = gates_client.post("/internal/v1/credential/resolve", json=payload,
+                          headers=evil)
+    assert r.status_code == 403, r.text
+    # wrong-service (gateway is mint-only) -> 403 on resolve
+    gw = {"Authorization": f"Bearer {TOKEN}", "X-Service-Name": "gateway"}
+    r = gates_client.post("/internal/v1/credential/resolve", json=payload,
+                          headers=gw)
+    assert r.status_code == 403, r.text
+    # 401 precedence: provider-runtime identity but no/wrong token still 401
+    r = gates_client.post(
+        "/internal/v1/credential/resolve", json=payload,
+        headers={"X-Service-Name": "provider-runtime"})
+    assert r.status_code == 401, r.text
+    r = gates_client.post(
+        "/internal/v1/credential/resolve", json=payload,
+        headers={"Authorization": "Bearer wrong",
+                 "X-Service-Name": "provider-runtime"})
+    assert r.status_code == 401, r.text
+    # gate-first: correct identity reaches the lookup -> 404 unknown provider
+    rt = {"Authorization": f"Bearer {TOKEN}",
+          "X-Service-Name": "provider-runtime/1.0"}
+    r = gates_client.post("/internal/v1/credential/resolve", json=payload,
+                          headers=rt)
+    assert r.status_code == 404, r.text
+    assert r.json()["error"]["code"] == "NOT_FOUND"
+    assert "credentials" not in r.json()
+    # 503 precedence: token unset -> fail closed even with correct identity
+    monkeypatch.delenv("INTERNAL_SERVICE_TOKEN")
+    r = gates_client.post("/internal/v1/credential/resolve", json=payload,
+                          headers=rt)
+    assert r.status_code == 503, r.text
+
+
+def test_mint_gateway_positive_pin(
+    gates_client: TestClient, user_factory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Positive pin: canonical gateway identity mints 200; s1- legacy 403."""
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TOKEN)
+    user_factory()
+    r = gates_client.post(
+        "/internal/v1/credential-mint",
+        json={"provider_id": str(uuid.uuid4()),
+              "request_id": "sec01-positive-gateway",
+              "purpose": "sec01-positive"},
+        headers={"Authorization": f"Bearer {TOKEN}",
+                 "X-Service-Name": "gateway/0.1.0"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["credential_ref"].startswith("vault:s3-cred:")
+    # s1- legacy prefix is now 403 (canonical-only, distinct request_id)
+    r = gates_client.post(
+        "/internal/v1/credential-mint",
+        json={"provider_id": str(uuid.uuid4()),
+              "request_id": "sec01-positive-s1",
+              "purpose": "sec01-positive"},
+        headers={"Authorization": f"Bearer {TOKEN}",
+                 "X-Service-Name": "s1-gateway/0.1.0"},
+    )
+    assert r.status_code == 403, r.text
+    assert r.json()["error"]["code"] == "FORBIDDEN"
+    assert "gateway" in r.json()["error"]["message"]
 
 
 def test_runtime_app_reexports_canonical_require_internal_auth() -> None:

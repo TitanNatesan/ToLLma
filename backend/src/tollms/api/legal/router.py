@@ -6,6 +6,7 @@ from tollms.api.legal import schemas, service
 from tollms.core.dependencies import get_current_user, require_active_user
 from tollms.core.deps import get_db
 from tollms.core.security import platform_admin_required
+from tollms.core.sessions import gateway_client_ip
 from tollms.models.user import User
 from sqlalchemy.orm import Session
 
@@ -38,7 +39,7 @@ def upsert_document(data: schemas.LegalDocumentUpsert, db: Session = Depends(get
 def accept_document(data: schemas.LegalAcceptanceCreate, request: Request,
                     db: Session = Depends(get_db),
                     user: User = Depends(require_active_user)) -> dict:
-    ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip()[:64] or None
+    ip = gateway_client_ip(request) or None
     return service.accept_current(
         db, user, slug=data.slug, method="api_explicit", ui_version=data.ui_version,
         ip=ip, user_agent=request.headers.get("user-agent"),

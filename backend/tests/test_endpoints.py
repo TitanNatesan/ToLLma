@@ -18,7 +18,7 @@ from tollms.models.registered_model import (
     endpoint_enum,
     normalize_endpoints,
 )
-from tollms.services.gateway.adapters.openai import (
+from tollms.services.adapters.openai import (
     OpenAIAudioSpeechAdapter,
     OpenAIAudioTranscriptionsAdapter,
     OpenAIChatAdapter,
@@ -26,7 +26,7 @@ from tollms.services.gateway.adapters.openai import (
     OpenAIImagesAdapter,
     OpenAIResponsesAdapter,
 )
-from tollms.services.gateway.factory import (
+from tollms.services.adapters.factory import (
     build_adapter,
     default_endpoint,
     provider_supported_endpoints,
@@ -276,7 +276,7 @@ def test_repository_merge_keeps_endpoint_union() -> None:
 def test_discovery_repository_endpoint_wins_over_adapter_hint(
     db: Session, provider_factory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tollms.services.gateway.adapters.base import DiscoveredModel
+    from tollms.services.adapters.base import DiscoveredModel
 
     # Personal provider via HTTP: owned row (both-null rows are rejected by
     # ck_providers_owner_scope).

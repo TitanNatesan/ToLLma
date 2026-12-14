@@ -1,6 +1,7 @@
 ---
 description: Writes and runs backend pytest, frontend vitest, and Playwright e2e tests
 mode: subagent
+model: opencode-go/muse-ember-1.1-free#max
 permissions:
   - action: edit
     resource: "backend/tests/**"

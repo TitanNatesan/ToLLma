@@ -35,6 +35,11 @@ class RevokeAllResult(BaseModel):
 
 class KekStatus(BaseModel):
     algorithm: str
-    kek_version: int
+    current_kid: str
+    previous_kid: str | None = None
     rotation_supported: bool
+    rotation_state: str
+    versions_present: list[str]
+    providers_per_kek: dict[str, int]
+    secret_versions_per_kek: dict[str, int]
     previous_version_expires_at: datetime | None = None

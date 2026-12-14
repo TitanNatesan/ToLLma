@@ -42,13 +42,13 @@ def _env() -> tuple[str, str]:
 
 def test_audit_adapter_shapes_offline() -> None:
     from tollms.models.provider import Provider, ProviderType
-    from tollms.services.gateway.adapters.anthropic import AnthropicAdapter
-    from tollms.services.gateway.adapters.bedrock import (
+    from tollms.services.adapters.anthropic import AnthropicAdapter
+    from tollms.services.adapters.bedrock import (
         BedrockAdapter,
         resolve_bedrock_model_id,
     )
-    from tollms.services.gateway.adapters.gemini import GeminiAdapter, VertexAdapter
-    from tollms.services.gateway.factory import adapter_class, build_adapter
+    from tollms.services.adapters.gemini import GeminiAdapter, VertexAdapter
+    from tollms.services.adapters.factory import adapter_class, build_adapter
     from tollms.services.reliability.breaker import provider_timeout
 
     # Missing credentials fail closed before any network.
@@ -82,9 +82,9 @@ def test_audit_adapter_shapes_offline() -> None:
 
 
 def test_audit_adapter_request_shapes_offline() -> None:
-    from tollms.services.gateway.adapters.base import ChatMessage, thinking_budget
-    from tollms.services.gateway.adapters.bedrock import bedrock_thinking_fields
-    from tollms.services.gateway.adapters.gemini import _gemini_body
+    from tollms.services.adapters.base import ChatMessage, thinking_budget
+    from tollms.services.adapters.bedrock import bedrock_thinking_fields
+    from tollms.services.adapters.gemini import _gemini_body
 
     assert thinking_budget(None) is None
     assert thinking_budget("none") is None

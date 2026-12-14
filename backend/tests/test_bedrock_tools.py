@@ -10,8 +10,8 @@ import json
 
 import pytest
 
-from tollms.services.gateway.adapters.base import ChatMessage
-from tollms.services.gateway.adapters.bedrock import BedrockAdapter, _tool_config
+from tollms.services.adapters.base import ChatMessage
+from tollms.services.adapters.bedrock import BedrockAdapter, _tool_config
 
 CREDS = {"access_key": "k", "secret_key": "s", "region": "us-east-1"}
 MODEL = "anthropic.claude-haiku-4-5-20251001-v1:0"
@@ -256,7 +256,7 @@ def test_tool_result_message_drops_text_echo(monkeypatch: pytest.MonkeyPatch) ->
 
 def test_bedrock_messages_cache_point_skips_tool_messages() -> None:
     """cachePoint lands on text-only last messages, never on tool carriers."""
-    from tollms.services.gateway.caching import CachingPlan, bedrock_messages
+    from tollms.services.adapters.caching import CachingPlan, bedrock_messages
 
     plan = CachingPlan(enabled=True, strategy="bedrock", reason="test")
     tool_msgs = [

@@ -6,10 +6,10 @@ from decimal import Decimal
 
 import httpx
 import pytest
-from tollms.services.gateway import caching
-from tollms.services.gateway.adapters.anthropic import AnthropicAdapter
-from tollms.services.gateway.adapters.base import ChatMessage
-from tollms.services.gateway.adapters.openai import OpenAIChatAdapter
+from tollms.services.adapters import caching
+from tollms.services.adapters.anthropic import AnthropicAdapter
+from tollms.services.adapters.base import ChatMessage
+from tollms.services.adapters.openai import OpenAIChatAdapter
 
 
 class _Model:
@@ -181,7 +181,7 @@ def test_every_provider_family_returns_a_plan(provider: str) -> None:
 
 
 def test_bedrock_usage_extras_reads_camelcase_counters() -> None:
-    from tollms.services.gateway.adapters.base import usage_extras
+    from tollms.services.adapters.base import usage_extras
 
     out = usage_extras({"cacheReadInputTokens": 500, "cacheWriteInputTokens": 100})
     assert out["cache_read_tokens"] == 500
@@ -189,7 +189,7 @@ def test_bedrock_usage_extras_reads_camelcase_counters() -> None:
 
 
 def test_bedrock_messages_marks_final_message_cache_point() -> None:
-    from tollms.services.gateway.caching import bedrock_messages, plan
+    from tollms.services.adapters.caching import bedrock_messages, plan
 
     p = plan("BEDROCK_CONVERSE", supported=True, conversation_id="c", model_id="anthropic.claude-x")
     msgs = [
@@ -202,7 +202,7 @@ def test_bedrock_messages_marks_final_message_cache_point() -> None:
 
 
 def test_bedrock_messages_noop_without_plan() -> None:
-    from tollms.services.gateway.caching import bedrock_messages
+    from tollms.services.adapters.caching import bedrock_messages
 
     msgs = [{"role": "user", "content": [{"text": "hi"}]}]
     assert bedrock_messages(None, msgs) == msgs

@@ -3,8 +3,8 @@
 Inter-service endpoints (`/internal/v1/*`, S3-owned) authenticate with a
 shared service token, never session JWTs and never API keys:
 unset token -> fail-closed 503, wrong token -> 401, session JWT -> 401,
-correct token via Bearer or X-Internal-Token -> pass. The main app must not
-mount internal routes at all (404), and minted credential refs are single-use.
+correct token via Bearer or X-Internal-Token -> pass, and minted
+credential refs are single-use.
 """
 
 import uuid
@@ -13,15 +13,11 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from tollms.main import app
 
-
-def test_internal_routes_absent_from_main_app(client: TestClient) -> None:
-    paths = [r.path for r in app.routes if hasattr(r, "path")]
-    assert not any(p.startswith("/internal/v1") for p in paths), paths
-    assert client.get("/internal/v1/key-context").status_code == 404
-    assert client.post("/internal/v1/credential-mint", json={
-        "provider_id": str(uuid.uuid4()), "request_id": "x", "purpose": "t"}).status_code == 404
+# Removed test_internal_routes_absent_from_main_app (B1/AC-08): asserting
+# internal routes are absent from the retired monolith app is moot; the
+# internal surface + auth matrix on platform_app is covered by the
+# boundary pclient tests (tests/boundary/test_s3_internal.py) and below.
 
 
 def test_require_mint_token_matrix(monkeypatch: pytest.MonkeyPatch) -> None:

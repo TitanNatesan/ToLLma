@@ -47,8 +47,8 @@ from tollms.models.message import Message, MessageStatus, Role, TERMINAL_STATUSE
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
 from tollms.services import generation as generation_engine
-from tollms.services.gateway.adapters.base import BaseProviderAdapter, ChatMessage
-from tollms.services.gateway.factory import build_adapter
+from tollms.services.adapters.base import BaseProviderAdapter, ChatMessage
+from tollms.services.adapters.factory import build_adapter
 from tollms.services.generation import GenerationSpec
 from tollms.services.generation.runs import make_generation_run
 from tollms.services.provider_credentials import decrypted_credentials

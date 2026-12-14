@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProbeRequest",
+  "type": "object",
+  "description": "S1->S2 POST /internal/v1/probe body (ProbeRequest, apps/runtime_app/schemas.py:113). Exactly one credential carrier: credentials XOR credential_ref (model_validator _one_carrier; both-set or both-absent -> 422). Inline credentials bodies are admin-only (used in memory for the probe and dropped, never persisted); the broker path resolves credential_ref server-side (purpose=probe, audit-logged). service_identity is optional but when present must identify an s1/gateway caller (s1- legacy prefix or gateway prefix, case-insensitive; apps/runtime_app/auth.py:17-21), else 403. provider_type parses case-insensitively (wiring.py:56-62); known values OPENAI, ANTHROPIC_MESSAGES, GEMINI, VERTEX_AI, BEDROCK_CONVERSE, CUSTOM (models/provider.py:22-32). Response ProbeResponse (schemas.py:138) is {valid: bool, message: string, latency_ms: float, models: [{model_id, name, endpoint_type, context_window, max_output_tokens, primary_endpoint, supported_endpoints}]}; message is sanitized (sanitize_validation_message, never secret material) and models is [] on failure. Status mapping: valid -> 200; invalid credentials -> 502 (cache hit included, probe.py:65-66); validation failure (carrier rule, empty credentials, ref/provider mismatch) -> 422; missing/invalid internal auth -> 401; wrong service_identity -> 403. Cache key tollma:s2:probe:<32hex> (sha256(provider|fingerprint) truncated, wiring.py:182-186; inline fingerprint is the sorted-JSON body, ref fingerprint is the ref value); payload caches under ttl=VALIDATION (services/cache/constants.py:5, value 300) for both hits and misses. Liveness-vs-readiness firewall: a valid=false probe is a 502 credential verdict, never a liveness failure; a Valkey outage degrades to uncached probes, never 500 (probe.py:89-90). Fail-closed on auth, fail-open on cache.",
+  "properties": {
+    "provider_type": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Parsed case-insensitively; known values OPENAI, ANTHROPIC_MESSAGES, GEMINI, VERTEX_AI, BEDROCK_CONVERSE, CUSTOM."
+    },
+    "credentials": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "minProperties": 1,
+      "description": "Inline credential body (admin-only exception). Non-empty object when present."
+    },
+    "credential_ref": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Opaque broker reference (ADR-11). Raw secrets never ride this carrier.",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ref",
+        "expires_at"
+      ],
+      "additionalProperties": false
+    },
+    "service_identity": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "(?i)^(s1-|gateway)",
+      "description": "Optional. When present must carry the s1- legacy or gateway caller prefix (matched case-insensitively server-side); otherwise 403."
+    }
+  },
+  "required": [
+    "provider_type"
+  ],
+  "oneOf": [
+    {
+      "required": [
+        "credentials"
+      ]
+    },
+    {
+      "required": [
+        "credential_ref"
+      ]
+    }
+  ],
+  "additionalProperties": false
+}

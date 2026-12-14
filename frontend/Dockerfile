@@ -15,6 +15,9 @@ RUN --mount=type=cache,target=/root/.npm \
     npm ci --prefer-offline --no-audit --no-fund
 COPY . .
 ARG NEXT_PUBLIC_API_URL=http://localhost:8000
+# R-5 carve-out: stateless-only gateway origin (default 8103 per api.ts
+# gatewayBase); generation streaming stays on NEXT_PUBLIC_API_URL.
+ARG NEXT_PUBLIC_GATEWAY_URL=http://localhost:8103
 RUN npm run build
 
 FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS prod

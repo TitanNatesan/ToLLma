@@ -24,6 +24,7 @@ preset-driven granularity, full-hex digest), orgs (bucket-merge fold).
 """
 
 import hashlib
+import json
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -32,9 +33,18 @@ import pytest
 
 from tollms.api.analytics.service import _digest as chat_digest
 from tollms.api.analytics_api import service as gateway_service
-from tollms.api.keys.analytics import _analytics_digest as keys_digest
 from tollms.core.exceptions import ValidationError
 from tollms.services.analytics import AnalyticsWindow, aggregations
+
+
+def keys_digest(preset, end, key_id):
+    """Retired ``api/keys/analytics._analytics_digest`` parts, now inline in
+    ``analytics_api.service.key_compact`` — shared ``content_digest`` home."""
+    return aggregations.content_digest([
+        "key-analytics", preset,
+        end.replace(second=0, microsecond=0).isoformat(),
+        json.dumps({"key_id": str(key_id)}, sort_keys=True),
+    ])
 
 UTC = timezone.utc
 NOW = datetime(2026, 3, 15, 12, 30, 45, tzinfo=UTC)

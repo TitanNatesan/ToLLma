@@ -87,7 +87,8 @@ def chat_keys(db: Session, user_id: uuid.UUID) -> list[ChatKeyRead]:
             continue
         if _key_expired(key, now):
             continue
-        if key_engine.is_tombstoned(key.key_hash):
+        tombstoned = key_engine.is_tombstoned(key.key_hash)
+        if tombstoned is None or tombstoned:  # fail-closed: None = indeterminate read -> deny
             continue
         out.append(
             ChatKeyRead(

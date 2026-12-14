@@ -15,7 +15,7 @@ from tollms.core.exceptions import ProviderError
 from tollms.models.message import MessageStatus
 from tollms.models.prompt_logging import PromptLog
 from tollms.services import generation as generation_engine
-from tollms.services.gateway.adapters.base import ChatResult, StreamChunk
+from tollms.services.adapters.base import ChatResult, StreamChunk
 from tollms.services.prompt_logging import capture as capture_engine
 
 PL = "/api/v1/prompt-logs"
@@ -186,105 +186,6 @@ def test_partial_status_row(client: TestClient, db: Session, user_factory) -> No
 # --- public plane ---------------------------------------------------------------
 
 
-def test_public_non_streaming_shape_and_usage_intact(client: TestClient, db: Session,
-                                                      user_factory, provider_factory,
-                                                      model_factory,
-                                                      monkeypatch: pytest.MonkeyPatch) -> None:
-    user_factory()
-    p = provider_factory("MockPub")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakeChatAdapter([]))
-    raw, _ = _make_key(client)
-    client.put(f"{PL}/settings", json={"enabled": True, "capture_input": True,
-                                       "capture_output": True})
-
-    r = client.post("/v1/chat/completions",
-                    json={"model": "MockPub/mock-model",
-                          "messages": [{"role": "user", "content": "hello"}]},
-                    headers={"Authorization": f"Bearer {raw}"})
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["choices"][0]["message"]["content"] == "Hello world"
-    assert body["usage"] == {"prompt_tokens": 10, "completion_tokens": 5,
-                             "total_tokens": 15}  # usage untouched
-
-    rows = _rows(db)
-    assert len(rows) == 1
-    assert rows[0].source == "external" and rows[0].status == "completed"
-    assert decrypt_body(rows[0].input_cipher) == "hello"
-    assert decrypt_body(rows[0].output_cipher) == "Hello world"
-
-
-def test_public_streaming_terminal_captures(client: TestClient, db: Session,
-                                             user_factory, provider_factory,
-                                             model_factory,
-                                             monkeypatch: pytest.MonkeyPatch) -> None:
-    user_factory()
-    p = provider_factory("MockPubS")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakeChatAdapter([]))
-    raw, _ = _make_key(client)
-    client.put(f"{PL}/settings", json={"enabled": True, "capture_input": True,
-                                       "capture_output": True})
-
-    with client.stream("POST", "/v1/chat/completions",
-                       json={"model": "MockPubS/mock-model",
-                             "messages": [{"role": "user", "content": "stream me"}],
-                             "stream": True},
-                       headers={"Authorization": f"Bearer {raw}"}) as r:
-        assert r.status_code == 200, r.text
-        text = r.read().decode()
-    assert "Hello" in text and "DONE" in text  # OpenAI SSE shape preserved
-
-    rows = _rows(db)
-    assert len(rows) == 1 and rows[0].status == "completed"
-    assert decrypt_body(rows[0].output_cipher) == "Hello world"
-
-
-def test_public_failed_records_input(client: TestClient, db: Session, user_factory,
-                                      provider_factory, model_factory,
-                                      monkeypatch: pytest.MonkeyPatch) -> None:
-    user_factory()
-    p = provider_factory("MockPubF")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakeChatAdapter([], error=ProviderError("down")))
-    raw, _ = _make_key(client)
-    client.put(f"{PL}/settings", json={"enabled": True, "capture_input": True,
-                                       "capture_output": True})
-
-    r = client.post("/v1/chat/completions",
-                    json={"model": "MockPubF/mock-model",
-                          "messages": [{"role": "user", "content": "fail me"}]},
-                    headers={"Authorization": f"Bearer {raw}"})
-    assert r.status_code != 200
-    rows = _rows(db)
-    assert len(rows) == 1 and rows[0].status == "failed"
-    assert decrypt_body(rows[0].input_cipher) == "fail me"
-
-
-def test_public_personal_key_never_org_logged(client: TestClient, db: Session,
-                                               user_factory, provider_factory,
-                                               model_factory,
-                                               monkeypatch: pytest.MonkeyPatch) -> None:
-    """Org policy ON + personal key traffic => no org row, no row at all."""
-    user = user_factory()
-    _uid = uuid.UUID(user["id"])
-    oid = client.post(ORG, json={"name": "Pub Org"}).json()["id"]
-    client.put(f"{PL}/settings", json={"org_id": oid, "enabled": True, "mode": "global",
-                                       "capture_input": True, "capture_output": True})
-    p = provider_factory("MockPubP")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakeChatAdapter([]))
-    raw, _ = _make_key(client)  # personal key
-
-    r = client.post("/v1/chat/completions",
-                    json={"model": "MockPubP/mock-model",
-                          "messages": [{"role": "user", "content": "hi"}]},
-                    headers={"Authorization": f"Bearer {raw}"})
-    assert r.status_code == 200, r.text
-    assert _rows(db) == []
-
-
 # --- B7: internal-chat provenance (key row wins, never the provider hint) -----
 
 from types import SimpleNamespace as _NS  # noqa: E402
@@ -399,33 +300,4 @@ def test_internal_run_chat_blocked_guardrail_withholds_ledger(
     rows = _rows(db)
     assert len(rows) == 1
     assert decrypt_body(rows[0].input_cipher) == "hook input"
-    assert decrypt_body(rows[0].output_cipher) == WITHHELD
-
-
-def test_public_nonstreaming_blocked_withholds_ledger(
-        client: TestClient, db: Session, user_factory, provider_factory,
-        model_factory, monkeypatch: pytest.MonkeyPatch) -> None:
-    """M2: non-streaming public chat stores the withheld marker, not the
-    blocked text; the delivered body matches the ledger."""
-    user_factory()
-    p = provider_factory("MockPubBlock")
-    model_factory(p["id"])
-    _bind_public(monkeypatch, _FakeChatAdapter([]))
-    raw, _ = _make_key(client)
-    client.put(f"{PL}/settings", json={"enabled": True, "capture_input": True,
-                                       "capture_output": True})
-    from tollms.api.public_gateway import _shared as _pg_shared
-
-    monkeypatch.setattr(_pg_shared, "_guardrail_post",
-                        lambda *a, **k: "blocked")
-
-    r = client.post("/v1/chat/completions",
-                    json={"model": "MockPubBlock/mock-model",
-                          "messages": [{"role": "user", "content": "hello"}]},
-                    headers={"Authorization": f"Bearer {raw}"})
-    assert r.status_code == 200, r.text
-    assert r.json()["choices"][0]["message"]["content"] == WITHHELD
-
-    rows = _rows(db)
-    assert len(rows) == 1 and rows[0].status == "completed"
     assert decrypt_body(rows[0].output_cipher) == WITHHELD

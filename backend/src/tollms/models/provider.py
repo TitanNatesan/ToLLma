@@ -47,6 +47,7 @@ class Provider(SoftDeleteMixin, TimestampedModel):
         Index("ix_providers_created", "created_at"),
         Index("ix_providers_user", "user_id"),
         Index("ix_providers_org", "org_id"),
+        Index("ix_providers_credentials_kek_id", "credentials_kek_id"),
         # Names unique per scope among live rows: personal keys live under
         # (user_id, name) with org_id IS NULL; org providers under
         # (org_id, name) with org_id IS NOT NULL. NULL user_id legacy rows

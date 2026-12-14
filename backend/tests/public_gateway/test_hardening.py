@@ -9,24 +9,21 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
 
-from tollms.api.public_gateway import service as gateway_service
+from tollms.api.public_gateway import _shared as gateway_service
 from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter/limits.record_usage)
 from tollms.core.exceptions import ValidationError
-from tollms.models.api_key import ApiRequestLog
 from tollms.models.provider import ProviderType
 from tollms.services.api_keys.keys import KeyContext, KeyPolicy
 from tollms.services.cache import client as cache_client
 from tollms.services.cache.manager import call_sync, get_manager
-from tollms.services.gateway import limits, translators
-from tollms.services.gateway.adapters.base import StreamChunk
-from tollms.services.gateway.factory import build_adapter as real_build_adapter
+from tollms.services.gateway import limits
+from tollms.services.adapters import translators
+from tollms.services.adapters.factory import build_adapter as real_build_adapter
 
 NOW = datetime(2026, 9, 25, 12, 0, 0, tzinfo=timezone.utc)
 DATA_URL = "data:image/png;base64,aGVsbG8="
@@ -235,102 +232,6 @@ def _auth(raw: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {raw}"}
 
 
-def _chat(client: TestClient, raw: str, model_ref: str, payload_extra: dict) -> httpx.Response:
-    body = {"model": model_ref, "messages": [{"role": "user", "content": "hi"}], **payload_extra}
-    return client.post("/v1/chat/completions", json=body, headers=_auth(raw))
-
-
-def test_tool_gate_denied_then_allowed_via_patch(
-    client: TestClient, provider_factory, model_factory, monkeypatch
-) -> None:
-    provider = provider_factory("GateTool")
-    created = model_factory(provider["id"], model_id="tool-model")  # supports_tool_calling False
-    _bind_mock(monkeypatch)
-    raw = _make_key(client)
-    ref = f"{provider['name']}/tool-model"
-    tools = {"tools": [{"type": "function", "function": {"name": "f"}}]}
-
-    denied = _chat(client, raw, ref, tools)
-    assert denied.status_code == 403, denied.text
-    assert "model_not_allowed" in denied.text
-    assert "supports_tool_calling" in denied.text
-
-    patched = client.patch(f"/api/v1/models/{created['id']}", json={"supports_tool_calling": True})
-    assert patched.status_code == 200, patched.text
-
-    ok = _chat(client, raw, ref, tools)
-    assert ok.status_code == 200, ok.text
-    assert ok.json()["choices"][0]["message"]["content"] == "Hello world"
-
-
-def test_vision_gate(client: TestClient, provider_factory, model_factory, monkeypatch) -> None:
-    provider = provider_factory("GateVision")
-    model_factory(provider["id"], model_id="blind-model")  # supports_vision False
-    model_factory(provider["id"], model_id="seeing-model", supports_vision=True)
-    _bind_mock(monkeypatch)
-    raw = _make_key(client)
-    image_msg = {
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "describe"},
-                    {"type": "image_url", "image_url": {"url": DATA_URL}},
-                ],
-            }
-        ]
-    }
-    denied = _chat(client, raw, f"{provider['name']}/blind-model", image_msg)
-    assert denied.status_code == 403, denied.text
-    assert "supports_vision" in denied.text
-
-    ok = _chat(client, raw, f"{provider['name']}/seeing-model", image_msg)
-    assert ok.status_code == 200, ok.text
-
-
-def test_reasoning_gate(client: TestClient, provider_factory, model_factory, monkeypatch) -> None:
-    provider = provider_factory("GateReason")
-    model_factory(provider["id"], model_id="plain-model")  # supports_reasoning False
-    model_factory(provider["id"], model_id="think-model", supports_reasoning=True)
-    _bind_mock(monkeypatch)
-    raw = _make_key(client)
-    extra = {"reasoning_effort": "medium"}
-
-    denied = _chat(client, raw, f"{provider['name']}/plain-model", extra)
-    assert denied.status_code == 403, denied.text
-    assert "supports_reasoning" in denied.text
-
-    ok = _chat(client, raw, f"{provider['name']}/think-model", extra)
-    assert ok.status_code == 200, ok.text
-
-    # "none"/"default" mean thinking off: must not trip the gate.
-    off = _chat(client, raw, f"{provider['name']}/plain-model", {"reasoning_effort": None})
-    assert off.status_code == 200, off.text
-
-
-def test_stream_gate(client: TestClient, provider_factory, model_factory, monkeypatch) -> None:
-    provider = provider_factory("GateStream")
-    model_factory(provider["id"], model_id="nostream-model", supports_streaming=False)
-    model_factory(provider["id"], model_id="stream-model", supports_streaming=True)
-    _bind_mock(monkeypatch)
-    raw = _make_key(client)
-
-    denied = _chat(client, raw, f"{provider['name']}/nostream-model", {"stream": True})
-    assert denied.status_code == 403, denied.text
-    assert "supports_streaming" in denied.text
-
-    with client.stream(
-        "POST", "/v1/chat/completions",
-        json={"model": f"{provider['name']}/stream-model",
-              "messages": [{"role": "user", "content": "hi"}], "stream": True},
-        headers=_auth(raw),
-    ) as response:
-        assert response.status_code == 200, response.text
-        text = response.read().decode()
-    assert "chat.completion.chunk" in text
-    assert "data: [DONE]" in text
-
-
 # --- media allow-lists ---------------------------------------------------------
 
 
@@ -390,7 +291,6 @@ def test_media_http_422s(client: TestClient, provider_factory, model_factory) ->
 
 
 def _stream_prepared(response_format: str, chunks_or_adapter, **kw):
-    from tollms.services.gateway.adapters.base import StreamChunk  # noqa: F401
 
     provider = SimpleNamespace(
         id=uuid.uuid4(), name="Mock", provider_type=ProviderType.OPENAI, user_id=uuid.uuid4()
@@ -427,135 +327,3 @@ async def _collect(iterator):
     async for frame in iterator:
         frames.append(frame)
     return frames
-
-
-def test_streaming_success_logs_exactly_one_row() -> None:
-    prepared = _stream_prepared("openai", [StreamChunk(delta="hi", prompt_tokens=3, completion_tokens=2, total_tokens=5)])
-    logged: list = []
-    with (
-        patch.object(_pg_shared, "find_for_model", return_value=None),
-        patch.object(_pg_shared, "record_usage", lambda *a, **k: None),
-        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
-    ):
-        frames = asyncio.run(_collect(gateway_service._stream_chat(prepared, db=None)))  # noqa: SLF001
-    assert len(logged) == 1
-    assert logged[0].status == "success" and logged[0].is_streaming is True
-    assert frames[-1] == "data: [DONE]\n\n"
-
-
-def test_streaming_midstream_failure_logs_failed_once() -> None:
-    class _Failing:
-        async def chat_stream(self, messages):
-            yield StreamChunk(delta="partial")
-            raise RuntimeError("provider error 500: boom")
-
-    prepared = _stream_prepared("openai", _Failing())
-    logged: list = []
-    with (
-        patch.object(_pg_shared, "find_for_model", return_value=None),
-        patch.object(_pg_shared, "record_usage", lambda *a, **k: None),
-        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
-    ):
-        frames = asyncio.run(_collect(gateway_service._stream_chat(prepared, db=None)))  # noqa: SLF001
-    assert len(logged) == 1
-    assert logged[0].status == "failed"
-    assert logged[0].error_code == "PROVIDER_ERROR"
-    assert frames[-1] == "data: [DONE]\n\n"
-    assert '"error"' in frames[-2]
-
-
-def test_streaming_timeout_maps_to_TIMEOUT_code() -> None:
-    import httpx as _httpx
-
-    class _TimeoutMidStream:
-        async def chat_stream(self, messages):
-            yield StreamChunk(delta="partial")
-            raise _httpx.TimeoutException("timed out", request=None)
-
-    prepared = _stream_prepared("openai", _TimeoutMidStream())
-    logged: list = []
-    with (
-        patch.object(_pg_shared, "find_for_model", return_value=None),
-        patch.object(_pg_shared, "record_usage", lambda *a, **k: None),
-        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
-    ):
-        frames = asyncio.run(_collect(gateway_service._stream_chat(prepared, db=None)))  # noqa: SLF001
-    assert len(logged) == 1
-    assert logged[0].status == "failed"
-    assert logged[0].error_code == "TIMEOUT"
-    assert "TIMEOUT" in "".join(frames)
-
-
-def test_streaming_cancelled_error_logs_cancelled_once() -> None:
-    class _Cancelled:
-        async def chat_stream(self, messages):
-            yield StreamChunk(delta="partial")
-            raise asyncio.CancelledError()
-
-    prepared = _stream_prepared("openai", _Cancelled())
-    logged: list = []
-    with (
-        patch.object(_pg_shared, "find_for_model", return_value=None),
-        patch.object(_pg_shared, "record_usage", lambda *a, **k: None),
-        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
-    ):
-        with pytest.raises(asyncio.CancelledError):
-            asyncio.run(_collect(gateway_service._stream_chat(prepared, db=None)))  # noqa: SLF001
-    assert len(logged) == 1
-    assert logged[0].status == "cancelled"
-
-
-def test_streaming_generator_exit_logs_cancelled_once() -> None:
-    prepared = _stream_prepared("openai", [StreamChunk(delta="a"), StreamChunk(delta="b")])
-    logged: list = []
-    recorded: list = []
-    with (
-        patch.object(_pg_shared, "find_for_model", return_value=None),
-        patch.object(_pg_shared, "record_usage", lambda *a, **k: recorded.append(k)),
-        patch.object(_pg_shared, "log_request", lambda db, entry: logged.append(entry)),
-    ):
-        async def _abandon():
-            gen = gateway_service._stream_chat(prepared, db=None)  # noqa: SLF001
-            first = await gen.__anext__()
-            assert first is not None
-            await gen.aclose()
-
-        asyncio.run(_abandon())
-    assert len(logged) == 1
-    assert logged[0].status == "cancelled"
-
-
-def test_streaming_http_failure_persists_single_failed_row(
-    client: TestClient, db, provider_factory, model_factory, monkeypatch
-) -> None:
-    """End-to-end: a transport raising mid-stream leaves exactly one failed row."""
-    import httpx as _httpx
-
-    provider = provider_factory("GateStreamFail")
-    model_factory(provider["id"], model_id="fail-model")
-    raw = _make_key(client)
-
-    class _BoomAdapter:
-        def __init__(self, *a, **k):
-            pass
-
-        async def chat_stream(self, messages):
-            yield StreamChunk(delta="partial")
-            raise _httpx.TimeoutException("timed out", request=None)
-
-    monkeypatch.setattr(_pg_shared, "build_adapter", lambda *a, **k: _BoomAdapter())
-
-    with client.stream(
-        "POST", "/v1/chat/completions",
-        json={"model": f"{provider['name']}/fail-model",
-              "messages": [{"role": "user", "content": "hi"}], "stream": True},
-        headers=_auth(raw),
-    ) as response:
-        assert response.status_code == 200, response.text
-        text = response.read().decode()
-    assert "TIMEOUT" in text
-
-    rows = db.execute(select(ApiRequestLog).where(ApiRequestLog.status == "failed")).scalars().all()
-    assert len(rows) == 1
-    assert rows[0].error_code == "TIMEOUT"
-    assert rows[0].is_streaming is True

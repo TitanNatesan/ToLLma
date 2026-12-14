@@ -4,7 +4,9 @@ import logging
 import time
 from typing import Any
 
-import httpx
+import httpx  # noqa: F401 - kept so tests can monkeypatch module.httpx.AsyncClient
+
+from tollms.services.clients.transport import pooled_client
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +33,9 @@ async def validate(credentials: dict[str, Any] | None,
         return False, "; ".join(errors), 0.0
     started = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=timeout_s) as client:
-            response = await client.get(f"{_API}/models", headers=_headers(credentials["api_key"]))
+        response = await pooled_client().get(
+            f"{_API}/models", headers=_headers(credentials["api_key"]), timeout=timeout_s
+        )
         latency_ms = (time.monotonic() - started) * 1000
         if response.status_code == 200:
             return True, "openai key valid", latency_ms
@@ -53,12 +56,12 @@ async def evaluate(text: str, credentials: dict[str, Any],
     timeout_s = max(1.0, min((timeout_ms or 10000) / 1000, 30.0))
     started = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=timeout_s) as client:
-            response = await client.post(
-                f"{_API}/moderations",
-                headers=_headers(credentials["api_key"]),
-                json={"model": _MODEL, "input": (text or "")[:32768]},
-            )
+        response = await pooled_client().post(
+            f"{_API}/moderations",
+            headers=_headers(credentials["api_key"]),
+            json={"model": _MODEL, "input": (text or "")[:32768]},
+            timeout=timeout_s,
+        )
         latency_ms = (time.monotonic() - started) * 1000
         response.raise_for_status()
         data = response.json()

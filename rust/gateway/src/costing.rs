@@ -48,10 +48,57 @@ pub fn is_priced(prices: &PriceSet) -> bool {
         && prices.reasoning.is_zero())
 }
 
+/// Checked mul/div that saturate instead of panicking. Identical to the
+/// plain operator for every representable result; absurd inputs Python keeps
+/// exactly (beyond `Decimal::MAX`) pin to the sign-correct bound (XOR rule:
+/// same-sign operands overflow toward `MAX`, mixed-sign toward `MIN`), so
+/// billing math is total on the request path.
+/// Div-by-zero also yields `None`, which would mis-saturate — every call-site
+/// divisor here is the nonzero `UNIT` constant (see below), so `None` means
+/// overflow only.
+fn sat_mul_div(a: Decimal, b: Decimal, f: fn(Decimal, Decimal) -> Option<Decimal>) -> Decimal {
+    f(a, b).unwrap_or_else(|| {
+        if a.is_sign_negative() == b.is_sign_negative() {
+            Decimal::MAX
+        } else {
+            Decimal::MIN
+        }
+    })
+}
+
+/// Checked add that saturates instead of panicking. Overflow pins to the
+/// shared-sign bound (both-positive → `MAX`, both-negative → `MIN` — a large
+/// credit must stay a credit, never flip to a charge); mixed-sign addition
+/// cannot overflow, so that leg is dead but total.
+fn sat_add(a: Decimal, b: Decimal) -> Decimal {
+    a.checked_add(b).unwrap_or_else(|| {
+        if a.is_sign_negative() && b.is_sign_negative() {
+            Decimal::MIN
+        } else {
+            Decimal::MAX
+        }
+    })
+}
+
+/// `i128` token math: `i64` extremes (e.g. `MIN - 1`) overflow in Rust while
+/// Python ints are unbounded. Every `i64` input triple fits `i128` exactly,
+/// so this matches Python with no panic path.
+/// Domain bound (call sites pass `i64`-triple-derived counts only):
+/// |v| <= `i64::MAX - 2*i64::MIN` ≈ 2.8e19 << `Decimal::MAX` ≈ 7.9e28, hence
+/// always exactly representable — arbitrary `i128`s beyond `Decimal::MAX`
+/// are out of scope for this helper.
+fn token_dec(v: i128) -> Decimal {
+    debug_assert!(v > -30_000_000_000_000_000_000 && v < 30_000_000_000_000_000_000);
+    Decimal::from(v)
+}
+
 pub fn calculate(tokens: &UsageTokens, prices: &PriceSet) -> CostBreakdown {
+    // Sole divisor in this function (all five `checked_div` sites below):
+    // nonzero constant, so `None` means overflow only, never div-by-zero.
     let unit = Decimal::from(UNIT);
-    let billed_prompt = (tokens.prompt - tokens.cache_read - tokens.cache_write).max(0);
-    let billed_completion = (tokens.completion - tokens.reasoning).max(0);
+    let billed_prompt =
+        (tokens.prompt as i128 - tokens.cache_read as i128 - tokens.cache_write as i128).max(0);
+    let billed_completion = (tokens.completion as i128 - tokens.reasoning as i128).max(0);
     let reasoning_rate = if prices.reasoning.is_zero() {
         prices.output
     } else {
@@ -69,32 +116,72 @@ pub fn calculate(tokens: &UsageTokens, prices: &PriceSet) -> CostBreakdown {
     };
     let out = CostBreakdown {
         input_cost: rescaled(
-            Decimal::from(billed_prompt) * prices.input / unit,
+            sat_mul_div(
+                sat_mul_div(token_dec(billed_prompt), prices.input, Decimal::checked_mul),
+                unit,
+                Decimal::checked_div,
+            ),
             prices.input.scale(),
         ),
         output_cost: rescaled(
-            Decimal::from(billed_completion) * prices.output / unit,
+            sat_mul_div(
+                sat_mul_div(
+                    token_dec(billed_completion),
+                    prices.output,
+                    Decimal::checked_mul,
+                ),
+                unit,
+                Decimal::checked_div,
+            ),
             prices.output.scale(),
         ),
         cache_read_cost: rescaled(
-            Decimal::from(tokens.cache_read) * prices.cache_read / unit,
+            sat_mul_div(
+                sat_mul_div(
+                    token_dec(tokens.cache_read as i128),
+                    prices.cache_read,
+                    Decimal::checked_mul,
+                ),
+                unit,
+                Decimal::checked_div,
+            ),
             prices.cache_read.scale(),
         ),
         cache_write_cost: rescaled(
-            Decimal::from(tokens.cache_write) * prices.cache_write / unit,
+            sat_mul_div(
+                sat_mul_div(
+                    token_dec(tokens.cache_write as i128),
+                    prices.cache_write,
+                    Decimal::checked_mul,
+                ),
+                unit,
+                Decimal::checked_div,
+            ),
             prices.cache_write.scale(),
         ),
         reasoning_cost: rescaled(
-            Decimal::from(tokens.reasoning) * reasoning_rate / unit,
+            sat_mul_div(
+                sat_mul_div(
+                    token_dec(tokens.reasoning as i128),
+                    reasoning_rate,
+                    Decimal::checked_mul,
+                ),
+                unit,
+                Decimal::checked_div,
+            ),
             reasoning_rate.scale(),
         ),
         total_cost: Decimal::ZERO,
     };
-    let mut total = out.input_cost
-        + out.output_cost
-        + out.cache_read_cost
-        + out.cache_write_cost
-        + out.reasoning_cost;
+    let mut total = out.input_cost;
+    for line in [
+        out.output_cost,
+        out.cache_read_cost,
+        out.cache_write_cost,
+        out.reasoning_cost,
+    ] {
+        total = sat_add(total, line);
+    }
     if total.is_zero() {
         // Python addition aligns to the widest line scale.
         let widest = out.input_cost.scale().max(out.output_cost.scale()).max(
@@ -192,7 +279,7 @@ pub fn prices_for_model(model: &PriceSet, repo: Option<&RepoPrices>) -> PriceSet
         ];
         for (slot, per_token) in fields {
             if let Some(pt) = per_token {
-                *slot = *pt * unit;
+                *slot = sat_mul_div(*pt, unit, Decimal::checked_mul);
             }
         }
     }

@@ -12,12 +12,12 @@ import pytest
 
 from tollms.core.exceptions import ProviderError
 from tollms.models.provider import ProviderType
-from tollms.services.gateway import factory
-from tollms.services.gateway.adapters.anthropic import AnthropicAdapter
-from tollms.services.gateway.adapters.base import BaseProviderAdapter
-from tollms.services.gateway.adapters.bedrock import BedrockAdapter
-from tollms.services.gateway.adapters.gemini import GeminiAdapter
-from tollms.services.gateway.adapters.openai import (
+from tollms.services.adapters import factory
+from tollms.services.adapters.anthropic import AnthropicAdapter
+from tollms.services.adapters.base import BaseProviderAdapter
+from tollms.services.adapters.bedrock import BedrockAdapter
+from tollms.services.adapters.gemini import GeminiAdapter
+from tollms.services.adapters.openai import (
     CustomAdapter,
     OpenAIChatAdapter,
     OpenAIEmbeddingsAdapter,

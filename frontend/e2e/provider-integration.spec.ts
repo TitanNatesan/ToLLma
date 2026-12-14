@@ -204,7 +204,7 @@ interface StubState {
 }
 
 async function installBaseStubs(page: Page, state: StubState): Promise<void> {
-  await page.route("http://localhost:8000/**/*", async (route: Route) => {
+  const handler = async (route: Route) => {
     const req = route.request();
     const url = new URL(req.url());
     const path = url.pathname;
@@ -308,7 +308,10 @@ async function installBaseStubs(page: Page, state: StubState): Promise<void> {
       });
     if (method === "GET") return route.fulfill({ json: [] });
     return route.fulfill({ json: {} });
-  });
+  };
+  // Platform (:8000) + B2/media (:8103, Wave 2 moved routes) share this stub.
+  await page.route("http://localhost:8000/**/*", handler);
+  await page.route("http://localhost:8103/**/*", handler);
 }
 
 async function seedSession(page: Page): Promise<void> {
@@ -347,7 +350,7 @@ test.describe("STUBBED fallbacks (live BLOCKED — same UI paths, no egress)", (
     const MID_SSE =
       `data: ${JSON.stringify({ conversation_id: CONV_ID, generation_id: "gen-1", message_id: "msg-asst-1", status: "running" })}\n\n` +
       `data: ${JSON.stringify({ delta: "Hello from stub" })}\n\n`;
-    await page.route("http://localhost:8000/**/*", async (route) => {
+    const handler = async (route: Route) => {
       const req = route.request();
       const url = new URL(req.url());
       const path = url.pathname;
@@ -380,7 +383,10 @@ test.describe("STUBBED fallbacks (live BLOCKED — same UI paths, no egress)", (
         return route.fulfill({ json: { accent: "green", accent_color: null, enter_behavior: "send", default_thinking_level: null, auto_scroll: true, stream_animations: true } });
       if (method === "GET") return route.fulfill({ json: [] });
       return route.fulfill({ json: {} });
-    });
+    };
+    // Platform (:8000) + B2/media (:8103, Wave 2 moved routes) share this stub.
+    await page.route("http://localhost:8000/**/*", handler);
+    await page.route("http://localhost:8103/**/*", handler);
     await page.context().addCookies([{ name: "tollma_session", value: "1", domain: "localhost", path: "/" }]);
     await page.addInitScript(() => {
       localStorage.setItem("tollma-chat", JSON.stringify({ state: { providerId: "11111111-1111-4111-8111-111111111111", modelId: "22222222-2222-4222-8222-222222222222" }, version: 0 }));
@@ -438,6 +444,7 @@ test.describe("STUBBED fallbacks (live BLOCKED — same UI paths, no egress)", (
     const state = newState();
     await installBaseStubs(page, state);
     await page.unroute("http://localhost:8000/**/*");
+    await page.unroute("http://localhost:8103/**/*");
     await installBaseStubs(page, state);
     // Force the compact endpoint to the 422 threshold shape for this test.
     await page.route(`http://localhost:8000/api/v1/conversations/${CONV_ID}/compact`, async (route) => {

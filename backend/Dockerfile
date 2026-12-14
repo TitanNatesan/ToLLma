@@ -42,7 +42,7 @@ EXPOSE 8000
 # Production startup: apply migrations, then serve WITHOUT hot reload.
 # Same CMD contract as dev (below); the Stage-1 deployables override the
 # command per service (see docker-compose.yml).
-CMD ["sh", "-c", "alembic upgrade heads && exec uvicorn tollms.main:app --host 0.0.0.0 --port 8000"]
+CMD ["sh", "-c", "alembic upgrade heads && exec uvicorn apps.platform_app.main:app --host 0.0.0.0 --port 8000"]
 
 # IN-03 dev target (default: last stage = default build output). Byte-identical
 # behavior to the pre-split single-stage Dockerfile.
@@ -64,10 +64,7 @@ COPY tests/ ./tests/
 EXPOSE 8000
 
 # Development startup: apply migrations, then serve with hot reload.
-# Default CMD is the monolith (tollms.main:app). The Stage-1 deployables share
-# this image and override the command per service (see docker-compose.yml):
-#   gateway-python-legacy:  uvicorn apps.gateway_app.main:app --host 0.0.0.0 --port 8000
-#   provider-runtime:  uvicorn apps.runtime_app.main:app --host 0.0.0.0 --port 8000
-#   platform-workspace: uvicorn apps.platform_app.main:app --host 0.0.0.0 --port 8000
+# Default CMD is platform_app. Compose overrides the command per service
+# (see docker-compose.yml).
 # PYTHONPATH covers both /app (apps.*) and /app/src (tollms.*).
-CMD ["sh", "-c", "alembic upgrade heads && exec uvicorn tollms.main:app --host 0.0.0.0 --port 8000 --reload"]
+CMD ["sh", "-c", "alembic upgrade heads && exec uvicorn apps.platform_app.main:app --host 0.0.0.0 --port 8000 --reload"]

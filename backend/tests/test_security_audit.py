@@ -138,14 +138,27 @@ def test_revoke_all_kills_own_session(sclient: TestClient, db: Session) -> None:
     assert me.status_code == 401, me.text  # session dead, re-login required
 
 
-def test_kek_status_shape_without_secrets(sclient: TestClient) -> None:
+def test_kek_status_shape_without_secrets(sclient: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in ("CREDENTIAL_KEKS", "CREDENTIAL_KEK_CURRENT", "CREDENTIAL_KEK_PREVIOUS"):
+        monkeypatch.delenv(var, raising=False)
     _signup_verified(sclient, "kek@tollma.ai")
     r = sclient.get("/api/v1/security/kek/status")
     assert r.status_code == 200, r.text
     body = r.json()
-    assert set(body) == {"algorithm", "kek_version", "rotation_supported", "previous_version_expires_at"}
+    assert set(body) == {
+        "algorithm", "current_kid", "previous_kid", "rotation_supported",
+        "rotation_state", "versions_present", "providers_per_kek",
+        "secret_versions_per_kek", "previous_version_expires_at",
+    }
     assert body["algorithm"] == "fernet"
-    assert body["kek_version"] == 1
-    assert body["rotation_supported"] is False
+    assert body["current_kid"] == "v1"
+    assert body["previous_kid"] is None
+    assert body["rotation_supported"] is True
+    assert body["rotation_state"] == "idle"
+    assert body["versions_present"] == ["v1"]
+    assert body["providers_per_kek"] == {}
+    assert body["secret_versions_per_kek"] == {}
+    # Key names now contain "secret" (secret_versions_per_kek), so the
+    # no-leak check scopes to key material: no blobs, ids are short kids.
     blob = str(body).lower()
-    assert "secret" not in blob and "key_material" not in blob
+    assert "key_material" not in blob

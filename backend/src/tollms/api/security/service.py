@@ -224,13 +224,40 @@ async def revoke_all_sessions(user_id: uuid.UUID) -> int:
         return 0
 
 
-def kek_status() -> dict:
-    """Current KEK version info. Algorithm + versions only — never secrets."""
-    from tollms.core.crypto import ALGORITHM
+def kek_status(*, db: Session) -> dict:
+    """Live KEK rotation status. Kids + per-version row counts only — never key material."""
+    from sqlalchemy import func, select
+
+    from tollms.core.crypto import ALGORITHM, current_kid, previous_kid
+    from tollms.models.provider import Provider
+    from tollms.models.secrets import SecretVersion
+
+    current = current_kid()
+    previous = previous_kid()
+    provider_rows = db.execute(
+        select(Provider.credentials_kek_id, func.count())
+        .where(Provider.is_deleted.is_(False))
+        .group_by(Provider.credentials_kek_id)
+    ).all()
+    version_rows = db.execute(
+        select(SecretVersion.kek_id, func.count()).group_by(SecretVersion.kek_id)
+    ).all()
+    providers_per_kek = {str(kid): int(n) for kid, n in provider_rows}
+    secret_versions_per_kek = {str(kid): int(n) for kid, n in version_rows}
+    versions_present = sorted(
+        set(providers_per_kek) | set(secret_versions_per_kek) | {current}
+        | ({previous} if previous else set())
+    )
+    stale = any(kid != current for kid in list(providers_per_kek) + list(secret_versions_per_kek))
 
     return {
         "algorithm": ALGORITHM,
-        "kek_version": 1,
-        "rotation_supported": False,
+        "current_kid": current,
+        "previous_kid": previous,
+        "rotation_supported": True,
+        "rotation_state": "rotation_in_progress" if (previous is not None or stale) else "idle",
+        "versions_present": versions_present,
+        "providers_per_kek": providers_per_kek,
+        "secret_versions_per_kek": secret_versions_per_kek,
         "previous_version_expires_at": None,
     }

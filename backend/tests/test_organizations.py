@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from tollms.main import app
+from apps.platform_app.main import app
 from tollms.models.organization import Invitation, InvitationStatus, Membership
 from tollms.services.email import service as email_service
 
@@ -15,7 +15,7 @@ ORG = "/api/v1/orgs"
 
 
 def _mkuser(tag: str) -> TestClient:
-    from tollms.main import app
+    from apps.platform_app.main import app
 
     c = TestClient(app)
     email = f"org-{tag}-{uuid.uuid4().hex[:8]}@tollma.ai"

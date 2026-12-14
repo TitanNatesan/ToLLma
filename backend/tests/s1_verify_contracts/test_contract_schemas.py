@@ -1,4 +1,4 @@
-"""CONTRACTS cell: 18 versioned JSON Schemas vs fixtures vs live models.
+"""CONTRACTS cell: 24 versioned JSON Schemas vs fixtures vs live models.
 
 Repeat of the INTER_SERVICE_CONTRACTS §16 validation on the settled tree.
 No jsonschema dependency (stdlib + pydantic only): asserts every schema
@@ -15,8 +15,13 @@ from tollms.api.budgets.internal import (
     BudgetReservationIn,
     BudgetSettlementIn,
     PoolCheckIn,
+    SpendSnapshotOut,
 )
+from tollms.api.conversations.schemas import CompactResponse
 from tollms.api.evals.internal import GuardrailVerdict
+from tollms.api.keys.internal import CredentialMintOut, CredentialResolveOut
+from tollms.api.keys.schemas import CredentialRedeemOut
+from tollms.api.providers.internal import ProviderEntryOut
 from tollms.api.repository.internal import (
     ModelEntryResponse,
     ModelListResponse,
@@ -25,13 +30,14 @@ from tollms.api.repository.internal import (
 from tollms.api.request_logs.internal import (
     LedgerAppendRequest,
     PromptLogAppendRequest,
-    _usage_payload,
 )
 from tollms.services.api_keys.keys import KeyContext
 from tollms.services.gateway.api_logs import ApiLogEntry
 from tollms.services.gateway.costing import PriceSet
+from tollms.services.ledger.seams import _usage_payload
 
 from apps.runtime_app.schemas import (
+    ProbeRequest,
     ProviderResponseBody,
     ProviderStreamChunkBody,
     UnifiedProviderRequest,
@@ -72,6 +78,22 @@ FIXMAP = {
     "ledger_append.valid.json": "ledger_append.schema.json",
     "ledger_append.edge.json": "ledger_append.schema.json",
     "pool_check.valid.json": "pool_check.schema.json",
+    "prompt_log_append.valid.json": "prompt_log_append.schema.json",
+    "model_list.valid.json": "model_list.schema.json",
+    "probe.valid.json": "probe.schema.json",
+    "probe.edge.json": "probe.schema.json",
+    "spend_snapshot.valid.json": "spend_snapshot.schema.json",
+    "spend_snapshot.edge.json": "spend_snapshot.schema.json",
+    "credential_mint.valid.json": "credential_mint.schema.json",
+    "credential_redeem.valid.json": "credential_redeem.schema.json",
+    "credential_resolve.valid.json": "credential_resolve.schema.json",
+    "generation_lifecycle.created.valid.json": "generation_lifecycle.schema.json",
+    "generation_lifecycle.completed.valid.json": "generation_lifecycle.schema.json",
+    "generation_lifecycle.terminal_failed.valid.json": "generation_lifecycle.schema.json",
+    "generation_lifecycle.cancelled.valid.json": "generation_lifecycle.schema.json",
+    "generation_lifecycle.reattach.valid.json": "generation_lifecycle.schema.json",
+    "provider_entry.valid.json": "provider_entry.schema.json",
+    "summarize.valid.json": "summarize.schema.json",
 }
 
 
@@ -87,25 +109,33 @@ EXPECTED_SCHEMAS = [
     "budget_refund.schema.json",
     "budget_reservation.schema.json",
     "budget_settlement.schema.json",
+    "credential_mint.schema.json",
+    "credential_redeem.schema.json",
+    "credential_resolve.schema.json",
     "generation_lifecycle.schema.json",
     "guardrail_verdict.schema.json",
     "key_context.schema.json",
     "ledger_append.schema.json",
     "model_entry.schema.json",
+    "model_entry_post.schema.json",
     "model_list.schema.json",
     "pool_check.schema.json",
     "pricing_snapshot.schema.json",
+    "probe.schema.json",
     "prompt_log_append.schema.json",
+    "provider_entry.schema.json",
     "provider_error.schema.json",
     "provider_response.schema.json",
     "provider_stream_chunk.schema.json",
     "request_context.schema.json",
+    "spend_snapshot.schema.json",
+    "summarize.schema.json",
     "unified_provider_request.schema.json",
     "usage_record.schema.json",
 ]
 
 
-def test_all_eighteen_schemas_present_and_parse():
+def test_all_schemas_present_and_parse():
     assert SCHEMAS == EXPECTED_SCHEMAS, SCHEMAS
     for name in SCHEMAS:
         d = _schema(name)
@@ -113,15 +143,44 @@ def test_all_eighteen_schemas_present_and_parse():
         assert d.get("title"), name
 
 
-def test_all_eleven_fixtures_carry_schema_required_keys():
-    assert len(FIXMAP) == 11
+def test_all_fixtures_carry_schema_required_keys():
+    assert len(FIXMAP) == 27
     for fx_name, sch_name in FIXMAP.items():
         sch = _schema(sch_name)
         docs = _fixture(fx_name)
         docs = docs if isinstance(docs, list) else [docs]
+        if fx_name == "spend_snapshot.edge.json":
+            # Annotated error vectors, not schema instances (per the
+            # spend_snapshot schema description): each vector carries
+            # case/params/expected_status; a present expected_body must
+            # carry the snapshot's required keys.
+            for doc in docs:
+                assert {"case", "params", "expected_status"} <= set(doc), fx_name
+                body = doc.get("expected_body")
+                if body is not None:
+                    for key in sch.get("required", []):
+                        assert key in body, f"{fx_name} expected_body missing {key}"
+            continue
         for doc in docs:
             for key in sch.get("required", []):
                 assert key in doc, f"{fx_name} missing {key}"
+
+
+def test_expires_at_pinned_where_schema_requires_it():
+    # Major-3 pin: expires_at is REQUIRED (date-time string) in
+    # credential_mint.schema.json and in probe.schema.json's nested
+    # credential_ref. credential_redeem/resolve schemas require no
+    # expires_at, so no presence is asserted for those fixtures.
+    mint = _fixture("credential_mint.valid.json")
+    assert isinstance(mint["expires_at"], str) and mint["expires_at"]
+    edge = _fixture("probe.edge.json")
+    ref = edge["credential_ref"]
+    assert isinstance(ref["ref"], str) and ref["ref"]
+    assert isinstance(ref["expires_at"], str) and ref["expires_at"]
+    # Carrier rule (probe oneOf): exactly one carrier per fixture.
+    valid = _fixture("probe.valid.json")
+    assert ("credentials" in valid) != ("credential_ref" in valid)
+    assert ("credentials" in edge) != ("credential_ref" in edge)
 
 
 def test_unified_fixtures_parse_live():
@@ -184,11 +243,21 @@ def test_schema_required_covered_by_live_models():
         "provider_response.schema.json": set(ProviderResponseBody.model_fields),
         "key_context.schema.json": {f.name for f in dataclasses.fields(KeyContext)},
         "model_entry.schema.json": set(ModelEntryResponse.model_fields),
+        "model_entry_post.schema.json": set(ModelEntryResponse.model_fields) | {
+            "model_row_id", "owner_scope", "pricing", "supports_prompt_caching",
+        },
         "pricing_snapshot.schema.json": set(PricingSnapshotResponse.model_fields),
+        "spend_snapshot.schema.json": set(SpendSnapshotOut.model_fields),
+        "probe.schema.json": set(ProbeRequest.model_fields),
+        "credential_mint.schema.json": set(CredentialMintOut.model_fields),
+        "credential_redeem.schema.json": set(CredentialRedeemOut.model_fields),
+        "credential_resolve.schema.json": set(CredentialResolveOut.model_fields),
         "budget_reservation.schema.json": set(BudgetReservationIn.model_fields),
         "budget_settlement.schema.json": set(BudgetSettlementIn.model_fields),
         "budget_refund.schema.json": set(BudgetRefundIn.model_fields),
         "pool_check.schema.json": set(PoolCheckIn.model_fields),
+        "provider_entry.schema.json": set(ProviderEntryOut.model_fields),
+        "summarize.schema.json": set(CompactResponse.model_fields),
         "model_list.schema.json": set(ModelListResponse.model_fields),
         "prompt_log_append.schema.json": set(PromptLogAppendRequest.model_fields),
         "ledger_append.schema.json": set(LedgerAppendRequest.model_fields),

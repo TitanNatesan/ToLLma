@@ -177,6 +177,25 @@ def _client_rows(db: Session, window: Any, key_id: Any) -> tuple[list[dict[str, 
     return shaped[:_TOP], total
 
 
+def top_countries(
+    db: Session, window: Any, key_id: Any, *, limit: int = 5
+) -> list[dict[str, Any]]:
+    """Exact per-country request counts for one key (one grouped query).
+
+    Groups by country alone (NULL countries excluded): unlike ``locations``
+    (grouped by country/city/region, top 10 rows), a country split across
+    many cities — or pushed past the locations limit — still counts exactly.
+    """
+    rows = db.execute(
+        select(ApiRequestLog.country, func.count(ApiRequestLog.id))
+        .where(*_window_conditions(window, key_id), ApiRequestLog.country.is_not(None))
+        .group_by(ApiRequestLog.country)
+        .order_by(func.count(ApiRequestLog.id).desc())
+        .limit(limit)
+    ).all()
+    return [{"country": row[0], "requests": int(row[1] or 0)} for row in rows]
+
+
 def network(
     db: Session,
     window: Any,
