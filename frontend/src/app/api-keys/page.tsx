@@ -39,7 +39,8 @@ import type { ApiKey } from "@/types/apiKeys";
 import { useMembers, useOrg } from "@/hooks/useOrgs";
 import { useOrgStore } from "@/store/org";
 
-/** Rolling window used to compare spend against `policy.max_budget_usd`. */
+/** Fixed spend window for budget bars/status for every budgeted key,
+ * regardless of the key's own `budget_reset_days`. */
 const BUDGET_PRESET = "last_30d" as const;
 
 /** Every query root serving the keys console: list, budget, detail, analytics, network. */
@@ -355,10 +356,10 @@ function PersonalApiKeysPage() {
   );
 }
 
-/** Organization API keys: identical page shell, org data. Gates mirror the
- * old operations KeysTab (root or Keys.Read to view, Keys.Create to create,
- * Keys.Revoke/Delete to revoke). Separate query keys + remount per scope, so
- * personal and org rows can never mix. */
+/** Organization API keys: identical page shell, org data. Gates: root or
+ * Keys.Read to view, Keys.Create to create, Keys.Revoke/Delete to revoke,
+ * Keys.Update to edit. Separate query keys + remount per scope, so personal
+ * and org rows can never mix. */
 function OrgApiKeysPage({ orgId, orgName }: { orgId: string; orgName: string }) {
   const org = useOrg(orgId);
   const members = useMembers(orgId);
@@ -401,8 +402,8 @@ function OrgApiKeysPage({ orgId, orgName }: { orgId: string; orgName: string }) 
   );
 }
 
-/** Scope-aware entry: personal keeps today's behavior exactly; an org context
- * renders the identical shell with org data (the old operations KeysTab UI). */
+/** Scope-aware entry: personal scope renders PersonalApiKeysPage; org scope
+ * renders OrgApiKeysPage keyed by org id so its state remounts per org. */
 export default function ApiKeysPage() {
   // useSearchParams (?key= deep link) needs a Suspense boundary or the
   // production build fails — same pattern as the prompt-logs page.

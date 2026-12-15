@@ -1341,12 +1341,9 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
 
   return (
     <div className="flex h-full flex-1 overflow-hidden">
-      {/* Center Chat Panel */}
       <main id="main-content" tabIndex={-1} className="flex min-w-0 flex-1 flex-col overflow-hidden bg-white dark:bg-zinc-950">
-        {/* Chat Header */}
         <ChatHeader />
 
-        {/* Messages area — AI Elements Conversation (stick-to-bottom) */}
         <div className="relative flex min-h-0 flex-1 flex-col">
           {autoScroll ? (
             <Conversation scrollTestId="message-list">
@@ -1364,7 +1361,6 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
           )}
         </div>
 
-        {/* Composer */}
         <div className="mx-auto w-full max-w-[960px] px-4">
         {preparing && (
           <div
@@ -1392,7 +1388,6 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
         </div>
       </main>
 
-      {/* Right Intelligence Panel */}
       <IntelligencePanel keyEntries={keyEntries} />
 
       <SearchModal onOpenChange={setSearchOpen} onSelect={handleSearchSelect} open={searchOpen} />

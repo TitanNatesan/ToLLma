@@ -27,7 +27,6 @@ from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.services.evals.store import PgEvalStore as _SharedPgEvalStore
 
 MAX_BULK_ITEMS = 500
-# Re-exported from the runner (single shape for inline + worker persistence).
 
 
 def check_target(target_type: str, target_id: str) -> None:

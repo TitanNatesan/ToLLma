@@ -10,12 +10,12 @@ both requiring ``PLATFORM_BASE_URL`` (or
 ``PLATFORM_WORKSPACE_BASE_URL``). The providers-table read and canonical
 decrypt live platform-side — provider-runtime opens no DB connections at
 all. ``LocalCredentialProvider`` remains as a constructor-compatible test
-seam only. Rollback: restore the same-process fallbacks (see report).
+seam only. Rollback: restore the previous same-process credential resolution.
 
 Every touch is audit-logged with purpose only (mirrors ``SecretAccessEvent``
 semantics: no material, no args, ref value redacted like key material per
-INTER_SERVICE_CONTRACTS.md §17). Durable rows are a REQUEST (platform-owned table;
-provider-runtime must not write — see report).
+INTER_SERVICE_CONTRACTS.md §17). Durable rows belong in a platform-owned
+table; provider-runtime must not write them.
 """
 
 from __future__ import annotations
@@ -282,3 +282,20 @@ class BrokerCredentialProvider:
         )
         del material
         return resolved
+
+
+class CredentialProviderRouter:
+    """Dispatch by ref form: broker redeem for ``vault:s3-cred:*``, else local resolve."""
+
+    def __init__(
+        self,
+        local: CredentialProvider | None = None,
+        broker: CredentialProvider | None = None,
+    ) -> None:
+        self._local = local if local is not None else LocalCredentialProvider()
+        self._broker = broker if broker is not None else BrokerCredentialProvider()
+
+    async def resolve(self, ref: CredentialRef, *, request_id: str, purpose: str) -> ResolvedCredentials:
+        raw = (ref.ref or "").strip()
+        provider = self._broker if raw.startswith(BROKER_REF_PREFIX) else self._local
+        return await provider.resolve(ref, request_id=request_id, purpose=purpose)

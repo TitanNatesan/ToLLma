@@ -30,6 +30,9 @@ import { ConversationFlow } from "./chat/ConversationFlow";
 import { logoForProviderType } from "@/services/catalog";
 import { ProviderLogo } from "@/components/ui/ProviderLogo";
 
+/** Persisted panel width bounds (px) for the desktop in-flow layout.
+ *  The rendered in-flow width is additionally capped below (380px / 30vw)
+ *  so the composer keeps room; these bounds clamp the stored preference. */
 export const INTELLIGENCE_MIN_WIDTH = 320;
 export const INTELLIGENCE_MAX_WIDTH = 700;
 export const INTELLIGENCE_DEFAULT_WIDTH = 380;
@@ -259,7 +262,6 @@ export function IntelligencePanel({ keyEntries }: { keyEntries: KeyModelsEntry[]
       className="flex h-full flex-col overflow-hidden"
       style={isMobile ? { width: "100%" } : { width }}
     >
-          {/* Panel Header */}
           <div className="flex items-center justify-between border-b border-zinc-200 px-3.5 py-3 dark:border-zinc-800 bg-white/70 dark:bg-zinc-950/70">
             <div className="flex items-center gap-1.5">
               <Sparkles className="size-3.5 text-zinc-500" />
@@ -283,9 +285,7 @@ export function IntelligencePanel({ keyEntries }: { keyEntries: KeyModelsEntry[]
             </div>
           </div>
 
-          {/* Scrollable Content — starts with Current Conversation */}
           <div className="flex-1 overflow-y-auto p-3 space-y-3">
-            {/* 0. Selected model hero */}
             {model && (
               <section
                 aria-label="Selected model"
@@ -327,7 +327,6 @@ export function IntelligencePanel({ keyEntries }: { keyEntries: KeyModelsEntry[]
                 )}
               </section>
             )}
-            {/* 1. Current Conversation — top priority */}
             <Section title="Current Conversation" icon={Workflow} testid="intelligence-conversation">
               <div className="flex flex-col gap-1" data-testid="usage-summary">
                 <StatRow
@@ -359,7 +358,6 @@ export function IntelligencePanel({ keyEntries }: { keyEntries: KeyModelsEntry[]
                 ) : null}
               </div>
 
-              {/* By provider breakdown */}
               {(usage?.by_provider.length ?? 0) > 0 && (
                 <div className="mt-2 border-t border-zinc-100 pt-1.5 dark:border-zinc-800" data-testid="usage-by-provider">
                   <p className="text-[9px] font-semibold uppercase text-zinc-500 dark:text-zinc-400 mb-1">
@@ -376,7 +374,6 @@ export function IntelligencePanel({ keyEntries }: { keyEntries: KeyModelsEntry[]
                 </div>
               )}
 
-              {/* By model breakdown */}
               {(usage?.by_model.length ?? 0) > 0 && (
                 <div className="mt-2 border-t border-zinc-100 pt-1.5 dark:border-zinc-800" data-testid="usage-by-model">
                   <p className="text-[9px] font-semibold uppercase text-zinc-500 dark:text-zinc-400 mb-1">
@@ -394,7 +391,6 @@ export function IntelligencePanel({ keyEntries }: { keyEntries: KeyModelsEntry[]
               )}
             </Section>
 
-            {/* 2. Limits */}
             {model && (
               <Section title="Limits" icon={Layers} testid="intelligence-limits">
                 <div className="flex flex-col gap-0.5">
@@ -420,7 +416,6 @@ export function IntelligencePanel({ keyEntries }: { keyEntries: KeyModelsEntry[]
               </Section>
             )}
 
-            {/* 3. Pricing (/1M Tokens) */}
             {model && (
               <Section title="Pricing (/1M Tokens)" icon={Cpu} testid="intelligence-pricing">
                 <div className="flex flex-col gap-0.5 font-mono">
@@ -458,7 +453,6 @@ export function IntelligencePanel({ keyEntries }: { keyEntries: KeyModelsEntry[]
               </Section>
             )}
 
-            {/* 3b. Prompt Cache — capability + live cache metrics */}
             <Section
               title="Prompt Cache"
               icon={Database}
@@ -527,7 +521,6 @@ export function IntelligencePanel({ keyEntries }: { keyEntries: KeyModelsEntry[]
               </div>
             </Section>
 
-            {/* 4. Reasoning & Tooling — single home for capability info */}
             <Section
               title="Reasoning & Tooling"
               icon={Brain}
@@ -575,7 +568,6 @@ export function IntelligencePanel({ keyEntries }: { keyEntries: KeyModelsEntry[]
               </div>
             </Section>
 
-            {/* 5. Conversation Flow — last: the branch graph closes the panel. */}
             <Section title="Conversation Flow" icon={GitBranch} testid="intelligence-flow">
               <ConversationFlow conversationId={activeConversationId} />
             </Section>
@@ -644,7 +636,6 @@ export function IntelligencePanel({ keyEntries }: { keyEntries: KeyModelsEntry[]
       >
         {panelInner}
 
-        {/* Resizer Handle */}
         <div
           data-testid="intelligence-resizer"
           role="separator"

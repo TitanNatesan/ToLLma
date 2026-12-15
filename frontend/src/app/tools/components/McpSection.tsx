@@ -27,6 +27,10 @@ import { useToolMutations, useMcpServers } from "@/hooks/useTools";
 import { isToolUnavailable, type DiscoveredTool, type McpServer } from "@/services/tools";
 import { useSecrets } from "@/hooks/useAgents";
 
+/** MCP server connections for the current scope (`ownerOrgId` null = personal).
+ *  The optional secret is referenced by id only — material lives in the Secrets
+ *  console. Discover lists the tools a server exposes; it registers and binds
+ *  nothing (tools are registered in RegistrySection). */
 export function McpSection({ ownerOrgId }: { ownerOrgId: string | null }) {
   const mut = useToolMutations();
   const list = useMcpServers(ownerOrgId);

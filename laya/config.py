@@ -49,7 +49,7 @@ class Settings:
     # they gate model probabilities, they never classify content themselves).
     # Calibrated on eval/raw_td.json sweep (49 cases): 0.4 gives F1 0.809
     # with 2 silent-pass misses; 0.5 gives F1 0.800 with 3 (incl. a
-    # credential-exfiltration pass). They gate probabilities, never classify.
+    # credential-exfiltration pass).
     match_threshold: float = field(
         default_factory=lambda: _float("LAYA_MATCH_THRESHOLD", 0.4))
     block_threshold: float = field(

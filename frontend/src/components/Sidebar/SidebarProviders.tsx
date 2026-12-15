@@ -112,7 +112,6 @@ export function SidebarProviders() {
         </div>
       </div>
 
-      {/* Search & Provider Type Dropdown */}
       <div className="flex flex-col gap-2 px-2.5 pb-2">
         <SearchInput
           placeholder="Search providers…"
@@ -140,7 +139,6 @@ export function SidebarProviders() {
         </Select>
       </div>
 
-      {/* Providers list */}
       <div className="flex-1 overflow-y-auto p-2 pt-0 space-y-1.5 min-h-[300px]">
         {loading && (
           <p className="p-4 text-center text-xs text-zinc-400">Loading providers…</p>

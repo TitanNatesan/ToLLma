@@ -28,6 +28,9 @@ const TEXT_BLOCK_TYPES: [&str; 6] = [
     "tool_result",
 ];
 
+/// A client request translated into the unified provider-invoke shape.
+/// `raw` is the schema-normalized body that idempotency fingerprinting
+/// hashes; `media_options` is always a JSON object (never null).
 #[derive(Debug, Clone, Default)]
 pub struct TranslatedRequest {
     pub endpoint: String,
@@ -61,6 +64,9 @@ fn required_str(body: &serde_json::Map<String, Value>, key: &str) -> Result<Stri
     }
 }
 
+// Numeric fields accept JSON numbers and numeric strings; integer fields
+// truncate fractional numbers toward zero. Booleans are rejected with the
+// same message as other non-numeric values.
 fn optional_int(body: &serde_json::Map<String, Value>, key: &str) -> Result<Option<i64>, AppError> {
     match body.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -190,14 +196,15 @@ fn content_text(content: Option<&Value>, field: &str) -> Result<String, AppError
                         let block_type = block.get("type").and_then(|v| v.as_str());
                         match block_type {
                             Some("image_url") | Some("input_image") => {} // media parts
-                            // PARITY NOTES vs `_content_text` (comment only, no change):
-                            // (a) more permissive: `text`-or-`content` fallback keeps
-                            // untyped `{"content":"hi"}` blocks Python drops (it reads
-                            // `text` only); (b) stricter: the TEXT_BLOCK_TYPES gate
+                            // Parity with Python `_content_text` differs in both
+                            // directions: (a) more permissive — the
+                            // `text`-or-`content` fallback keeps untyped
+                            // `{"content":"hi"}` blocks Python drops (it reads
+                            // `text` only); (b) stricter — the TEXT_BLOCK_TYPES gate
                             // drops unknown typed blocks (`{"type":"foo","text":"hi"}`)
                             // that Python's else-branch keeps via `block.get("text")`.
-                            // Neither direction has a failing vector; tightening either
-                            // way would be a behavior change, so both stay as-is.
+                            // Neither direction has a failing vector; tightening
+                            // either way would be a behavior change, so both stay.
                             _ => {
                                 if let Some(Value::String(t)) =
                                     block.get("text").or_else(|| block.get("content"))
@@ -233,6 +240,9 @@ fn content_text(content: Option<&Value>, field: &str) -> Result<String, AppError
 
 /// `media_parts_from_openai` parity: data-URL images only. The full base64
 /// payload rides along; `MediaPart::fingerprint` derives kind/mime/len.
+/// Remote (non-`data:`) image URLs and malformed data URLs are silently
+/// dropped — this translator never fetches URLs. A data URL whose header
+/// carries no MIME type defaults to `image/png`.
 fn media_from_openai(content: Option<&Value>) -> Vec<MediaPart> {
     let mut out = vec![];
     if let Some(Value::Array(blocks)) = content {
@@ -334,8 +344,9 @@ pub fn from_openai_chat(payload: &Value) -> Result<TranslatedRequest, AppError> 
         tools: tool_list(body.get("tools"))?,
         tool_choice: body.get("tool_choice").cloned(),
         reasoning_level: reasoning_level(body)?,
-        // BUG-5: provider-runtime `media_options: dict` rejects explicit null with 422;
-        // emit {} when the public body carries no media options.
+        // Provider-runtime requires `media_options` to be a JSON object;
+        // an explicit null is rejected downstream with 422, so emit an
+        // empty object when the public body carries no media options.
         media_options: empty_obj(),
         raw: dump_raw(
             payload,
@@ -383,8 +394,8 @@ fn responses_item(item: &Value, index: usize) -> Result<Option<InvokeMessage>, A
         }
         _ => {}
     }
-    // Python `role = item.get("role") or "user"`: missing, null, and ""
-    // coerce to "user"; whitespace and non-empty-hostile values still 422.
+    // Python `role = item.get("role") or "user"`: a missing, null, or empty
+    // role coerces to "user"; a whitespace-only or non-string role is 422.
     // INTENTIONAL STRICTNESS (no oracle change): other falsy non-strings
     // (`0`/`False`/`[]`/`{}`) fall through Python's `or` to `"user"`, but
     // Rust 422s them like any non-string — a mistyped role is surfaced
@@ -473,8 +484,9 @@ pub fn from_responses(payload: &Value) -> Result<TranslatedRequest, AppError> {
         tools: tool_list(body.get("tools"))?,
         tool_choice: body.get("tool_choice").cloned(),
         reasoning_level: reasoning_level(body)?,
-        // BUG-5: provider-runtime `media_options: dict` rejects explicit null with 422;
-        // emit {} when the public body carries no media options.
+        // Provider-runtime requires `media_options` to be a JSON object;
+        // an explicit null is rejected downstream with 422, so emit an
+        // empty object when the public body carries no media options.
         media_options: empty_obj(),
         raw: dump_raw(
             payload,
@@ -507,6 +519,9 @@ fn anthropic_system(value: Option<&Value>) -> Result<Option<String>, AppError> {
     }
 }
 
+/// Extract a base64 image from an Anthropic `image` block. Sources that
+/// are not base64 (for example URL sources) return `None` and are not
+/// carried into the invoke request; a base64 source without data is a 422.
 fn anthropic_image(
     block: &serde_json::Map<String, Value>,
     field: &str,
@@ -578,6 +593,9 @@ fn anthropic_message(item: &Value, index: usize) -> Result<InvokeMessage, AppErr
                                 "tool_use_id": b.get("tool_use_id"),
                                 "content": b.get("content"),
                             }));
+                            // Carried both ways: verbatim in the `extra` tool
+                            // blocks above, and flattened to text here for
+                            // consumers that only read message text.
                             texts
                                 .push(content_text(b.get("content"), &format!("{field}.content"))?);
                         }
@@ -644,8 +662,9 @@ pub fn from_anthropic_messages(payload: &Value) -> Result<TranslatedRequest, App
         tools: tool_list(body.get("tools"))?,
         tool_choice: body.get("tool_choice").cloned(),
         reasoning_level: reasoning_level(body)?,
-        // BUG-5: provider-runtime `media_options: dict` rejects explicit null with 422;
-        // emit {} when the public body carries no media options.
+        // Provider-runtime requires `media_options` to be a JSON object;
+        // an explicit null is rejected downstream with 422, so emit an
+        // empty object when the public body carries no media options.
         media_options: empty_obj(),
         raw: dump_raw(
             payload,
@@ -735,7 +754,8 @@ mod tests {
     }
     #[test]
     fn translators_emit_dict_media_options_never_null() {
-        // BUG-5: provider-runtime `media_options: dict` 422s on explicit null.
+        // Provider-runtime rejects a null `media_options` with 422, so
+        // translators must emit a JSON object.
         for t in [
             from_openai_chat(&openai_body()).unwrap(),
             from_responses(&responses_body()).unwrap(),

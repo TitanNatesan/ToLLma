@@ -25,7 +25,7 @@ export const GATEWAY_BASE = "https://gateway.tollma.dev/v1";
 
 // --- VERIFIED product facts (from backend/ source of truth) ---
 
-/** Provider adapters implemented in services/gateway/adapters/. */
+/** Provider adapters implemented in backend/src/tollms/services/adapters/. */
 export const PROVIDERS = [
   {
     id: "openai",

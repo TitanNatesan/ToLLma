@@ -11,6 +11,7 @@ const OK_STATUSES = ["ok", "healthy", "valid", "active", "up", "ready", "complet
 const WARN_STATUSES = ["degraded", "warning", "unknown", "pending", "queued", "running", "starting"];
 const BAD_STATUSES = ["down", "error", "failed", "invalid", "cancelled", "unavailable", "unreachable"];
 
+/** Maps a backend status string to a display tone; unrecognized statuses render neutral. */
 export function statusTone(status: string): Tone {
   const value = status.toLowerCase();
   if (OK_STATUSES.includes(value)) return "ok";

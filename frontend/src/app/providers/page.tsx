@@ -217,7 +217,6 @@ function ProvidersPageInner() {
   const [deleteProviderTarget, setDeleteProviderTarget] = useState<Provider | null>(null);
   const [deleteModelTarget, setDeleteModelTarget] = useState<AIModel | null>(null);
 
-  // Determine active provider: either from store or first available provider
   const searchParams = useSearchParams();
   const router = useRouter();
   const pathname = usePathname();
@@ -336,7 +335,6 @@ function ProvidersPageInner() {
 
   return (
     <div className="flex h-full min-h-0 flex-1 overflow-hidden">
-      {/* Three-Panel Workspace: Center (Details) & Right (Models) */}
       <section
         className="flex min-w-0 flex-1 flex-col overflow-y-auto divide-zinc-200 xl:flex-row xl:overflow-hidden xl:divide-x dark:divide-zinc-800"
         aria-label="Provider details"
@@ -406,12 +404,10 @@ function ProvidersPageInner() {
           </div>
         ) : (
           <>
-            {/* Center Panel: Provider Details & Health */}
             <div
               className="flex w-full flex-col bg-white dark:bg-zinc-950 min-h-[300px] xl:w-2/5 xl:min-h-0 xl:overflow-y-auto"
               data-testid="provider-detail"
             >
-              {/* Header */}
               <div className="sticky top-0 z-10 border-b border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
@@ -538,9 +534,7 @@ function ProvidersPageInner() {
                 )}
               </div>
 
-              {/* Provider Details Card / Testing */}
               <div className="p-4 space-y-4">
-                {/* Credentials overview */}
                 <div className="rounded-lg border border-zinc-200 bg-zinc-50/50 p-3.5 dark:border-zinc-800 dark:bg-zinc-900/30">
                   <div className="flex items-center gap-2 mb-2">
                     <KeyRound className="size-3.5 text-zinc-500" />
@@ -608,7 +602,6 @@ function ProvidersPageInner() {
                     !canRead org case returns early above; personal path untouched). */}
                 {(!isOrg || canRead) && <ReliabilityCard key={selected.id} providerId={selected.id} />}
 
-                {/* Discovery statistics */}
                 <div
                   className="rounded-lg border border-zinc-200 bg-zinc-50/50 p-3.5 text-xs text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900/30 dark:text-zinc-400"
                   data-testid="discovery-stats"
@@ -651,7 +644,6 @@ function ProvidersPageInner() {
               </div>
             </div>
 
-            {/* Right side: Available (unregistered) + Registered panels */}
             {modelsQuery.error && !modelsQuery.isPending ? (
               <div className="flex flex-1 items-center justify-center bg-zinc-50/30 p-4 dark:bg-zinc-950/30">
                 <ErrorState
@@ -662,7 +654,6 @@ function ProvidersPageInner() {
               </div>
             ) : (
             <div className="flex flex-1 flex-col bg-zinc-50/30 dark:bg-zinc-950/30 min-h-[300px] xl:flex-row xl:overflow-hidden">
-              {/* LEFT: Available Models */}
               <div className="flex flex-1 flex-col border-b border-zinc-200 p-4 dark:border-zinc-800 xl:min-h-0 xl:overflow-y-auto xl:border-b-0 xl:border-r">
                 <div className={STICKY_FILTER_BAR}>
                 <div className="mb-2 flex items-center gap-2">
@@ -811,7 +802,6 @@ function ProvidersPageInner() {
                 </div>
               </div>
 
-              {/* RIGHT: Registered Models */}
               <div className="flex flex-1 flex-col p-4 xl:min-h-0 xl:overflow-y-auto">
                 <div className={STICKY_FILTER_BAR}>
                 <div className="mb-2 flex items-center gap-2">
@@ -832,7 +822,6 @@ function ProvidersPageInner() {
                 />
                 </div>
 
-                {/* Inline edit form (registered models only) */}
                 {(!isOrg || canManage) && showEditForm && editingModel && (
                   <div className="mt-3">
                     <ModelForm
@@ -993,7 +982,6 @@ function ProvidersPageInner() {
         )}
       </section>
 
-      {/* Model Detail Drawer (registered models) */}
       <ModelDetailDrawer
         model={drawerModel}
         provider={selected}
@@ -1007,7 +995,6 @@ function ProvidersPageInner() {
         }}
       />
 
-      {/* Register Model Drawer (available -> registered) */}
       {registerInfo && (
         <RegisterModelDrawer
           key={`${selected?.id}:${registerInfo.model_id}:${registerStep}`}
@@ -1027,7 +1014,6 @@ function ProvidersPageInner() {
         />
       )}
 
-      {/* Provider Wizard Modal (Add / Edit) */}
       {addProviderOpen && (
         <ProviderWizardModal
           key={editingProvider?.id ?? catalogPrefill?.slug ?? catalogPrefill?.family ?? "new"}
@@ -1054,7 +1040,6 @@ function ProvidersPageInner() {
         />
       )}
 
-      {/* Models.dev provider catalog browser */}
       {catalogOpen && (
         <CatalogBrowserDialog
           open={catalogOpen}

@@ -11,7 +11,7 @@
 //! - `store.rs:4-6` — `None` = unreadable (fail-open paths); never raise for
 //!   transport errors. Per-op enabled guards + `.ok()?`: `get` 210-216,
 //!   `getdel` 218-228, `incr_by` 229-251, `incr_many` 252-282, `read_many`
-//!   283-301, `set_nx` 316-330, `ping` 388-402.
+//!   296-314, `read_many_raw` 315-330, `set_nx` 316-330, `ping` 388-402.
 //! - `idempotency.rs:36-51` — shape/overlong keys 422 before any cache touch;
 //!   `:230` — `set_nx -> None` fails open (`Ok(None)`, execute without
 //!   dedup). `:176-187` missing/unparsable claim -> `Wait`; `:195-200`
@@ -21,8 +21,9 @@
 //!   post-call counter skips the overbudget trip; `:666-719` `check_request`
 //!   never raises. Explicit caps deny before any cache touch (`:259-265`,
 //!   `limits.rs:1558-1616` pins the disabled-proxy twin).
-//! - `live.rs:417-433` `ValkeyFallback` miss -> 503 `spend ledger
-//!   unreachable`; `:450-486` `check_pools` maps transport/non-2xx to `Err`
+//! - `live.rs` `ValkeyFallback`: transport outage -> 503 `spend ledger
+//!   unreachable`; missing counter -> zero; corrupt counter -> 503.
+//!   `check_pools` maps transport/non-2xx to `Err`
 //!   503 (fail-open lives at the caller, `routes.rs:640-656`, via
 //!   `PoolVerdict::default()` = no breach).
 //! - `routes.rs:626-633` spend-gateway `Err` -> 503; `:686-701` broker
@@ -147,6 +148,12 @@ async fn refused_valkey_reads_fail_open_and_writes_are_noops() {
     .is_none());
     assert!(
         tokio::time::timeout(OUTAGE_BUDGET, dead.read_many(&["vf:k".into()]))
+            .await
+            .expect("refused Valkey must fail fast")
+            .is_none()
+    );
+    assert!(
+        tokio::time::timeout(OUTAGE_BUDGET, dead.read_many_raw(&["vf:k".into()]))
             .await
             .expect("refused Valkey must fail fast")
             .is_none()
@@ -282,9 +289,10 @@ async fn pool_check_transport_failure_is_err_503_and_default_is_no_breach() {
 }
 
 #[tokio::test]
-async fn spend_valkey_fallback_miss_is_503() {
-    // `live.rs:417-433`: lifetime-counter miss -> 503, never a silent zero
-    // (which would over-deny windowed caps without evidence).
+async fn spend_valkey_fallback_outage_is_503() {
+    // `live.rs`: refused Valkey (transport unavailable) -> 503, never a
+    // silent zero. A missing counter on a reachable store is zero instead
+    // (pinned by `fallback_spend_missing_counter_is_zero` in `live.rs`).
     let p = ports_with("http://catalog", refused());
     let ctx = ctx_with(KeyPolicy::default());
     let err = tokio::time::timeout(OUTAGE_BUDGET, p.spend_since(&ctx, "req-spend-1", Some(500)))
@@ -326,6 +334,11 @@ async fn hung_valkey_blocks_raw_ops_until_caller_bound_fires() {
     );
     assert!(
         tokio::time::timeout(HUNG_OP_BUDGET, hang.read_many(&["vf:hang".into()]))
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(HUNG_OP_BUDGET, hang.read_many_raw(&["vf:hang".into()]))
             .await
             .is_err()
     );

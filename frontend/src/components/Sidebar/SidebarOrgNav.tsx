@@ -40,13 +40,9 @@ interface Item {
   icon: LucideIcon;
 }
 
-/** Org navigation: always-visible flat list rendered INSTEAD OF the personal
- * nav when an org is selected (never alongside it, never a separate
- * sidebar). Unified pages (Providers, API Keys, Analytics, API Docs) are
- * included here and render org-scoped data via the shared pages; the
- * remaining items are org-only and link to the org dashboard sections.
- * Unified items always show (their pages gate content); org-only items are
- * filtered by the viewer's effective permissions. */
+/* Nav items in display order. Unified pages resolve via UNIFIED_HREF
+ * below; org-only items link to dashboard sections. The filtering and
+ * active-state rules are documented on SidebarOrgNav below. */
 const ITEMS: Item[] = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
   { id: "chat", label: "Chat", icon: MessageSquare },
@@ -114,6 +110,8 @@ export function useOrgNavItems(orgId: string): OrgNavEntry[] {
 
   let visible = ITEMS;
   if (detail.isError) {
+    // Permissions are unknown on load failure: fail closed to Overview
+    // only rather than showing every always-visible section.
     visible = ITEMS.filter((item) => item.id === "overview");
   } else if (detail.data) {
     // Gated items mirror the same can() checks the dashboard page content
@@ -170,7 +168,8 @@ export function useOrgNavItems(orgId: string): OrgNavEntry[] {
 
 /** Org navigation: always-visible flat list rendered INSTEAD OF the personal
  * nav when an org is selected (never alongside it, never a separate
- * sidebar). Unified pages (Providers, API Keys, Analytics, API Docs, Chat)
+ * sidebar). Unified pages (Chat, Providers, Guardrails, Prompts, Knowledge, Memory,
+ * Evals, Traces, Prompt Logs, API Keys, Analytics, API Docs)
  * are included here and render org-scoped data via the shared pages; the
  * remaining items are org-only and link to the org dashboard sections.
  * Unified items always show (their pages gate content); org-only items are

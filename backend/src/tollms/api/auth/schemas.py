@@ -55,6 +55,18 @@ class AuthResponse(BaseModel):
     debug_verification_token: str | None = None
 
 
+class SignupAccepted(BaseModel):
+    """Generic signup acceptance carrying no session or token fields.
+
+    Returned when the email is already registered (and for every prod
+    signup) so the response cannot reveal whether the account existed.
+    """
+
+    accepted: bool = True
+    verification_sent: bool = True
+    message: str = "If this email can be used, a verification link has been sent."
+
+
 class VerifyResponse(BaseModel):
     user: UserRead
     message: str = "email verified"

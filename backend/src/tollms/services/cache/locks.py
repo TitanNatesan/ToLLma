@@ -60,6 +60,8 @@ async def release(name: str, token: str) -> bool:
             released = await client.eval(_RELEASE_LUA, 1, name, token)
         except Exception:
             # Clients without Lua (some fakes): compare-and-delete fallback.
+            # Non-atomic (TOCTOU between GET and DEL) — acceptable only
+            # because real clients always take the Lua path above.
             current = await client.get(name)
             released = 0
             if current == token:

@@ -1,12 +1,12 @@
 """Privacy domain: consent records, retention policies, DSR workflow.
 
-Wave 2 (Agent B). Conventions follow models/guardrail.py: str-enums with
-plain String columns, UUID PKs via TimestampedModel, SoftDeleteMixin on
-business tables. No back_populates into User/Organization (shared files owned
-by the orchestrator — unidirectional relationships like MessageVersion).
+Conventions follow models/guardrail.py: str-enums with plain String
+columns, UUID PKs via TimestampedModel, SoftDeleteMixin on business
+tables. No back_populates into User/Organization — unidirectional
+relationships like MessageVersion, so shared model files stay untouched.
 
-Interface freeze refs: F4 (consent enum), F5 (DSR state machine), F9
-(retention precedence).
+Frozen interfaces: consent enum values, the DSR state machine, and
+retention precedence are contracts other modules code against.
 """
 
 import enum
@@ -31,12 +31,12 @@ from tollms.db.base import SoftDeleteMixin, TimestampedModel
 
 
 class ConsentCategory(str, enum.Enum):
-    """F4 frozen enum. Lowercase strings — the B -> E interface."""
+    """Frozen consent categories (lowercase values are the stored contract)."""
 
     FUNCTIONAL = "functional"  # required, non-withdrawable
     ANALYTICS = "analytics"
     PROMPT_LOGGING = "prompt_logging"
-    MARKETING = "marketing"  # reserved, no writers in Wave 2
+    MARKETING = "marketing"  # reserved (no writers yet)
     THIRD_PARTY_SHARING = "third_party_sharing"  # reserved, needs DPA text
 
 
@@ -47,7 +47,7 @@ class ConsentStatus(str, enum.Enum):
 
 class ConsentRecord(SoftDeleteMixin, TimestampedModel):
     """One row per (user, category) choice. In-place upsert: withdrawing or
-    re-granting updates the live row (no history table in Wave 2)."""
+    re-granting updates the live row (no history table)."""
 
     __tablename__ = "consent_records"
     __table_args__ = (
@@ -137,7 +137,7 @@ class RetentionPolicy(SoftDeleteMixin, TimestampedModel):
 
 
 class DSRType(str, enum.Enum):
-    """F5 frozen request types."""
+    """Frozen request types."""
 
     ACCESS = "access"
     CORRECTION = "correction"
@@ -147,7 +147,7 @@ class DSRType(str, enum.Enum):
 
 
 class DSRStatus(str, enum.Enum):
-    """F5 frozen states. Terminal: fulfilled | partially_fulfilled | rejected."""
+    """Frozen states. Terminal: fulfilled | partially_fulfilled | rejected."""
 
     SUBMITTED = "submitted"
     UNDER_REVIEW = "under_review"

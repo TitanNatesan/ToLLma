@@ -1,12 +1,17 @@
-"""Document-extractor interface + Qwen-VL-OCR default adapter (3.9).
+"""Document-extractor interface + local/third-party adapters.
 
 The interface is provider-neutral: ``metadata`` (capability flags),
 ``extract`` (bytes/pages → :class:`ExtractionResult`), ``health`` (never
-raises). The recommended default speaks to a Qwen-VL-OCR deployment through
-an OpenAI-compatible chat-completions endpoint with image input, returning
-structured JSON that is parsed into the normalized schema. All connection
-details (base_url/model/credentials) come from operator config — nothing is
-hardcoded — and OCR provider config stays independent from embedding config.
+raises). The default adapter is the in-process local PaddleOCR extractor
+(``paddleocr-local``, PP-OCRv5 mobile det+rec on CPU; see
+``PaddleOCRExtractor`` below and ``ocr.engine.defaults``). The Qwen-VL-OCR
+adapter speaks to an operator-configured deployment through an
+OpenAI-compatible chat-completions endpoint with image input, returning
+structured JSON that is parsed into the normalized schema; it is selected
+only by explicit operator config (``OCR_ADAPTER_KIND=qwen-vl-ocr``), never
+as a silent fallback. All connection details (base_url/model/credentials)
+come from operator config — nothing is hardcoded — and OCR provider config
+stays independent from embedding config.
 """
 
 from __future__ import annotations
@@ -107,12 +112,14 @@ def validate_ocr_capability(supports_ocr_extraction: bool | None, model: str) ->
 
 
 class QwenVLOCRExtractor(DocumentExtractor):
-    """Recommended default OCR adapter (Qwen-VL-OCR via chat-completions).
+    """Third-party OCR adapter (Qwen-VL-OCR via chat-completions).
 
-    Sends each page image + :data:`EXTRACTION_PROMPT` to
-    ``{base_url}/chat/completions`` (OpenAI-compatible vision shape) and
-    parses the JSON answer into :class:`ExtractionResult`. Config keys are
-    independent from embedding config (``OCR_*`` env, never ``EMBD_*``).
+    Explicit operator configuration only (``OCR_ADAPTER_KIND=qwen-vl-ocr``);
+    the default adapter is the local PaddleOCR extractor. Sends each page
+    image + :data:`EXTRACTION_PROMPT` to ``{base_url}/chat/completions``
+    (OpenAI-compatible vision shape) and parses the JSON answer into
+    :class:`ExtractionResult`. Config keys are independent from embedding
+    config (``OCR_*`` env, never ``EMBD_*``).
     """
 
     def __init__(

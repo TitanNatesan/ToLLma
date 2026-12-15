@@ -28,6 +28,11 @@ def list_logs(
     limit: int = 50,
     offset: int = 0,
 ) -> RequestLogPage:
+    """One user's request-log page (newest first).
+
+    ``user_id=None`` does not widen scope: it selects rows whose
+    user_id IS NULL. Offset is capped at 5000 (deep offsets are
+    disproportionately expensive); limit is clamped to 1..200."""
     offset = min(max(offset, 0), 5000)
     limit = min(max(limit, 1), 200)
     filters = [

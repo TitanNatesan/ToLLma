@@ -157,6 +157,7 @@ async def record_post(
 
 
 def _may_block_output(policy, allow_block: bool) -> bool:
+    """True only when the caller buffered output AND the policy may withhold it."""
     return bool(allow_block and (policy.delivery_mode or "") == "buffer_then_inspect")
 
 
@@ -166,6 +167,9 @@ def _aftermath(db: Session, policy, result: dict[str, Any], action: str, *,
                generation_id: uuid.UUID | None,
                input_excerpt: str | None = None,
                output_excerpt: str | None = None) -> None:
+    """Post-evaluation fan-out: metric event, trigger row (when the policy
+    logs), trigger notification, and one-shot recovery notice after a
+    failure episode. Every step is guarded — callers stay fail-open."""
     from tollms.services.guardrails import deterministic as det_engine
     from tollms.services.observability.events import emit, incr_counter
 
@@ -238,6 +242,7 @@ def _write_trigger(db: Session, policy, result: dict[str, Any], action: str, *,
                    generation_id: uuid.UUID | None,
                    input_excerpt: str | None = None,
                    output_excerpt: str | None = None) -> Any:
+    """Write + commit one GuardrailTrigger row; returns it for stamping."""
     from tollms.models.guardrail import GuardrailTrigger
 
     workspace = "organization" if (org_id is not None or policy.org_id is not None) else "personal"
@@ -413,6 +418,8 @@ def _bridge_fail_closed(db: Session, kw: dict[str, Any]) -> None:
 
 
 def record_post_sync(*args: Any, timeout_s: float = 12.0, **kwargs: Any) -> str:
+    """Sync post hook. Bridge/worker failures fail open to ``"allowed"``
+    (post is audit-only; delivery already happened)."""
     db, rest, kw = _split_db(args, kwargs)
     try:
         result = _run_isolated(lambda fresh: record_post(fresh, *rest, **kw), db, timeout_s)

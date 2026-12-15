@@ -1,6 +1,8 @@
 # Inter-Service Contracts — S1 Python decomposition (S1-01)
 
-Branch `rust-dev`. Status: contract-first definitions; no code implements them yet.
+> **Status note (current tree):** this file is retained as the active field-level contract design record referenced by project rules and source comments. Several originally proposed elements are now implemented: the credential broker (`POST /internal/v1/credential-mint|resolve|redeem`, `vault:s3-cred:*` confidential refs redeemed by `provider-runtime`) and spend/budget/ledger/model-entry seams are live and exercised by tests; section §17/§18 proposal wording below is historical and superseded by implementation (generation lifecycle remains partially Python-owned). Authoritative schemas/fixtures remain `docs/migration/contracts/*.schema.json`; current implementation/guide is `docs/design/api/internal-api-contracts.md`. Scope/versioning/header rules in §§1–3 remain normative.
+
+Original header (historical): Branch `rust-dev`. Status: contract-first definitions; no code implements them yet.
 Schemas: `docs/migration/contracts/*.schema.json` (draft 2020-12), generated from the
 existing classes via `TypeAdapter(...).json_schema()` — exact commands in §16.
 Fixtures: `docs/migration/contracts/fixtures/*.json` (valid + edge per streaming-relevant contract).

@@ -1,3 +1,7 @@
+# Pinned with `=` and built `--locked` (see Dockerfile): dependency changes
+# must be deliberate and reproducible offline; Cargo.lock is the record.
+# `preserve_order` below is load-bearing: serde_json::Value maps keep
+# insertion order on paths whose byte order is compared to the Python edge.
 [workspace]
 members = ["."]
 resolver = "2"

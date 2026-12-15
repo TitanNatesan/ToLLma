@@ -1,7 +1,7 @@
-"""Thin re-export shim (transition compat).
+"""Thin re-export shim.
 
-Canonical home is ``tollms.services.orgs.membership`` (services as source
-per PY-01 direction; this facade re-exports to avoid two truths). No logic
+Canonical home is ``tollms.services.orgs.membership``; this facade
+re-exports those names so existing importers keep working. No logic
 lives here.
 """
 

@@ -163,7 +163,7 @@ def _parse_chat_sse(payload: str) -> tuple[str, str, dict, list, str | None]:
             })
         finish_reason = choice.get("finish_reason")
     except (KeyError, IndexError, TypeError):
-        pass
+        pass  # malformed/choice-less payload: text stays empty; the usage read below still applies
     return text, reasoning, data.get("usage") or {}, tool_deltas, finish_reason
 
 

@@ -153,6 +153,8 @@ export function ModelForm({
       const str = (v: unknown, fallback = "") =>
         v === null || v === undefined ? fallback : String(v);
       setForm((f) => {
+        // A specialized (non-chat) primary endpoint is never downgraded to
+        // chat_completions by a repository import suggesting chat.
         const isSpecialized = f.primary_endpoint !== "chat_completions";
         const repoEndpoint =
           endpointWireFromLegacy(str(suggested.primary_endpoint)) ??

@@ -47,7 +47,6 @@ export function applyGlassTheme(input: GlassConfig): void {
   root.classList.toggle("dark", c.appearance !== "light");
   root.classList.remove("black");
 
-  // Dark IS the deep-black palette (former separate "black" mode merged in).
   const rgb = c.appearance === "light" ? "255 255 255" : "0 0 0";
   // Transparency is literal: 100% means 98% see-through (alpha 0.02), 0%
   // means fully opaque. Accent-tinted washes keep their own alpha — this

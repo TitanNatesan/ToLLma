@@ -75,6 +75,8 @@ def detect_providers_from_url(base_url: str | None) -> tuple[str, ...]:
 
 
 def _repository_version(db: Session) -> str | None:
+    """Latest sync-run id as the repository version pin (None on lookup
+    failure or when no sync has run yet)."""
     try:
         last = stats(db)["last_sync"]
         return str(last["id"]) if last else None
@@ -98,6 +100,8 @@ FIXED_ENDPOINT_PROVIDERS = frozenset({"ANTHROPIC_MESSAGES", "GEMINI", "VERTEX_AI
 
 
 def _fallback_suggested(model_id: str, provider_type: str | None) -> dict[str, Any]:
+    """Zero-price fallback payload for unmatched models (user-editable at
+    registration); endpoint follows the provider family's default."""
     endpoint = PROVIDER_DEFAULT_ENDPOINTS.get((provider_type or "").upper()) or "chat_completions"
     return {
         **FALLBACK_SUGGESTED,

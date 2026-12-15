@@ -473,6 +473,9 @@ function TeamDetailBody({ orgId, team, members, sets, perms, labels, isRoot, myP
     () => (isRoot ? sets : sets.filter((s) => s.permissions.every((c) => mine.has(c)))),
     [isRoot, sets, mine],
   );
+  // No team-scoped audit query exists: the drawer filters the org audit log
+  // client-side by team id/name substring over action + target JSON, so rows
+  // can over-match when one team's name contains another's.
   const activity = useMemo(() => {
     if (!canReadAudit || !audit.data) return null;
     const needle = [team.id, team.name.toLowerCase()];

@@ -94,6 +94,8 @@ def _resolve_model(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID | None,
 
 
 def _decode_cursor(cursor: str | None):
+    """Decode a list/export cursor (``<created_at>|<row_id>``, urlsafe
+    base64). Empty/None means first page; anything malformed is a 422."""
     if not cursor:
         return None
     try:
@@ -522,8 +524,8 @@ def export_logs(db: Session, caller_id: uuid.UUID, *,
     """Server-side cursor-paged metadata export (bodies never leave the vault).
 
     Scope: personal rows for the owner; org rows require BOTH
-    PromptLogs.Read and Analytics.Export (the latter implies the former per
-    the plan — both are enforced here explicitly). Each call writes one
+    PromptLogs.Read and Analytics.Export (both checked explicitly here;
+    neither is assumed to imply the other). Each call writes one
     ExportEvent(dataset='prompt_logs') with org/personal attribution in
     detail. Returns (content, media_type, next_cursor, item_count); the
     router serves content as an attachment with X-Next-Cursor when set.

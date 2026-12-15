@@ -19,7 +19,7 @@ export function consentQueryKey() {
   return ["trust", "privacy", "consents"] as const;
 }
 
-/** F4 consent toggles. Functional is shown locked; everything else writes through. */
+/** Consent toggles. Functional is shown locked; everything else writes through. */
 export function PrivacyConsentsSection() {
   const queryClient = useQueryClient();
   const consents = useQuery({ queryKey: consentQueryKey(), queryFn: listConsents, retry: false });

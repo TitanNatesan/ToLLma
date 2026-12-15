@@ -1,4 +1,5 @@
-"""Privacy request/response models. Enums imported from models, never ORM classes."""
+"""Privacy request/response models (plain DTOs; enum values come from
+``tollms.models.privacy``)."""
 
 import uuid
 from datetime import datetime
@@ -30,7 +31,8 @@ DSRStatusLiteral = Literal[
     "rejected",
 ]
 
-# Keep Literal unions in sync with the frozen model enums (F4/F5).
+# Keep these Literal unions equal to the model enum values; the asserts
+# below fail at import time if the two drift apart.
 assert set(ConsentCategoryLiteral.__args__) == {c.value for c in ConsentCategory}
 assert set(DSRTypeLiteral.__args__) == {t.value for t in DSRType}
 assert set(DSRStatusLiteral.__args__) == {s.value for s in DSRStatus}

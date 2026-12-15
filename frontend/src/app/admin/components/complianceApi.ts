@@ -1,9 +1,10 @@
 "use client";
 
 /**
- * Admin compliance data layer (Agent E, Wave 3; ADMIN_UI_SPEC.md §2).
- * Page-local: query keys are the F contract (do not rename without F).
- * Report PII appears on detail reads only, behind the page's isAdmin gate.
+ * Admin compliance data layer (spec: docs/compliance/operations/ADMIN_UI_SPEC.md §2).
+ * Page-local: the query keys below are shared with the section components'
+ * invalidations — rename them only together. Report PII appears on detail
+ * reads only, behind the page's isAdmin gate.
  */
 
 import { ApiError, apiUrl } from "@/services/api";
@@ -33,7 +34,6 @@ async function adminWrite<T>(method: "POST" | "PATCH", path: string, body: unkno
     try {
       data = JSON.parse(text);
     } catch {
-      // not JSON
     }
     throw new ApiError(res.status, res.statusText, data, `${method} ${path} -> ${res.status}`);
   }
@@ -44,7 +44,7 @@ const BASE = "/api/admin/compliance";
 
 export type CaseQueue = "incidents" | "legal-requests" | "vuln-reports" | "complaints";
 
-/** Server status enums (ADMIN_UI_SPEC.md §2) — display formatting is local. */
+/** Server status enums (docs/compliance/operations/ADMIN_UI_SPEC.md §2) — display formatting is local. */
 export const CASE_STATUSES: Record<CaseQueue | "abuse-reviews", string[]> = {
   incidents: ["open", "triaged", "mitigating", "resolved", "closed", "duplicate"],
   "legal-requests": ["received", "verifying", "validated", "in_review", "fulfilled", "rejected", "closed"],

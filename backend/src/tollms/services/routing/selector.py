@@ -69,6 +69,9 @@ def _allowed(entry_list: list[AllowEntry], provider_id: str, model_id: str) -> b
 
 
 def _rank_key(strategy: str, model: CatalogModel) -> tuple:
+    """Ascending sort key per strategy, always ending in the
+    (model_id, provider_id) total tie-break: cost = cheapest total price,
+    quality = widest context, latency = narrowest context (static proxy)."""
     price = (model.input_price or Decimal("0")) + (model.output_price or Decimal("0"))
     window = model.context_window or 0
     tie = (model.model_id, model.provider_id)

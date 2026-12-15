@@ -186,7 +186,6 @@ export function DetailPanel({
             )}
             data-testid={testId}
           >
-            {/* Header */}
             <div className="flex items-center justify-between border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
               <div className="flex flex-col gap-0.5 truncate pr-2">
                 <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
@@ -211,7 +210,6 @@ export function DetailPanel({
               </div>
             </div>
 
-            {/* Content */}
             <div className="flex-1 overflow-y-auto p-4">{children}</div>
 
             {footer && (

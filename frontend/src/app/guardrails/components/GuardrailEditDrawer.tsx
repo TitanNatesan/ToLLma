@@ -9,12 +9,15 @@ import { useGuardrailMutations } from "@/hooks/useGuardrails";
 import { GuardrailFormDialog } from "./GuardrailFormDialog";
 import { evaluatorSummary, scopeSummary } from "./policyLogic";
 
-/** Evaluator types with independently stored API credentials (jev pattern). */
+/** Evaluator types whose API credentials are stored per evaluator row.
+ * Only openai_moderation rows expose credential rotation in the drawer. */
 const CREDENTIAL_EVALUATORS = new Set(["jev", "openai_moderation"]);
 
 /**
  * View + test drawer for a saved policy. Editing reuses the wizard dialog;
- * testing posts content to `/{id}/test` (saved policies only).
+ * testing posts content to `/{id}/test` (saved policies only). Credential
+ * rotation for openai_moderation evaluators lives here too: validate first,
+ * then save (the server re-validates before persisting).
  */
 export function GuardrailEditDrawer({
   policy,

@@ -18,7 +18,7 @@ interface DataTableProps<T> {
   rows: T[];
   rowKey: (row: T) => string;
   emptyMessage?: string;
-  /** Compact density (tighter padding); defaults to the message when unset. */
+  /** Empty-state text override; falls back to `emptyMessage` when unset. */
   emptyLabel?: string;
   testId?: string;
   /** Row activation (details drawer, etc). Adds hover + pointer affordance,

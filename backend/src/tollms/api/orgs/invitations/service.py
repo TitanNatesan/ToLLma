@@ -98,6 +98,12 @@ def _send_invite_email(to: str, org_name: str, inviter: str, token: str) -> None
 
 def invite_user(db: Session, inviter_id: uuid.UUID, org_id: uuid.UUID, *,
                 email: str, set_ids: list[uuid.UUID]) -> InvitationRead:
+    """Invite one address to an org (``Members.Invite``; a root granter
+    may grant the full permission catalog). The invitation token is a
+    single-use secret with a 7-day expiry. The email send is
+    best-effort: a failure is logged after the flush and never blocks
+    creation, the audit row, or the commit.
+    """
     org, mem = _member_org(db, org_id, inviter_id)
     granter = _require_perm(db, org, mem, inviter_id, "Members.Invite")
     email = email.strip().lower()
@@ -247,6 +253,14 @@ def my_invitations(db: Session, user_id: uuid.UUID) -> list[InvitationRead]:
 
 
 def _load_token(db: Session, token: str) -> Invitation:
+    """Authenticated by-token load (accept/reject for a signed-in user).
+
+    Unlike the public gate below (``_load_public_invitation``, identical
+    404 for every bad token), this distinguishes status/expiry in its
+    errors because the caller must still prove the token by matching
+    the invitation email. An expired pending row is flipped to EXPIRED
+    and audited before raising.
+    """
     inv = db.execute(
         select(Invitation).where(Invitation.token == token, Invitation.is_deleted.is_(False))
     ).scalars().first()

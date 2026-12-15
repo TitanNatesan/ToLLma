@@ -126,6 +126,10 @@ def create_set(db: Session, user_id: uuid.UUID, org_id: uuid.UUID, *, name: str,
 
 def update_set(db: Session, user_id: uuid.UUID, org_id: uuid.UUID, set_id: uuid.UUID, *,
                name: str | None, description: str | None, permissions: list[str] | None) -> PermissionSetRead:
+    """Partial update: None fields are left unchanged, while
+    ``permissions=[]`` clears every code. System sets are immutable —
+    clone them instead; any new codes must be grantable by the caller.
+    """
     org, mem = _member_org(db, org_id, user_id)
     granter = _require_perm(db, org, mem, user_id, "PermissionSets.Update")
     row = db.get(PermissionSet, set_id)
@@ -182,6 +186,11 @@ def delete_set(db: Session, user_id: uuid.UUID, org_id: uuid.UUID, set_id: uuid.
 
 
 def clone_set(db: Session, user_id: uuid.UUID, org_id: uuid.UUID, set_id: uuid.UUID, *, name: str) -> PermissionSetRead:
+    """Clone into a new org-owned set under ``name``, copying the source
+    set's codes (system sets included). The request body contributes
+    only the name: its description/permissions are ignored and the
+    clone's description is generated from the source name.
+    """
     org, mem = _member_org(db, org_id, user_id)
     granter = _require_perm(db, org, mem, user_id, "PermissionSets.Create")
     src = db.get(PermissionSet, set_id)

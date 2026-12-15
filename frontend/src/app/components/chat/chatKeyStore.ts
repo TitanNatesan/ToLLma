@@ -11,8 +11,12 @@ import type { ChatKeyProblem } from "@/types";
  */
 interface ChatKeyState {
   keyId: string | null;
-  /** Latest gateway key denial awaiting re-selection (null once resolved). */
+  /** Latest gateway key denial awaiting re-selection (null once resolved).
+   *  Not persisted (see partialize below): a denial is transient runtime
+   *  state, so a reload starts clean and the composer re-validates the
+   *  selected key against the fetched key list. */
   problem: ChatKeyProblem | null;
+  /** Wall-clock timestamp (ms) when the current problem was flagged. */
   problemAt: number | null;
 
   /** Selecting a key resolves any outstanding problem (explicit choice). */
@@ -34,6 +38,7 @@ export const useChatKeyStore = create<ChatKeyState>()(
     }),
     {
       name: "tollma-chat-key",
+      // Only the selection persists; problem/problemAt stay transient.
       partialize: (s) => ({ keyId: s.keyId }),
     },
   ),

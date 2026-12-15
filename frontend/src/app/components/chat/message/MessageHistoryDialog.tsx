@@ -13,7 +13,9 @@ export interface MessageHistoryDialogProps {
   messageId: string | null;
 }
 
-/** Version timeline with a line diff against the selected version. */
+/** Version timeline with a line diff against the selected version.
+ *  With no explicit comparison target, the diff base defaults to the
+ *  previous version (the version before the current one). */
 export function MessageHistoryDialog({ open, onOpenChange, messageId }: MessageHistoryDialogProps) {
   const { data, isLoading } = useMessageHistory(open ? messageId : null);
   const [compareTo, setCompareTo] = useState<number | null>(null);

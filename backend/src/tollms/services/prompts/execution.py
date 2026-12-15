@@ -28,8 +28,8 @@ from tollms.services.agents.membership import member_org_ids
 from tollms.services.orgs.guards import member_org as _member_org
 
 GRANT_RANK = {"viewer": 1, "runner": 1, "editor": 2}
-# Mirrors tollms.api.agents.service.GRANT_RANK (kept in sync; follow-up:
-# canonicalize the rank map in one home).
+# Duplicated by value in tollms.api.agents.service.GRANT_RANK: services
+# cannot import api, so both maps must be kept in sync by hand.
 
 
 def _user_team_ids(db: Session, user_id: uuid.UUID) -> list[uuid.UUID]:
@@ -60,6 +60,8 @@ def _user_grant(db: Session, agent: Agent, user_id: uuid.UUID) -> AgentGrant | N
 
 
 def _scope_check_agent(db: Session, agent: Agent, user_id: uuid.UUID) -> None:
+    """Visibility gate in order: personal owner, ACTIVE org member (org
+    agents), direct/team grant, then org-wide visibility — else 404."""
     if agent.owner_user_id is not None:
         if agent.owner_user_id == user_id:
             return

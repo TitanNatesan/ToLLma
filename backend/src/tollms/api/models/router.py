@@ -11,6 +11,8 @@ from tollms.models.user import User
 from tollms.api.models import service
 from tollms.api.models.schemas import ModelCreate, ModelRead, ModelUpdate, read_model
 
+# Personal registry surface only: every endpoint passes personal_only=True
+# (org-owned providers/models are managed through the org flow and 404 here).
 router = APIRouter(prefix="/api/v1/models", tags=["models"])
 
 

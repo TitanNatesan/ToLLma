@@ -18,6 +18,8 @@ export function EndpointDonut({ summary }: { summary: ApiKeyAnalyticsSummary }) 
         row.share !== null && row.share !== undefined
           ? `${sharePct(row.share, 0)} share`
           : undefined,
+      // Chat takes its fixed color and does not consume a palette slot, so
+      // gateway endpoint colors stay stable when chat traffic appears.
       color: row.endpoint === CHAT_ENDPOINT ? CHAT_ENDPOINT_COLOR : chartColor(gateway++),
     }));
   }, [summary.endpoints]);

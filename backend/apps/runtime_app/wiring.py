@@ -1,6 +1,6 @@
 """provider-runtime request wiring. No adapter logic lives here — only assembly.
 
-Canonical modules owned here (verbatim copies of the gateway originals):
+Delegates to the canonical shared modules:
 - ``tollms.services.adapters.factory.build_adapter`` (routing + family timeouts)
 - ``tollms.services.adapters.dispatch.call_endpoint`` (non-streaming, breaker+retry)
 - ``tollms.services.adapters.unified / adapters.base`` (ChatMessage/MediaPart shapes,
@@ -10,11 +10,8 @@ Canonical modules owned here (verbatim copies of the gateway originals):
 - ``core.exceptions.classify_provider_failure`` (error taxonomy)
 - ``services.provider_health.sanitize_validation_message`` (probe scrub)
 
-CUTOVER Phase 1 landed: ``services/gateway/adapters/**`` + ``factory.py`` +
-``dispatch.py`` copied verbatim with gateway-internal imports rewritten to this
-package (plus ``caching.py``/``unified.py`` closure); the gateway originals stay
-until Phase 3 deletes them after review. ``translators.py`` stays gateway-side
-(public payloads never reach runtime) and ``provider_health`` stays shared.
+Public payloads never reach runtime (``translators.py`` stays gateway-side)
+and ``provider_health`` stays shared.
 """
 
 from __future__ import annotations

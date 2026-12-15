@@ -26,6 +26,8 @@ class Resolved:
 
 
 def _active_org_ids(db: Session, user_id: uuid.UUID) -> set[uuid.UUID]:
+    """Org ids with live ACTIVE membership. DB errors fail to the empty set
+    (callers then resolve personal scope only)."""
     from tollms.models.organization import Membership, MembershipState
 
     try:
@@ -96,6 +98,9 @@ def resolve_key_guardrail_state(
 
 
 def _applies(assignment: GuardrailAssignment, *, provider_id, model_id, api_key_id, source: str) -> bool:
+    """One assignment vs one call: source gate, then scope match — global
+    always, provider (unset id = wildcard), or exact key. Unknown scopes
+    never apply."""
     if source == "internal" and not assignment.applies_internal:
         return False
     if source == "external" and not assignment.applies_external:
@@ -185,7 +190,7 @@ def resolve_applicable(
     deciding: GuardrailPolicy | None = None
     if blocking:
         # Org mandatory-wins: the highest-severity blocking policy decides and
-        # no allow from another policy can override it (enforced in check_pre
-        # by evaluating blocks before anything else).
+        # no allow from another policy can override it (check_pre raises on
+        # any block it collected; an allow never cancels a block).
         deciding = max(blocking, key=lambda p: _SEVERITY_RANK.get(p.severity or "medium", 1))
     return Resolved(applied=out, deciding=deciding)

@@ -26,10 +26,10 @@ export interface SharedConfirmDialogProps {
 /**
  * Single shared danger/confirm dialog. Never a browser alert.
  *
- * Superset of the two page-level duplicates it replaces: inline error +
- * busy state, destructive guard icon, close blocked while working, and
- * auto-close on successful confirm (callers that already close themselves
- * in `onConfirm` are unaffected — the extra `onClose` is idempotent).
+ * Carries the shared contract: inline error + busy state, destructive
+ * guard icon, close blocked while working, and auto-close on successful
+ * confirm (callers that already close themselves in `onConfirm` are
+ * unaffected — the extra `onClose` is idempotent).
  */
 export function ConfirmDialog({
   open,

@@ -58,6 +58,16 @@ function runVariant(status: string): "secondary" | "outline" | "destructive" | "
   return "outline";
 }
 
+/**
+ * Dataset detail: items, runs, and the selected run's per-item results plus
+ * failure analysis. Runs score asynchronously: the run query polls status
+ * until terminal, but results/failures have no polling interval, so they can
+ * lag behind run completion until a refetch or a run change. Selection falls
+ * back to the first listed run whenever the selected id is absent from the
+ * runs list. If any of the dataset/items/runs queries reports evals
+ * unavailable, the whole page shows the unavailable empty state instead of
+ * the cards.
+ */
 export default function EvalDetailPage() {
   const params = useParams<{ id: string }>();
   const id = params.id;

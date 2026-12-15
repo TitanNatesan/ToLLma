@@ -154,7 +154,9 @@ const DEVICE_COLUMNS: Array<TableColumn<ApiKeyNetworkDevice>> = [
 
 type ClientGroup = "SDK" | "Browser" | "CLI" | "Custom";
 
-/** Map a raw client/sdk pair to a display label + one of the four groups. */
+/** Map a raw client/sdk pair to a display label + one of the four groups.
+ * Substring checks run in priority order (vendor SDKs before generic
+ * browser/CLI markers). */
 function classifyClient(client: string, sdk: string | null): { group: ClientGroup; label: string } {
   const hay = `${client} ${sdk ?? ""}`.toLowerCase();
   if (hay.includes("openai")) return { group: "SDK", label: "OpenAI SDK" };
@@ -198,7 +200,9 @@ function classifyClient(client: string, sdk: string | null): { group: ClientGrou
 
 type DeviceCategory = "Desktop" | "Mobile" | "Server" | "Unknown";
 
-/** Roll raw device rows into Desktop / Mobile / Server / Unknown. */
+/** Roll raw device rows into Desktop / Mobile / Server / Unknown.
+ * Mobile/Server patterns win over Desktop, and any recognisable browser
+ * falls back to Desktop. */
 function categorizeDevice(row: ApiKeyNetworkDevice): DeviceCategory {
   const hay = `${row.device_type ?? ""} ${row.platform ?? ""} ${row.browser ?? ""}`.toLowerCase();
   if (/mobile|phone|android|iphone|ios|ipad|tablet/.test(hay)) return "Mobile";

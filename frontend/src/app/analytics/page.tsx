@@ -61,12 +61,13 @@ import { AnalyticsWidgetsPanel } from "./components/AnalyticsWidgetsPanel";
 import { fmtCompactTokens, fmtTokens } from "@/lib/utils";
 import { cn } from "@/lib/utils";
 import { KpiCard, SectionCard } from "./components/KpiCard";
-import { AnalyticsRangePicker } from "@/components/ui/RangePicker";
+import { AnalyticsRangePicker, RangeResolvedLabel } from "@/components/ui/RangePicker";
 import { ConversationRankList, ModelsTable, ProvidersTable } from "./components/AnalyticsTables";
 import { fmtBucket, fmtBucketFull, fmtFloat, fmtMoney, fmtMs, fmtNumber, fmtPct } from "@/lib/format";
 import { PRESET_LABELS } from "./format";
 import type {
   AnalyticsDataset,
+  AnalyticsRange,
   AnalyticsGranularity,
   AnalyticsPreset,
   AnalyticsRangeParams,
@@ -189,6 +190,23 @@ function OrgAnalyticsView({ orgId, orgName }: { orgId: string; orgName: string }
   );
 }
 
+/** Display the API range (UTC instants) in UTC so the header label matches
+ *  the UTC export filename/window boundaries regardless of browser timezone. */
+export function formatUtcRangeLabel(range: AnalyticsRange | undefined): string | null {
+  if (!range) return null;
+  const start = new Date(range.start);
+  const end = new Date(range.end);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return null;
+  const fmt = (d: Date, withYear: boolean) =>
+    d.toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+      ...(withYear ? { year: "numeric" } : {}),
+      timeZone: "UTC",
+    });
+  return `${fmt(start, false)} – ${fmt(end, true)} · UTC`;
+}
+
 function PersonalAnalyticsView() {
   const router = useRouter();
   const timezone = useMemo(() => browserTimezone(), []);
@@ -292,6 +310,7 @@ function PersonalAnalyticsView() {
   const providerRows = breakdown.data?.by_provider ?? [];
   const modelRows = breakdown.data?.by_model ?? [];
 
+  const rangeLabel = formatUtcRangeLabel(summary.data?.range);
   const pageHeader = (
     <PageHeader
       title="Analytics"
@@ -302,27 +321,31 @@ function PersonalAnalyticsView() {
         </Badge>
       }
       actions={
-        <AnalyticsRangePicker
-          preset={preset}
-          onPreset={changePreset}
-          customStart={customStart}
-          customEnd={customEnd}
-          onCustomStart={changeCustomStart}
-          onCustomEnd={changeCustomEnd}
-          resolved={summary.data?.range}
-          dataset={dataset}
-          onDataset={setDataset}
-          onExport={onExport}
-          exporting={exporting}
-          onRefresh={refresh}
-          refreshing={
-            summary.isFetching ||
-            timeseries.isFetching ||
-            breakdown.isFetching ||
-            performance.isFetching
-          }
-          presetLabels={PRESET_LABELS}
-        />
+        <>
+          {rangeLabel && (
+            <RangeResolvedLabel text={rangeLabel} testId="range-resolved" />
+          )}
+          <AnalyticsRangePicker
+            preset={preset}
+            onPreset={changePreset}
+            customStart={customStart}
+            customEnd={customEnd}
+            onCustomStart={changeCustomStart}
+            onCustomEnd={changeCustomEnd}
+            dataset={dataset}
+            onDataset={setDataset}
+            onExport={onExport}
+            exporting={exporting}
+            onRefresh={refresh}
+            refreshing={
+              summary.isFetching ||
+              timeseries.isFetching ||
+              breakdown.isFetching ||
+              performance.isFetching
+            }
+            presetLabels={PRESET_LABELS}
+          />
+        </>
       }
     />
   );
@@ -397,7 +420,6 @@ function PersonalAnalyticsView() {
           </SectionCard>
         ) : (
           <>
-            {/* Insights */}
             {kpi.insights.length > 0 && (
               <section id="insights" className="scroll-mt-4" data-testid="analytics-insights">
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -420,7 +442,6 @@ function PersonalAnalyticsView() {
               </section>
             )}
 
-            {/* KPI grid */}
             <StatGrid id="summary" className="scroll-mt-4" testId="analytics-kpis">
               <KpiCard
                 label="Total spend"
@@ -499,7 +520,6 @@ function PersonalAnalyticsView() {
 
             <AnalyticsWidgetsPanel widgets={widgets.data} />
 
-            {/* Spending */}
             <SectionCard
               id="cost"
               title="Spend over time"
@@ -626,7 +646,6 @@ function PersonalAnalyticsView() {
               </div>
             </SectionCard>
 
-            {/* Usage */}
             <SectionCard id="usage" title="Usage timeline" description="Requests over the selected period." testId="analytics-section-usage">
               {timeseries.isLoading ? (
                 <LoadingState />
@@ -692,7 +711,6 @@ function PersonalAnalyticsView() {
               </SectionCard>
             </div>
 
-            {/* Tokens */}
             <SectionCard
               id="tokens"
               title="Token analytics"
@@ -751,7 +769,6 @@ function PersonalAnalyticsView() {
               </div>
             </SectionCard>
 
-            {/* Performance */}
             <SectionCard
               id="performance"
               title="Performance"
@@ -813,7 +830,6 @@ function PersonalAnalyticsView() {
               </div>
             </SectionCard>
 
-            {/* Models */}
             <SectionCard
               id="models"
               title="Model analytics"
@@ -839,7 +855,6 @@ function PersonalAnalyticsView() {
               {models.isPending ? <LoadingState /> : <ModelsTable rows={models.data?.models ?? []} />}
             </SectionCard>
 
-            {/* Providers */}
             <SectionCard
               id="providers"
               title="Provider analytics"
@@ -849,7 +864,6 @@ function PersonalAnalyticsView() {
               {breakdown.isLoading ? <LoadingState /> : <ProvidersTable rows={providerRows} />}
             </SectionCard>
 
-            {/* Conversations */}
             <SectionCard
               id="conversations"
               title="Conversation analytics"

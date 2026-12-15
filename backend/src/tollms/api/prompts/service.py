@@ -1,4 +1,4 @@
-"""Prompt library business logic (V2 Phase 3, 3.1).
+"""Prompt library business logic.
 
 Owner scoping: personal rows bind the caller; org rows bind an org with an
 ACTIVE caller membership (404-oracle otherwise). Versions are immutable:
@@ -268,8 +268,8 @@ def delete_template(db: Session, template_id: uuid.UUID, user_id: uuid.UUID) -> 
     template = get_template(db, template_id, user_id)
     _require_prompt_editor(db, template, user_id)
     template.is_deleted = True
-    # LOW: clear the live pointer like the archive-patch path does, so a
-    # restored row can never point at a version from its deleted lifetime.
+    # Clear the live pointer, as the archive path does, so a restored
+    # row can never point at a version from its deleted lifetime.
     template.current_version_id = None
     template.deleted_at = datetime.now(timezone.utc)
     template.deleted_by = user_id
@@ -661,6 +661,10 @@ async def run_prompt_compare(
     a_version_no: int, b_version_no: int,
     variables: dict[str, str] | None, model_id,
 ) -> dict:
+    """Run A then B sequentially through the same gateway-gated test
+    path as :func:`run_prompt_test` — two separately billed, separately
+    prompt-logged generations; there is no shared budget beyond each
+    run's own key-policy/budget gates."""
     if a_version_no == b_version_no:
         raise ValidationError("compare requires two different versions")
     a = await run_prompt_test(

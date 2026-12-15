@@ -1,7 +1,7 @@
 """Public gateway accounting seam: rate cards, usage, ledger, prompt log.
 
-Split out of ``public_gateway._shared`` (PY-02 split 6, full remediation):
-verbatim moves, no logic change. This module depends only on models, core
+Split out of ``public_gateway._shared``: verbatim moves, no logic change.
+This module depends only on models, core
 and services — never back on ``_shared`` at module import time (deferred
 ``import _shared`` inside functions preserves the _shared.find_for_model /
 _shared.log_request / _shared._deterministic_generation_id patch surface

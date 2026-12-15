@@ -1,4 +1,11 @@
-"""Guardrail tables: policies, rules, evaluator configs, assignments, triggers."""
+"""Guardrail tables: policies, rules, evaluator configs, assignments, triggers.
+
+A ``GuardrailPolicy`` groups ``GuardrailRule`` rows (category/severity/config)
+with per-policy ``GuardrailEvaluatorConfig`` rows; ``GuardrailAssignment``
+binds a policy to a scope (global, provider, model, or API key).
+``GuardrailTrigger`` is the append-only audit ledger: one row per evaluation
+outcome (action, severity, stage, evaluator type), never edited.
+"""
 
 import enum
 import uuid

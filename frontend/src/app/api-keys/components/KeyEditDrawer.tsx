@@ -49,16 +49,12 @@ import type {
   ApiKeyPolicyInput,
 } from "@/types/apiKeys";
 
-// ---------------------------------------------------------------------------
 // Shared drawer chrome lives in @/components/ui (DetailPanel). The aliases
 // below preserve the historic import path used by sibling drawers.
-// ---------------------------------------------------------------------------
 
 export { DrawerBackdrop, useEscapeClose };
 
-// ---------------------------------------------------------------------------
-// Expiration helpers (parity with KeyForm presets; edit drawer owns its copy)
-// ---------------------------------------------------------------------------
+// Expiration helpers: parity with the KeyForm presets; this drawer owns its copy.
 
 type ExpiryPreset = "never" | "1d" | "7d" | "30d" | "90d" | "custom";
 

@@ -25,7 +25,7 @@ export function providerTypeLabel(value: string | null | undefined): string {
   return PROVIDER_TYPE_LABELS[value as ProviderType] ?? value;
 }
 
-// credential field name -> {label, secret, multiline, optional}
+/** Credential fields per provider type: [field name, display metadata]. */
 export const CREDENTIAL_FIELDS: Record<ProviderType, Array<[string, { label: string; secret?: boolean; multiline?: boolean; optional?: boolean }]>> = {
   OPENAI: [["api_key", { label: "API Key", secret: true }]],
   ANTHROPIC_MESSAGES: [["api_key", { label: "API Key", secret: true }]],
@@ -124,6 +124,9 @@ export const ENDPOINT_CATEGORY_LABELS: Record<EndpointCategory, string> = {
   other: "Other",
 };
 
+/** Group a wire endpoint into a display category. Unresolvable endpoints with
+ *  any stored value fall back to "other"; models with no endpoint at all
+ *  default to "chat". */
 export function endpointCategory(
   primary?: string | null,
   legacy?: string | null,

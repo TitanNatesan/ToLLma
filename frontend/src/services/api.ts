@@ -195,7 +195,7 @@ export async function withRefresh<T>(
   // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
   const res = await fetch(`${apiBase()}${path}`, {
     cache: "no-store",
-    credentials: "include", // httpOnly session cookies
+    credentials: "include",
     ...init,
     headers,
   });
@@ -550,7 +550,7 @@ export function cancelGeneration(generationId: string): Promise<{ generation_id:
 /** Recovery lookup: the running generation for a conversation, if any. */
 export async function getActiveGeneration(conversationId: string): Promise<ActiveGeneration | null> {
   try {
-    return await get<ActiveGeneration>(`/api/v1/conversations/${conversationId}/active-generation`);
+    return await get<ActiveGeneration | null>(`/api/v1/conversations/${conversationId}/active-generation`);
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) return null;
     throw e;
@@ -673,8 +673,24 @@ export type { ChatMessage };
 
 // --- auth (cookie-only: httpOnly session cookies + readable presence marker) ---
 
-export async function signup(email: string, password: string, fullName?: string): Promise<AuthResponse> {
-  return post<AuthResponse>("/auth/signup", { email, password, full_name: fullName || null });
+/** Generic signup acceptance: returned for duplicate emails and in prod
+ *  instead of an account payload, so signup never enumerates accounts. */
+export interface SignupAccepted {
+  accepted: true;
+  verification_sent?: boolean;
+  message?: string;
+}
+
+export async function signup(
+  email: string,
+  password: string,
+  fullName?: string,
+): Promise<AuthResponse | SignupAccepted> {
+  return post<AuthResponse | SignupAccepted>("/auth/signup", {
+    email,
+    password,
+    full_name: fullName || null,
+  });
 }
 
 export async function login(email: string, password: string): Promise<AuthResponse> {

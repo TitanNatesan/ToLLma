@@ -228,8 +228,6 @@ function OutcomeHeading() {
   );
 }
 
-/* No unverified-figures flag: every stat on this band resolves to code. */
-
 const CARD_SPEEDS = [0.9, 1.0, 1.1];
 
 export default function Outcomes() {
@@ -357,7 +355,6 @@ export default function Outcomes() {
   const card = (
     <div data-reveal className="relative mx-auto w-full max-w-5xl">
       <div className="outcome-card grid bg-white md:grid-cols-2">
-        {/* Left: stat wipes first */}
         <div className="flex min-h-[240px] flex-col justify-center overflow-hidden px-6 py-8 md:px-10">
           <p
             key={`stat-${index}`}
@@ -388,7 +385,6 @@ export default function Outcomes() {
             Slide {index + 1} of {OUTCOME_STATS.length}: {slide.display} {slide.label}
           </p>
         </div>
-        {/* Right: quote crossfades after the stat */}
         <div className="flex min-w-0 flex-col justify-center border-t border-cream-line px-6 py-8 md:border-l md:border-t-0 md:px-10">
           <div
             key={`quote-${index}`}
@@ -403,7 +399,6 @@ export default function Outcomes() {
         </div>
       </div>
 
-      {/* Arrows: bottom-right, overlapping the card edge */}
       <div className="absolute -bottom-6 right-6 flex md:right-10">
         <button
           type="button"

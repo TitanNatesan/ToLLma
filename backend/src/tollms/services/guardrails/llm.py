@@ -86,6 +86,8 @@ def _resolve_model(db, model_id, user_id):
 
 
 def _decrypted_credentials(provider) -> dict:
+    """Decrypt + parse the provider's stored credential blob. Raises on
+    undecryptable/malformed material (callers treat it as evaluation failure)."""
     import json
 
     return json.loads(decrypt(provider.credentials_encrypted))
@@ -186,6 +188,9 @@ async def evaluate(text: str, *, provider_id, model_ref: str | None,
 
 
 def _parse(raw: str, latency_ms: float) -> dict[str, Any]:
+    """Parse the judge's one-line JSON verdict. Unparseable output coerces
+    to allow/0.5 with no categories — the orchestrator's failure_action,
+    not the judge text, decides what an unusable verdict means downstream."""
     import json
 
     try:

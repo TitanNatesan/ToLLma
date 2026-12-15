@@ -12,9 +12,9 @@ import { submitVulnReport } from "@/services/trust";
  * Responsible disclosure page. Reports post to the live public intake
  * (`POST /api/v1/incidents/reports/vulnerability`); the response echoes only
  * id + status + received_at (reporter-PII rule). Mailto stays as an
- * alternate channel until Agent F confirms the canonical contact (Wave 3).
+ * alternate channel until the canonical contact is confirmed.
  */
-// ponytail: provisional contact — confirm the intake channel with Agent F.
+// ponytail: provisional contact — canonical intake channel not yet confirmed.
 const DISCLOSURE_CONTACT = "security@tollma.ai";
 
 export default function TrustDisclosurePage() {

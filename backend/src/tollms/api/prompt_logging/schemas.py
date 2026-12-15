@@ -1,4 +1,5 @@
-"""Prompt logging DTOs. No ORM imports - enums mirror models/prompt_logging.py."""
+"""Prompt logging DTOs. No ORM imports; status/level/value strings are
+validated in the service layer, not here."""
 
 import uuid
 from datetime import datetime
@@ -89,7 +90,7 @@ class LogMeta(BaseModel):
     output_truncated: bool = False
     created_at: datetime
     expires_at: datetime | None
-    # Derived conveniences (B2): captured-body flags, latency alias, and the
+    # Derived conveniences: captured-body flags, latency alias, and the
     # wall-clock completion instant (created_at + latency when known).
     fields: list[str] = Field(default_factory=list)
     duration_ms: int | None = None
@@ -101,7 +102,7 @@ class LogMeta(BaseModel):
 
 
 class LogList(BaseModel):
-    """Canonical GET /logs response envelope (B1). The X-Next-Cursor response
+    """Canonical GET /logs response envelope. The X-Next-Cursor response
     header still carries the cursor; frontends tolerate both."""
 
     items: list[LogMeta] = Field(default_factory=list)
@@ -125,11 +126,11 @@ class RetentionRead(BaseModel):
     default_days: int = 90
     effective_days: int | None = 90
     next_run: datetime
-    # Async capture queue health (WS2): depth gauge + last worker error.
+    # Async capture queue health: depth gauge + last worker error.
     queue_depth: int = 0
     last_error: str | None = None
-    # Drop accounting (M1/alerting): cumulative counters for dashboard alerts.
-    # Alert when dropped_full/dropped_error/zero_check_failed > 0.
+    # Drop accounting: cumulative counters for dashboard alerts.
+    # Alert when dropped_full or dropped_error is positive.
     dropped_full: int = 0
     dropped_error: int = 0
     duplicates: int = 0

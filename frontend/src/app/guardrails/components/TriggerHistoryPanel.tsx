@@ -100,7 +100,8 @@ export function TriggerHistoryPanel({
     }),
     [orgId, f],
   );
-  // Uncontrolled legacy mode fetches here; controlled mode uses the page-owned feed.
+  // Uncontrolled mode fetches here; controlled mode uses the page-owned feed
+  // and this hook stays disabled.
   const innerFeed = useGuardrailTriggers(serverFilters, canView && feed === undefined);
   const activeFeed = feed ?? innerFeed;
 
@@ -121,6 +122,7 @@ export function TriggerHistoryPanel({
 
   const pages = activeFeed.data?.pages ?? [];
   const items = pages.flatMap((p) => p.items);
+  // Reason search filters only already-loaded pages; Load more fetches older events.
   const shown = items.filter((t: TriggerEvent) => matchTriggerReason(t, f.q));
 
   return (

@@ -13,7 +13,7 @@ import type { User } from "@/types";
 const USERNAME_RE = /^[a-zA-Z0-9_.-]{3,30}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-/** Phase 6 email-change copy: inline confirmation + failure hints. */
+/** Email-change copy: inline confirmation + failure hints. */
 const EMAIL_PASSWORD_REQUIRED = "Enter your current password to confirm the email change.";
 const EMAIL_PASSWORD_MISSING = "Current password is required to change your email.";
 const EMAIL_PASSWORD_WRONG = "Incorrect current password. Check it and try again.";
@@ -28,12 +28,12 @@ export function ProfileSection() {
   const [draft, setDraft] = useState(() => profileDraft(user));
   const [error, setError] = useState<string | null>(null);
   const [syncedUser, setSyncedUser] = useState(user);
-  // Phase 6: email-change confirmation. Never prefilled, cleared on adopt.
+  // Email-change confirmation. Never prefilled, cleared on adopt.
   const [currentPassword, setCurrentPassword] = useState("");
-  // Phase 6: email-path failure (401/422/403/409) — kept apart from profile-error.
+  // Email-path failure (401/422/403/409) — kept apart from profile-error.
   const [emailChangeError, setEmailChangeError] = useState<string | null>(null);
   const [emailChangeForbidden, setEmailChangeForbidden] = useState(false);
-  // Phase 6: last requested change (new + old addresses) for the confirmation.
+  // Last requested change (new + old addresses) for the confirmation.
   const [emailChangeInfo, setEmailChangeInfo] = useState<{
     newEmail: string;
     oldEmail: string;
@@ -64,12 +64,12 @@ export function ProfileSection() {
   const avatarValid = avatarUrl === "" || avatarUrl.startsWith("http://") || avatarUrl.startsWith("https://");
   const emailChanged = email !== user.email;
   const hasPassword = user.has_password === true;
-  // Phase 6: password holders confirm with their current password; everyone
+  // Password holders confirm with their current password; everyone
   // else (passwordless, or unknown when older /auth/me omits the flag) gets
   // the fresh-Google-sign-in hint instead — never a password prompt.
   const showPasswordConfirm = emailChanged && hasPassword;
   const showGoogleHint = emailChanged && !hasPassword;
-  // Phase 6: tolerate older /auth/me without the field — unknown hides pending UI.
+  // Tolerate older /auth/me without the field — unknown hides pending UI.
   const pendingEmail = user.pending_email ?? null;
   const showConfirmation = emailChangeInfo !== null || pendingEmail !== null;
   const confirmationNew = emailChangeInfo?.newEmail ?? pendingEmail ?? "";
@@ -95,7 +95,7 @@ export function ProfileSection() {
       );
       return;
     }
-    // Phase 6: local-with-password changers must confirm; the backend 422s
+    // Local-with-password changers must confirm; the backend 422s
     // without it, so short-circuit with the same inline copy.
     if (showPasswordConfirm && currentPassword === "") {
       setEmailChangeError(EMAIL_PASSWORD_MISSING);
@@ -114,7 +114,7 @@ export function ProfileSection() {
       },
       {
         onSuccess: () => {
-          // Phase 6: the address does NOT flip until the new inbox confirms.
+          // The address does NOT flip until the new inbox confirms.
           if (emailChanged) {
             setEmailChangeInfo({ newEmail: requestedEmail, oldEmail });
             setCurrentPassword("");

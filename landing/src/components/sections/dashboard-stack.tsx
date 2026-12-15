@@ -6,9 +6,10 @@
 // the previous hand-rolled scrub region but driven by native scroll.
 // All three windows share one fixed size (w × h per breakpoint) with
 // content condensed to fit — no scrollable content inside. The sidebar
-// in each window highlights that window's page; an IntersectionObserver
-// mirrors the topmost card into data-active-page + the aria-live line
-// (refs only, zero re-renders on scroll). Reduced-motion / no-JS: all
+// in each window highlights that window's page; a rAF-throttled
+// scroll/resize listener mirrors the topmost card into
+// data-active-page + the aria-live line (refs only, zero re-renders
+// on scroll). Reduced-motion / no-JS: all
 // three windows render as a plain static list (complete final state,
 // no transforms). Native page scroll is preserved (smoothScroll off —
 // the upstream default would hijack the wheel and fight GSAP pins).
@@ -501,7 +502,6 @@ export default function DashboardStack() {
   }, [static_]);
 
   if (static_) {
-    // No-JS / reduced-motion: complete final state, plain vertical list.
     return (
       <div ref={regionRef} id="activity" data-active-page="Overview" className="mx-auto mt-14 flex max-w-6xl flex-col gap-8 scroll-mt-24">
         {PAGES.map((p) => {

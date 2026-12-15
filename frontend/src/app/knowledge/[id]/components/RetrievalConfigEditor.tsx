@@ -12,7 +12,10 @@ import {
   type RetrievalConfig,
 } from "@/services/knowledge";
 
-/** Retrieval-config editor. Chunking changes apply to future documents only. */
+/** Retrieval-config editor (raw JSON). The text is parsed/validated by
+ *  parseRetrievalConfig before saving — invalid JSON never reaches the
+ *  mutation. Chunking changes apply to future documents only; existing
+ *  chunks are untouched until a document is reindexed. */
 export function RetrievalConfigEditor({
   kbId,
   stored,

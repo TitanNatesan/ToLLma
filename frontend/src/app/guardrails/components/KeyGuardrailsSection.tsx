@@ -77,6 +77,8 @@ export function KeyGuardrailsSection({
     try {
       const toAdd = policies.filter((p) => assigned.has(p.id) && !ownKeyIds.has(p.id) && !resolved.lockedIds.has(p.id)).map((p) => p.id);
       const toRemove = policies.filter((p) => !assigned.has(p.id) && ownKeyIds.has(p.id) && !resolved.lockedIds.has(p.id)).map((p) => p.id);
+      // Attach + detach run together; on failure the local selection is kept
+      // (and queries are not invalidated) so the save can be retried.
       await Promise.all([
         attachKeyToGuardrails(toAdd, keyId, orgId),
         detachKeyFromGuardrails(toRemove, keyId, orgId),

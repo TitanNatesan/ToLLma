@@ -6,6 +6,9 @@ import { toast } from "@/lib/notify";
 import { Button, Dialog, DialogContent, DialogDescription, DialogTitle, Field, Input } from "@/components/ui";
 import { parseApiError } from "@/lib/errors";
 
+/** Create-organization dialog. The mutation is caller-supplied via `onCreate`;
+ *  fields reset and the dialog closes only on success, and the creator becomes
+ *  the organization root (server-enforced). */
 export function CreateOrgModal({ open, onClose, onCreate }: {
   open: boolean;
   onClose: () => void;

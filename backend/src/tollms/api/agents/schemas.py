@@ -1,4 +1,5 @@
-"""Agents + secrets DTOs. Field names mirror contracts §6/§7b."""
+"""Agents + secrets DTOs. Secret material is write-only: accepted on
+create/rotate, never echoed — reads carry metadata + masked hint only."""
 
 import uuid
 from datetime import datetime

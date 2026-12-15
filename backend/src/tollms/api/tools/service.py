@@ -1,4 +1,4 @@
-"""Tools + MCP servers feature service (V2 Phase 5, 5.5/5.6/5.9).
+"""Tools + MCP servers feature service.
 
 Routers stay thin; transports, validation, egress, and approvals live in
 ``services.tools``. Owner scoping mirrors agents: personal rows bind the

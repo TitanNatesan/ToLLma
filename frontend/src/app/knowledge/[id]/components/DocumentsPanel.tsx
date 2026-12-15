@@ -29,6 +29,11 @@ function statusVariant(status: string): "secondary" | "outline" | "success" | "d
   return "outline";
 }
 
+/** Documents card for one knowledge base: upload (queues a server-side
+ *  ingest job; the status badge then tracks uploaded → extracting →
+ *  chunking → embedding → ready/failed), reindex, and delete. Client-side
+ *  file validation (validateKbFile) is only a pre-check — the server
+ *  re-validates on upload. */
 export function DocumentsPanel({ kbId }: { kbId: string }) {
   const docs = useKbDocuments(kbId);
   const mut = useKbMutations();
@@ -52,6 +57,7 @@ export function DocumentsPanel({ kbId }: { kbId: string }) {
       toastApiError(e, { title: "Upload failed" });
     } finally {
       setUploading(false);
+      // Cleared so re-picking the same file fires onChange again.
       if (fileRef.current) fileRef.current.value = "";
     }
   }

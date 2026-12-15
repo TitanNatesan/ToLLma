@@ -110,7 +110,8 @@ services:
   # profile gate without an orchestrator decision. Host 8101 never collides
   # with the fallback (8103), provider-runtime (8102) or platform-workspace
   # (8000). SERVICE_JWT_SECRET comes from .env
-  # (shared env_file) and is required at boot (fail-closed, main.rs:24-29).
+  # (shared env_file) and is required at boot (fail-closed; see
+  # rust/gateway/src/main.rs).
   gateway:
     build: { context: ./rust/gateway }
     container_name: tollms-gateway
@@ -130,6 +131,8 @@ services:
       PLATFORM_BASE_URL: http://platform-workspace:8000
       WORKSPACE_BASE_URL: http://platform-workspace:8000
       PROVIDER_RUNTIME_BASE_URL: http://provider-runtime:8000
+      # Platform-workspace internal spend-snapshot broker endpoint for the Rust edge.
+      SPEND_SNAPSHOT_URL: http://platform-workspace:8000/internal/v1/spend-snapshot
       VALKEY_HOST: valkey
       VALKEY_PORT: "6379"
     depends_on:
@@ -138,8 +141,8 @@ services:
       migrate: { condition: service_completed_successfully }
       platform-workspace: { condition: service_healthy }
       provider-runtime: { condition: service_healthy }
-    # Probe curl lands in the image via the parallel Dockerfile patch; both
-    # inert until the same future rebuild + recreate (container port 8000).
+    # The gateway image installs curl for this probe (rust/gateway/Dockerfile
+    # runtime stage); active after an image rebuild + container recreate.
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health/ready"]
       interval: 30s

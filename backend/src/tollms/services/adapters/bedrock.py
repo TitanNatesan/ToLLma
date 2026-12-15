@@ -66,11 +66,9 @@ def bedrock_thinking_fields(
 
 def resolve_bedrock_model_id(model_id: str, region: str) -> str:
     """Normalize model ID for AWS Bedrock, ensuring cross-region inference profiles are used where required."""
-    # Strip framework prefixes such as 'bedrock/'
     if model_id.startswith("bedrock/"):
         model_id = model_id[len("bedrock/"):]
 
-    # If already prefixed with a cross-region routing prefix, return as is
     if any(model_id.startswith(p) for p in ("us.", "eu.", "apac.", "global.", "crce.")):
         return model_id
 

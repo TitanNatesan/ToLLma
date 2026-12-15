@@ -42,6 +42,11 @@ const ACTION_COPY: Record<PendingAction, { title: string; description: string; c
   },
 };
 
+/** Embedding-model migration card: start a dual-write/backfill to a new
+ *  model, then cut over (flip the read pin), roll back, or retire the old
+ *  collection. This panel gates only on a UUID-shaped target and a
+ *  pending mutation; state/validation gating (e.g. cutover only after
+ *  validation passes) is enforced by the server and surfaces as toasts. */
 export function MigrationPanel({ kbId }: { kbId: string }) {
   const mig = useEmbeddingMigration(kbId);
   const mut = useKbMutations();

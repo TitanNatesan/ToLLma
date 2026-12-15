@@ -74,7 +74,7 @@ function RetentionRow({ row, category, label, description }: { row?: RetentionRe
   );
 }
 
-/** F9 personal retention controls. Org policy wins on conflict (server-enforced). */
+/** Personal retention controls. Org policy wins on conflict (server-enforced). */
 export function RetentionSection() {
   const retention = useQuery({ queryKey: retentionQueryKey(), queryFn: listRetention, retry: false });
 

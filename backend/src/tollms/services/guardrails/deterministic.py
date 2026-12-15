@@ -81,6 +81,7 @@ def scan_secrets(text: str) -> list[dict[str, Any]]:
 
 
 def scan_pii(text: str) -> list[dict[str, Any]]:
+    """Email/phone (medium, 0.7) and SSN-shaped (high, 0.85) heuristics."""
     out: list[dict[str, Any]] = []
     try:
         if _EMAIL_RE.search(text or ""):
@@ -95,6 +96,7 @@ def scan_pii(text: str) -> list[dict[str, Any]]:
 
 
 def scan_prompt_injection(text: str) -> list[dict[str, Any]]:
+    """Prompt-injection heuristics (high, 0.8); stops at the first match."""
     out: list[dict[str, Any]] = []
     for pattern in _INJECTION_RES:
         try:
@@ -108,6 +110,7 @@ def scan_prompt_injection(text: str) -> list[dict[str, Any]]:
 
 
 def scan_tool_action(text: str) -> list[dict[str, Any]]:
+    """Risky tool-action keywords (medium, 0.6); stops at the first match."""
     out: list[dict[str, Any]] = []
     for pattern in _TOOL_RISK_RES:
         try:
@@ -121,6 +124,7 @@ def scan_tool_action(text: str) -> list[dict[str, Any]]:
 
 
 def scan_unsafe_output(text: str) -> list[dict[str, Any]]:
+    """Unsafe-output heuristics (high, 0.75); stops at the first match."""
     out: list[dict[str, Any]] = []
     for pattern in _UNSAFE_OUTPUT_RES:
         try:

@@ -14,8 +14,8 @@
 | Rust gateway tracing | `tracing` + `tracing-subscriber` (`env-filter`, `json`), level from `LOG_LEVEL` | `rust/gateway/Cargo.toml:21-22`, `rust/gateway/src/config.rs:298-299`, `src/main.rs:24` |
 | Python metrics endpoint | **none** (`/metrics`, prometheus, OTEL: zero hits in `backend/src`) | grep 2026-12-11 |
 | OTEL exporter (Rust) | **none** (no opentelemetry crates in `Cargo.toml`/`Cargo.lock`) | grep 2026-12-11 |
-| Collector / backend | **none** (no agent, gateway, Prometheus, Jaeger/Tempo in repo or compose) | `docker-compose.yml`, `docs/deployment/OPERATIONS_RUNBOOK.md:209-211` |
-| Log aggregation / alerting | **none** (`OPERATIONS_RUNBOOK.md:210`: UNKNOWN / REQUIRED-FOR-PROD) | runbook §6 |
+| Collector / backend | **none** (no agent, gateway, Prometheus, Jaeger/Tempo in repo or compose) | `docker-compose.yml`; current operator guide [`../operations/observability.md`](../operations/observability.md), [`../operations/deployment-readiness.md`](../operations/deployment-readiness.md) |
+| Log aggregation / alerting | **none** (UNKNOWN / REQUIRED-FOR-PROD) | [`../operations/observability.md`](../operations/observability.md), [`../operations/deployment-readiness.md`](../operations/deployment-readiness.md) |
 
 ## 2. Non-goals (explicit)
 

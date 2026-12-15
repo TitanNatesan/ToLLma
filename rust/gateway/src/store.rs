@@ -1,9 +1,13 @@
-//! Cache port: the Valkey operations `limits` + `idempotency` need.
+//! Cache port: the Valkey operations the limits and idempotency code need.
 //!
-//! Values are plain JSON strings on the wire (matching
-//! `services/cache/serializers.py`), so counters and claims stay readable by
-//! either implementation. `None` = unreadable (fail-open paths); never raise
-//! for transport errors.
+//! Values cross the wire as strings: counters are decimal integers stored
+//! as strings, while richer payloads (such as idempotency claims) are JSON
+//! serialized by the caller. Cache operations never raise for transport
+//! failures — they return `None`, or do nothing for void operations — and
+//! each caller decides whether an unreadable value fails open or closed.
+//! The partial exception is `read_many_raw`: its outer `None` separates a
+//! transport outage from a missing key, so a caller can tell "no counter"
+//! apart from "counter unreadable" in a single round trip.
 
 use async_trait::async_trait;
 use std::{
@@ -22,6 +26,8 @@ type EntryMap = HashMap<String, (String, Option<Instant>)>;
 
 #[async_trait]
 pub trait Cache: Clone + Send + Sync + 'static {
+    /// Stored value for `key`. `None` means missing or unavailable; callers
+    /// cannot distinguish the two from this method alone.
     async fn get(&self, key: &str) -> Option<String>;
     /// Atomic fetch-and-delete (single-use consume, Python `manager.getdel`).
     /// `None` = missing or unavailable (fail-closed for consume paths).
@@ -36,14 +42,24 @@ pub trait Cache: Clone + Send + Sync + 'static {
     /// One round-trip MGET of raw counters (Python `_read_many`). `None` =
     /// transport unavailable; entries are `None` for a missing/unparsable counter.
     async fn read_many(&self, keys: &[String]) -> Option<Vec<Option<i64>>>;
+    /// One round-trip MGET returning stored strings unparsed. Outer `None` =
+    /// transport/disabled outage; `Some(vec)` has one entry per key: `None` =
+    /// key missing, `Some(s)` = raw stored value (may be corrupt/unparsable).
+    async fn read_many_raw(&self, keys: &[String]) -> Option<Vec<Option<String>>>;
     /// One round-trip `SET 0 KEEPTTL` for each key (Python `_set_many_zero`).
     async fn set_many_zero(&self, keys: &[String]);
-    /// SET NX with expiry. `true` = claimed.
+    /// SET NX with expiry. `Some(true)` = claimed, `Some(false)` = key
+    /// already present, outer `None` = unavailable.
     async fn set_nx(&self, key: &str, value: &str, ttl_secs: u64) -> Option<bool>;
+    /// Store `value`, replacing any existing entry and TTL. When the cache
+    /// is unavailable the write is silently dropped.
     async fn set(&self, key: &str, value: &str, ttl_secs: Option<u64>);
     /// SET preserving an existing TTL (`keepttl` parity with `_set_counter_zero`).
     async fn set_keep_ttl(&self, key: &str, value: &str);
+    /// Remove `key` if present. Unavailability is not reported.
     async fn del(&self, key: &str);
+    /// Reachability probe: `true` only when the cache answers (a disabled
+    /// Valkey cache reports `false`).
     async fn ping(&self) -> bool;
 }
 
@@ -59,7 +75,9 @@ impl MemoryCache {
         Self::default()
     }
 
-    /// Entry count (m12: bound the key-context cache).
+    /// Number of entries currently held. Expired entries are counted too:
+    /// they are collected by `gc` on the next reading or writing operation,
+    /// not by this accessor.
     pub async fn len(&self) -> usize {
         self.inner.lock().await.len()
     }
@@ -68,7 +86,9 @@ impl MemoryCache {
         self.inner.lock().await.is_empty()
     }
 
-    /// Drop one arbitrary entry when over the cap (never raises).
+    /// Drop one arbitrary entry (hash-map iteration order, not
+    /// least-recently-used) so callers can stay under a size cap. Never
+    /// raises.
     pub async fn evict_one(&self) {
         let mut map = self.inner.lock().await;
         if let Some(k) = map.keys().next().cloned() {
@@ -84,9 +104,9 @@ impl MemoryCache {
 
 /// INCRBY + EXPIRE NX against one locked map (shared by `incr_by`/`incr_many`).
 fn incr_locked(map: &mut EntryMap, key: &str, amount: i64, ttl_secs: Option<u64>) -> Option<i64> {
-    // Unparsable counters read as unknown (Python `_read_counter` polarity).
+    // An absent key starts from 0, but an unparsable stored value makes
+    // the counter unreadable (`None` below) — never silently zero.
     let cur: i64 = map.get(key).and_then(|(v, _)| v.parse().ok()).unwrap_or(0);
-    // If a non-numeric value sits there, treat the counter as unreadable.
     if map
         .get(key)
         .map(|(v, _)| v.parse::<i64>().is_err())
@@ -138,6 +158,15 @@ impl Cache for MemoryCache {
         Some(
             keys.iter()
                 .map(|k| map.get(k).and_then(|(v, _)| v.parse().ok()))
+                .collect(),
+        )
+    }
+    async fn read_many_raw(&self, keys: &[String]) -> Option<Vec<Option<String>>> {
+        let mut map = self.inner.lock().await;
+        self.gc(&mut map).await;
+        Some(
+            keys.iter()
+                .map(|k| map.get(k).map(|(v, _)| v.clone()))
                 .collect(),
         )
     }
@@ -239,6 +268,9 @@ impl Cache for ValkeyCache {
             .ok()?;
         if let Some(ttl) = ttl_secs {
             // EXPIRE NX: only set when absent (mirrors the pipeline NX flag).
+            // If this EXPIRE fails, the INCRBY above has already been
+            // applied, yet the call still reports unavailable (`None` below):
+            // a `None` here must not be read as "nothing was incremented".
             let _: Option<i64> = redis::cmd("EXPIRE")
                 .arg(key)
                 .arg(ttl)
@@ -298,6 +330,20 @@ impl Cache for ValkeyCache {
                 .map(|v| v.and_then(|s| s.parse().ok()))
                 .collect(),
         )
+    }
+    async fn read_many_raw(&self, keys: &[String]) -> Option<Vec<Option<String>>> {
+        if !self.enabled {
+            return None;
+        }
+        if keys.is_empty() {
+            return Some(vec![]);
+        }
+        let mut conn = self.client.get_multiplexed_async_connection().await.ok()?;
+        redis::cmd("MGET")
+            .arg(keys)
+            .query_async(&mut conn)
+            .await
+            .ok()
     }
     async fn set_many_zero(&self, keys: &[String]) {
         if !self.enabled || keys.is_empty() {
@@ -465,6 +511,18 @@ mod tests {
             c.read_many(&["a".into(), "missing".into(), "bad".into()])
                 .await,
             Some(vec![Some(12), None, None])
+        );
+    }
+
+    #[tokio::test]
+    async fn read_many_raw_keeps_corrupt_and_missing_distinct() {
+        let c = MemoryCache::new();
+        c.set("a", "12", None).await;
+        c.set("bad", "abc", None).await;
+        assert_eq!(
+            c.read_many_raw(&["a".into(), "missing".into(), "bad".into()])
+                .await,
+            Some(vec![Some("12".into()), None, Some("abc".into())])
         );
     }
 

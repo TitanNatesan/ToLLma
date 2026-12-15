@@ -1,9 +1,9 @@
-"""Trace inspector feature service (6.7). Read-only: list + detail.
+"""Trace inspector feature service. Read-only: list + detail.
 
-PG reads for the sibling-owned tables (``traces``, ``spans``) are raw
-``text()`` SQL against the ERD canonical columns — no model import needed
-until the tables owner lands the ORM classes. Bodies never leave PG here:
-rows carry timing/cost/error refs only, and bodies stay in PromptLog.
+PG reads over ``traces``/``spans`` use raw ``text()`` SQL against the
+canonical columns (mirrored by ``tollms.models.tracing``). Bodies never
+leave PG here: rows carry timing/cost/error refs only, and bodies stay
+in PromptLog.
 """
 
 from __future__ import annotations
@@ -20,9 +20,9 @@ ROOT_KINDS = ("chat", "agent_run", "tool_invoke", "retrieval")
 
 
 class PgTraceStore:
-    """Raw-SQL reads over the canonical trace tables (ERD §§25–26).
+    """Raw-SQL reads over the canonical trace tables.
 
-    Assumed columns (integration contract for the tables owner):
+    Columns (mirrored by ``tollms.models.tracing`` Trace/Span):
     traces(trace_id PK, scope_type, scope_id, root_kind, status,
       started_at, finished_at, created_at);
     spans(id, span_id UQ, trace_id FK, parent_span_id, kind, latency_ms,

@@ -6,7 +6,7 @@ RUNNING-before-return contract are byte-identical moves — service.py keeps thi
 same-signature delegates so existing import paths keep working.
 
 Tree helpers (_nearest_user_ancestor, _spawn_sibling_assistant,
-start_child_assistant, start_regeneration) stay in service.py (split 8) and
+start_child_assistant, start_regeneration) live in tree_service and
 reach the single-flight row helper here via _live_generation_row.
 """
 
@@ -142,9 +142,10 @@ async def _setup_generation(
     # Ownership check for a pre-existing conversation (no rows touched).
     if data.conversation_id is not None:
         get_conversation(db, data.conversation_id, user_id)
-    # SEAM: platform mints the credential and provider-runtime builds the adapter
-    # (POST /internal/v1/invoke with credential_ref); until the broker
-    # exists, decrypt + build in-process — unchanged semantics.
+    # SEAM: adapter construction stays in-process here. When provider-runtime
+    # HTTP-cut is armed, execution goes through services/clients/provider_runtime
+    # (POST /internal/v1/invoke with a broker-minted credential_ref) instead of
+    # this locally built adapter; see that client's same-process fallback.
     credentials = decrypted_credentials(provider)
     adapter = build_adapter(provider, model, credentials, transport)
     adapter.reasoning_level = _adapter_reasoning_level(provider, model, data.reasoning_level)
@@ -697,19 +698,19 @@ def active_generation(
     db: Session,
     conversation_id: uuid.UUID,
     user_id: uuid.UUID | None = None,
-) -> ActiveGenerationRead:
-    """Recovery lookup. 404 when nothing is running (frontend: refresh-from-DB)."""
+) -> ActiveGenerationRead | None:
+    """Recovery lookup. None when nothing is running (frontend: refresh-from-DB)."""
     get_conversation(db, conversation_id, user_id)
     gen_id = generation_engine.manager.is_active(conversation_id)
     if gen_id is None:
         row = active_assistant_message(db, conversation_id, user_id)
         if row is None:
-            raise NotFoundError(f"conversation {conversation_id} has no active generation")
+            return None
         gen_id = row.id
     msg = get_message(db, gen_id, user_id)
     db.refresh(msg)  # DB is truth; never trust a reused session's cache
     if msg.status in TERMINAL_STATUSES:
-        raise NotFoundError(f"conversation {conversation_id} has no active generation")
+        return None
     return ActiveGenerationRead(
         generation_id=msg.id,
         message_id=msg.id,

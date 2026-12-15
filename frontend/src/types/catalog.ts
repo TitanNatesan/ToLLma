@@ -1,3 +1,10 @@
+/**
+ * Models.dev provider-catalog types (browsable registry rows, not the
+ * viewer's registered providers). `gateway_supported` is true only when
+ * the provider has a gateway family — i.e. it is gateway-routable; active
+ * unsupported rows are catalog-only entries.
+ */
+
 export interface CatalogProvider {
   id: string;
   slug: string;

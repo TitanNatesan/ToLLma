@@ -1,7 +1,7 @@
 """Public gateway idempotency seam: fingerprints, claims, stored outcomes, replays.
 
-Split out of ``public_gateway._shared`` (PY-02 split 6, full remediation):
-verbatim moves, no logic change. This module depends only on models, core
+Split out of ``public_gateway._shared``: verbatim moves, no logic change.
+This module depends only on models, core
 and services — never back on ``_shared`` at module import time (deferred
 ``import _shared`` inside functions preserves the patch surface and keeps
 the import direction acyclic). Same-package ONLY; cross-domain private
@@ -162,7 +162,7 @@ async def _replay_stored(
 ) -> MediaOutcome:
     """Rebuild a stored media outcome with zero provider I/O and zero
     accounting touch (the winner's reservation + audit row stay the single
-    record). (B1 chat execution was removed: the Rust gateway owns chat now;
+    record). (Chat execution was removed: the Rust gateway owns chat now;
     only media replays here.)"""
     outcome = idem_store.replay_response(stored)
     if outcome.get("kind") == "media":

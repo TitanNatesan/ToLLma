@@ -291,7 +291,7 @@ def test_provider_failure_marks_failed_with_partial(
     assert row.error is not None
 
 
-def test_active_generation_lookup_and_404(db: Session, provider_factory, model_factory, slow) -> None:
+def test_active_generation_lookup_and_none(db: Session, provider_factory, model_factory, slow) -> None:
     p = provider_factory("Mock")
     m = model_factory(p["id"])
 
@@ -305,8 +305,7 @@ def test_active_generation_lookup_and_404(db: Session, provider_factory, model_f
         return started
 
     started = asyncio.run(_main())
-    with pytest.raises(NotFoundError):
-        gateway_service.active_generation(db, started.conversation_id)
+    assert gateway_service.active_generation(db, started.conversation_id) is None
 
 
 def test_sweep_marks_stale_running_failed(db: Session, provider_factory, model_factory) -> None:

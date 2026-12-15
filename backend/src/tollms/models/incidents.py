@@ -5,8 +5,8 @@ registry. Every table: UUID PK + created_at/updated_at (TimestampedModel);
 business tables carry SoftDeleteMixin. Status columns are TEXT+CHECK so the
 state machine is enforced at the DB layer as well as app-side.
 
-Deliberately absent: abuse reports. Intake + table + PATCH are owned by
-Agent D (`models/governance.py`, F7 freeze); F reads D's table via the
+Deliberately absent: abuse reports. Intake + table + PATCH live in
+`models/governance.py`; incident workflows read that table via the
 governance review endpoint. No duplicate table here.
 
 Legal-hold rule: `legal_requests` rows with `hold_active=true` (and
@@ -134,7 +134,7 @@ class Incident(SoftDeleteMixin, TimestampedModel):
     # Cross-refs by id string (no FK: source rows may be purged independently).
     linked_guardrail_trigger_ids: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     linked_request_ids: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
-    # F6 security-audit event ids (nullable until Agent C's table lands).
+    # Security-audit event ids (cross-refs by id string; no FK).
     security_audit_ids: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     reporter_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
@@ -143,7 +143,7 @@ class Incident(SoftDeleteMixin, TimestampedModel):
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    # One-sided: User collections live in models/user.py (orchestrator-owned).
+    # One-sided: User carries no incident back-populates.
     reporter = relationship("User", foreign_keys=[reporter_user_id])
     owner = relationship("User", foreign_keys=[owner_admin_id])
     legal_requests: Mapped[list["LegalRequest"]] = relationship(back_populates="incident")

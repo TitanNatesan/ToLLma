@@ -72,6 +72,7 @@ def base_url_error(raw: object) -> str | None:
 
 
 def field_errors(config: dict[str, Any] | None) -> list[str]:
+    """Static config check (base_url + api_key present). No network use."""
     errors: list[str] = []
     if not isinstance(config, dict):
         return ["configuration object required"]

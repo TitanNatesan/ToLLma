@@ -1,11 +1,9 @@
-"""platform internal seam: provider metadata for gateway (same-process).
+"""Internal provider-metadata seam for the gateway (internal callers
+only, guarded by ``require_internal_auth``).
 
-Minimal non-secret provider facts (id, name, type, liveness). Credentials are
-NEVER exposed here — `decrypted_credentials` stays platform-internal; provider-runtime receives
-only the `credential_ref` envelope per ADR-11 once approved (S1-03).
-
-# SEAM: same-process callers only. The HTTP cut (S1-06+) adds
-X-Service-Name/Version caller checks per §3.
+Exposes only non-secret provider facts (id, name, type, liveness).
+Credentials are NEVER included here: ``decrypted_credentials`` stays
+platform-internal and no credential material crosses this seam.
 """
 
 from __future__ import annotations

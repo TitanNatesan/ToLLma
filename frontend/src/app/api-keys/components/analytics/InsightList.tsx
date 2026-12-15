@@ -176,6 +176,9 @@ const SEVERITY_RANK: Record<string, number> = {
   good: 4,
 };
 
+/** Exact severity names rank critical > high/error > warning/medium/warn >
+ * info/low > success/good (unknown names rank as info); ties break on larger
+ * absolute delta_pct first. */
 function rankInsights(insights: AnalyticsInsight[]): AnalyticsInsight[] {
   return [...(insights ?? [])].sort((a, b) => {
     const rankA = SEVERITY_RANK[String(a.severity ?? "info").toLowerCase()] ?? 3;

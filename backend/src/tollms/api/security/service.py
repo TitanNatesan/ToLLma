@@ -56,7 +56,9 @@ def scrub_metadata(metadata: dict | None) -> dict:
 
 
 def hash_field(value: str | None) -> str | None:
-    """One-way hash for ip/user-agent (sha256 + SECRET_KEY salt, never raw)."""
+    """One-way hash for ip/user-agent: sha256 of ``salt|value`` where the
+    salt is SECRET_KEY when settings load; if settings are unavailable it
+    falls back to an empty salt (logged) rather than raising or storing raw."""
     if not value:
         return None
     try:

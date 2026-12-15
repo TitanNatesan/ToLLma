@@ -420,9 +420,9 @@ def post_model_list(
 ) -> ModelListResponse:
     """Active provider/model rows the key owner can see (allow-list stays at the edge).
 
-    Ordering: ``(provider_name, model_id)`` ascending -- the same order the
-    Python ``GET /v1/models`` query uses; the gateway filters the key's
-    allow-list and re-sorts on the same pair. A request missing ``user_id``
+    Ordering: ``(provider_name, model_id)`` ascending; the gateway filters
+    the key's allow-list and re-sorts on the same pair. A request missing
+    ``user_id``
     (including ``org_ids`` without one) is a 422.
     """
     if not x_request_id or not x_request_id.strip():

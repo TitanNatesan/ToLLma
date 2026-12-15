@@ -1,7 +1,7 @@
 /**
- * Legal catalogue helpers (Agent E, Wave 3).
+ * Legal catalogue helpers.
  *
- * The server list carries no `summary`/`category` — both are E-side display
+ * The server list carries no `summary`/`category` — both are client-side display
  * derived from the frozen 20-doc registry below. `LEGAL_DOCUMENT_SEED` is
  * now a backend-absent fallback only (live-first everywhere).
  */
@@ -49,7 +49,7 @@ export const LEGAL_CATEGORY_LABELS: Record<Category, string> = {
   operations: "Operations",
 };
 
-/** E-side display for a live server document (server has no summary/category). */
+/** Client-side display enrichment for a live server document (server has no summary/category). */
 export function decorateLegalDocument(doc: LegalDocument): LegalDocument {
   const known = BY_SLUG.get(doc.slug);
   return {

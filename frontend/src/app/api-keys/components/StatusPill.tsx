@@ -56,8 +56,9 @@ export interface KeyStatusSignals {
  *   disabled → expired → budget_exceeded → rate_limited → rotated →
  *   inactive (never used) → enabled
  *
- * `cost` is the spend (same reset window as `policy.max_budget_usd`); pass it
- * when analytics are loaded so an exhausted budget is visible in the table.
+ * `cost` is caller-supplied spend compared against `policy.max_budget_usd`;
+ * callers choose the basis (personal rows: fixed last-30d analytics, org
+ * rows: spend already on the row). Omit it and only a $0 budget can trip.
  * `budget_exceeded` also covers a `$0` budget, which blocks every request.
  */
 export function keyStatus(
@@ -205,7 +206,6 @@ export function fmtDateTime(iso: string | null | undefined): string {
   return fmtDateTimeCanonical(iso);
 }
 
-/** Compact date-only label — pass-through over the lib/format canonical (UTC). */
 export function fmtDate(iso: string | null | undefined): string {
   return fmtDateCanonical(iso);
 }

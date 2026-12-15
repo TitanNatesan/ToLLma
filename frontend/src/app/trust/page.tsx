@@ -4,7 +4,7 @@ import { FileWarning, Scale, ServerCog, ShieldCheck } from "lucide-react";
 import { PageContainer, PageHeader } from "@/components/ui";
 import { TrustSectionCard } from "@/components/trust/TrustSectionCard";
 
-/** Trust Center hub: static cards linking to the four Wave 2 surfaces. */
+/** Trust Center hub: static cards linking to the four trust surfaces. */
 export default function TrustCenterPage() {
   return (
     <PageContainer

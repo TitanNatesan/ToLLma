@@ -30,6 +30,8 @@ function compact(n: number | null): string {
   return n.toLocaleString();
 }
 
+// Tolerant reader over renamed/legacy backend fields: canonical names
+// win first, aliases fill gaps (see totalRequests/byModel/timeline below).
 type Ext = OrgAnalyticsOverview & {
   totals?: { requests?: number | string | null; tokens?: number | string | null; cost?: number | string | null } | null;
   cache_hits?: number | string | null;

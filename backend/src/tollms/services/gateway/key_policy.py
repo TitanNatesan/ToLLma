@@ -56,6 +56,9 @@ logger = logging.getLogger(__name__)
 
 
 def _match_network(address: ipaddress.IPv4Address | ipaddress.IPv6Address, cidr: str) -> bool:
+    """True when `address` lies in `cidr`. Malformed CIDRs and IPv4/IPv6
+    family mismatches return False (the rule simply does not match; the
+    deny-wins gate in `ip_allowed` decides the outcome)."""
     try:
         network = ipaddress.ip_network(cidr, strict=False)
     except ValueError:
@@ -290,7 +293,8 @@ def enforce_chat_policy(
     Order: owner status (403) -> enabled/expired (404 oracle, same as the chat
     key gate — never 403, so key existence never leaks) -> IP rules (403
     ip_blocked) -> model allow-list (403 model_not_allowed) -> Postgres spend
-    fallback (403 *_budget_exceeded) -> Valkey limits (403/429 with reason +
+    fallback (403 *_budget_exceeded) -> budget-pool gate (403 pool) -> Valkey
+    limits (403/429 with reason +
     retry_after). Emits one metrics-only deny event; enforcement itself never
     fails open beyond the documented fail-open paths in `limits` (Valkey
     reservation counters).

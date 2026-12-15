@@ -1,8 +1,9 @@
 /**
- * Trust Center + Legal frontend types (Agent E, Wave 3).
+ * Trust Center + Legal frontend types.
  *
- * Live shapes verified against the Wave 3 backend (see ADMIN_UI_SPEC.md and
- * routers `api/legal`, `api/privacy`, `api/governance`, `api/incidents`).
+ * Live shapes verified against the backend (see
+ * `docs/compliance/operations/ADMIN_UI_SPEC.md` and routers `api/legal`,
+ * `api/privacy`, `api/governance`, `api/incidents`).
  * Backend-extra fields are omitted or optional; reads tolerate unknown
  * shapes via the shared EmptyState/ErrorState paths, never crashes.
  */
@@ -161,7 +162,7 @@ export interface IntakeAccepted {
   received_at: string;
 }
 
-// --- Admin compliance (ADMIN_UI_SPEC.md §2; E implements, F owns API) ---
+// --- Admin compliance (docs/compliance/operations/ADMIN_UI_SPEC.md §2) ---
 
 export interface ComplianceCaseItem {
   id: string;

@@ -13,9 +13,10 @@
 
 use crate::{breaker::interrupted_envelope, costing::UsageTokens};
 
-/// `data: {...}\n\n` with an optional `event:` line. Field order follows the
-/// Python dict insertion order via ordered structs (never `json!` maps for
-/// order-sensitive frames).
+/// Frame one payload as `data: <payload>\n\n`, preceded by an
+/// `event: <event>\n` line when an event name is given. The payload is
+/// sent verbatim: callers that need Python dict insertion order build it
+/// by hand rather than serializing a map.
 pub fn sse_frame(payload: &str, event: Option<&str>) -> String {
     match event {
         Some(e) => format!("event: {e}\ndata: {payload}\n\n"),
@@ -39,6 +40,8 @@ pub struct ChatStreamIds {
 }
 
 impl ChatStreamIds {
+    /// Random stream id (`<prefix>` followed by 24 hex chars), the model
+    /// identifier, and the current Unix time in seconds.
     pub fn new(model: &str, prefix: &str) -> Self {
         Self {
             stream_id: format!(
@@ -68,6 +71,9 @@ pub fn openai_delta(ids: &ChatStreamIds, text: &str) -> String {
     delta_choice(ids, text)
 }
 
+/// Terminal usage chunk for OpenAI streaming, followed by exactly one
+/// `data: [DONE]`. Cache-read and reasoning detail objects are included
+/// only when the corresponding token count is non-zero.
 pub fn openai_close(ids: &ChatStreamIds, tokens: &UsageTokens, total: i64) -> Vec<String> {
     // Python key order: prompt_tokens, completion_tokens, total_tokens,
     // then prompt_tokens_details / completion_tokens_details.
@@ -120,6 +126,8 @@ pub fn openai_tool_close(ids: &ChatStreamIds, finish_reason: Option<&str>) -> St
     sse_frame(&payload, None)
 }
 
+/// OpenAI error frame (message/type/code in Python key order), followed
+/// by exactly one `data: [DONE]`.
 pub fn openai_error(code: &str, message: &str) -> Vec<String> {
     // Python insertion order: message, type, code (json! sorts — build manually).
     let payload = format!(
@@ -131,12 +139,19 @@ pub fn openai_error(code: &str, message: &str) -> Vec<String> {
     vec![sse_frame(&payload, None), DONE.to_string()]
 }
 
+/// Mid-stream interruption envelope. Callers emit this before the
+/// per-format error frame when a failure occurs after assistant text
+/// was already delivered.
 pub fn interrupted_frame(trace_id: Option<&str>) -> String {
     sse_json(&interrupted_envelope(trace_id), None)
 }
 
 // --- non-streaming payloads (router serialization parity) --------------------
 
+/// Non-streaming OpenAI `chat.completion` body. Assistant text is always
+/// present; when tool calls exist the finish reason is `tool_calls` and
+/// each call is normalized to id/type/function (see the inline note on
+/// the `call_{pos}` id fallback).
 pub fn chat_completion_payload(
     model_identifier: &str,
     text: &str,
@@ -429,7 +444,7 @@ mod tests {
     }
 }
 
-// --- multi-format streaming (M1: openai | anthropic | responses) ------------
+// --- multi-format streaming (OpenAI | Anthropic | Responses) -----------------
 
 /// Response shape selector (`response_format`: openai | anthropic | responses).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,6 +454,9 @@ pub enum StreamFormat {
     Responses,
 }
 
+/// Map a `response_format` value to its stream shape. Anything other
+/// than `anthropic` or `responses` — including empty or unknown values —
+/// is OpenAI.
 pub fn format_of(response_format: &str) -> StreamFormat {
     match response_format {
         "anthropic" => StreamFormat::Anthropic,
@@ -456,6 +474,11 @@ struct ToolBlock {
 /// Stateful per-request stream formatter — exact port of the `_stream_chat`
 /// closures (`_open`, `_delta`, `_tool_frame`, `_close`, `_error`).
 /// All frames preserve Python dict insertion order via `format!`.
+/// `sequence` numbers Responses-format frames monotonically and is unused
+/// by the other formats. `text_open` tracks whether the Anthropic text
+/// content block (index 0) still needs its `content_block_stop` before
+/// tool blocks or close. Tool deltas are keyed by id when present, else
+/// by index (see `tool_key`).
 #[derive(Debug, Clone)]
 pub struct StreamFormatter {
     fmt: StreamFormat,
@@ -571,6 +594,10 @@ impl StreamFormatter {
         }
     }
 
+    /// Identity of a tool-call delta: its `id` when non-empty, otherwise
+    /// its `index`, otherwise the next free position. Deltas with empty or
+    /// missing ids therefore accumulate onto the call at their declared
+    /// index (or the next free slot).
     fn tool_key(&self, delta: &serde_json::Value, fallback_pos: usize) -> String {
         if let Some(id) = delta.get("id").and_then(|v| v.as_str()) {
             if !id.is_empty() {
@@ -744,6 +771,12 @@ impl StreamFormatter {
         }
     }
 
+    /// Terminal frames for this format on successful completion. OpenAI
+    /// prepends a tool-close chunk when tool blocks were streamed;
+    /// Anthropic derives its stop reason from those streamed blocks and
+    /// ignores the `text`/`tool_calls` arguments; Responses emits a
+    /// `function_call_arguments.done` per entry in `tool_calls` and ends
+    /// with `response.completed` carrying `text` plus those calls.
     pub fn close_frames(
         &mut self,
         tokens: &UsageTokens,
@@ -915,6 +948,9 @@ impl StreamFormatter {
         }
     }
 
+    /// Per-format error frame(s) after a failure. Only the OpenAI shape
+    /// ends with `data: [DONE]`; Anthropic and Responses end with the
+    /// single error event and no terminal marker.
     pub fn error_frames(&self, code: &str, message: &str) -> Vec<String> {
         match self.fmt {
             StreamFormat::Openai => openai_error(code, message),
@@ -1019,7 +1055,9 @@ pub fn responses_payload(
     })
 }
 
-/// `_anthropic_payload` parity (router.py).
+/// `_anthropic_payload` parity (router.py). Tool `arguments` are parsed
+/// as JSON when they are a non-blank string; unparseable arguments travel
+/// as the raw string, and missing or blank arguments become `{}`.
 pub fn anthropic_payload(
     model_identifier: &str,
     text: &str,

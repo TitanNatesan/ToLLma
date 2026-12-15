@@ -1,6 +1,8 @@
-//! Service-identity tokens (cutover): the gateway presents a short-lived HS256 JWT
-//! as `service_identity` on internal calls; callees reject unknown callers
-//! (§3). Uses the pinned `jsonwebtoken` dep; no new crypto.
+//! Service-identity tokens for internal calls: this gateway presents a
+//! short-lived HS256 JWT identifying itself on calls to platform services.
+//! Receivers reject missing, malformed, expired, or wrongly signed tokens.
+//! Signing uses the pinned `jsonwebtoken` dependency; no new cryptography
+//! is introduced here.
 
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,9 @@ pub const SERVICE_TOKEN_TTL_SECONDS: i64 = 60;
 /// margin has ≥30s left when the receiver's clock runs ahead.
 pub const SERVICE_TOKEN_REUSE_SECONDS: u64 = 30;
 
+/// Claims carried by a service token: `sub` is the caller's service
+/// identity (for example `gateway/0.1.0`); `exp` is the expiry time in
+/// seconds since the Unix epoch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceClaims {
     pub sub: String,
@@ -37,7 +42,9 @@ pub fn mint_service_token(service: &str, secret: &str) -> Result<String, AppErro
     .map_err(|e| AppError::validation(format!("service token mint failed: {e}")))
 }
 
-/// Verify a peer service token. Unknown/expired callers are rejected.
+/// Verify a peer service token. Every failure — malformed token, bad
+/// signature, expired — collapses to the same unauthenticated error; the
+/// specific reason is never exposed to the caller.
 pub fn verify_service_token(token: &str, secret: &str) -> Result<ServiceClaims, AppError> {
     use jsonwebtoken::{decode, DecodingKey, Validation};
     let mut v = Validation::new(jsonwebtoken::Algorithm::HS256);
@@ -87,7 +94,9 @@ impl ServiceTokenSource {
 
     /// Bearer for one internal call: a cached (≤30s old) or freshly minted
     /// service JWT when configured, else `None` so the caller falls back to
-    /// the shared internal token.
+    /// the shared internal token. The cache is shared per source, not keyed
+    /// by service name, so one source must only mint for a single service
+    /// identity.
     pub fn bearer(&self, service: &str) -> Result<Option<String>, AppError> {
         self.bearer_at(service, Instant::now())
     }
@@ -96,6 +105,9 @@ impl ServiceTokenSource {
         let Some(secret) = self.secret.as_deref() else {
             return Ok(None);
         };
+        // Recover from a poisoned lock rather than failing every later
+        // call: the cache holds one token plus its mint time, with no
+        // cross-field invariant to restore.
         let mut cached = self
             .cached
             .lock()

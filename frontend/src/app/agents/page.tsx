@@ -38,6 +38,7 @@ export default function AgentsPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Agent | null>(null);
 
+  // Org context scopes the list by owner_org_id; personal scope (null) sends no owner filter.
   const list = useAgents({ owner_org_id: orgId });
 
   const rows = useMemo(() => {

@@ -1,6 +1,8 @@
 //! Binary: binds the Axum app with live (HTTP + Valkey) ports.
 //!
-//! Cutover wiring (see `gateway::live::HttpPorts`) — inert until platform-workspace + provider-runtime live.
+//! Cutover wiring (see `gateway::live::HttpPorts`): the live HTTP/Valkey
+//! ports are constructed here and probed by the startup readiness gate
+//! below before binding.
 //! Refuses to start without `SERVICE_JWT_SECRET` (fail-closed at startup;
 //! empty/missing ⇒ bail before binding). Unknown `ENVIRONMENT` refuses boot in
 //! every mode (SEC-05). In prod (`ENVIRONMENT=prod*`), placeholder/default
@@ -60,9 +62,9 @@ fn startup_ready(
 }
 
 /// One boot probe: any HTTP response (even 4xx/5xx) counts as reachable —
-/// same reachability definition as `GET /health/ready`. Canonical timeout
-/// lives in `routes.rs:199` (`probe_client`, 2s); this mirrors it for boot
-/// (that helper is private — comment over cross-module change, no refactor).
+/// same reachability definition as `GET /health/ready`. This mirrors the
+/// 2s `probe_client` timeout in `routes.rs` for boot (that helper is
+/// private — comment over cross-module change, no refactor).
 async fn probe_reachable(client: &reqwest::Client, url: &str) -> bool {
     client.get(url).send().await.is_ok()
 }

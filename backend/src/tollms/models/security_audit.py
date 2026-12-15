@@ -1,14 +1,11 @@
 """Centralized security audit log (F6 envelope, frozen 2026-11-07).
 
 Append-only: no UPDATE/DELETE path at the API layer; retention/purge is the
-only writer besides `record_event` (Agent B retention rules apply, 400d hot).
+only writer besides `record_event` (retention rules apply).
 `event_id` is the PK per the frozen envelope (not the usual `id`), with
 `created_at`/`updated_at` + soft-delete columns matching the repo conventions.
 Secrets policy: `metadata_` carries ids/codes/counters only — the service
 scrubs secret-marked keys before persisting (mirrors the `emit()` backstop).
-
-NOTE: orchestrator must add `from tollms.models.security_audit import ...`
-to `models/__init__.py` (shared file, Agent C may not touch it).
 """
 
 import enum

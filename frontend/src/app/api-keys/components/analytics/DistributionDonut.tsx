@@ -15,7 +15,8 @@ export interface DonutDatum {
 
 const MAX_SLICES = 7;
 
-/** Recharts donut with an HTML legend carrying value + share; folds the tail. */
+/** Recharts donut with an HTML legend carrying value + share. Keeps at most
+ * seven slices: the top six plus an "Other" aggregate of the rest. */
 export function DistributionDonut({
   items,
   valueFormat,

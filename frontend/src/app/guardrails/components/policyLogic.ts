@@ -38,7 +38,7 @@ export interface GuardrailDraft {
   evaluator: string;
   delivery_mode: string;
   categories: string[];
-  /** "global" applies to every request; "keys" applies to selected API keys only. */
+  /** "global" applies workspace-wide; "keys" applies to selected API keys only. */
   scope: string;
   provider_ids: string[];
   model_ids: string[];
@@ -142,7 +142,9 @@ export function validateWizardStep(step: number, d: GuardrailDraft, opts?: Wizar
   }
 }
 
-/** Build a backend-shaped `PolicyCreate` body from the wizard draft. */
+/** Build a backend-shaped `PolicyCreate` body from the wizard draft.
+ * An empty key selection collapses to the global assignment here; wizard
+ * validation blocks that state at save time. */
 export function buildPolicyPayload(
   d: GuardrailDraft,
   extras: {
@@ -230,8 +232,10 @@ export function buildEvaluatorConfigs(d: GuardrailDraft): EvaluatorCreateInput[]
 
 /**
  * Edit-mode preload: saved policy -> wizard draft. Rules restore categories,
- * non-global assignments restore key scope, and a stored llm evaluator row
- * restores the escalation targets. Credentials stay empty on purpose — the
+ * non-global assignments restore key scope, a second llm evaluator row
+ * restores the escalation toggle and targets (a sole llm primary restores
+ * provider/model as the primary evaluator instead, toggle off). Credentials
+ * stay empty on purpose — the
  * backend never returns secrets, and the edit save path never resends them
  * (rotation happens per-evaluator in the drawer).
  */
@@ -296,7 +300,8 @@ export const EMPTY_TRIGGER_FILTER: TriggerFilterState = {
   q: "",
 };
 
-/** Client-side reason/excerpt search over loaded trigger events. */
+/** Client-side search over loaded trigger events (category, action, reason
+ * and input/output excerpts). */
 export function matchTriggerReason(
   t: Pick<TriggerEvent, "category" | "action" | "reason" | "input_excerpt" | "output_excerpt">,
   q: string,
@@ -327,7 +332,8 @@ export function isScoped(p: GuardrailPolicy): boolean {
   return (p.assignments ?? []).some((a) => (a.scope_type ?? "global").toLowerCase() !== "global");
 }
 
-/** Short human scope label derived from `assignments[]`. */
+/** Short human scope label derived from `assignments[]`: any global row —
+ * or no rows at all — reads "Global", even alongside scoped rows. */
 export function scopeSummary(p: GuardrailPolicy): string {
   const rows = p.assignments ?? [];
   if (rows.length === 0) return "Global";
@@ -336,7 +342,8 @@ export function scopeSummary(p: GuardrailPolicy): string {
   return `Scoped (${[...kinds].sort().join(", ")})`;
 }
 
-/** Short evaluator label derived from `evaluators[]`. */
+/** Short evaluator label derived from `evaluators[]`; no evaluator rows
+ * reads "deterministic" (no row = deterministic in `buildEvaluatorConfigs`). */
 export function evaluatorSummary(p: GuardrailPolicy): string {
   const types = [...new Set((p.evaluators ?? []).map((e) => e.evaluator_type).filter(Boolean))];
   return types.length > 0 ? types.join(", ") : "deterministic";

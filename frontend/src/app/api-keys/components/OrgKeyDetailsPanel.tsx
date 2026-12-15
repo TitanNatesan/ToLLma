@@ -80,7 +80,8 @@ function PolicySection({ orgKey }: { orgKey: OrgKey }) {
   );
 }
 
-/** Normalize every tolerant backend naming to display rows (UUIDs + live names). */
+/** Normalize the tolerant backend model-permission shapes (bare names, id
+ * lists, alias fields) to display rows. */
 function modelItems(orgKey: OrgKey): ModelPermissionDisplay[] {
   const perms = orgKey.model_permissions;
   if (Array.isArray(perms)) {

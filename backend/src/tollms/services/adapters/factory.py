@@ -95,7 +95,9 @@ def build_adapter(
     cls = adapter_class(provider, endpoint)
     adapter = cls(credentials=credentials, model_id=model.model_id if model else "", transport=transport)
     # Reliability: provider-specific request timeout (adapters keep their
-    # own default when the family is unknown).
+    # own default when the family is unknown). Best-effort by design: a
+    # lookup failure must never break adapter construction — hence the
+    # deliberate swallow below.
     try:
         from tollms.services.reliability.breaker import provider_timeout
 

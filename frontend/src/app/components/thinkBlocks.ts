@@ -3,7 +3,7 @@
 /** Shared <think> contract with the backend reasoning pipeline.
  *
  * Every provider adapter normalizes reasoning into <think>…</think> spans
- * embedded in the assistant text (see services/gateway/adapters/base.py
+ * embedded in the assistant text (backend: tollms/services/adapters/base.py
  * THINK_OPEN/THINK_CLOSE). Both markdown renderers split on these spans —
  * one implementation, provider-blind. Persisted rows keep the spans, so
  * refresh restores reasoning for free. An unclosed trailing span (mid-stream)

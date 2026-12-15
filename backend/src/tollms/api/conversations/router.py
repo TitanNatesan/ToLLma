@@ -87,9 +87,9 @@ def usage(conversation_id: uuid.UUID, db: Session = Depends(get_db), user: User 
     return service.usage_totals(db, conversation_id, user.id)
 
 
-@router.get("/{conversation_id}/active-generation", response_model=ActiveGenerationRead)
-def active_generation(conversation_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(require_active_user)) -> ActiveGenerationRead:
-    """Refresh recovery: the running generation, if any. 404 means refresh-from-DB."""
+@router.get("/{conversation_id}/active-generation", response_model=ActiveGenerationRead | None)
+def active_generation(conversation_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(require_active_user)) -> ActiveGenerationRead | None:
+    """Refresh recovery: the running generation, or null when none is active."""
     # Deferred: gateway.service imports conversations.service at module level.
     from tollms.api.gateway import service as gateway_service
 

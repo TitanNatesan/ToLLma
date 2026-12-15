@@ -78,7 +78,7 @@ const COLS: { title: string; links: { label: string; href: string; external?: bo
   },
 ];
 
-// Per-letter scroll parallax (from 76b8e1e): T rides fastest, a
+// Per-letter scroll parallax: T rides fastest, a
 // slowest, so the word shears gently while the footer scrolls through —
 // fully reversible. Uses the independent `translate` property on static
 // spans, so nothing fights over styles. Measured off .foot-pressure
@@ -126,12 +126,6 @@ function useWordmarkParallax() {
   }, []);
 }
 
-// R11 wordmark rise: per-letter scroll-linked translate. Each letter has
-// its own speed (outer letters travel fastest, inner slowest) so the word
-// shears gently as it rises from below the footer edge. Measured off the
-// untransformed clip parent (never self-measured), so every offset is a
-// pure function of scroll position and exactly reversible. Transform-only,
-// rAF-throttled, inert under prefers-reduced-motion (static full word).
 export function Footer() {
   const revealRef = useRevealOnScroll({ staggerMs: 90, y: 16 });
   useWordmarkParallax();

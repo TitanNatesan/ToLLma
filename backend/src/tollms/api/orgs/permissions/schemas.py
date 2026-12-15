@@ -6,7 +6,8 @@ from datetime import datetime
 from pydantic import BaseModel, Field, field_validator
 
 
-# Mirrored from overview/schemas.py (kept local: no sibling imports).
+# Local copy of overview/schemas.py `_clean` (strip, reject angle
+# brackets, blank -> None). Keep the two in sync.
 def _clean(v: str | None) -> str | None:
     if v is None:
         return None

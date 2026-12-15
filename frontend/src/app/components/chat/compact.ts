@@ -63,10 +63,6 @@ function detailOf(error: unknown): string {
   return "";
 }
 
-/** Map the compact endpoint's failures to actionable copy. 422 below 20%
- *  prefers the backend's message, then the caller's live usage/window
- *  fallback (older backends send only a message — the threshold sentence
- *  still stands on its own). */
 /** Config failures share the 422 status with below-threshold rejections and
  *  the backend envelope carries the same VALIDATION_ERROR code for both, so
  *  branch on the distinct detail text (backend: compaction.py). */
@@ -92,6 +88,10 @@ export function resolveFallbackWindow(
   return models.find((m) => m.id === selectedModelId)?.context_window ?? null;
 }
 
+/** Map the compact endpoint's failures to actionable copy. 422 below 20%
+ *  prefers the backend's message, then the caller's live usage/window
+ *  fallback (older backends send only a message — the threshold sentence
+ *  still stands on its own). */
 export function describeCompactFailure(error: unknown, thresholdFallback?: string): CompactFailure {
   const status = error instanceof ApiError ? error.status : 0;
   const detail = detailOf(error);

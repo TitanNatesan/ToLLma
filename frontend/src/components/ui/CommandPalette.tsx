@@ -256,7 +256,6 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
               <p className="text-xs text-zinc-400">Try a different search or browse the sections below.</p>
             </Command.Empty>
 
-            {/* Core Actions */}
             <Command.Group>
               <SectionHeading>Workspace Actions</SectionHeading>
               <div className="space-y-0.5">
@@ -305,7 +304,6 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
               </div>
             </Command.Group>
 
-            {/* Workspace search results (server conversations + gated entities) */}
             {wsActive && ws.pending && (
               <Command.Group>
                 <SectionHeading>Workspace results</SectionHeading>
@@ -367,7 +365,6 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
               </Command.Group>
             )}
 
-            {/* Scope-aware navigation */}
             <Command.Group>
               <SectionHeading>
                 {isOrg ? `Go to · ${context.type === "org" ? context.orgName : ""}` : "Go to"}
@@ -387,7 +384,6 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
               </div>
             </Command.Group>
 
-            {/* Provider Shortcuts (scope-aware) */}
             {scopeProviders.length > 0 && (
               <Command.Group>
                 <SectionHeading>Configured Providers</SectionHeading>
@@ -406,7 +402,6 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
               </Command.Group>
             )}
 
-            {/* Session */}
             <Command.Group>
               <SectionHeading>Session</SectionHeading>
               <div className="space-y-0.5">

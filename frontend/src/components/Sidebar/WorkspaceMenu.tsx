@@ -10,7 +10,8 @@ import { useOrgStore } from "@/store/org";
 
 /** Resolve where a workspace switch should land so the user stays on the
  * most relevant page. Scope-shared pages (`/`, `/providers`, `/api-keys`,
- * `/analytics`) render per active workspace, so the switch keeps the path
+ * `/guardrails`, `/prompt-logs`, `/analytics`) render per active workspace,
+ * so the switch keeps the path
  * (and query). Scope-bound pages map to their counterpart: org dashboards
  * swap the org id (query like `?section=` preserved), conversations are
  * personal-only so switching to an org starts at its chat root. Every other

@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from tollms.core import rate_limit as auth_limits
@@ -119,19 +120,23 @@ def read_user(user: User):
 async def signup(
     db: Session, email: str, password: str, full_name: str | None, *,
     age_confirmed: bool = False,
-) -> tuple[User, str, bool]:
+) -> tuple[User | None, str | None, bool]:
     """Create an UNVERIFIED user and dispatch the verification email.
-    Returns (user, verification_token, verification_sent).
+    Returns (user, verification_token, verification_sent); an existing email
+    returns (None, None, False) without touching the account (no enumeration).
 
-    A failed email send (SMTP down) never fails signup: the account and
-    session are still created and the caller reports sent=False.
+    A failed email send (SMTP down) never fails signup: the account is
+    still created and the caller reports sent=False. Session issuance is
+    the caller's decision (non-prod issues one here; prod returns the
+    generic acceptance instead — see the auth router).
 
     18+ self-declaration is mandatory (F3): no confirmation → 422."""
     address = normalize_email(email)
     if not age_confirmed:
         raise ValidationError("age confirmation required")
+    security.validate_password_strength(password)
     if get_by_email(db, address) is not None:
-        raise ValidationError("email already registered")
+        return None, None, False
     user = User(
         email=address,
         full_name=(full_name or "").strip() or None,
@@ -141,7 +146,11 @@ async def signup(
     set_local_identity(user)
     set_password(user, password)
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return None, None, False
     try:
         from tollms.api.legal import service as legal_service
 

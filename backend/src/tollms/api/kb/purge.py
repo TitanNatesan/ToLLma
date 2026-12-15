@@ -1,15 +1,16 @@
 """Purge seams: Qdrant + object-store hooks for KB deletion/retirement.
 
-Ownership: this module DEFINES the seams; the retrieval agent IMPLEMENTS
-against them (real Qdrant deletes, real object-store deletes). Routers and
+Ownership: this module DEFINES the seams; real backends are installed by
+``register_default_backends`` at app startup (lifespan). Routers and
 services call only the ``purge_*`` / ``store_*`` / ``drop_*`` dispatchers
 below — never a vector or storage client directly.
 
-Defaults are deliberately boring and single-process-safe (ADR-02):
+Before registration (e.g. unit tests that never run lifespan), the
+defaults are deliberately boring and single-process-safe (ADR-02):
 - object store: local directory (``$TMPDIR/tollms-kb/<uri path>``);
 - Qdrant purger / collection dropper: log-and-report ``unconfigured`` so
-  DELETE/retire never hard-fail before the retrieval agent lands, while the
-  call itself is still recorded in tests via ``register_*``.
+  DELETE/retire never hard-fail, while the call itself is still recorded
+  in tests via ``register_*``.
 """
 
 from __future__ import annotations
@@ -88,20 +89,20 @@ _object_reader: ObjectReader = _default_read
 
 
 def register_qdrant_purger(fn: QdrantPurger) -> None:
-    """Retrieval agent: install the real Qdrant point deleter."""
+    """Install the Qdrant point deleter (real backend or test fake)."""
     global _qdrant_purger
     _qdrant_purger = fn
 
 
 def register_collection_dropper(fn: CollectionDropper) -> None:
-    """Retrieval agent: install the real Qdrant collection dropper."""
+    """Install the Qdrant collection dropper (real backend or test fake)."""
     global _collection_dropper
     _collection_dropper = fn
 
 
 def register_object_store(put: ObjectPutter, delete: ObjectDeleter,
                             read: ObjectReader | None = None) -> None:
-    """Retrieval agent: install the real object-store backend."""
+    """Install the object-store backend (real backend or test fake)."""
     global _object_putter, _object_deleter, _object_reader
     _object_putter, _object_deleter = put, delete
     if read is not None:

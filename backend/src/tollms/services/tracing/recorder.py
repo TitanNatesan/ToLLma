@@ -73,6 +73,8 @@ class SpanRecorder:
 
     def start_trace(self, *, scope_type: str, scope_id: str,
                     root_kind: str, trace_id: str | None = None) -> str:
+        """Open a trace: validate scope/root kind, mint or normalize the
+        trace id, insert the running header, and return the trace id."""
         if scope_type not in ("user", "org", "agent"):
             raise ValueError(f"bad scope_type {scope_type!r}")
         if root_kind not in ROOT_KINDS:
@@ -89,6 +91,9 @@ class SpanRecorder:
                     parent_span_id: str | None = None,
                     span_id: str | None = None,
                     prompt_log_id: str | None = None) -> str:
+        """Sanitize and insert one span; returns its span id. Float
+        ``latency_ms`` coerces to the INT column. Insert failures log and
+        re-raise so a broken store is visible to the caller."""
         if kind not in SPAN_KINDS:
             raise ValueError(f"bad span kind {kind!r}")
         clean = sanitize_span(dict(fields or {}))

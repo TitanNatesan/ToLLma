@@ -36,6 +36,8 @@ export function Playground({
   const [compareResult, setCompareResult] = useState<PromptCompareResult | null>(null);
 
   const sorted = useMemo(() => [...versions].sort((x, y) => y.version_no - x.version_no), [versions]);
+  // Variable inputs follow the render/test version pick; before one is made
+  // they follow Compare A, so the fields always match a version on screen.
   const active = sorted.find((v) => String(v.version_no) === (renderVersion || aVersion)) ?? sorted[0];
   const placeholders = useMemo(
     () => extractVariables(active?.system_text, active?.user_template),

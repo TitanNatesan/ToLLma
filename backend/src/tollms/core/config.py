@@ -218,12 +218,12 @@ class Settings(BaseSettings):
             raise ValueError(f"laya_timeout_ms must be between 100 and 30000 (got {v})")
         return v
 
-    # Embedding registry (V2 Phase 3, 3.6): platform default model key.
-    # Resolved by name against the embedding_models table; never a seed row.
-    # The local default is the bge-small text space (sanitized key) (served by the separate
-    # embd service; dimensions verified only via live probe/status, never
-    # hardcoded here). Operator override via EMBEDDING_MODEL (canonical) or
-    # the legacy EMBEDDING_PLATFORM_DEFAULT; both resolve to the same key.
+    # Embedding registry: platform default model key, resolved by name
+    # against the embedding_models table (never a seed row). The local
+    # default names the bge-small text space served by the separate embd
+    # service; its dimensions are verified only via live probe/status,
+    # never hardcoded here. Operator override via EMBEDDING_MODEL
+    # (canonical) or the legacy EMBEDDING_PLATFORM_DEFAULT — same key.
     embedding_platform_default: str = Field(
         default="baai-bge-small-en-v1.5",
         validation_alias=AliasChoices(
@@ -366,10 +366,12 @@ _INTERNAL_SERVICE_TOKEN_FORMAT_HINT = "32-byte hex (64 hex characters)"
 
 def ensure_internal_service_token(settings: Settings) -> None:
     """
-    Fail closed at boot when split-service auth is required but unset.
+    Fail closed at boot when split-service auth is required but unset:
+    raises ConfigurationError in prod, or whenever any split-service base
+    URL is wired without a token; in unwired local dev it only warns (the
+    internal routes then answer 503 per request).
 
     :param settings: Effective application settings.
-    :return:
     """
     token = settings.internal_service_token.strip()
     if token:
@@ -438,7 +440,6 @@ def ensure_prod_secrets(settings: Settings) -> None:
     (ENV-05 fail-closed pattern, same as ``ensure_internal_service_token``).
 
     :param settings: Effective application settings.
-    :return:
     """
     if not settings.environment.strip().lower().startswith("prod"):
         return
@@ -468,8 +469,8 @@ def ensure_prod_debug_off(settings: Settings) -> None:
     must fix explicitly — consistent with the other prod fail-closed gates
     (``ensure_prod_secrets``, ``ensure_internal_service_token``).
 
-    Wired explicitly in every create_app (src/tollms/main.py,
-    apps/platform_app, apps/gateway_app, apps/runtime_app lifespan) next to
+    Wired explicitly in every create_app (apps/platform_app,
+    apps/gateway_app, apps/runtime_app lifespan) next to
     ``ensure_prod_secrets`` / ``ensure_internal_service_token``;
     ``get_settings()`` below also enforces it so every entry point —
     lifespan, scheduler jobs, tests — refuses prod+debug even if the
@@ -485,6 +486,7 @@ def ensure_prod_debug_off(settings: Settings) -> None:
 
 @lru_cache
 def get_settings() -> Settings:
+    """Process-wide cached Settings; also enforces the prod debug-off gate."""
     settings = Settings()
     ensure_prod_debug_off(settings)
     return settings

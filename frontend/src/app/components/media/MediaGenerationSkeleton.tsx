@@ -31,12 +31,10 @@ export function MediaGenerationSkeleton({ kind, label, total, className }: Media
           kind === "image" ? "aspect-square w-full max-w-[512px]" : "aspect-video w-full max-w-[720px]",
         )}
       >
-        {/* Shimmer sweep */}
         <div
           aria-hidden="true"
           className="media-progress-sweep absolute inset-y-0 -left-1/3 w-1/3 bg-gradient-to-r from-transparent via-white/50 to-transparent dark:via-white/10"
         />
-        {/* Secondary drifting glow for depth */}
         <div
           aria-hidden="true"
           className="media-progress-glow absolute inset-y-0 -left-1/2 w-1/4 bg-gradient-to-r from-transparent via-tollma-400/20 to-transparent dark:via-tollma-400/10"
@@ -52,7 +50,6 @@ export function MediaGenerationSkeleton({ kind, label, total, className }: Media
             ×{total}
           </div>
         )}
-        {/* Indeterminate progress indicator */}
         <div
           aria-hidden="true"
           className="absolute inset-x-3 bottom-3 h-1 overflow-hidden rounded-full bg-zinc-200/80 dark:bg-zinc-800"

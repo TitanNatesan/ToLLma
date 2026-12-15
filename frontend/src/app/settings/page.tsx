@@ -23,8 +23,10 @@ import { PromptLogsSettings } from "@/app/prompt-logs/components/PromptLogsSetti
 import { OrganizationsSection } from "./components/OrganizationsSection";
 import { EmbeddingServiceSection } from "./components/embeddings/EmbeddingServiceSection";
 
-/** Settings: profile, appearance, chat prefs, password, sessions. Content order
- *  follows SETTINGS_SECTIONS in SidebarSettings (providers removed). */
+/** Settings page: one card per section, in the SETTINGS_SECTIONS order defined
+ *  in SidebarSettings (the sidebar nav highlights from the same list). The URL
+ *  hash selects the active card; the embedding-service card is rendered only
+ *  for platform administrators. */
 export default function SettingsPage() {
   // The URL hash is the single source of truth for the highlighted section.
   // Deep links (`/settings#appearance`) and sidebar clicks both drive it.

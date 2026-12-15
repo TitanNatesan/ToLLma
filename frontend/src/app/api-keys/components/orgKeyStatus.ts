@@ -19,7 +19,8 @@ export function orgKeyStatusInput(key: OrgKey): KeyStatusInput {
   };
 }
 
-/** Spend already present on the org row (spend_usd → spend → total). */
+/** Spend already present on the org row, in fallback order: spend_usd,
+ * spend, then total_spend_usd. */
 export function orgKeySpend(key: OrgKey): number | null {
   return asNumber(key.spend_usd ?? key.spend ?? key.total_spend_usd);
 }

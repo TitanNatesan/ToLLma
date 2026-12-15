@@ -56,21 +56,14 @@ def _decrypted_cache_key(provider: Provider) -> tuple:
 def invalidate_decrypted_credentials(provider_id: uuid.UUID) -> None:
     """Drop cached plaintext for one provider after a credential write.
 
-    Call from every site that replaces credentials_encrypted (all live
-    outside services/provider_credentials.py — NOT edited here):
-    - backend/src/tollms/api/providers/service.py:67
-      (re-encrypt on read when KEK rotates)
-    - backend/src/tollms/api/providers/service.py:227
-      (update_provider credential replacement)
-    - backend/src/tollms/api/providers/service.py:245
-      (delete_provider cache drop — soft-delete writes no credential,
-      but any cached plaintext must go)
-    - backend/src/tollms/api/providers/service.py:578
-      (rotate path credential replacement)
-    - backend/src/tollms/api/providers/organization_service.py:102
-      (org provider create — defensive; fresh id rarely cached)
-    Deletes (and the validation-result cache clear in
-    _invalidate_provider_cache) should also call this.
+    Call from every write site that replaces credentials_encrypted (all
+    live outside this module): ``reencrypt_provider_credentials`` (KEK
+    rotation on read), ``create_provider``, ``update_provider``,
+    ``delete_provider`` (soft-delete writes no credential, but any cached
+    plaintext must go), and ``register_provider`` in
+    ``api/providers/service.py``, plus the org-provider create path in
+    ``api/providers/organization_service.py`` (defensive; a fresh id is
+    rarely cached). Deletes should call this too.
     """
     with _decrypted_cache_lock:
         for key in [k for k in _decrypted_cache if k[0] == provider_id]:
@@ -78,6 +71,14 @@ def invalidate_decrypted_credentials(provider_id: uuid.UUID) -> None:
 
 
 def decrypted_credentials(provider: Provider) -> dict:
+    """Decrypted credential mapping for one provider row.
+
+    Results are cached in-process for ``_DECRYPTED_CACHE_TTL_SECONDS``,
+    keyed by (provider id, sha256 of the ciphertext) so a credential
+    rotation naturally misses; the cache is capped at
+    ``_DECRYPTED_CACHE_MAX_ENTRIES`` with expired-entry eviction first.
+    Callers always receive a copy they may mutate safely. Plaintext is
+    never logged."""
     key = _decrypted_cache_key(provider)
     now = time.monotonic()
     with _decrypted_cache_lock:

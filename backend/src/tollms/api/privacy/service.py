@@ -51,7 +51,8 @@ _CONSENT_NOT_FOUND = "consent not found"
 
 
 def list_consents(db: Session, user_id: uuid.UUID) -> list[ConsentRecord]:
-    """Live consent rows for one user (404-oracle: scoped by user_id)."""
+    """Live consent rows for one user (scoped by user_id, so another
+    user's rows are simply absent)."""
     try:
         return list(
             db.execute(
@@ -67,7 +68,8 @@ def list_consents(db: Session, user_id: uuid.UUID) -> list[ConsentRecord]:
 
 def consent_withdrawn(db: Session, user_id: uuid.UUID, category: str) -> bool:
     """True when the user has an explicit withdrawn row for category.
-    Enforcement-point helper (see RETENTION.md). Never raises."""
+    Enforcement-point helper; see docs/compliance/privacy/RETENTION.md.
+    Never raises (lookup failures return False, i.e. not withdrawn)."""
     try:
         row = db.execute(
             select(ConsentRecord).where(
@@ -136,8 +138,10 @@ _RETENTION_NOT_FOUND = "retention policy not found"
 
 
 def _require_org_member(db: Session, org_id: uuid.UUID, user_id: uuid.UUID) -> None:
-    """Org-scope writes read like other org domains: strangers get 404
-    (no existence oracle). Wave 3 tightens this to a manage-permission code."""
+    """Org-scope writes read like other org domains: a caller with no
+    effective permissions in the org (including a lookup failure) gets
+    404, never 403 (no existence oracle). Observability categories
+    additionally require PromptLogs.Manage — see _require_obs_perm."""
     from tollms.api.orgs.common.guards import effective_permissions
 
     try:
@@ -286,10 +290,10 @@ def is_zero_retention(
     org_id: uuid.UUID | None = None,
     data_category: str = "prompt_logs",
 ) -> bool:
-    """Choke-point helper for the orchestrator (Wave 3 wires it into
-    services/prompt_logging/resolution.py — F9 forbids a parallel resolver).
-    Fail-open False on error: preserves today's capture behavior; logs loudly.
-    See docs/compliance/privacy/RETENTION.md for all 6 enforcement points."""
+    """Choke-point helper for retention enforcement (callers must not
+    build a parallel resolver). Fail-open False on error: preserves
+    today's capture behavior and logs loudly. See
+    docs/compliance/privacy/RETENTION.md for the enforcement points."""
     try:
         _, zero = resolve_retention(db, user_id, data_category, org_id)
         return zero

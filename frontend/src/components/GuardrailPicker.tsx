@@ -7,9 +7,11 @@ import { cn } from "@/lib/utils";
 import type { GuardrailPolicy } from "@/services/guardrails";
 
 /**
- * Reusable guardrail assignment checklist: inherited (read-only) policies
- * render locked with a note; own policies toggle. Never rotates keys —
- * it only edits the id set, the caller submits it through its own endpoint.
+ * Reusable guardrail assignment checklist: inherited policies render
+ * read-only (locked); assignable policies toggle, except mandatory ones
+ * which render checked and disabled. This component only edits the
+ * in-memory id set via `onToggle` — the caller submits it through its
+ * own endpoint.
  */
 export function GuardrailPicker({
   inherited,

@@ -144,7 +144,8 @@ pub(crate) fn seconds_until_utc_month_end(now: &DateTime<Utc>) -> u64 {
 }
 
 /// USD → micro-USD, rounded UP so an estimate never under-reserves.
-/// Unparsable → 0 (logged in Python; here: silent 0, same value).
+/// `None` and non-positive amounts reserve 0; overflow saturates to
+/// `i64::MAX` (deny against any cap) instead of wrapping to a free 0.
 pub fn to_micros(amount: Option<&Decimal>) -> i64 {
     let Some(a) = amount else { return 0 };
     // Non-positive estimates reserve nothing (Python `max(0, ...)` parity).
@@ -161,6 +162,8 @@ pub fn to_micros(amount: Option<&Decimal>) -> i64 {
     }
 }
 
+/// String form of `to_micros`: empty or unparsable input is 0 (Python
+/// fail-open parity — an estimate that cannot be read reserves nothing).
 pub fn to_micros_str(amount: Option<&str>) -> i64 {
     match amount {
         None | Some("") => 0,
@@ -264,7 +267,10 @@ async fn check_window<C: Cache>(
         ));
     }
     if amount == 0 {
-        return None; // nothing to add; an existing counter can only be at the limit
+        // Nothing to add — and, unlike the money dimensions (which
+        // read-check at amount <= 0 in `reserve_money`), this dimension
+        // does not re-check the existing counter (Python parity).
+        return None;
     }
     match applied.incr(cache, key, amount, Some(window)).await {
         None => None, // counter unavailable: fail open
@@ -663,7 +669,10 @@ async fn post_call_budget_check<C: Cache>(
     }
 }
 
-/// `check_request`: check every limit and reserve the estimate. Never raises; fails open.
+/// `check_request`: check every limit and reserve the estimate. Never
+/// raises: unreadable counters fail open, readable breaches deny. The
+/// `Cache` implementations never raise (transport errors become `None`),
+/// which is the type-level equivalent of Python's try/except fail-open.
 #[allow(clippy::too_many_arguments)]
 pub async fn check_request<C: Cache>(
     cache: &C,
@@ -713,9 +722,6 @@ pub async fn check_request<C: Cache>(
             LimitsDecision::allow()
         }
     }
-    // Note: Python wraps the whole body in try/except → fail open. Our
-    // `Cache` impls never raise (transport errors → None), which is the same
-    // guarantee at the type level.
 }
 
 /// `record_usage`: reconcile the reservation with actuals. Never raises.
@@ -1163,6 +1169,9 @@ mod tests {
             None
         }
         async fn read_many(&self, _: &[String]) -> Option<Vec<Option<i64>>> {
+            None
+        }
+        async fn read_many_raw(&self, _: &[String]) -> Option<Vec<Option<String>>> {
             None
         }
         async fn set_many_zero(&self, keys: &[String]) {

@@ -140,6 +140,9 @@ async def evaluate_policy(
 
 def _needs_escalation(policy: GuardrailPolicy, llm_config, worst: str,
                       confidence: float, positive: bool) -> bool:
+    """Escalate to the LLM judge only on a positive signal: either the
+    evaluator is configured ``operation='escalate'``, or the combined
+    confidence fell below the configured threshold."""
     if (llm_config.operation or "").lower() == "escalate" and positive:
         return True
     threshold = llm_config.threshold if llm_config.threshold is not None else policy.confidence_threshold
@@ -217,6 +220,8 @@ def _wanted_categories(config) -> list[str]:
 
 
 def _decrypt_config(config) -> dict[str, Any]:
+    """Decrypt an evaluator's stored credentials. Raises ValueError with a
+    generic message — ciphertext/decrypt detail never reaches callers."""
     import json
 
     from tollms.core.crypto import decrypt
@@ -230,6 +235,8 @@ def _decrypt_config(config) -> dict[str, Any]:
 
 
 def _structure_findings(policy: GuardrailPolicy, text: str) -> list[dict[str, Any]]:
+    """invalid_structure rule findings only: non-JSON output, or payloads
+    failing the rule's schema. Rule failures log and emit nothing."""
     out: list[dict[str, Any]] = []
     for rule in (policy.rules or []):
         try:

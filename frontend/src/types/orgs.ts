@@ -1,3 +1,10 @@
+/**
+ * Organization API types. Many reads carry several alias fields for the
+ * same value (e.g. `by_model`/`models`, `max_spend`/`max_budget_usd`/`cap`):
+ * readers pick the first present with `??` chains, so do not collapse
+ * aliases without updating every reader and the backend serializer.
+ */
+
 import type {
   ApiKeyIpRuleInput,
   ApiKeyModelPermissionInput,

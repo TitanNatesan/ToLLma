@@ -105,6 +105,8 @@ class HttpxMcpTransport:
 
 def _server_scope_ok(db: Session, server: McpServer,
                      user_id: uuid.UUID) -> None:
+    """Scope gate: personal owner, or ACTIVE member of the owning org —
+    anything else is the same 404 (no cross-scope existence oracle)."""
     if server.owner_user_id is not None:
         if server.owner_user_id != user_id:
             raise NotFoundError("mcp server not found")

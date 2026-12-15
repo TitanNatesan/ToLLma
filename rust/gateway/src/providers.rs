@@ -6,15 +6,15 @@
 //!
 //! Same-process Python fallback is NOT available to Rust — these are traits.
 //! Tests use [`StubProviders`]; cutover wires HTTP implementations against
-//! platform-workspace (`GET /internal/v1/key-context`, `GET /internal/v1/model-entry`,
-//! `POST /internal/v1/ledger-append`).
+//! platform-workspace (`POST /internal/v1/key-context`,
+//! `POST /internal/v1/model-entry`, `POST /internal/v1/ledger-append`).
 
 use crate::{costing::PriceSet, error::AppError};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-// --- KeyContext (verbatum `services/api_keys/keys.py:57-105`) ---------------
+// --- KeyContext (verbatim `services/api_keys/keys.py` context build) ---
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelPermission {
@@ -298,8 +298,9 @@ impl ModelEntryScope {
 
 // --- traits ------------------------------------------------------------------
 
-/// platform-workspace `GET /internal/v1/key-context` (bulk, cached 30s). Same-process Python
-/// fallback is NOT available to Rust — stub in tests, HTTP at cutover.
+/// platform-workspace `POST /internal/v1/key-context` (the live port caches
+/// the resolved context for 30s). Same-process Python fallback is NOT
+/// available to Rust — stub in tests, HTTP at cutover.
 #[async_trait]
 pub trait KeyContextProvider: Clone + Send + Sync + 'static {
     /// BUG-2: `request_id` is threaded for the §3 `X-Request-ID` header —

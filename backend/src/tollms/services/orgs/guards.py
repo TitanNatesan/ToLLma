@@ -282,6 +282,8 @@ def _parse_time(value: str | None, name: str, *, end_of_day: bool = False) -> da
 
 
 def _live_membership(db: Session, org_id: uuid.UUID, user_id: uuid.UUID) -> Membership | None:
+    """ACTIVE + not-deleted membership row, or None. The auth-gate predicate:
+    suspended/removed members are not live even though roster rows remain."""
     return db.execute(
         select(Membership).where(
             Membership.org_id == org_id, Membership.user_id == user_id,
@@ -348,6 +350,8 @@ def effective_permissions(db: Session, org_id: uuid.UUID, user_id: uuid.UUID) ->
 
 
 def _get_org(db: Session, org_id: uuid.UUID) -> Organization:
+    """Live ACTIVE org row, else the shared 404 (missing, soft-deleted, and
+    non-ACTIVE orgs are indistinguishable to callers)."""
     org = db.get(Organization, org_id)
     if org is None or org.is_deleted or org.status != OrgStatus.ACTIVE.value:
         raise NotFoundError(_ORG_NOT_FOUND)
@@ -366,6 +370,9 @@ def _member_org(db: Session, org_id: uuid.UUID, user_id: uuid.UUID) -> tuple[Org
 
 
 def _require_perm(db: Session, org: Organization, mem: Membership, user_id: uuid.UUID, code: str) -> set[str]:
+    """404-oracle permission gate: raises unless `code` (and its read
+    prerequisite, for non-roots) is in the caller's effective set. Returns
+    the effective set so callers need not recompute it."""
     perms = effective_permissions(db, org.id, user_id)
     if code not in perms and not mem.is_root:
         raise NotFoundError(_ORG_NOT_FOUND)
@@ -391,6 +398,9 @@ def _check_grantable(granter: set[str], codes: list[str]) -> None:
 
 
 def _resolve_sets(db: Session, org_id: uuid.UUID, set_ids: list[uuid.UUID]) -> list[PermissionSet]:
+    """Load live permission sets visible in this org (org-owned or system).
+    Any missing/invisible id fails the whole resolution with 404; the
+    combined codes must also satisfy the prerequisite ladder."""
     if not set_ids:
         return []
     rows = db.execute(

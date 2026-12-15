@@ -213,7 +213,6 @@ export function ReasoningSelector({
       onBlur={handleLeave}
       onKeyDown={handleKeyDown}
     >
-      {/* Compact indicator — click cycles, hover/focus reveals the scale */}
       <button
         type="button"
         data-testid="reasoning-value"
@@ -289,7 +288,6 @@ export function ReasoningSelector({
               </span>
             </div>
 
-            {/* Discrete stop dots — one per level, walking the thumb travel */}
             <div className="relative mb-1 h-2">
               <div className="pointer-events-none absolute inset-x-2 top-0 h-full" aria-hidden="true">
                 {levels.map((level, i) => (

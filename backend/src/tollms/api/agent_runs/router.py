@@ -100,6 +100,11 @@ def read_events(run_id: uuid.UUID, db: DbSession, user: SessionUser) -> Streamin
     run = service.get_run_or_404(db, run_id, user.id, teams)
 
     def _frames():
+        # Bounded poll (~30 x 0.2s): each pass emits newly finished steps and
+        # pending approvals; a terminal status ends with run.finished and
+        # awaiting_approval parks with run.parked. Exhausting the bound
+        # emits an interrupted frame and ends the stream — the polls are
+        # read-only, so the run itself is unaffected.
         seen_steps = 0
         for _ in range(30):
             current = service.get_run_or_404(db, run_id, user.id, teams)

@@ -15,6 +15,8 @@ function fmtDay(iso: string): string {
 /**
  * Budget Burn Rate: daily spend pace from the existing cost timeline plus a
  * run-rate depletion date against the key's budget cap. Read-only.
+ * Pace/remaining use the selected range's spend and bucket span, not
+ * lifetime spend in the current budget window.
  */
 export function BudgetBurnRate({
   maxBudget,

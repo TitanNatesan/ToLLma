@@ -2,10 +2,6 @@
 @import "tailwindcss";
 @import "./tokens.css";
 
-/* Design tokens live in ./tokens.css (single source of truth). */
-
-/* Layout rhythm + type scale live in ./tokens.css. */
-
 html {
   scroll-behavior: smooth;
   -webkit-text-size-adjust: 100%;
@@ -105,8 +101,6 @@ body {
     transition-duration: 0.001ms !important;
   }
 }
-
-/* Nominal editorial palette lives in ./tokens.css. */
 
 body {
   background: var(--color-cream);
@@ -553,9 +547,6 @@ body {
   outline: 2px solid #007aff;
   outline-offset: 2px;
 }
-
-/* Island nav link underline is defined on .nav-link; the -light variant
-   keeps the same currentColor rule on the glass island. */
 
 /* Glass nav links: soft hover/active capsule behind the label. Padding
    lives here so the pill wraps the text; the row gap absorbs it. */

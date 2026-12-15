@@ -39,6 +39,10 @@ _SENT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])")
 
 @dataclass(frozen=True)
 class ChunkingConfig:
+    """Chunking parameters. ``from_mapping`` caps size at the operator
+    ``kb_max_chunk_chars`` setting; direct construction must keep
+    ``0 <= overlap < size`` (validated in ``__post_init__``)."""
+
     strategy: ChunkStrategy = "table-aware"
     size: int = 2000  # target chars per chunk
     overlap: int = 0  # chars of overlap (fixed/sentence only)

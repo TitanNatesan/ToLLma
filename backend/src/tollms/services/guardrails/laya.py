@@ -11,6 +11,7 @@ from tollms.services.clients.transport import pooled_client
 
 logger = logging.getLogger(__name__)
 
+# Caps concurrent outbound evaluations; excess calls wait instead of piling onto Laya.
 _SEMAPHORE = asyncio.Semaphore(20)
 
 _health_cache: dict[str, Any] = {"at": 0.0, "payload": None}
@@ -20,12 +21,16 @@ MAX_TEXT_CHARS = 64 * 1024
 
 
 def laya_url() -> str:
+    """Configured Laya base URL (trailing slash stripped), defaulting to the
+    in-cluster ``http://laya:8001``."""
     from tollms.core.config import get_settings
 
     return (get_settings().laya_url or "http://laya:8001").rstrip("/")
 
 
 def laya_timeout_ms(explicit: int | None = None) -> int:
+    """Evaluation timeout in ms: explicit value wins, else the configured
+    default; either way clamped to [100, 30000]."""
     from tollms.core.config import get_settings
 
     if explicit:

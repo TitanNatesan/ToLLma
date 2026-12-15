@@ -3,11 +3,10 @@
     cd backend && ../.venv/bin/uvicorn apps.runtime_app.main:app --port 8002
 
 Lifespan is Valkey-only (probe-result caching): no schedulers, no DB engine,
-no generation state. provider-runtime owns no tables — the only DB touch in same-process is
-session plumbing for the platform-owned provider-row read
-(``tollms.api.keys.internal.read_provider_material``; BE-09 moved the read
-itself platform-side). On CUTOVER the same-process fallbacks are deleted, then
-provider-runtime opens no DB connections at all.
+no generation state. provider-runtime owns no tables and opens no DB
+connections: credential resolution is HTTP-only against platform
+(``credentials.py``), so the providers-table read and decrypt stay
+platform-side.
 """
 
 from __future__ import annotations
@@ -28,7 +27,7 @@ from tollms.core.config import (
 from tollms.core.exceptions import register_handlers
 from tollms.services import cache as cache_service
 
-from apps.runtime_app.credentials import LocalCredentialProvider
+from apps.runtime_app.credentials import CredentialProviderRouter
 from apps.runtime_app.routers.invoke import router as invoke_router
 from apps.runtime_app.routers.probe import router as probe_router
 from apps.runtime_app.wiring import default_adapter_factory, default_probe_fn
@@ -64,7 +63,7 @@ def create_app(
         lifespan=lifespan,
     )
     register_handlers(app)  # canonical envelopes (422/401/403/502/...)
-    app.state.credential_provider = credential_provider or LocalCredentialProvider()
+    app.state.credential_provider = credential_provider or CredentialProviderRouter()
     app.state.adapter_factory = adapter_factory or default_adapter_factory
     app.state.probe_fn = probe_fn or default_probe_fn
 

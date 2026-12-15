@@ -34,6 +34,10 @@ function parseJson(raw: string, fallback: Record<string, unknown>): Record<strin
   return JSON.parse(t) as Record<string, unknown>;
 }
 
+/** Tool registry for the current scope (`ownerOrgId` null = personal): HTTP and
+ *  MCP-backed tools that agents can bind. Kind and arguments schema are fixed
+ *  at creation — editing patches name, risk, and approval only. Credential
+ *  binding stores a secret id, never material. */
 export function RegistrySection({ ownerOrgId }: { ownerOrgId: string | null }) {
   const mut = useToolMutations();
   const list = useTools(ownerOrgId);

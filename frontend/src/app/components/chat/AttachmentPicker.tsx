@@ -43,6 +43,8 @@ export function AttachmentPicker({
         data-testid="attach-input"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) onPick(e.target.files);
+          // Clearing the value lets the user re-pick the same file later:
+          // an unchanged input value would not fire onChange again.
           e.target.value = "";
         }}
       />

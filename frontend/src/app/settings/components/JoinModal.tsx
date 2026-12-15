@@ -7,6 +7,9 @@ import { Button, Dialog, DialogContent, DialogDescription, DialogTitle, Field, I
 import { useOrgSearch } from "@/hooks/useOrgs";
 import { parseApiError } from "@/lib/errors";
 
+/** Join-organization dialog: searches organizations by name/slug (2+ characters)
+ *  and sends a join request through the caller-supplied `onRequest`; an org
+ *  approver reviews it. Closes only on success. */
 export function JoinModal({ open, onClose, onRequest }: {
   open: boolean;
   onClose: () => void;

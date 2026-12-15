@@ -93,6 +93,9 @@ def index_message(
 
 
 def remove_conversation(db: Session, conversation_id: uuid.UUID) -> None:
+    """Delete every index entry for one conversation. The owner is read
+    before the delete so their cached results can be invalidated; the
+    caller owns the commit."""
     owners = db.execute(
         select(ConversationSearchEntry.user_id)
         .where(ConversationSearchEntry.conversation_id == conversation_id)
@@ -103,6 +106,8 @@ def remove_conversation(db: Session, conversation_id: uuid.UUID) -> None:
 
 
 def remove_message(db: Session, message_id: uuid.UUID) -> None:
+    """Delete one message's index entry, invalidating the owner's cached
+    results (owner read pre-delete). The caller owns the commit."""
     owner = db.execute(
         select(ConversationSearchEntry.user_id)
         .where(ConversationSearchEntry.message_id == message_id)

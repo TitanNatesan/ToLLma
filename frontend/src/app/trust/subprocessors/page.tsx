@@ -14,7 +14,7 @@ const SUBPROCESSOR_COLUMNS: Array<DataTableColumn<Subprocessor>> = [
 ];
 
 /**
- * Subprocessor registry (F10 public shape only). Backend-absent renders an
+ * Subprocessor registry (public shape only). Backend-absent renders an
  * honest EmptyState — no seed, no fabricated vendors.
  */
 export default function TrustSubprocessorsPage() {

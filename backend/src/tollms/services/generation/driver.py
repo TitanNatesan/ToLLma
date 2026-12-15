@@ -142,6 +142,10 @@ def _task_done(task: asyncio.Task | None) -> bool:
 
 
 def _accumulate(result: ChatResult, chunk) -> None:
+    """Fold one streamed chunk into the running result.
+
+    Token counters are provider-reported cumulative totals, so the last
+    non-None value overwrites (never adds); returned images accumulate."""
     if chunk.prompt_tokens is not None:
         result.prompt_tokens = chunk.prompt_tokens
     if chunk.completion_tokens is not None:

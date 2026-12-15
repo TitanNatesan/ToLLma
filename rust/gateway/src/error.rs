@@ -1,9 +1,10 @@
 //! Error taxonomy port of `backend/src/tollms/core/exceptions.py`.
 //!
-//! Wire shape is byte-identical:
-//! `{"success": false, "error": {"code, message, retryable, timestamp"}}`.
+//! Wire shape is byte-identical to Python, fields in exactly this order:
+//! `{"success":false,"error":{"code":...,"message":...,"retryable":...,"timestamp":...}}`.
 //! 429/503 responses carry `Retry-After`. `provider_status` / `provider_code`
-//! are additive (§7) — preserved on the struct, never branched on downstream.
+//! are additive internal signals: preserved on the struct for inspection,
+//! never branched on downstream and never serialized into the envelope.
 
 use axum::{
     http::StatusCode,
@@ -136,10 +137,12 @@ impl AppError {
     }
 
     pub fn payload(&self) -> serde_json::Value {
-        // Internal/test view: parsed-JSON equality. NOTE: `Value::Object`
-        // without the `preserve_order` feature is a BTreeMap, so key order
-        // here is alphabetical — the WIRE bytes come from `wire()` below,
-        // which serializes an ordered struct (`success` first, like Python).
+        // Parsed-JSON view for internal/test equality checks only — never
+        // used for wire bytes. The ordered bytes come from `wire()` below
+        // (an ordered struct, `success` first, like Python). This crate
+        // enables serde_json `preserve_order`, so this parsed map keeps
+        // that order today, but callers must not rely on `Value` key order
+        // for the wire format.
         serde_json::from_str(&self.payload_body()).unwrap_or(serde_json::Value::Null)
     }
 
@@ -210,9 +213,11 @@ impl IntoResponse for AppError {
     }
 }
 
-/// Port of `classify_provider_failure` (`exceptions.py:207-233`).
-/// Already-classified errors pass through untouched; raw provider signals
-/// survive on `provider_status`/`provider_code`, never in `code`.
+/// Port of `classify_provider_failure` (`exceptions.py`): maps a raw
+/// provider message + optional HTTP status onto the taxonomy. The Python
+/// original also passes already-classified exceptions through untouched;
+/// this Rust port takes raw signals only (no `AppError` input), and the raw
+/// status survives on `provider_status`, never in `code`.
 pub fn classify_provider_failure(message: &str, status: Option<i64>) -> AppError {
     classify_provider_failure_inner(message, status, false)
 }

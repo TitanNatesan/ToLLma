@@ -60,6 +60,9 @@ def _safe_value(value: Any) -> str | int | float | bool | None:
 
 
 def _is_secret_field(field: str) -> bool:
+    """Substring blocklist on the field name (case-insensitive). Deliberately
+    over-broad — e.g. ``author`` matches ``auth`` and is dropped — because a
+    dropped telemetry field costs nothing and a leaked one costs a secret."""
     lowered = field.lower()
     return any(marker in lowered for marker in _SECRET_MARKERS)
 

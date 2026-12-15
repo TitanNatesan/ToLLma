@@ -103,7 +103,8 @@ pub struct HttpPorts {
     pub internal_token: String,
 }
 
-/// Constructor bundle (clippy::too_many_arguments: 8 params do not fit).
+/// Constructor bundle for `HttpPorts::new` (avoids a long positional
+/// parameter list).
 #[derive(Clone)]
 pub struct HttpPortsConfig {
     pub invoke: String,
@@ -320,7 +321,9 @@ impl crate::providers::KeyContextProvider for HttpPorts {
             return Err(AppError::unauthenticated("missing bearer token"));
         }
         let cache_key = Self::cache_key(bearer);
-        // Serve cached ≤30s on platform-workspace outage; unknown ⇒ 401 upstream.
+        // A cached hit (30s TTL, see `cache_insert`) is served without a
+        // broker round-trip; on a miss the broker decides below, where an
+        // unknown key maps to 401 and an outage to 503 (never masked).
         if let Some(hit) = self.key_cache.get(&cache_key).await {
             if let Ok(ctx) = serde_json::from_str::<KeyContext>(&hit) {
                 return Ok(ctx);
@@ -368,6 +371,26 @@ impl crate::providers::KeyContextProvider for HttpPorts {
     }
 }
 
+/// Spend from the direct Valkey lifetime counter. One `read_many_raw`
+/// round-trip separates a transport/disabled outage (outer `None`) from a
+/// missing key (`Some([None])`) and a corrupt stored value (`Some([Some(raw)])`):
+/// a fresh key without a counter is zero spend; an outage or a present-but-
+/// corrupt counter fails closed 503. No second read, so an outage beginning
+/// after MGET can never turn a corrupt counter into zero.
+async fn fallback_spend(cache: &impl Cache, key: &str) -> Result<Decimal, AppError> {
+    let unavailable = || AppError::new(ErrorCode::DatabaseError, 503, "spend ledger unreachable");
+    let Some(values) = cache.read_many_raw(&[key.to_string()]).await else {
+        return Err(unavailable());
+    };
+    match values.into_iter().next().flatten() {
+        None => Ok(Decimal::ZERO),
+        Some(raw) => raw
+            .parse::<i64>()
+            .map(|micros| Decimal::from(micros) / Decimal::from(1_000_000))
+            .map_err(|_| unavailable()),
+    }
+}
+
 #[async_trait]
 impl SpendProvider for HttpPorts {
     async fn spend_since(
@@ -378,7 +401,12 @@ impl SpendProvider for HttpPorts {
     ) -> Result<Decimal, AppError> {
         match &self.spend_source {
             SpendSource::BrokerSnapshot { url } => {
-                // Major-1 decision (polarity preserved): a 200 with spent_usd "0" is a valid zero balance, not an outage signal — handled as zero, matching pools.py:286-304; the 200-zeros shape is pinned by frozen spend_snapshot.schema.json (W0-05) only; all error paths (transport/non-2xx/non-string spent_usd) stay 503, never silently flipped.
+                // Polarity (preserved deliberately): a 200 whose spent_usd
+                // is "0" is a valid zero balance, not an outage signal —
+                // the frozen spend-snapshot schema pins that 200-zeros
+                // shape. Every error path (transport, non-2xx, missing or
+                // non-string spent_usd) stays a fail-closed 503: never flip
+                // a zero balance into an outage or an outage into zero.
                 // platform-workspace `GET /internal/v1/spend-snapshot?scope_type=key&scope_id=…`
                 // → `{spent_usd}` Decimal-as-string. Any failure ⇒ 503.
                 let resp = self
@@ -423,14 +451,7 @@ impl SpendProvider for HttpPorts {
                     ctx.policy.budget_reset_days,
                     &chrono::Utc::now(),
                 );
-                match cache.get(&key).await.and_then(|v| v.parse::<i64>().ok()) {
-                    Some(micros) => Ok(Decimal::from(micros) / Decimal::from(1_000_000)),
-                    None => Err(AppError::new(
-                        ErrorCode::DatabaseError,
-                        503,
-                        "spend ledger unreachable",
-                    )),
-                }
+                fallback_spend(cache, &key).await
             }
             SpendSource::Misconfigured => Err(AppError::new(
                 ErrorCode::DatabaseError,
@@ -732,7 +753,11 @@ impl ModelCatalog for HttpPorts {
             // (API_CONTRACTS scoped model-entry) and must DENY, never fall
             // back to a global row. Owner-invisible surfaces as 404 (never
             // 403), so only 404 denies; every other status stays best-effort.
-            // A 403 (if ever returned) falls through to the best-effort fallback (proceeds unpriced as priced:false registered-model, never blocks); without row UUIDs the downstream credential-mint still fails closed 503, but this path itself emits no 503.
+            // A 403 (if ever returned) falls through to the best-effort
+            // fallback (proceeds unpriced as priced:false registered-model,
+            // never blocks); without row UUIDs the downstream
+            // credential-mint still fails closed 503, but this path itself
+            // emits no 503.
             Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => Err(AppError::not_found(
                 format!("model not found: {model_identifier}"),
             )),
@@ -2127,6 +2152,145 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.status, 503);
+    }
+
+    #[tokio::test]
+    async fn fallback_spend_missing_counter_is_zero() {
+        let cache = crate::store::MemoryCache::new();
+        let spent = fallback_spend(&cache, "spend:missing").await.unwrap();
+        assert_eq!(spent, Decimal::ZERO);
+    }
+
+    #[tokio::test]
+    async fn fallback_spend_reads_micros_as_usd() {
+        let cache = crate::store::MemoryCache::new();
+        cache.set("spend:k", "250000", None).await;
+        let spent = fallback_spend(&cache, "spend:k").await.unwrap();
+        assert_eq!(spent, Decimal::from_str_exact("0.25").unwrap());
+    }
+
+    #[tokio::test]
+    async fn fallback_spend_corrupt_counter_is_503() {
+        let cache = crate::store::MemoryCache::new();
+        cache.set("spend:bad", "not-a-number", None).await;
+        let err = fallback_spend(&cache, "spend:bad").await.unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, ErrorCode::DatabaseError);
+    }
+
+    /// Raw-only wrapper: the old parsed `read_many` reports the corrupt value
+    /// as missing and `get` simulates an outage onset at a second read. The
+    /// counter pins that `fallback_spend` never takes that second read.
+    #[derive(Clone)]
+    struct RawOnlyCache {
+        raw: Option<Vec<Option<String>>>,
+        gets: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Cache for RawOnlyCache {
+        async fn get(&self, _: &str) -> Option<String> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        }
+        async fn getdel(&self, _: &str) -> Option<String> {
+            None
+        }
+        async fn incr_by(&self, _: &str, _: i64, _: Option<u64>) -> Option<i64> {
+            None
+        }
+        async fn incr_many(&self, _: &[(String, i64, Option<u64>)]) -> Option<Vec<Option<i64>>> {
+            None
+        }
+        async fn read_many(&self, keys: &[String]) -> Option<Vec<Option<i64>>> {
+            // Old parsed read: corrupt raw looks like an unparsable/missing entry.
+            Some(vec![None; keys.len()])
+        }
+        async fn read_many_raw(&self, _: &[String]) -> Option<Vec<Option<String>>> {
+            self.raw.clone()
+        }
+        async fn set_many_zero(&self, _: &[String]) {}
+        async fn set_nx(&self, _: &str, _: &str, _: u64) -> Option<bool> {
+            None
+        }
+        async fn set(&self, _: &str, _: &str, _: Option<u64>) {}
+        async fn set_keep_ttl(&self, _: &str, _: &str) {}
+        async fn del(&self, _: &str) {}
+        async fn ping(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_spend_corrupt_counter_never_does_a_second_read() {
+        let cache = RawOnlyCache {
+            raw: Some(vec![Some("not-an-int".into())]),
+            gets: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let err = fallback_spend(&cache, "spend:bad").await.unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, ErrorCode::DatabaseError);
+        assert_eq!(
+            cache.gets.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "fallback_spend must not issue a second read after MGET"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_spend_raw_outage_is_503_with_one_read() {
+        let cache = RawOnlyCache {
+            raw: None,
+            gets: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let err = fallback_spend(&cache, "spend:k").await.unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, ErrorCode::DatabaseError);
+        assert_eq!(
+            cache.gets.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "outage must not fall through to get"
+        );
+    }
+
+    async fn spend_snapshot_ports(status: axum::http::StatusCode, body: &'static str) -> HttpPorts {
+        let app = axum::Router::new().route(
+            "/internal/v1/spend-snapshot",
+            axum::routing::get(move || async move { (status, body) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut p = ports();
+        p.spend_source = SpendSource::BrokerSnapshot {
+            url: format!("http://{addr}/internal/v1/spend-snapshot"),
+        };
+        p
+    }
+
+    #[tokio::test]
+    async fn broker_spend_snapshot_polarity_is_preserved() {
+        let ctx = KeyContext::default();
+        let p = spend_snapshot_ports(axum::http::StatusCode::OK, r#"{"spent_usd":"0"}"#).await;
+        assert_eq!(p.spend_since(&ctx, "r", None).await.unwrap(), Decimal::ZERO);
+        let p = spend_snapshot_ports(axum::http::StatusCode::OK, r#"{"spent_usd":"1.25"}"#).await;
+        assert_eq!(
+            p.spend_since(&ctx, "r", None).await.unwrap(),
+            Decimal::from_str_exact("1.25").unwrap()
+        );
+        let p = spend_snapshot_ports(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom").await;
+        let err = p.spend_since(&ctx, "r", None).await.unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, ErrorCode::DatabaseError);
+        let p = spend_snapshot_ports(axum::http::StatusCode::OK, r#"{"spent_usd":123}"#).await;
+        let err = p.spend_since(&ctx, "r", None).await.unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, ErrorCode::DatabaseError);
+        let p = spend_snapshot_ports(axum::http::StatusCode::OK, "not json").await;
+        assert_eq!(
+            p.spend_since(&ctx, "r", None).await.unwrap_err().status,
+            503
+        );
     }
 
     #[tokio::test]

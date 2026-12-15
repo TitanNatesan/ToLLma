@@ -73,6 +73,8 @@ interface PanelPos {
  * events provably reach the list.
  */
 export function ModelSelectorMenu({
+  // `_keys` is accepted for caller symmetry but intentionally unused:
+  // grouping below derives from `keyEntries` (key + eligible models).
   keys: _keys,
   keyEntries,
   models,
@@ -317,7 +319,6 @@ export function ModelSelectorMenu({
           onKeyDown={onPanelKeyDown}
           onBlur={onPanelFocusOut}
         >
-          {/* Search input */}
           <div className="border-b border-zinc-200 p-2 dark:border-zinc-800">
             <div className="relative flex items-center">
               <Search className="absolute left-2 size-3.5 text-zinc-400 pointer-events-none" />
@@ -379,7 +380,6 @@ export function ModelSelectorMenu({
             )) : (
               groups.map(({ key, models: kModels }) => (
                 <div key={key.id} className="mb-2 last:mb-0">
-                  {/* Key group header */}
                   <div className="sticky top-0 z-10 flex items-center justify-between rounded bg-zinc-100/95 px-2 py-1 text-[11px] font-semibold text-zinc-600 backdrop-blur-sm dark:bg-zinc-900/95 dark:text-zinc-400">
                     <span className="flex items-center gap-1.5 truncate" title={key.scope === "organization" && key.org_name ? `${key.name} · ${key.org_name}` : key.name}>
                       <KeyRound className="size-3 text-zinc-400" />
@@ -395,7 +395,6 @@ export function ModelSelectorMenu({
                     </span>
                   </div>
 
-                  {/* Models servable under this key */}
                   <div className="mt-0.5 space-y-0.5">
                     {kModels.map((m) => {
                       const isSelected = activeKeyId != null && key.id === activeKeyId && modelId === m.id;

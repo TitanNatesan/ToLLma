@@ -14,6 +14,9 @@
 //! - [`sse`] — SSE framing, byte-compatible with the Python edge
 //! - [`upstream`] — provider-runtime invoke client (`POST /internal/v1/invoke`)
 //! - [`routes`] — Axum app: health + unified ingress
+//! - [`service_auth`] — service-identity JWT mint/verify for internal calls
+//! - [`store`] — `Cache` port (Valkey in production, in-memory in tests)
+//! - [`translate`] — ingress translators (OpenAI Chat / Responses / Anthropic Messages)
 //!
 //! Cutover seam: everything behind `Cache` / provider traits is backed by an
 //! in-memory implementation in tests and by Valkey/HTTP in production. Remote

@@ -10,6 +10,9 @@ import { SidebarPanelPortal } from "@/components/Sidebar/SidebarPanelPortal";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import type { ReactNode } from "react";
 
+/** Docs page shell: content column plus the docs nav portalled into the
+ * layout sidebar slot (the page keeps owning its content; only the render
+ * location moves). */
 export function DocPage({ children, testId }: { children: ReactNode; testId: string }) {
   return (
     <PageContainer testId={testId} maxWidth="max-w-[1080px]">

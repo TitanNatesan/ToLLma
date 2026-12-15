@@ -37,6 +37,8 @@ export function ProviderLogo({ logoUrl, name, size = "md", className }: {
   );
   const [attempt, setAttempt] = useState(0);
   const [lastUrl, setLastUrl] = useState(logoUrl);
+  // Adjust-state-during-render: a new `logoUrl` resets the fallback
+  // attempt so a stale index never skips candidates of the new URL.
   if (logoUrl !== lastUrl) {
     setLastUrl(logoUrl);
     setAttempt(0);

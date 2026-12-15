@@ -17,8 +17,8 @@ ADR-17, exact order — client input is NEVER trusted as authorization:
 
 ``retrieve_test`` is the service behind
 ``POST /api/v1/kb/{id}/retrieve-test`` (perm-filtered: zero-retention
-scopes need content-view perm or get refs only). Router wiring belongs to
-the KB API scope; this function is the complete business logic.
+scopes need content-view perm or get refs only). ``api.kb.router`` wires
+the route to it; this function is the complete business logic.
 """
 
 from __future__ import annotations

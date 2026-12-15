@@ -80,7 +80,6 @@ export function OrgContextSidebar({
 
   return (
     <>
-      {/* Mobile toggle */}
       <div className="mb-2 md:hidden">
         <button
           type="button"

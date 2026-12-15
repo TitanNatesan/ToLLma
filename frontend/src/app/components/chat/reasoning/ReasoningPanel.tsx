@@ -60,6 +60,8 @@ function ReasoningPanelInner({
     ? `${label} · ${outline.steps.length} ${outline.steps.length === 1 ? "step" : "steps"}`
     : label;
 
+  // Live elapsed timer while streaming; only used when no persisted
+  // durationMs was supplied (shownMs precedence above).
   useEffect(() => {
     if (!isStreaming) return;
     startedAt.current = Date.now();
@@ -69,6 +71,9 @@ function ReasoningPanelInner({
     return () => clearInterval(timer);
   }, [isStreaming]);
 
+  // Stick-to-bottom within 80px of the end: auto-scroll follows new
+  // reasoning text only while the user is already near the tail, never
+  // yanking someone who scrolled up to read earlier steps.
   useEffect(() => {
     if (!isStreaming || !open) return;
     const el = bodyRef.current;

@@ -3,8 +3,8 @@
 ERD section 16: every ``agent_runs`` row carries explicit attribution columns,
 never polymorphic ownership. All authorization and audit queries filter these
 directly, so invoke fills every one of them and mid-run checks re-read them.
-Raw SQL against the canonical column names keeps this engine working before
-and after the models agent lands its ORM rows.
+Raw SQL against the canonical column names keeps this engine independent
+of ORM row availability, so partially migrated deployments still resolve.
 """
 
 from __future__ import annotations

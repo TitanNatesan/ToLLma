@@ -3,16 +3,18 @@
 //!
 //! Routes:
 //! - `GET /health`, `GET /health/cache` (Valkey ping; degraded is still 200)
-//! - `GET /health/live` (never gates), `GET /health/ready` (503 unless Valkey
-//!   and invoke/broker/catalog are all reachable)
+//! - `GET /health/live` (never gates), `GET /health/ready` (503 unless the
+//!   Valkey cache (when enabled) and the invoke/broker/catalog base URLs
+//!   all answer)
 //! - `POST /v1/chat/completions` (+ `stream:true` SSE, OpenAI shape)
 //! - `POST /v1/responses`, `POST /v1/messages` (same flow, other shapes)
 //! - `POST /api/v1/gateway/chat` (internal non-stream JSON)
-//! - images/video endpoints → 422 (Rust cutover scope: chat first)
+//! - `GET /v1/me`, `GET /v1/models` (key identity and callable models)
+//! - images/video endpoints → 422 (chat-first cutover scope)
 //!
-//! Status-code ruling: internal invoke/broker/catalog calls surface provider signals via
-//! `provider_status`/`provider_code`; the edge keeps today's public mappings
-//! byte-identical (incl. catalog 422s where the Python edge surfaces them).
+//! Status-code ruling: internal invoke/broker/catalog failures keep their
+//! provider signal on `provider_status`/`provider_code`; the public edge
+//! status and body stay byte-identical to the established Python mappings.
 
 use crate::{
     breaker::Breakers,
@@ -59,7 +61,7 @@ pub trait PolicySource: Clone + Send + Sync + 'static {
     async fn policies(&self, stage: &str) -> Vec<PolicyView>;
 }
 
-/// Cutover port bundle (RS-06: kept deliberately, not split per handler).
+/// Cutover port bundle, kept as one trait rather than split per handler.
 /// Every handler runs the full authenticate → spend → catalog → broker →
 /// upstream → ledger pipeline, so per-handler narrower bounds would only split
 /// `AppState`'s single `D` into N params threaded through `app`/`run_chat`/
@@ -343,8 +345,8 @@ struct Prepared {
     bearer_key_id: String,
     /// Canonical provider row UUID (catalog `provider_id`): the only value
     /// UUID-typed consumers (allow-list, limits scope, guardrail metadata,
-    /// credential mint) may see. Retained so retries can mint a FRESH ref per
-    /// attempt — a redeemed ref can never be reused (ADR-11 single-use).
+    /// credential mint) may see. Retained so retries can mint a fresh ref
+    /// per attempt — a redeemed single-use ref can never be reused.
     provider_id: String,
     /// Canonical model row UUID (catalog `model_row_id`): allow-list and
     /// model-scoped limit overrides key on it and guardrail `model_id`
@@ -539,11 +541,13 @@ async fn require_key<C: Cache, D: ProviderPorts>(
     Ok(key_ctx)
 }
 
-/// Ordered key-policy gate (owner → enabled/expired 404-oracle → IP →
-/// allow-list → PG-spend → pools → Valkey). Pool checks call platform-workspace
-/// `/internal/v1/pool-check` and FAIL OPEN on an unreadable position
-/// (`pools.py:228`; the Valkey limits stay the live gate); the spend fallback is
-/// fail-closed when unreadable.
+/// Ordered key-policy gate: owner/enabled/expiry/IP policy → scoped catalog
+/// resolution → allow-list → Postgres spend → pool check → credential mint →
+/// Valkey limits. Pool checks call platform-workspace `/internal/v1/pool-check`
+/// and fail open on an unreadable position (`pools.py:228`; the Valkey limits
+/// stay the live gate); the spend fallback fails closed when unreadable.
+/// Policy denials on this public edge are 403 with the Python messages (see
+/// `enforce`), not the Python dependency's 404 oracle.
 struct Gate<'a> {
     /// Provider-family hint from the identifier prefix (never a ProviderType
     /// by itself; mapped by `provider_type_for_hint`).
@@ -568,7 +572,7 @@ async fn enforce<C: Cache, D: ProviderPorts>(
     gate: Gate<'_>,
     // Boxed denial triple (clippy::result_large_err): status + headers + payload.
 ) -> Result<Prepared, Box<(StatusCode, HeaderMap, Json<WireError>)>> {
-    // B2: the public edge denies owner/disabled/expired/IP keys with 403 and
+    // The public edge denies owner/disabled/expired/IP keys with 403 and
     // the exact `api_key_required` messages — never the 404 oracle (existence
     // already leaked by successful authentication). Unknown keys stay 401
     // upstream.
@@ -709,11 +713,12 @@ async fn enforce<C: Cache, D: ProviderPorts>(
     }
     let entry_prices = entry.price_set();
     let priced = entry.priced || crate::costing::is_priced(&entry_prices);
-    // BUG-1: mint one single-use credential ref per request (platform-workspace broker,
-    // ADR-11). The invoke contract requires `credential_ref` (422 without it),
-    // so a missing/unresolvable provider or a broker failure fails closed
-    // here with 503 — before any reservation exists to roll back, and provider-runtime is
-    // never sent an unauthenticated request.
+    // Mint the first single-use credential ref via the platform-workspace
+    // broker. The invoke contract requires `credential_ref` (422 without
+    // one), so a missing/unresolvable provider row or a broker failure
+    // fails closed here with 503 — before any reservation exists to roll
+    // back, and provider-runtime is never sent an unauthenticated request.
+    // Retry attempts mint fresh refs (see `run_chat`).
     if provider_uuid.is_empty() {
         let e = AppError::new(
             ErrorCode::DatabaseError,
@@ -793,7 +798,9 @@ async fn enforce<C: Cache, D: ProviderPorts>(
     })
 }
 
-/// m11: catalog miss ⇒ pin `registered-model` (contract §9), never blocks.
+/// Catalog miss ⇒ unpriced entry pinned `registered-model`, never blocks on
+/// transport or malformed-catalog errors. (A scoped 404 is denied in
+/// `enforce` before this fallback is reached.)
 fn default_entry(
     result: Result<crate::providers::ModelEntry, AppError>,
     model_id: &str,
@@ -811,12 +818,12 @@ fn default_entry(
 /// `guardrail_blocked: <policy>: <category>` (category only — external/model
 /// text never reaches the message).
 ///
-/// Exactly one evaluator runs per stage (W1-06): when the catalog resolves
+/// Exactly one evaluator runs per stage: when the catalog resolves
 /// policies locally the in-process deterministic engine decides (remote kinds
 /// still degrade via [`remote_eval_unavailable`], never via the
 /// `RemoteEvaluator` seam); when nothing is resolved, one enforcement-level
-/// `guardrail-eval` call decides. Never both (no double evaluation, no double
-/// trigger writes at S4). Live `HttpPorts::policies()` is `vec![]` by
+/// `guardrail-eval` call decides. Never both (no double evaluation and no
+/// double trigger writes). Live `HttpPorts::policies()` returns `vec![]` by
 /// construction, so the live path always takes the remote branch.
 ///
 /// Fail polarity (`enforcement.py:333-412`): a dead evaluator is fail-open
@@ -855,7 +862,7 @@ async fn guardrail_pre<C: Cache, D: ProviderPorts>(
         Err(kind) => {
             // Live transport death is fail-open by construction: `policies` is
             // always empty here (early return above), so this is `Ok(())`
-            // today — S4 owns resolution + fail-closed when it responds, and
+            // today — policy resolution is not wired on the live path, and
             // this edge has no guardrail tables to re-resolve. The call keeps
             // `bridge_fail_closed` total for staged non-empty callers (none
             // in-tree) without blocking live.
@@ -873,7 +880,7 @@ async fn guardrail_pre<C: Cache, D: ProviderPorts>(
 /// `_bridge_fail_closed` (`enforcement.py:361-412`): evaluator death becomes
 /// a 403 only when an applied blocking pre policy has
 /// `failure_action == block`; otherwise the caller stays fail-open. Trigger
-/// rows are S4's (this edge has no guardrail tables).
+/// row recording is not implemented on this edge (it has no guardrail tables).
 fn bridge_fail_closed(policies: &[PolicyView]) -> Result<(), AppError> {
     let candidates: Vec<&PolicyView> = policies
         .iter()
@@ -897,7 +904,7 @@ fn bridge_fail_closed(policies: &[PolicyView]) -> Result<(), AppError> {
 
 /// In-process deterministic pre gate (policy rows resolved locally). Worst
 /// verdict wins; mandatory-wins: no allow from another policy overrides.
-/// M1: category allow-list only — structured validation (`invalid_structure`)
+/// Category allow-list only — structured validation (`invalid_structure`)
 /// is never evaluated on this path (see `PolicyView`).
 async fn guardrail_pre_local(
     policies: &[PolicyView],
@@ -917,8 +924,8 @@ async fn guardrail_pre_local(
         }
         let result = guardrails::evaluate_deterministic(
             policy, text, &remote, failure,
-            // M4: no invocation corpus exists at pre-time on the stateless
-            // edge (invocations are model output); None preserves the legacy
+            // No invocation corpus exists at pre-time on the stateless edge
+            // (invocations are model output); None preserves the legacy
             // full-text path per evaluation.py.
             None,
         );
@@ -959,7 +966,7 @@ async fn guardrail_pre_local(
 
 fn policy_remote_kinds(policy: &PolicyView) -> Vec<String> {
     // Kinds are encoded as `remote:<kind>` category markers by the resolver.
-    // m2: staged-test-only contract — markers share the `categories` vec with
+    // Staged-test-only contract: markers share the `categories` vec with
     // the allow-list (no in-tree producer separates them), so a remote-only
     // policy also filters deterministic findings and any future
     // plain-category remote verdicts. Kept deliberately: splitting
@@ -1066,10 +1073,10 @@ fn guardrail_post_action_text(text: &str, tool_calls: &[serde_json::Value]) -> O
 /// Guardrail post audit: never raises, never touches usage counters, never
 /// changes delivered bytes. Returns the worst action so a non-streaming
 /// caller can withhold a blocked `buffer_then_inspect` output. Streaming
-/// callers pass `allow_block=false`: a blocked verdict is recorded at S4 and
-/// logged here, never downgraded (`enforcement.py:100-156`).
+/// callers pass `allow_block=false`: a blocked verdict is logged here and
+/// never downgraded (`enforcement.py:100-156`).
 ///
-/// Exactly one evaluator runs per stage (W1-06): local policies resolve to
+/// Exactly one evaluator runs per stage: local policies resolve to
 /// `guardrail_post_local`, otherwise one enforcement-level `guardrail-eval`
 /// call decides. Never both.
 async fn guardrail_post<C: Cache, D: ProviderPorts>(
@@ -1128,7 +1135,7 @@ async fn guardrail_post<C: Cache, D: ProviderPorts>(
 /// so a remote-kind policy with `failure_action == block` blocks here, exactly
 /// like `guardrail_pre_local` (`evaluation.py:93-99` parity). Sync by
 /// construction — no await, no transport, never raises.
-/// M1: like the pre path, structured validation (`invalid_structure`) is
+/// Like the pre path, structured validation (`invalid_structure`) is
 /// never evaluated here (see `PolicyView`).
 pub fn guardrail_post_local(
     policies: &[PolicyView],
@@ -1164,7 +1171,8 @@ async fn ledger_or_fail<C: Cache, D: ProviderPorts>(
     row: &serde_json::Value,
     deadline_ms: Option<u64>,
 ) -> Result<(), AppError> {
-    // platform-workspace down ⇒ fail closed (no unlogged success). Never raises otherwise.
+    // Fail closed: propagate the append error so callers release the
+    // reservation and never settle against an unaudited success.
     state
         .deps
         .ledger_append(target, request_id, row, deadline_ms)
@@ -1301,7 +1309,7 @@ struct PromptLogCapture<'a> {
 /// - `trace_id`: the gateway has no span/OTel id to attest.
 /// - `conversation_id`: the gateway has no conversation lifecycle.
 /// - `level`: no logging-level concept exists on this edge.
-/// - `generation_id`: sent as null (no generation lifecycle yet, §18).
+/// - `generation_id`: sent as null (no generation lifecycle on this edge).
 ///
 /// Bodies (`input_text`/`output_text`) travel as plain text exactly like
 /// Python: the owner clips and encrypts them (`capture.py:88-115`). The
@@ -1325,9 +1333,9 @@ fn prompt_log_payload(
     let request_id: String = request_id.chars().take(128).collect();
     let mut payload = serde_json::json!({
         "request_id": request_id,
-        // §18 (INTER_SERVICE_CONTRACTS): generations are a platform-workspace
-        // lifecycle the gateway does not own yet. null never dedupes
-        // (`internal.py:411-413`), so each delivery stays its own row.
+        // Generations are a platform-workspace lifecycle the gateway does
+        // not own yet, so this is always null. A null generation id never
+        // dedupes (`internal.py:411-413`), so each delivery stays its own row.
         "generation_id": Value::Null,
         "user_id": uuid(&facts.user_id),
         "org_id": facts.org_id.as_deref().map_or(Value::Null, uuid),
@@ -1610,7 +1618,8 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
     }
     history_parts.extend(t.messages.iter().map(|m| m.content.clone()));
     let history_text = history_parts.join("\n");
-    // m9: prompt-only token estimate priced through the shared engine.
+    // Prompt-only token estimate, priced through the shared engine using
+    // a pre-claim catalog hint (unpriced when the catalog cannot answer).
     let estimated_tokens = estimate_tokens(&history_text);
     let entry_hint = default_entry(
         state
@@ -1656,9 +1665,10 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
         idempotency_key: None,
         response_format: t.response_format.clone(),
     };
-    // 2. idempotency claim FIRST (B4; Python `execute_unified` claims before
-    // `_prepare`): shape-exact fingerprint, mismatch under the same key → 422.
-    // Replays and waits return here, so losers never reserve counters.
+    // 2. Idempotency claim, before the gate/reservation (Python
+    // `execute_unified` claims before `_prepare`): shape-exact fingerprint,
+    // mismatch under the same key → 422. Replays and waits return here, so
+    // losers never reserve counters.
     let idempotency_key = match idempotency::normalize_key(rctx.idempotency_key.as_deref()) {
         Ok(k) => k,
         Err(e) => return e.into_response(),
@@ -1679,7 +1689,7 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
         match claim.status {
             idempotency::ClaimStatus::Replay => {
                 // `stored` is Some by construction for replays; a missing
-                // body degrades to 500 rather than panicking (m6).
+                // body degrades to 500 rather than panicking.
                 match claim.stored.as_ref() {
                     Some(stored) => {
                         // Rebuilt through the live per-format builders
@@ -1775,7 +1785,10 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
         .await;
         return e.into_response();
     }
-    // 9. provider-runtime invoke (breaker-guarded; family timeout vs remaining deadline)
+    // 9. Provider-runtime invoke (breaker-guarded). The timeout is computed
+    // once here — the OpenAI family timeout clamped to the remaining
+    // request deadline — and passed to both paths below; it is not derived
+    // from the resolved provider family.
     let timeout = state.config.call_timeout_secs(
         rctx.remaining_ms(),
         crate::breaker::provider_timeout(Some("openai")),
@@ -1793,7 +1806,7 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
         )
         .await;
     }
-    // Single-use refs (ADR-11) die on first redemption: each retry attempt
+    // Single-use refs die on first redemption: each retry attempt
     // mints a FRESH ref, or the retry reuses a consumed ref, always 404s,
     // and masks the real provider error with MODEL_NOT_FOUND.
     let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1889,13 +1902,13 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
             return provider_error_response(e);
         }
     };
-    // 10. finalize costing (terminal usage, NULL-when-unpriced, estimate fallback)
+    // 10. Finalize costing (terminal usage, NULL-when-unpriced, estimate fallback).
     let (usage, estimated) = finalize_usage(&result, &history_text);
     let breakdown = calculate(&usage, &prep.entry_prices);
     let total = usage.prompt + usage.completion;
-    // Post-guardrail audit stays staged with `policies()` (m7): evaluation
-    // has no catalog record sink yet, so nothing is computed here.
-    // 11. ledger-append (fail-closed), 12. settle/refund
+    // 11. Ledger append (fail-closed), then settle (refund on ledger
+    // failure). The guardrail post audit further below runs after both
+    // and does not feed these values.
     let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
     let priced_total = if prep.priced {
         Some(breakdown.total_cost)
@@ -1926,7 +1939,7 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
         if let Some(claim) = &claim {
             idempotency::fail(&state.cache, &claim.redis_key).await;
         }
-        // BUG-3: fail closed with NO settle — release the reservation
+        // Fail closed with NO settle — release the reservation
         // (`_release_reservation` parity: reconcile 0/0 so the estimate is
         // refunded and nothing billable is recorded).
         limits::record_usage(
@@ -1941,7 +1954,7 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
             &chrono::Utc::now(),
         )
         .await;
-        // F2: the failed ledger write is still captured before the terminal
+        // The failed ledger write is still captured before the terminal
         // response (fail-open), matching the Python except path that logs the
         // failure and prompt-logs it (`_shared.py:930-934`): failed status,
         // attested error, no invented usage.
@@ -1978,9 +1991,11 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
     )
     .await;
     // Guardrail post audit (never raises, never touches counters): this
-    // non-streaming path may withhold a blocked buffer_then_inspect verdict,
-    // and the ledger/stored outcome carry the same marker, never the blocked
-    // text (`_shared.py:878-899`).
+    // non-streaming path may withhold a blocked buffer_then_inspect verdict.
+    // A blocked verdict replaces the delivered text with a withheld marker
+    // in the response, the prompt-log capture, and the stored idempotency
+    // outcome — never the blocked text (`_shared.py:878-899`). The ledger
+    // row above carries no text and is unaffected.
     let post_action =
         guardrail_post(&state, &prep, &result.text, &result.tool_calls, true, &rctx).await;
     let result_text = if post_action == "blocked" {
@@ -2322,10 +2337,11 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
         for frame in formatter.open_frames() {
             yield Ok::<_, AppError>(axum::body::Bytes::from(frame));
         }
-        // Breaker guard for the initial call; no retry after first byte.
-        // BUG-6: pre-bytes exits mirror the non-stream path — release the
-        // reservation (0/0 refund) and fail the idempotency claim so a
-        // same-key retry executes fresh instead of 409ing.
+        // The breaker admits (or denies) this single streaming attempt up
+        // front; a stream is never retried. Pre-bytes exits mirror the
+        // non-stream path: release the reservation (0/0 refund) and fail
+        // the idempotency claim so a same-key retry executes fresh instead
+        // of conflicting.
         if !state.breakers.allow(Some(&provider_key)) {
             limits::record_usage(
                 &state.cache,
@@ -2479,13 +2495,14 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                     // never breaks on finish_reason (`_stream_chat`).
                 }
                 Some(Err(e)) => {
-                    // Provider failure mid- or pre-stream (Python `except`
-                    // parity): breaker records, reservation refunds (no
-                    // settle — partial bytes are never billed), claim fails
-                    // so a retry executes fresh, and a FAILED audit row lands
-                    // best-effort. Frames: interrupt envelope when bytes were
-                    // already delivered, else the per-format error frame —
-                    // then end of stream (no close frames after a failure).
+                    // Provider failure from the chunk stream (Python
+                    // `except` parity): breaker records the failure, the
+                    // reservation refunds (no settle — partial output is
+                    // never billed), the claim fails so a retry executes
+                    // fresh, and a FAILED audit row lands best-effort. If
+                    // assistant text was accumulated, the interrupt
+                    // envelope is emitted first; the per-format error
+                    // frame(s) always follow, and no close frames are sent.
                     state.breakers.on_failure(Some(&provider_key), Some(&e));
                     limits::record_usage(
                         &state.cache,
@@ -2553,12 +2570,13 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                 None => break,
             }
         }
-        // F1: a successful finalize always settles the probe — an empty stream
-        // (zero chunks, no error) is still a healthy upstream interaction.
-        // Gating on delivered bytes left a half-open probe slot set forever
-        // (HalfOpen denies all later callers until reset/restart). Guarded by
-        // a Closed-state counting proxy for the same gate; the literal HalfOpen
-        // stuck-slot scenario is covered by design, not by that test.
+        // A stream that ends cleanly always settles the breaker as a
+        // success — including an empty stream (zero chunks, no error),
+        // which is still a healthy upstream interaction. Gating success on
+        // delivered text left a half-open probe slot occupied forever
+        // (half-open denies later callers until reset/restart). The unit
+        // test for this gate uses a closed-state counting proxy, not a
+        // literal half-open slot.
         state.breakers.on_success(Some(&provider_key));
         // Finalize: costing (with estimate fallback) → ledger → settle.
         let (usage, estimated) = finalize_usage(&acc, &history_text);
@@ -2630,7 +2648,6 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                     &state, &prep, &acc.text, &acc.tool_calls, false, &deadline_ctx,
                 ).await;
                 if let Some((ck, fp)) = claim_key {
-                    // Same `_stored_chat_outcome` shape as the non-stream path.
                     let outcome = serde_json::json!({
                         "kind": "chat", "text": acc.text,
                         "usage": {"prompt": usage.prompt, "completion": usage.completion, "total": total,
@@ -2659,9 +2676,10 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                 claim_guard.disarm();
             }
             Err(e) => {
-                // BUG-3: ledger failed ⇒ 503 terminal with NO settle; no failure
-                // recorded — breaker keeps the success from above (a ledger
-                // outage doesn't trip the provider breaker). Release the
+                // Ledger failed: terminal error frames with NO settle and
+                // no failure recorded — the breaker keeps the success from
+                // above (a ledger outage must not trip the provider
+                // breaker). Release the
                 // reservation so the estimate is refunded, and fail the claim
                 // so a same-key retry executes instead of waiting then 409ing.
                 limits::record_usage(&state.cache, &prep.ctx, 0, &Decimal::ZERO,
@@ -2673,7 +2691,7 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                     idempotency::fail(&state.cache, rk).await;
                 }
                 claim_guard.disarm();
-                // F2: the failed ledger write is still captured (fail-open)
+                // The failed ledger write is still captured (fail-open)
                 // before the terminal frames, mirroring the Python except path
                 // (`_shared.py:1580-1608`): failed status, attested error, the
                 // text the client already got. Never changes the outcome.
@@ -2712,8 +2730,8 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
             yield Ok(axum::body::Bytes::from(f));
         }
     };
-    // Static status/headers are infallible; degrade to 500 if the
-    // builder ever rejects (m6: no unwrap on the request path).
+    // Static status/headers are infallible; degrade to 500 if the builder
+    // ever rejects one (no unwrap on the request path).
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")
@@ -2944,8 +2962,6 @@ impl RequestLogEntry {
     }
 }
 
-/// Provider errors pass through with the taxonomy code; `Retry-After`
-/// preserved on 429/503 (edge mapping byte-identical to Python).
 fn provider_error_response(e: AppError) -> Response {
     e.into_response()
 }
@@ -3221,7 +3237,6 @@ async fn internal_chat<C: Cache, D: ProviderPorts>(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    // Internal `/api/v1/gateway/chat`: same pipeline, JSON outcome.
     let peer = peer.0;
     run_chat(
         state,
@@ -3236,14 +3251,15 @@ async fn internal_chat<C: Cache, D: ProviderPorts>(
 }
 
 async fn not_implemented() -> Response {
-    // INTENDED DELTA: images/video stay on the Python edge until gateway-Rust
-    // covers media endpoints (chat first per invoke scope).
+    // Media endpoints are outside the Rust gateway's chat-first scope and
+    // stay on the Python edge; this edge answers 422.
     AppError::validation("endpoint not yet implemented in the Rust gateway").into_response()
 }
 
 // --- edge: CORS / security headers / access log --------------------------------
-// RW-12r: Python-equivalent edge behavior (`apps/gateway_app/main.py:111-133`
-// + `api/middleware.py`), no new deps. Pure-axum middleware only.
+// Rust-native edge behavior mirroring the Python gateway app
+// (`apps/gateway_app/main.py:111-133` + `api/middleware.py`); pure axum
+// middleware, no new dependencies.
 
 /// HSTS scope (`middleware.py:73-74`): prod only, exact match.
 fn hsts_applies(environment: &str) -> bool {
@@ -3838,7 +3854,7 @@ mod tests {
     }
     #[tokio::test]
     async fn claim_guard_fails_the_claim_on_drop() {
-        // F4: a stream dropped mid-flight (client disconnect) must fail the
+        // A stream dropped mid-flight (client disconnect) must fail the
         // claim, not leave it in-progress for the 30s wait.
         use crate::store::MemoryCache;
         let cache = MemoryCache::new();
@@ -4076,7 +4092,7 @@ mod tests {
                 "user_id",
             ]
         );
-        // §18: no generation lifecycle in Rust - null, never a fabricated id.
+        // No generation lifecycle in Rust: null, never a fabricated id.
         assert!(obj["generation_id"].is_null());
         assert_eq!(obj["request_id"], "req-1");
         assert_eq!(obj["status"], "completed");
@@ -4365,11 +4381,12 @@ mod tests {
 
     #[tokio::test]
     async fn empty_stream_still_settles_the_breaker_probe() {
-        // F1: Closed-state counting proxy for the same gate — an empty
-        // stream (zero chunks, no error) is a healthy upstream interaction,
-        // so finalize settles success even with no delivered bytes; gating on
-        // bytes left the probe slot set forever. The literal HalfOpen
-        // stuck-slot scenario is covered by design, not by this test.
+        // Closed-state counting proxy for the breaker-settle gate — an
+        // empty stream (zero chunks, no error) is a healthy upstream
+        // interaction, so finalize settles success even with no delivered
+        // bytes; gating on bytes left the probe slot set forever. The
+        // literal half-open stuck-slot scenario is covered by design, not
+        // by this test.
         use crate::providers::TestPorts;
         use crate::store::MemoryCache;
         use std::sync::Arc;

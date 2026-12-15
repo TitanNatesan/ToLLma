@@ -286,7 +286,10 @@ pub fn prices_for_model(model: &PriceSet, repo: Option<&RepoPrices>) -> PriceSet
     prices
 }
 
-/// Price valid-as-of pin for the ledger (Langfuse cost-version parity).
+/// Static pricing-source pin for the ledger: `"models.dev"` when repository
+/// pricing exists, otherwise `"registered-model"`. The repository timestamp
+/// is deliberately not embedded here; `pricing_pin_owned` is the variant
+/// that carries it.
 pub fn pricing_pin(repo_updated_at: Option<&str>) -> Option<&'static str> {
     match repo_updated_at {
         Some(_) => Some("models.dev"), // full pin carries the row timestamp at the call site
@@ -294,6 +297,8 @@ pub fn pricing_pin(repo_updated_at: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Owned variant of `pricing_pin`: with repository pricing, the pin carries
+/// the row timestamp (`models.dev:<ts>`).
 pub fn pricing_pin_owned(repo_updated_at: Option<&str>) -> Option<String> {
     match repo_updated_at {
         Some(ts) => Some(format!("models.dev:{ts}")),

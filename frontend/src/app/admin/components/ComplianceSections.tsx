@@ -1,9 +1,9 @@
 "use client";
 
 /**
- * Admin compliance sections (Agent E, Wave 3; ADMIN_UI_SPEC.md).
- * Append-only: the 13 telemetry sections are untouched. Renders behind the
- * page's existing isAdmin gate; reporter PII only on detail views.
+ * Admin compliance sections (spec: docs/compliance/operations/ADMIN_UI_SPEC.md).
+ * Appended after the 13 telemetry sections, which are untouched. Renders behind
+ * the page's existing isAdmin gate; reporter PII only on detail views.
  */
 
 import Link from "next/link";
@@ -63,7 +63,7 @@ export const COMPLIANCE_SECTIONS = [
 
 export const COMPLIANCE_SECTION_IDS: readonly string[] = COMPLIANCE_SECTIONS.map((s) => s.id);
 
-/** Jump strip for the six compliance sections (sidebar stays orchestrator-owned). */
+/** Jump strip for the six compliance sections; the sidebar does not link them. */
 export function ComplianceNav({ activeId }: { activeId: string }) {
   return (
     <nav aria-label="Compliance sections" data-testid="admin-compliance-nav" className="flex flex-wrap gap-1.5">
@@ -367,7 +367,7 @@ function CaseQueueSection({ queue, testId }: { queue: CaseQueue; testId: string 
   );
 }
 
-/** Abuse reviews: read-only list (D owns PATCH; F reads via this queue). */
+/** Abuse reviews: read-only list — no detail drawer or status PATCH is offered here. */
 function AbuseReviewsSection({ testId }: { testId: string }) {
   const [status, setStatus] = useState<string | null>(null);
   const reviews = useQuery({

@@ -202,8 +202,10 @@ pub fn is_valid_spend_snapshot_url(url: &str) -> bool {
 /// panics). `None`/blank ⇒ `Ok` (Valkey fallback stays legal pre-cutover);
 /// malformed ⇒ `Err` (warn-at-startup + fail-closed-503-at-first-use via
 /// `SpendSource::Misconfigured`; NOT wired into `Settings::validate`).
-/// m4 debt: true boot-refusal needs a Settings field + coordinated
-/// tests/api.rs:22 update (main.rs + Settings::validate untouched here).
+/// This function is a pure gate: it is not wired into `Settings::validate`,
+/// so a malformed value does not refuse boot. `HttpPorts::new` maps it to
+/// `SpendSource::Misconfigured` instead (warn at startup, fail-closed 503
+/// at first spend use). Refusing to bind would need a Settings field.
 pub fn validate_spend_snapshot_url(raw: Option<&str>) -> Result<(), String> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(()),
@@ -256,9 +258,9 @@ pub fn validate_service_token_format(internal_service_token: &str) -> Result<(),
 /// (`Settings::from_env`), so field-nonempty "wired" detection is always true
 /// and cannot tell operator-wired from default;
 /// (2) env-presence detection would misfire on the shipped compose wiring,
-/// which hardcodes all three URLs into `gateway` while leaving the token
-/// blank by default (`docker-compose.yml:148-152`) — porting it would refuse
-/// dev boot and break the documented BUG-1 contract (empty token legal
+/// which hardcodes all three URLs into the `gateway` service environment
+/// while leaving the token blank by default — porting it would refuse dev
+/// boot and break the documented BUG-1 contract (empty token legal
 /// off-prod, per-request 503).
 /// The safety property still holds without the boot gate: the edge never sends
 /// internal calls bare — an empty token fails each call closed with 503.

@@ -44,6 +44,8 @@ interface ModelPermissionsEditorProps {
  * Multi-select of the workspace's registered models. Selected models get an
  * enabled toggle plus optional per-model budget/RPM/TPM. Provider-wide rules
  * (`model_id` null) returned by the API are preserved and editable too.
+ * Permissions for models no longer in the registry are likewise kept and
+ * listed separately until removed.
  */
 export function ModelPermissionsEditor({ value, onChange, disabled, models: modelsOverride, providers: providersOverride, isPending: isPendingOverride, configureHref = "/providers" }: ModelPermissionsEditorProps) {
   const { data: personalModels = [], isPending: personalPending } = useModels();

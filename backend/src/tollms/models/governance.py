@@ -2,7 +2,7 @@
 
 ProviderPolicy is the advisory registry of upstream provider legal posture
 (terms/AUP/privacy/DPA URLs, commercial-use and training signals, review
-dates). Wave 2 is advisory-only: no gateway block reads this table.
+dates). Advisory-only: no gateway block reads this table.
 AbuseReport is the user-facing intake whose status enum (F7) the Agent F
 review queue consumes.
 """
@@ -116,8 +116,7 @@ class ProviderPolicy(SoftDeleteMixin, TimestampedModel):
     source_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
-    # One-directional: reverse sides live in orchestrator-owned models;
-    # Wave 3 may add back_populates there.
+    # One-directional: reverse sides live in the referenced models.
     organization: Mapped["Organization | None"] = relationship()
 
 

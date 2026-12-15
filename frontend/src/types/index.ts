@@ -829,7 +829,6 @@ export interface ChatKey {
 
 export type ChatKeyModel = AIModel;
 
-/** Gateway key denials the composer must recover from (refresh + reselect). */
 /** Gateway key denials the composer must recover from (refresh + reselect).
  *  Disabled/expired keys stay a 404 oracle (`key-invalid`); budget, rate,
  *  and IP denials arrive as 403/429 with reason strings. */

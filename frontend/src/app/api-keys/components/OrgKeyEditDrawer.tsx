@@ -155,7 +155,9 @@ function orgPermissionsToInput(orgKey: OrgKey): ApiKeyModelPermissionInput[] {
         : typeof row.provider === "string"
           ? row.provider
           : null;
-    // A bare name row carries no IDs — keep it as an unrestricted marker.
+    // Object rows with only a display name carry no IDs to grant — drop them
+    // rather than emit an unrestricted (null, null) permission, unlike the
+    // bare string rows handled above.
     if (modelId === null && providerId === null && typeof row.model_name === "string") continue;
     out.push({
       provider_id: providerId,
@@ -169,7 +171,8 @@ function orgPermissionsToInput(orgKey: OrgKey): ApiKeyModelPermissionInput[] {
   return out;
 }
 
-/** Backend org key read carries IP rules as plain objects already. */
+/** Org key reads already carry IP rules as objects; keep the allow/deny rows
+ * with a string CIDR and drop anything else. */
 function orgIpRulesToInput(
   orgKey: OrgKey,
 ): Array<{ type: "allow" | "deny"; cidr: string }> {
@@ -365,6 +368,7 @@ const OrgKeyEditContent = memo(function OrgKeyEditContent({
         }
       );
     });
+    // Provider-wide rows (no model_id) are not registry models — preserve them.
     for (const p of permissions) {
       if (!p.model_id && !selected.some((s) => permKey(s.provider_id, s.model_id) === permKey(p.provider_id, p.model_id))) {
         selected.push(p);
@@ -421,6 +425,9 @@ const OrgKeyEditContent = memo(function OrgKeyEditContent({
       if (loggingDirty) {
         tasks.push(updateKeyLoggingState(orgId, orgKey.id, loggingValue));
       }
+      // Changed sections save in parallel: if one PUT/PATCH fails the others
+      // may already be applied. The error is shown and the drawer stays open
+      // (onSaved is not called), so retrying resubmits the still-dirty form.
       await Promise.all(tasks);
       if (loggingDirty) await qc.invalidateQueries({ queryKey: ["prompt-logs"] });
       toast.success("Organization key updated.");

@@ -1,10 +1,13 @@
-//! RequestContext middleware — ADR-06 §3 (`request_context.schema.json`).
+//! Request context propagated across every hop of a request.
 //!
-//! - `X-Request-ID`: created at ingress (uuid v4 hex) when absent, propagated
-//!   every hop, echoed on the response.
-//! - `X-Deadline-Ms`: REMAINING budget ms; each hop decrements by elapsed time
-//!   and takes `min(remaining, local timeout)`.
-//! - `X-Service-Name/Version`: our identity (`gateway/<version>`).
+//! - `X-Request-ID`: created at ingress (UUID v4 hex with hyphens removed)
+//!   when absent or empty, propagated downstream, and echoed on the response.
+//! - `X-Deadline-Ms`: the remaining budget in milliseconds. The value stored
+//!   here is the budget as received (or the configured default); each hop
+//!   recomputes what is left from that absolute deadline, so downstream
+//!   headers always carry elapsed-time-adjusted values.
+//! - `X-Service-Name` / `X-Service-Version`: this gateway's split service
+//!   identity (for example `gateway` / `0.1.0`), sent on internal calls.
 
 use axum::{
     body::Body,
@@ -37,14 +40,16 @@ impl RequestContext {
             .saturating_sub(self.started.elapsed().as_millis() as u64)
     }
 
-    /// Outgoing deadline header for the next hop (decremented per hop).
+    /// Outgoing deadline header for the next hop: the recomputed remaining
+    /// budget, clamped to at least 1 so a downstream hop never receives a
+    /// zero deadline.
     pub fn outgoing_deadline_ms(&self) -> u64 {
         self.remaining_ms().max(1)
     }
 
-    /// Headers to attach to an internal downstream call.
-    /// BUG-2: split `X-Service-Name` / `X-Service-Version` per
-    /// `clients/transport.py::service_headers` (never the combined form).
+    /// Headers to attach to an internal downstream call: request id,
+    /// current remaining deadline, and the split service name/version pair
+    /// (never a combined `name/version` value).
     pub fn downstream_headers(&self) -> Vec<(String, String)> {
         let (name, version) = crate::upstream::split_service_identity(&self.service_identity);
         vec![
@@ -59,6 +64,10 @@ impl RequestContext {
     }
 }
 
+/// Build a context from ingress headers. A missing or empty request id
+/// gets a fresh UUID; a missing, unparsable, or zero `X-Deadline-Ms` falls
+/// back to `default_deadline_ms`. Also captures `Idempotency-Key` and
+/// `X-Tollma-Session-Key` when present.
 pub fn from_headers(
     headers: &axum::http::HeaderMap,
     service_identity: &str,
@@ -100,7 +109,9 @@ pub struct ContextConfig {
     pub default_deadline_ms: u64,
 }
 
-/// Axum middleware: build the context, stash it in extensions, echo the id.
+/// Axum middleware: build the context, store it in request extensions for
+/// handlers, and echo the request id on the response when it is a valid
+/// header value.
 pub async fn request_context_middleware(
     axum::extract::State(cfg): axum::extract::State<ContextConfig>,
     mut req: Request<Body>,
@@ -140,7 +151,7 @@ mod tests {
         assert!(ctx.outgoing_deadline_ms() <= 5000 && ctx.outgoing_deadline_ms() >= 1);
         let dh = ctx.downstream_headers();
         assert!(dh.iter().any(|(k, v)| k == HDR_REQUEST_ID && v == "abc"));
-        // BUG-2: split service headers, never the combined form.
+        // Split service headers, never the combined "name/version" form.
         assert!(dh
             .iter()
             .any(|(k, v)| k == "x-service-name" && v == "gateway"));
@@ -151,8 +162,8 @@ mod tests {
     }
     #[tokio::test]
     async fn remaining_recomputes_over_time_never_a_snapshot() {
-        // F2: later internal calls must see the REDUCED budget; a snapshot
-        // taken once at ingress would keep reporting 1000.
+        // Later internal calls must see the reduced remaining budget; a
+        // snapshot taken once at ingress would keep reporting 1000.
         let mut h = HeaderMap::new();
         h.insert(HDR_DEADLINE_MS, HeaderValue::from_static("1000"));
         let ctx = from_headers(&h, "gateway/0.1.0", 120_000);

@@ -97,7 +97,6 @@ export function RawKeyDialog({ open, rawKey, keyName, reason, onClose }: RawKeyD
           if (!acknowledged) event.preventDefault();
         }}
       >
-        {/* One-time secret header — amber rails signal "handle with care". */}
         <div className="border-b border-amber-200/80 bg-gradient-to-br from-amber-50 to-amber-100/50 px-5 py-4 dark:border-amber-900/50 dark:from-amber-950/40 dark:to-amber-950/20">
           <div className="flex items-start gap-3">
             <span className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-amber-200 bg-white text-amber-600 shadow-xs dark:border-amber-900/60 dark:bg-amber-950/60 dark:text-amber-400">

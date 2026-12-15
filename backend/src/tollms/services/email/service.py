@@ -1,4 +1,5 @@
-"""Email engine: verification emails today; resets/invites reuse send_email.
+"""Email engine: verification, password reset, email-change notice, and
+account-deletion lifecycle emails.
 
 Without SMTP configuration the message is logged and appended to `outbox`
 (dev visibility + test capture) — never silently dropped.

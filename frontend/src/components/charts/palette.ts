@@ -37,5 +37,6 @@ export function compactNumber(value: number): string {
   return value.toFixed(2);
 }
 
+/** Indexed by `Date.getDay()` (0 = Sunday), matching backend day numbering. */
 export const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 export const WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];

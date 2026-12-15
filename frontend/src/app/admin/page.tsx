@@ -236,9 +236,8 @@ export default function AdminPage() {
     void Promise.allSettled(failedQueries.map((query) => query.refetch()));
   };
 
-  // Compliance sections (Agent E, Wave 3) append after the 13 telemetry
-  // sections. Sidebar entries stay orchestrator-owned; ComplianceNav below
-  // links the six hashes until the sidebar diff lands.
+  // Compliance sections append after the 13 telemetry sections. The sidebar
+  // does not link them, so ComplianceNav below links the six hashes.
 
   // One section mounts at a time, so scroll to it after each switch —
   // the sidebar click target unmounts before the new section exists.

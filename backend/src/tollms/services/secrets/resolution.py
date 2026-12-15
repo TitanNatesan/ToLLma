@@ -25,6 +25,9 @@ logger = logging.getLogger(__name__)
 
 
 def _decrypt_material(blob: str) -> str:
+    """Decrypt one version blob to its material string. Any failure —
+    undecryptable blob, malformed JSON, missing/empty material — raises a
+    generic ValidationError so no material or cipher detail leaks."""
     try:
         payload = json.loads(crypto.decrypt(blob))
     except Exception as exc:

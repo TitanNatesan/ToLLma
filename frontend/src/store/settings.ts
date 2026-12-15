@@ -71,6 +71,8 @@ export const useSettingsStore = create<SettingsState>()(
         applyAnimations(prefs.stream_animations);
       },
       setAccent: (accent, customHex) => {
+        // Switching to a preset accent keeps the stored custom hex, so
+        // re-selecting "custom" later restores the previous color.
         const accentColor =
           accent === "custom" ? (customHex ?? get().accentColor) : get().accentColor;
         set({ accent, accentColor });

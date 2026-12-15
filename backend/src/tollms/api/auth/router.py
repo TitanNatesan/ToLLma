@@ -20,6 +20,7 @@ from tollms.api.auth.schemas import (
     RefreshRequest,
     RefreshResponse,
     RestoreRequest,
+    SignupAccepted,
     SignupRequest,
     UserRead,
     VerifyResponse,
@@ -56,20 +57,30 @@ def _clear_session_cookies(response: Response) -> None:
         response.delete_cookie(name, path="/")
 
 
-def _debug_token(token: str) -> str | None:
-    if get_settings().environment != "prod":
+def _debug_token(token: str | None) -> str | None:
+    if token is None:
+        return None
+    if not get_settings().environment.strip().lower().startswith("prod"):
         return token
     return None
 
 
-@router.post("/signup", response_model=AuthResponse)
+@router.post("/signup", response_model=AuthResponse | SignupAccepted)
 async def signup(
     data: SignupRequest, response: Response, request: Request, db: Session = Depends(get_db),
     _: None = Depends(rate_limit.limit("auth:signup")),
-) -> AuthResponse:
+) -> AuthResponse | SignupAccepted:
     user, verify_token, verification_sent = await service.signup(
         db, str(data.email), data.password, data.full_name, age_confirmed=data.age_confirmed
     )
+    # Duplicate email: generic acceptance with no cookies or tokens — the
+    # response must not reveal that the account already exists.
+    if user is None:
+        return SignupAccepted()
+    # Prod: same generic acceptance and no session at signup; the account
+    # is established by email verification (then login), never here.
+    if get_settings().environment.strip().lower().startswith("prod"):
+        return SignupAccepted()
     refresh_jti = security.generate_refresh_jti()
     session_id = await security.create_session(
         user.id, user.email, "password", **security.client_meta(request),

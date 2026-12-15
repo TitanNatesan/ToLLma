@@ -31,7 +31,7 @@ from tollms.services.provider_credentials import (
     get_provider,
     invalidate_decrypted_credentials,
     request_revalidation as request_revalidation,
-)  # canonical home (PY-01 cycle 5); re-exported so existing importers keep working
+)  # canonical home; re-exported so existing importers keep working
 from tollms.models.registered_model import AIModel
 from tollms.models.provider import Provider, ProviderType
 from tollms.api.providers.schemas import DiscoveredModelInfo, DiscoveryResult, ProviderCreate, ProviderUpdate
@@ -41,6 +41,10 @@ logger = logging.getLogger(__name__)
 
 
 def masked_credentials(provider: Provider) -> dict[str, str]:
+    """Masked credential view for API responses: a decrypt/parse
+    ValueError masks to ``{}`` (logged) instead of raising; every value
+    is masked except keys containing ``url``, which pass through
+    verbatim (``base_url`` is routing config, not a secret)."""
     try:
         creds = json.loads(decrypt(provider.credentials_encrypted))
     except ValueError:

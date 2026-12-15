@@ -1,6 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  /* config options here */
+  // `standalone` output is consumed by the Dockerfile `prod` target
+  // (frontend/Dockerfile); `reactCompiler` enables React Compiler transforms.
   output: "standalone",
   reactCompiler: true,
 };

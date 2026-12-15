@@ -1,10 +1,10 @@
 """Embedding engine contracts.
 
-Builds against the PROPOSED ``embedding_models`` registry contract (ERD §10):
+Builds against the ``embedding_models`` registry contract (ERD §10):
 ``model_key, provider, dimensions, metric, modalities, query_prefix,
 doc_prefix, normalize, version, is_active``. Rows are consumed duck-typed
-(``from_mapping``) so this engine works with the future ORM table AND with
-plain dicts/seeds today — no hard dependency on another agent's model file.
+(``from_mapping``) so this engine works with ORM rows AND with plain
+dicts/seeds — no hard dependency on the backend's model package.
 
 Capability flags ``supports_text_embeddings`` / ``supports_multimodal_embeddings``
 mirror ``AIModel`` (``models/registered_model.py``); when a row carries them

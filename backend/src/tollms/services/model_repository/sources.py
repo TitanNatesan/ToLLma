@@ -35,6 +35,8 @@ def _cost(value: Any) -> Decimal | None:
 
 
 def _int(value: Any) -> int | None:
+    """Coerce an upstream scalar to int; bools are rejected (``True`` is an
+    ``int`` subclass but never a valid token limit from a payload)."""
     try:
         if value is None or isinstance(value, bool):
             return None

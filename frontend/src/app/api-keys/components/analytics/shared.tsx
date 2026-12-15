@@ -50,7 +50,7 @@ export function fmtUnitCost(value: unknown): string {
   return fmtCost(n);
 }
 
-/** UTC bucket label, matching the admin dashboard's deterministic reads. */
+/** Parse a backend bucket timestamp as UTC; see the timezone note inside. */
 export function parseBucket(bucket: string): Date {
   if (!bucket) return new Date(NaN);
   // Backend buckets are UTC but may arrive without a zone suffix; treat naive

@@ -25,6 +25,8 @@ function money(v: number | string | null | undefined): string {
   return fmtBudgetAmount(n);
 }
 
+// Cap field aliases across backend versions: max_spend (current) →
+// max_budget_usd → cap (legacy). Null/empty means unlimited.
 function capOf(b: OrgBudget): number | null {
   return num(b.max_spend ?? b.max_budget_usd ?? b.cap);
 }

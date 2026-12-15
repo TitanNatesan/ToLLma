@@ -81,6 +81,10 @@ class OcrClient:
 
     async def extract(self, documents: list[dict],
                       idempotency_key: str | None = None) -> Any:
+        """POST /v1/extract for `documents`. `idempotency_key`, when given,
+        is forwarded as the ``Idempotency-Key`` header for safe retries.
+        Raises a classified provider error on transport/HTTP failure, or
+        ModelUnavailableError on a malformed response shape."""
         headers = self._headers()
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key

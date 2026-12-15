@@ -3,9 +3,9 @@
 // Centered Nominal-style hero: license pill, solid-ink serif headline,
 // exact product sub-copy, black primary CTA. Six glass pills float around
 // the copy (parallax layers + idle float), each with a one-line site.ts-
-// derived context tooltip. Below: Request Activity dashboard card —
-// pointer-tilt (max 6°, fine pointers) + cursor glare + scroll flatten
-// (rotateX 14°→0 at viewport middle, slight lift on exit).
+// derived context tooltip. Below: the stacked dashboard preview
+// (DashboardStack) — SSR/no-JS and reduced-motion render all windows
+// as a static list; JS swaps in the pinned ScrollStack.
 // Dotted grid at 0.08 + radial glow at 0.2 behind everything.
 // Hero copy fades/drifts over the first 60vh. SSR/no-JS renders terminal
 // states; JS arms motion only when allowed — reduced-motion shows finals.

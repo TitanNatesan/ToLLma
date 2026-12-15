@@ -1,10 +1,16 @@
 """Periodic operations scheduler (APScheduler).
 
-One engine, one scheduler: provider health checks (24h), usage rollups
-(hourly), expired-token cleanup (daily) and account-deletion processing
-(daily). Model repository sync keeps its own scheduler. Each job is
-lock-guarded, per-item exception-safe and skipped under pytest — a failed
-job never takes down the process or other jobs.
+One engine, one scheduler (see JOB_DEFS): budget-hold expiry and the eval
+worker every 5 minutes; usage rollups hourly; and daily — provider health
+checks (24h), expired-token cleanup, account-deletion processing,
+prompt-log cleanup, memory sweep, and terminal-row retention purge.
+Model repository sync keeps its own scheduler.
+
+Every job except expired-token cleanup runs under the shared scheduler
+lock (cleanup is a single DELETE that needs no lock) so overlapping ticks
+skip instead of double-running. Jobs are per-item exception-safe and
+skipped under pytest — a failed job never takes down the process or
+other jobs.
 """
 
 import asyncio

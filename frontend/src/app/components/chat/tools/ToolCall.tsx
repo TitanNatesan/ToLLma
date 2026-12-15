@@ -17,6 +17,9 @@ export interface ToolCallProps {
   args?: unknown;
   result?: unknown;
   status: ToolStatus;
+  /** Part of the backend tool-call prop contract; currently accepted
+   *  but not rendered by ToolCallInner (kept so callers/metadata rows
+   *  carrying a duration keep type-checking). */
   durationMs?: number;
   error?: string;
 }

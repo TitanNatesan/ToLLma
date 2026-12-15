@@ -448,6 +448,10 @@ function MessageViewInner({
   const latencyStr = formatLatency(msg.latency_ms ?? null);
   const { data: models } = useModels(undefined, undefined, { enabled: !isUser });
   const { data: providers } = useProviders();
+  // Header display names only: the personal registry row wins on id
+  // clash and key-eligible rows merely fill gaps here — the reverse
+  // precedence of buildScopedModels (scopedModels.ts), which governs
+  // composer/panel resolution. Names must never be blank while streaming.
   const modelById = useMemo(() => {
     const byId = new Map((models ?? []).map((m) => [m.id, m]));
     for (const entry of keyEntries) {

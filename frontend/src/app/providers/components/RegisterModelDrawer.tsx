@@ -114,7 +114,6 @@ export function RegisterModelDrawer({
       label={`Register ${info.name}`}
     >
       <div className="flex flex-col gap-4 text-xs">
-        {/* Step indicator */}
         <ol className="flex items-center gap-1" data-testid="reg-steps">
           {STEPS.map((label, i) => (
             <li key={label} className="flex flex-1 items-center gap-1">
@@ -143,7 +142,6 @@ export function RegisterModelDrawer({
           ))}
         </ol>
 
-        {/* Step 1: provider information (read-only) */}
         {step === 0 && (
           <div className="flex flex-col gap-2" data-testid="reg-step-0">
             <h3 className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -168,7 +166,6 @@ export function RegisterModelDrawer({
           </div>
         )}
 
-        {/* Step 2: repository match (read-only) */}
         {step === 1 && (
           <div className="flex flex-col gap-2" data-testid="reg-step-1">
             <h3 className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -211,7 +208,6 @@ export function RegisterModelDrawer({
           </div>
         )}
 
-        {/* Step 3: configure (editable) */}
         {step === 2 && (
           <div data-testid="reg-step-2">
             <ModelForm
@@ -246,7 +242,6 @@ export function RegisterModelDrawer({
           </div>
         )}
 
-        {/* Nav */}
         {step < 2 && (
           <div className="flex justify-between pt-1">
             <Button

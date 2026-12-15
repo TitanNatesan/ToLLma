@@ -2,7 +2,8 @@
 
 Owner scoping: user pools bind to the caller; key pools to the caller's key;
 org pools to an org the caller belongs to (404-oracle otherwise); agent scope
-is rejected until agents land (P4). Events are append-only — no update/delete.
+is rejected by this API (422) — agent runs gate against user/org pools, not
+API-created agent pools. Events are append-only — no update/delete.
 """
 
 from __future__ import annotations

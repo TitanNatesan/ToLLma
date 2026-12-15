@@ -117,6 +117,10 @@ def _candidates_bare(
 
 
 def _one(identifier: str, matches: list[tuple[Provider, AIModel]]) -> ResolvedModel:
+    """Collapse matches to one row: none -> 404, several -> 422 ambiguity.
+
+    Never picks arbitrarily — an ambiguous bare id forces the caller to
+    disambiguate with an explicit ``provider/model`` identifier."""
     if not matches:
         raise NotFoundError(f"model not found: {identifier}")
     if len(matches) > 1:
@@ -144,6 +148,11 @@ def _resolve_uncached(
 
 def _row_visible(provider: Provider, model: AIModel, user_id: uuid.UUID,
                  org_ids: Collection[uuid.UUID] | None) -> bool:
+    """Re-validate a cached row against live state and caller scope.
+
+    Cache hits are only trusted while the provider/model pair is still
+    linked, undeleted, active, and inside the caller's personal/org scope —
+    a revoked row must never serve from cache."""
     if provider.is_deleted or model.is_deleted or not provider.is_active or not model.is_active:
         return False
     if model.provider_id != provider.id:
@@ -156,6 +165,10 @@ def _row_visible(provider: Provider, model: AIModel, user_id: uuid.UUID,
 
 def _read_cache(db: Session, user_id: uuid.UUID, identifier: str,
                 org_ids: Collection[uuid.UUID] | None = None) -> ResolvedModel | None:
+    """Resolve a cache entry to live rows, or None to fall through to the DB.
+
+    Missing/malformed entries, unparseable ids, vanished rows, and rows that
+    fail `_row_visible` are all cache misses — never errors."""
     data = cache_get_sync(_cache_key(user_id, identifier, org_ids))
     if not isinstance(data, dict) or not data.get("provider_id") or not data.get("model_id"):
         return None

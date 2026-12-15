@@ -52,6 +52,8 @@ def search_conversations(
     types: str | None = None,
 ) -> SearchResponse:
     """Ranked search with a short Valkey cache (rebuildable from PostgreSQL).
+    The cache key embeds the user id, so cached results are never
+    served across users.
 
     Default shape is unchanged (conversation FTS only). ?types= adds grouped
     cross-type hits (members, teams, providers, guardrails, keys, sets,

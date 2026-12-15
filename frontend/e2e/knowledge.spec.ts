@@ -8,6 +8,30 @@ import { apiLoginAs } from "./helpers";
 const MODEL_A = "11111111-1111-1111-1111-111111111111";
 const MODEL_B = "22222222-2222-2222-2222-222222222222";
 
+// Mirrors providerCapabilities.EmbeddingModel; servable (active + verified dims).
+const EMBED_MODEL = {
+  id: MODEL_A,
+  model_key: "test-embed",
+  provider: "local",
+  version: "1",
+  deployment_ref: null,
+  dimensions: 384,
+  modalities: ["text"],
+  metric: "cosine",
+  encoding_format: "float",
+  query_prefix: "",
+  doc_prefix: "",
+  normalize: true,
+  max_input_chars: null,
+  max_batch: null,
+  scope: "platform",
+  status: "active",
+  is_active: true,
+  price_per_million: 0,
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:00Z",
+};
+
 const KB1 = {
   id: "kb-1",
   name: "support-docs",
@@ -41,10 +65,19 @@ const MIGRATION = {
 };
 
 async function mockKb(page: Page) {
+  const created: { body: { name: string; embedding_model_id: string } | null } = { body: null };
+  // Default route first; exact globs don't overlap (list glob has no /default suffix).
+  await page.route("**/api/v1/embedding-models/default", async (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(EMBED_MODEL) }),
+  );
+  await page.route("**/api/v1/embedding-models", async (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify([EMBED_MODEL]) }),
+  );
   for (const pattern of ["**/api/v1/kb", "**/api/v1/kb?*"]) {
     await page.route(pattern, async (route) => {
       if (route.request().method() === "POST") {
         const body = route.request().postDataJSON() as { name: string; embedding_model_id: string };
+        created.body = body;
         return route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ ...KB1, id: "kb-new", name: body.name, embedding_model_id: body.embedding_model_id }) });
       }
       return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify([KB1]) });
@@ -100,11 +133,12 @@ async function mockKb(page: Page) {
       }),
     }),
   );
+  return created;
 }
 
 test("knowledge list renders and creates", async ({ page }) => {
   await apiLoginAs(page, "kb");
-  await mockKb(page);
+  const created = await mockKb(page);
 
   await page.goto("/knowledge");
   await expect(page.getByTestId("knowledge-page")).toBeVisible();
@@ -112,9 +146,12 @@ test("knowledge list renders and creates", async ({ page }) => {
 
   await page.getByTestId("kb-new").click();
   await page.getByTestId("kb-name").fill("new-mocked");
-  await page.getByTestId("kb-embedding-model").fill(MODEL_A);
+  await expect(page.getByTestId("kb-embedding-model")).toContainText("test-embed");
+  await page.getByTestId("kb-embedding-model").click();
+  await page.getByRole("option", { name: /test-embed/ }).click();
   await page.getByTestId("kb-create-submit").click();
   await expect(page.getByTestId("kb-create-dialog")).toHaveCount(0);
+  expect(created.body).toMatchObject({ name: "new-mocked", embedding_model_id: MODEL_A });
 });
 
 test("knowledge detail shows documents, migration, retrieval config, and retrieve-test", async ({ page }) => {

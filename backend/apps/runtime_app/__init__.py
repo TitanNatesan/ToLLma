@@ -3,9 +3,9 @@
 Import path is ``apps.runtime_app`` (``backend/`` on sys.path; run from
 ``backend/`` via ``uvicorn apps.runtime_app.main:app``).
 
-adapters are owned here (``apps.runtime_app.adapters`` + ``factory`` +
-``dispatch``: verbatim gateway copies, CUTOVER Phase 1); the gateway originals
-stay until Phase 3 deletes them after review. See ``wiring.py`` / ``credentials.py``.
+provider adapters and dispatch are the canonical
+``tollms.services.adapters`` modules, assembled here by ``wiring.py``;
+credentials resolve over HTTP via ``credentials.py``. See those modules.
 """
 
 from apps.runtime_app.main import app, create_app  # noqa: F401

@@ -108,6 +108,12 @@ function RunDetail({ run, onClose }: { run: BenchmarkRun | null; onClose: () => 
   );
 }
 
+/** Controlled-benchmark drawer for the current workspace scope (org when
+ *  the org context is active, otherwise personal). All formatting and
+ *  data-sufficiency labeling lives in benchmarkLogic.ts; this component
+ *  only fetches pages, pins runs for the p50 comparison, and opens the
+ *  per-run detail panel. A 404 from the runs feed means the benchmark
+ *  service is not enabled here — an honest unavailable state, not an error. */
 export function BenchmarksDrawer({ open, onClose }: { open: boolean; onClose: () => void }) {
   const context = useOrgStore((s) => s.context);
   const orgId = context.type === "org" ? context.orgId : undefined;
@@ -189,6 +195,7 @@ export function BenchmarksDrawer({ open, onClose }: { open: boolean; onClose: ()
                 columns={[
                   {
                     key: "compare", header: "Pin",
+                    // stopPropagation: pinning must not open the run detail (row click).
                     render: (r) => (
                       <span onClick={(e) => e.stopPropagation()}>
                         <Checkbox

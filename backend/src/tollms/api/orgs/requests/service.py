@@ -83,7 +83,10 @@ def list_requests(db: Session, user_id: uuid.UUID, org_id: uuid.UUID, *,
     """Join-request queue. Default status is pending (the historical
     behavior); any valid invitation status narrows to it, while an unknown
     status is ignored (all request statuses, documented) instead of 422.
-    ?search= matches the requester email; limit/offset paginate."""
+    ?search= matches the requester email; limit/offset paginate.
+    Callers who are neither root nor holders of Members.Approve /
+    Members.Update get the org 404 (never 403), so the queue's
+    existence stays hidden."""
     org, mem = _member_org(db, org_id, user_id)
     perms = effective_permissions(db, org_id, user_id)
     if not (mem.is_root or perms & {"Members.Approve", "Members.Update"}):

@@ -4,7 +4,7 @@ Registered with prefix ``/v1`` by the application factory. Authentication is
 the `api_key_required` dependency; every shape decision lives in the shared seam (`_shared`)
 or the shared translators.
 
-B1 chat execution was removed (the Rust gateway owns chat now): this router
+Chat execution was removed (the Rust gateway owns chat now): this router
 serves media generations only. Removed chat paths 404 through the global
 StarletteHTTPException handler (NOT_FOUND envelope, same as the Rust
 ``route_not_found`` fallback).

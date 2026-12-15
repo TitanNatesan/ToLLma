@@ -31,8 +31,8 @@ const POLICY_COLUMNS: Array<DataTableColumn<ProviderPolicy>> = [
 ];
 
 /**
- * Security posture page. Static commitments render always; the F8
- * provider-policy registry renders live rows when D's API lands, an
+ * Security posture page. Static commitments render always; the
+ * provider-policy registry renders live rows when published, an
  * EmptyState on backend-absent (404/501), and ErrorState+retry otherwise.
  */
 export default function TrustSecurityPage() {

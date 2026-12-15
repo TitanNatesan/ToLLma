@@ -120,7 +120,6 @@ function NotificationPositionPicker({
       aria-label="Notification position"
       data-testid="theme-notification-picker"
     >
-      {/* window chrome skeleton */}
       <div className="absolute inset-x-3 top-2.5 flex gap-1" aria-hidden>
         <span className="size-1.5 rounded-full bg-zinc-300 dark:bg-zinc-600" />
         <span className="size-1.5 rounded-full bg-zinc-300 dark:bg-zinc-600" />
@@ -227,7 +226,6 @@ export function ThemeStudio({
         </div>
 
         <div className="flex max-h-[60vh] w-full min-w-0 flex-col gap-5 overflow-y-auto overflow-x-clip px-5 py-4">
-          {/* Appearance */}
           <section className="flex flex-col gap-2" aria-label="Appearance">
             <SectionLabel>Appearance</SectionLabel>
             <div
@@ -262,7 +260,6 @@ export function ThemeStudio({
 
           <Separator />
 
-          {/* Glass effects */}
           <section className="flex flex-col gap-3" aria-label="Glass effects">
             <SectionLabel>Glass effects</SectionLabel>
             <div className="flex items-center justify-between gap-2">
@@ -331,7 +328,6 @@ export function ThemeStudio({
 
           <Separator />
 
-          {/* Notifications */}
           <section className="flex flex-col gap-2" aria-label="Notifications">
             <SectionLabel>Notifications</SectionLabel>
             <p className="-mt-1 text-xs text-zinc-400 dark:text-zinc-500">
@@ -351,7 +347,6 @@ export function ThemeStudio({
 
           <Separator />
 
-          {/* Accent */}
           <section className="flex flex-col gap-2" aria-label="Accent color">
             <SectionLabel>Accent</SectionLabel>
             <AccentPicker />

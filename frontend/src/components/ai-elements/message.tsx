@@ -165,6 +165,9 @@ export const MessageBranchContent = ({
     [children],
   );
 
+  // All branches stay mounted (inactive ones `hidden` below) so switching
+  // branches preserves each branch's local state and scroll position.
+  // The branch elements are registered into context via this effect.
   useEffect(() => {
     if (branches.length !== childrenArray.length) {
       setBranches(childrenArray);

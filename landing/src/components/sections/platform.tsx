@@ -35,8 +35,6 @@
 // Screen-space layer (no giant focused text/arrows): connectors use
 // vector-effect="non-scaling-stroke" (constant screen width at any zoom);
 // arrowheads live in [data-arrows] OUTSIDE the camera at a fixed 11u size,
-// Diagram text lives in diagram space and scales with the box/camera;
-// arrowheads live in [data-arrows] OUTSIDE the camera at a fixed 11u size,
 // positioned per frame from connector geometry; packets counter-scale to a
 // constant screen size. All pure functions of progress.
 //
@@ -386,8 +384,7 @@ function buildConns(L: Layout, mode: Mode): Conn[] {
  * Camera = one transform on a single inner <g> (transform/opacity only),
  * a pure function of progress → scroll-up reverses exactly. L05+injection
  * unions the blocked badge so the coral branch stays in frame (zoom reads
- * smaller there — logged in R9_LOG.md — while every layer still fills
- * >=55% width in safe mode).
+ * smaller there, while every layer still fills >=55% width in safe mode).
  */
 const PH = { A: 0.06, B: 0.18, C: 0.82, D: 0.92 };
 const power2inOut = (t: number) => (t < 0.5 ? 2 * t * t : 1 - ((-2 * t + 2) * (-2 * t + 2)) / 2);
@@ -743,8 +740,9 @@ export default function Platform() {
       // Parallax: background grid/glow ONLY.
       const bg = svg.querySelector("[data-bg]");
       if (bg) (bg as SVGElement).style.transform = `translateY(${(p * 26).toFixed(1)}px)`;
-      // Screen-space normalization every frame: titles scale as S^0.3,
-      // body/labels stay constant, arrowheads stay fixed-size.
+      // Text stays in diagram space with no counter-scale (kT = kS = 1),
+      // so glyphs scale with the camera; packets counter-scale via pktK
+      // and arrowheads stay fixed-size in the screen-space overlay.
       applyTextScale(kT, kS);
       updateOverlay(S, cam.x, cam.y);
     };

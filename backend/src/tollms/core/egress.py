@@ -1,9 +1,12 @@
 """SSRF destination validation for provider egress (stdlib only).
 
-`assert_safe_url` runs BEFORE any dial: http(s)-only, resolve-and-pin DNS
-(rejects private/loopback/link-local/multicast/reserved/unspecified for
-EVERY resolved A/AAAA record — kills DNS rebinding), and `safe_join`
-re-validates each redirect hop. Timeouts/response caps enforced by callers.
+`assert_safe_url` runs BEFORE any dial: http(s)-only, DNS resolve-and-
+validate (rejects private/loopback/link-local/multicast/reserved/
+unspecified for EVERY resolved A/AAAA record — kills DNS rebinding at
+validation time), and `safe_join` re-validates each redirect hop.
+Timeouts/response caps enforced by callers. Note: validation checks the
+records resolved here; the returned URL still carries the hostname, so
+callers dial by name — there is no connect-time IP pinning.
 
 Non-prod exception: the exact hostname `host.docker.internal` (any port) is
 allowed when `settings.environment != "prod"` so the containerized backend
@@ -55,7 +58,7 @@ def _reject_ip(addr: ipaddress._BaseAddress, *, what: str) -> None:
 
 
 def assert_safe_url(raw_url: str, *, resolve_dns: bool = True) -> str:
-    """Validate + normalize a provider base URL. Returns the pinned URL.
+    """Validate + normalize a provider base URL. Returns the URL (hostname unchanged — validation only, no connect-time IP pinning).
 
     Raises UnsafeEgressError (caller maps to 422) on any refusal. Never
     raises on DNS failure with details — message stays generic. With

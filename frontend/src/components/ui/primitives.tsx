@@ -12,7 +12,6 @@ import { cn } from "@/lib/utils";
 
 export { Toaster } from "./GlassToaster";
 
-// --- shadcn/ui button (cva variants + Radix Slot for asChild) ---
 const buttonVariants = cva(
   "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-[var(--radius-md,14px)] text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--glass-focus-ring,rgba(6,110,9,0.6))] disabled:pointer-events-none disabled:opacity-50 [&_svg]:size-4 [&_svg]:shrink-0",
   {
@@ -56,7 +55,6 @@ export function IconButton({ className, variant = "ghost", size = "icon", ...pro
   return <Button variant={variant} size={size} className={cn("shrink-0", className)} {...props} />;
 }
 
-// --- shadcn/ui badge ---
 const badgeVariants = cva(
   "inline-flex items-center whitespace-nowrap shrink-0 rounded-[var(--radius-sm,10px)] border px-2.5 py-0.5 text-xs font-medium transition-colors",
   {
@@ -82,7 +80,6 @@ export function Badge({
   return <span className={cn(badgeVariants({ variant }), className)} {...props} />;
 }
 
-// --- shadcn/ui switch (Radix) ---
 export function Switch({
   className,
   ...props
@@ -107,7 +104,6 @@ export function Switch({
   );
 }
 
-// --- shadcn/ui input / textarea ---
 export function Input({ className, ...props }: InputHTMLAttributes<HTMLInputElement>) {
   return (
     <input
@@ -258,7 +254,6 @@ export function Field({ label, children }: { label: string; children: React.Reac
   );
 }
 
-// --- Separator ---
 export function Separator({ className, orientation = "horizontal", ...props }: React.ComponentPropsWithoutRef<typeof SeparatorPrimitive.Root>) {
   return (
     <SeparatorPrimitive.Root
@@ -273,7 +268,6 @@ export function Separator({ className, orientation = "horizontal", ...props }: R
   );
 }
 
-// --- Tooltip ---
 export const TooltipProvider = TooltipPrimitives.Provider;
 
 export function Tooltip({ children, content, side = "top" }: { children: React.ReactNode; content: React.ReactNode; side?: "top" | "bottom" | "left" | "right" }) {
@@ -294,7 +288,6 @@ export function Tooltip({ children, content, side = "top" }: { children: React.R
   );
 }
 
-// --- Dropdown Menu ---
 export const DropdownMenu = DropdownMenuPrimitives.Root;
 export const DropdownMenuTrigger = DropdownMenuPrimitives.Trigger;
 
@@ -340,7 +333,6 @@ export function DropdownMenuSeparator({ className, ...props }: React.ComponentPr
   return <DropdownMenuPrimitives.Separator className={cn("my-1 h-px bg-zinc-200 dark:bg-zinc-800", className)} {...props} />;
 }
 
-// --- Scroll Area ---
 export function ScrollArea({ className, children, ...props }: React.ComponentPropsWithoutRef<typeof ScrollAreaPrimitives.Root>) {
   return (
     <ScrollAreaPrimitives.Root className={cn("relative overflow-hidden", className)} {...props}>
@@ -357,7 +349,6 @@ export function ScrollArea({ className, children, ...props }: React.ComponentPro
   );
 }
 
-// --- Dialog (for modal dialogs) ---
 export const Dialog = DialogPrimitives.Root;
 export const DialogTrigger = DialogPrimitives.Trigger;
 export const DialogPortal = DialogPrimitives.Portal;

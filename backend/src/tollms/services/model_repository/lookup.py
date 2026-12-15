@@ -301,6 +301,8 @@ def suggest_payload(entry: RepositoryModel) -> dict[str, Any]:
 
 
 def stats(db: Session) -> dict[str, Any]:
+    """Repository dashboard aggregates: totals over live rows, per-provider
+    active counts (top 50), and the latest sync run (or None)."""
     # One table scan for all four aggregates (FILTER) instead of four separate
     # COUNT scans; by_provider and last_run stay as their own queries.
     not_deleted = RepositoryModel.is_deleted.is_(False)

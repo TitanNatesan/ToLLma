@@ -13,7 +13,7 @@
  * below stays raw: it needs the response headers.
  */
 
-import { ApiError, apiUrl, withRefresh } from "@/services/api";
+import { ApiError, apiUrl, withRefresh, type SignupAccepted } from "@/services/api";
 import { getAccessToken } from "@/store/auth";
 import type { AuthResponse } from "@/types";
 import type {
@@ -73,14 +73,14 @@ export async function signupWithAge(
   password: string,
   fullName: string | undefined,
   ageConfirmed: boolean,
-): Promise<AuthResponse> {
-  const res = await trustPost<AuthResponse>("/auth/signup", {
+): Promise<AuthResponse | SignupAccepted> {
+  const res = await trustPost<AuthResponse | SignupAccepted>("/auth/signup", {
     email,
     password,
     full_name: fullName ?? null,
     age_confirmed: ageConfirmed,
   });
-  if (res.access_token) {
+  if ("user" in res && res.access_token) {
     try {
       const { setStoredAccessToken } = await import("@/store/auth");
       setStoredAccessToken(res.access_token);
@@ -115,9 +115,8 @@ export function listMyAcceptances(): Promise<LegalAcceptanceRead[]> {
 }
 
 /**
- * Docs needing re-acceptance. The Wave 3 backend 500s here
- * (`needs_reaccept` AttributeError — reported to orchestrator); callers
- * treat any failure as "unknown" and hide the banner rather than erroring.
+ * Docs needing re-acceptance. Callers treat any failure as "unknown" and
+ * hide the banner rather than erroring, so this never returns by throwing.
  */
 export async function listReacceptRequired(): Promise<LegalDocument[] | null> {
   try {

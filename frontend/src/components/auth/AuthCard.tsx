@@ -92,7 +92,6 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
 
   const [mode, setMode] = useState<"login" | "signup">(initialMode);
 
-  // Login form state
   const [loginEmail, setLoginEmail] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
   const [showLoginPassword, setShowLoginPassword] = useState(false);
@@ -100,7 +99,7 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
   const [loginBusy, setLoginBusy] = useState(false);
   const [oauthNotice, setOauthNotice] = useState<string | null>(null);
 
-  // OAuth denial UX (Phase 9): backend redirects denials to
+  // OAuth denial UX: backend redirects denials to
   // /login?oauth_error=cancelled. Show friendly static copy once, then
   // consume the param so refresh doesn't persist it. Never render the raw
   // param value. Read via window.location to avoid a Suspense boundary.
@@ -125,7 +124,6 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
     );
   }, [router]);
 
-  // Signup form state
   const [signupFullName, setSignupFullName] = useState("");
   const [signupEmail, setSignupEmail] = useState("");
   const [signupPassword, setSignupPassword] = useState("");
@@ -133,7 +131,7 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
   const [signupError, setSignupError] = useState<string | null>(null);
   const [signupBusy, setSignupBusy] = useState(false);
   const [capsOn, setCapsOn] = useState(false);
-  // F3: 18+ self-declaration, unchecked by default. No confirm → no submit
+  // 18+ self-declaration, unchecked by default. No confirm → no submit
   // (client gate); the backend also 422s without `age_confirmed`.
   const [signupAgeConfirmed, setSignupAgeConfirmed] = useState(false);
 
@@ -157,7 +155,7 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
     }
   };
 
-  // Organization invite binding (Phase B): ?invite=<token>&email=<address>.
+  // Organization invite binding: ?invite=<token>&email=<address>.
   // The email field is prefilled and locked; the token survives mode flips
   // and the signup→verify→login hop via sessionStorage, then lands on the
   // invitations page. Google buttons intentionally stay untouched.
@@ -282,6 +280,19 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
         signupFullName.trim() || undefined,
         true,
       );
+      // Generic acceptance (duplicate email / prod): no session is created;
+      // show the server's generic message and route to login, preserving any
+      // invite context just like the verification path below.
+      if (!("user" in res)) {
+        toast.success(
+          res.message ||
+            "Check your email — if that address can be registered, we've sent a verification link.",
+        );
+        const invite = peekInviteToken();
+        setMode("login");
+        router.push(`/login${invite ? `?invite=${encodeURIComponent(invite)}` : ""}`);
+        return;
+      }
       setUser(res.user);
       // Email verification gate: 2xx with verification_sent !== false
       // (absent on old backends, whose signup always initiates) means a
@@ -316,7 +327,6 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
       className="relative flex min-h-dvh w-full items-center justify-center overflow-x-clip bg-zinc-950 px-4 py-4"
       data-testid={mode === "login" ? "login-page" : "signup-page"}
     >
-      {/* Ambient background glow */}
       <div className="pointer-events-none absolute -top-40 -right-40 size-96 rounded-full bg-tollma-600/20 blur-3xl" />
       <div className="pointer-events-none absolute -bottom-40 -left-40 size-96 rounded-full bg-sky-500/15 blur-3xl" />
       <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(#27272a_1px,transparent_1px)] [background-size:24px_24px] opacity-30" />
@@ -328,11 +338,9 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
       <div className="relative max-h-[92dvh] w-full max-w-4xl overflow-y-auto">
         <Card className="w-full overflow-hidden p-0 shadow-2xl">
           <CardContent className="grid gap-0 p-0 md:grid-cols-2">
-            {/* ==================== FORM SIDE ==================== */}
             <div className="flex min-w-0 flex-col justify-center p-6 sm:p-8">
               {mode === "login" ? (
                 <>
-                  {/* Header */}
                   <div className="mb-4 flex flex-col items-center text-center">
                     <Logo size="lg" className="mb-2 md:hidden" />
                     <h1 className="text-xl font-bold tracking-tight text-white">
@@ -343,7 +351,6 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
                     </p>
                   </div>
 
-                  {/* Login Form */}
                   {oauthNotice && (
                     <div
                       className="mb-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-300"
@@ -507,7 +514,6 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
                 </>
               ) : (
                 <>
-                  {/* Header */}
                   <div className="mb-4 flex flex-col items-center text-center">
                     <Logo size="lg" className="mb-2 md:hidden" />
                     <h1 className="text-xl font-bold tracking-tight text-white">
@@ -518,7 +524,6 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
                     </p>
                   </div>
 
-                  {/* Signup Form */}
                   <form onSubmit={handleSignup} className="space-y-3">
                     <div className="space-y-1">
                       <label htmlFor="signup-name" className="text-xs font-medium text-zinc-300">
@@ -714,7 +719,6 @@ export function AuthCard({ initialMode = "login" }: AuthCardProps) {
               )}
             </div>
 
-            {/* ==================== BRAND SIDE ==================== */}
             <AuthBrandPanel />
           </CardContent>
         </Card>

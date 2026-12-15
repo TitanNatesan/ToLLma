@@ -17,6 +17,7 @@ import {
   PageContainer,
   PageHeader,
   SearchInput,
+  Select,
 } from "@/components/ui";
 import { ConfirmDialog } from "@/app/api-keys/components/ConfirmDialog";
 import { toast } from "@/lib/notify";
@@ -24,7 +25,9 @@ import { parseApiError, toastApiError } from "@/lib/errors";
 import { useOrgs } from "@/hooks/useOrgs";
 import { useOrgStore } from "@/store/org";
 import { useKbMutations, useKbs } from "@/hooks/useKnowledge";
-import { isKbUnavailable, isUuid, type KnowledgeBase } from "@/services/knowledge";
+import { useEmbeddingDefault, useEmbeddingModels } from "@/hooks/useProviderCapabilities";
+import { isKbUnavailable, type KnowledgeBase } from "@/services/knowledge";
+import type { EmbeddingModel } from "@/services/providerCapabilities";
 
 /** Resolve org scope. Write buttons stay visible; the server owns authz
  *  (404-oracle) and denials surface as toasts — never frontend gates. */
@@ -214,6 +217,16 @@ export default function KnowledgePage() {
   );
 }
 
+/** Backend pin gate: active row whose dimensions were verified by the probe. */
+function isServableEmbeddingModel(m: EmbeddingModel): boolean {
+  return m.is_active === true && m.status === "active" && m.dimensions != null;
+}
+
+function unservableSuffix(m: EmbeddingModel): string {
+  if (m.is_active !== true || m.status !== "active") return " · inactive";
+  return " · unverified";
+}
+
 function CreateKbDialog({
   open,
   ownerOrgId,
@@ -224,20 +237,42 @@ function CreateKbDialog({
   onClose: () => void;
 }) {
   const mut = useKbMutations();
+  const modelsQuery = useEmbeddingModels(true);
+  const defaultQuery = useEmbeddingDefault(true);
   const [name, setName] = useState("");
   const [embeddingModelId, setEmbeddingModelId] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const modelInvalid = embeddingModelId.trim() !== "" && !isUuid(embeddingModelId);
+
+  const rows = modelsQuery.data ?? [];
+  const servable = rows.filter(isServableEmbeddingModel);
+  const registryLoading = Boolean(modelsQuery.isPending || defaultQuery.isPending);
+  const registryError = modelsQuery.isError === true;
+  const defaultModelId = (() => {
+    const preferredId = defaultQuery.data?.id;
+    const preferred = preferredId
+      ? servable.find((m) => m.id === preferredId)
+      : undefined;
+    return (preferred ?? servable[0])?.id ?? "";
+  })();
+  const selectedModelId =
+    embeddingModelId && servable.some((m) => m.id === embeddingModelId)
+      ? embeddingModelId
+      : defaultModelId;
+  const registryEmpty = !registryLoading && !registryError && rows.length === 0;
+  const registryUnservable =
+    !registryLoading && !registryError && rows.length > 0 && servable.length === 0;
+  const createDisabled =
+    !name.trim() || !selectedModelId || registryLoading || registryError || busy;
 
   async function submit() {
-    if (!name.trim() || !isUuid(embeddingModelId) || busy) return;
+    if (!name.trim() || !selectedModelId || registryLoading || registryError || busy) return;
     setBusy(true);
     setError(null);
     try {
       await mut.create.mutateAsync({
         name: name.trim(),
-        embedding_model_id: embeddingModelId.trim(),
+        embedding_model_id: selectedModelId,
         owner_org_id: ownerOrgId,
       });
       toast.success(`Knowledge base "${name.trim()}" created.`);
@@ -266,24 +301,61 @@ function CreateKbDialog({
               data-testid="kb-name"
             />
           </label>
-          <label className="flex flex-col gap-1 text-sm" htmlFor="kb-embedding-model">
-            <span className="font-medium">Embedding model ID (required)</span>
-            <Input
-              id="kb-embedding-model"
-              value={embeddingModelId}
-              onChange={(e) => setEmbeddingModelId(e.target.value)}
-              placeholder="e.g. 123e4567-e89b-12d3-a845-426614174000"
-              data-testid="kb-embedding-model"
-              aria-invalid={modelInvalid}
-            />
-            <span className="text-[11px] text-zinc-500">
-              UUID of a registered embedding model (the platform default works — see Providers → embeddings).
-            </span>
-          </label>
-          {modelInvalid && (
-            <p className="text-xs text-red-600 dark:text-red-400" data-testid="kb-embedding-model-error">
-              Must be a UUID.
+          {registryLoading ? (
+            <p className="text-[11px] text-zinc-500" data-testid="kb-embedding-loading">
+              Loading embedding models…
             </p>
+          ) : registryError ? (
+            <p
+              className="rounded-md border border-red-500/30 bg-red-500/10 p-2 text-xs text-red-700 dark:text-red-300"
+              data-testid="kb-embedding-error"
+              role="alert"
+            >
+              Could not load embedding models. Try again.
+            </p>
+          ) : registryEmpty ? (
+            <p
+              className="rounded-md border border-amber-500/30 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-300"
+              data-testid="kb-embedding-empty"
+              role="status"
+            >
+              No embedding models are registered yet. An administrator must register an embedding
+              model (Providers → embeddings) before you can create a knowledge base.
+            </p>
+          ) : registryUnservable ? (
+            <p
+              className="rounded-md border border-amber-500/30 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-300"
+              data-testid="kb-embedding-unservable"
+              role="status"
+            >
+              No embedding model is active and verified. An administrator must activate and test an
+              embedding model (Providers → embeddings) before you can create a knowledge base.
+            </p>
+          ) : (
+            <label className="flex flex-col gap-1 text-sm" htmlFor="kb-embedding-model">
+              <span className="font-medium">Embedding model</span>
+              <Select
+                id="kb-embedding-model"
+                value={selectedModelId}
+                onChange={(e) => setEmbeddingModelId(e.target.value)}
+                aria-label="Embedding model"
+                data-testid="kb-embedding-model"
+              >
+                {rows.map((m) => {
+                  const available = isServableEmbeddingModel(m);
+                  return (
+                    <option key={m.id} value={m.id} disabled={!available}>
+                      {m.model_key}
+                      {m.provider ? ` · ${m.provider}` : ""}
+                      {available ? "" : unservableSuffix(m)}
+                    </option>
+                  );
+                })}
+              </Select>
+              <span className="text-[11px] text-zinc-500">
+                Used to embed documents and queries for retrieval.
+              </span>
+            </label>
           )}
           {error && (
             <p className="text-xs text-red-600 dark:text-red-400" data-testid="kb-create-error">
@@ -294,7 +366,12 @@ function CreateKbDialog({
             <Button variant="outline" size="sm" onClick={onClose} disabled={busy}>
               Cancel
             </Button>
-            <Button size="sm" onClick={() => void submit()} disabled={!name.trim() || busy} data-testid="kb-create-submit">
+            <Button
+              size="sm"
+              onClick={() => void submit()}
+              disabled={createDisabled}
+              data-testid="kb-create-submit"
+            >
               {busy ? "Creating…" : "Create"}
             </Button>
           </div>

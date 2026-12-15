@@ -1,1 +1,1 @@
-"""Embedding registry API (V2 Phase 3, 3.6)."""
+"""Embedding registry API: platform catalog + owner-scoped (BYOK) rows."""

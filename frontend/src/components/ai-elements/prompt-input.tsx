@@ -28,10 +28,6 @@ interface PromptInputContextValue {
 
 const PromptInputContext = createContext<PromptInputContextValue>({ status: "ready" });
 
-// ============================================================================
-// PromptInput - form shell (drag & drop target lives here)
-// ============================================================================
-
 export type PromptInputProps = Omit<ComponentProps<"form">, "onSubmit"> & {
   status?: PromptInputStatus;
   onSubmit?: (event: React.FormEvent<HTMLFormElement>) => void;
@@ -64,10 +60,6 @@ export type PromptInputBodyProps = HTMLAttributes<HTMLDivElement>;
 export const PromptInputBody = ({ className, ...props }: PromptInputBodyProps) => (
   <div className={cn("flex flex-col", className)} {...props} />
 );
-
-// ============================================================================
-// PromptInputTextarea
-// ============================================================================
 
 export type PromptInputTextareaProps = ComponentProps<"textarea"> & {
   textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
@@ -112,10 +104,6 @@ export const PromptInputTextarea = ({
   );
 };
 
-// ============================================================================
-// Header / Footer / Tools
-// ============================================================================
-
 export type PromptInputHeaderProps = HTMLAttributes<HTMLDivElement>;
 
 export const PromptInputHeader = ({ className, ...props }: PromptInputHeaderProps) => (
@@ -133,10 +121,6 @@ export type PromptInputToolsProps = HTMLAttributes<HTMLDivElement>;
 export const PromptInputTools = ({ className, ...props }: PromptInputToolsProps) => (
   <div className={cn("flex min-w-0 items-center gap-1", className)} {...props} />
 );
-
-// ============================================================================
-// Buttons
-// ============================================================================
 
 export type PromptInputButtonProps = ComponentProps<typeof Button> & {
   tooltip?: string;
@@ -194,10 +178,6 @@ export const PromptInputActionMenuItem = (props: PromptInputActionMenuItemProps)
   <DropdownMenuItem {...props} />
 );
 
-// ============================================================================
-// Submit
-// ============================================================================
-
 export interface PromptInputSubmitProps extends Omit<ComponentProps<typeof Button>, "children"> {
   status?: PromptInputStatus;
   onStop?: () => void;
@@ -252,15 +232,18 @@ export const PromptInputSubmit = ({
   );
 };
 
-// ============================================================================
-// Keyboard helper (Enter behavior honoring user preference)
-// ============================================================================
-
 export interface PromptInputKeydownOptions {
   enterSends: boolean;
   onSubmit: () => void;
 }
 
+/**
+ * Enter-key policy for the composer. Returns true only when the keypress
+ * submitted (the caller then skips its own submit/navigation):
+ * - `enterSends`: plain Enter submits; Ctrl/Meta+Enter does not.
+ * - newline mode: Ctrl/Meta+Enter submits; plain Enter inserts a newline.
+ * Enter during IME composition never submits in either mode.
+ */
 export const handlePromptKeydown = (
   event: KeyboardEvent<HTMLTextAreaElement>,
   { enterSends, onSubmit }: PromptInputKeydownOptions,

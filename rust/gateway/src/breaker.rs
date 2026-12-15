@@ -21,8 +21,10 @@ pub const RETRY_MAX_DELAY_SECS: f64 = 2.0;
 
 pub const INTERRUPTED_CODE: &str = "STREAM_INTERRUPTED";
 
-/// Errors safe to retry: the request produced no client-visible effect.
-/// Generic PROVIDER_ERROR stays out (not proven safe).
+/// Code-level retry polarity only: Timeout / RateLimited / ModelUnavailable.
+/// Caller-side gates live in `is_retryable_error` (a started stream and
+/// local denies sharing these codes never retry). Generic PROVIDER_ERROR
+/// stays out: retrying it is not proven safe.
 pub fn is_retryable_code(code: ErrorCode) -> bool {
     matches!(
         code,
@@ -217,6 +219,13 @@ impl Breakers {
         }
     }
 
+    /// Attempt `call` up to `max_attempts` times (minimum 1) with bounded
+    /// exponential backoff (`RETRY_BASE_DELAY_SECS`, capped at
+    /// `RETRY_MAX_DELAY_SECS`), retrying only errors `is_retryable_error`
+    /// accepts for the given `stream_started` flag. The breaker is recorded
+    /// once per guarded call: success resets the entry, and only the
+    /// terminal failure (attempts exhausted or non-retryable) reaches
+    /// `on_failure` — intermediate retryable failures do not trip it.
     pub async fn guarded_call<F, Fut, T>(
         &self,
         key: Option<&str>,

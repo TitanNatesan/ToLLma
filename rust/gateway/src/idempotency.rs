@@ -50,7 +50,9 @@ pub fn normalize_key(raw: Option<&str>) -> Result<Option<String>, AppError> {
     Ok(Some(clean.to_string()))
 }
 
-/// Stable sha256 over the request shape (`json.dumps(sort_keys=True)` parity).
+/// SHA-256 hex of an already-canonical JSON string (see `python_canonical`).
+/// This hashes bytes as given: callers must canonicalize first, or the same
+/// request shape in a different key order fingerprints differently.
 pub fn fingerprint_hex(canonical_json: &str) -> String {
     hex_of(Sha256::digest(canonical_json.as_bytes()).as_slice())
 }
@@ -199,7 +201,13 @@ pub async fn begin<C: Cache>(
                             fingerprint: fingerprint.into(),
                         })),
                         Some("failed") => {
-                            // Winner died mid-request: bounded single re-claim.
+                            // A stored "failed" record that still carries
+                            // THIS fingerprint (records written by `fail`
+                            // carry none, so they 422 on the fingerprint
+                            // check above instead — see
+                            // `failed_claim_matches_verified_python_behavior`):
+                            // delete it and make one bounded re-claim; a
+                            // lost race falls through to Wait.
                             let payload = serde_json::json!({"status": "in-progress", "fingerprint": fingerprint}).to_string();
                             cache.del(&redis_key).await;
                             match cache.set_nx(&redis_key, &payload, IN_PROGRESS_TTL).await {
@@ -271,6 +279,9 @@ pub async fn complete<C: Cache>(
         .await;
 }
 
+/// Store a 60s "failed" tombstone with NO fingerprint (Python parity).
+/// While it lives, a same-key retry 422s on the fingerprint check in
+/// `begin`; after it expires the key may claim afresh.
 pub async fn fail<C: Cache>(cache: &C, redis_key: &str) {
     let record =
         serde_json::json!({"status": "failed", "at": chrono::Utc::now().timestamp()}).to_string();

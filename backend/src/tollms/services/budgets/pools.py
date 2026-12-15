@@ -114,7 +114,7 @@ def _ledger_spent_micros(
             chat_q = select(func.coalesce(func.sum(RequestLog.total_cost), 0)).where(
                 RequestLog.org_id == scope_id
             )
-        else:  # agent scope: holds only (agents land in P4)
+        else:  # agent scope: no ledger rows carry this scope; holds only
             return 0
         if since is not None:
             api_q = api_q.where(ApiRequestLog.created_at >= since)
@@ -245,7 +245,10 @@ def record_reset(db: Session, pool_id: uuid.UUID) -> BudgetEvent:
 
 
 def pool_balance_micros(db: Session, pool: BudgetPool) -> int:
-    """limit - (held + settled + ledger). Negative means over cap."""
+    """limit - (ledger actuals + OPEN holds per `pool_spent_micros`).
+
+    Negative means over cap. Settled holds are excluded (audit only).
+    """
     return usd_to_micros(pool.limit_usd) - pool_spent_micros(db, pool)
 
 

@@ -250,8 +250,9 @@ class AnthropicAdapter(BaseProviderAdapter):
                                 in_reasoning = False
                             yield StreamChunk(delta=delta.get("text", ""))
                         elif dtype == "thinking_delta":
-                            # Signature deltas carry integrity tokens for
-                            # multi-turn continuity, not displayable text.
+                            # thinking_delta is displayable reasoning text.
+                            # signature_delta events (integrity tokens for
+                            # multi-turn continuity) fall through unhandled.
                             thinking = delta.get("thinking", "")
                             if thinking:
                                 if not in_reasoning:

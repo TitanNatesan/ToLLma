@@ -78,6 +78,11 @@ export const Reasoning = memo(
     const [hasAutoClosed, setHasAutoClosed] = useState(false);
     const startTimeRef = useRef<number | null>(null);
 
+    // Streaming lifecycle: auto-opens while streaming (unless the caller
+    // pinned `defaultOpen={false}`), auto-closes once 1s after the stream
+    // ends (once only, so a manual re-open sticks), and measures duration
+    // as wall-clock seconds from the first streaming tick until streaming
+    // stops — or the controlled `duration` prop when supplied.
     useEffect(() => {
       if (isStreaming) {
         hasEverStreamedRef.current = true;

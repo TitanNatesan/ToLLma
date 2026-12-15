@@ -12,7 +12,8 @@ export interface StackedSeries {
 /**
  * Shared stacked-series builder for per-group timelines (model / endpoint).
  * Keeps the top N groups as areas and folds the tail into "Other" so charts
- * stay readable. Pure mapping over the existing timeseries payload.
+ * stay readable. Groups rank by summed value across the range (ties keep
+ * first-seen order). Pure mapping over the existing timeseries payload.
  */
 export function useStackedSeries(
   stacked: ApiKeyTimeseriesStackedPoint[] | undefined,

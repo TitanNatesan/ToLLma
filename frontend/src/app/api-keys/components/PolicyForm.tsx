@@ -25,7 +25,9 @@ export function policyToInput(policy: ApiKeyPolicy | null | undefined): ApiKeyPo
   };
 }
 
-/** True when at least one limit is set (used to skip a needless PUT on create). */
+/** True when at least one limit is set. When false, create sends
+ * `policy: null` and the org edit drawer sends an empty policy object to
+ * clear existing limits. */
 export function hasPolicyValues(policy: ApiKeyPolicyInput): boolean {
   return Object.values(policy).some((value) => value !== null && value !== undefined);
 }

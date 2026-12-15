@@ -94,7 +94,7 @@ class EmbeddingAdapter(ABC):
         )
 
 
-# --- local in-process adapter: Qwen3-VL-Embedding-2B (default path) ----------
+# --- local in-process adapter: Qwen3-VL-Embedding-2B (multimodal entry) -----
 
 #: Pinned Hugging Face repo + revision (verified 2026-11-10 via Hub API:
 #: ``sha`` == this revision, license apache-2.0, ``library_name:

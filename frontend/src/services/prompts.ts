@@ -6,10 +6,10 @@
  * Versions are immutable and never edited or deleted; rollback is a publish
  * of an older row.
  *
- * PROPOSED backend (V2 Phase 3): these routes 404 until the backend lands.
- * Every getter treats 404 as "not available yet" so pages degrade to honest
- * empty/error states instead of crashing. Authz is server-owned
- * (404-oracle); this client never gates on roles.
+ * Every getter treats 404 as "not available yet" (route absent or row
+ * oracle-hidden) so pages degrade to honest empty/error states instead of
+ * crashing. Authz is server-owned (404-oracle); this client never gates on
+ * roles.
  */
 
 import { ApiError, apiRequest, apiUrl } from "@/services/api";

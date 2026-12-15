@@ -1,8 +1,8 @@
 """Organizations endpoints: composition of per-domain routers (no logic here).
 
 The two root routes (``POST``/``GET /api/v1/orgs``) are registered directly
-rather than via ``include_router``: FastAPI 0.141 rejects nested includes of
-empty-path routes even when the parent carries the prefix. Their logic stays
+rather than via ``include_router``: nested includes of empty-path routes
+are rejected by FastAPI even when the parent carries the prefix. Their logic stays
 in ``overview/service.py`` — the defs below are pure wiring, like the includes.
 """
 

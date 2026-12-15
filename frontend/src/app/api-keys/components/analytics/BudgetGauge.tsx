@@ -8,7 +8,9 @@ import type { Numeric } from "@/types/apiKeys";
 
 const RING = 2 * Math.PI * 44;
 
-/** Remaining-budget progress ring: spent vs the key's budget cap. Read-only. */
+/** Remaining-budget progress ring: spent vs the key's budget cap. Read-only.
+ * `costTotal` is spend for the selected analytics range, so "remaining" is
+ * budget minus range spend, not lifetime spend in the current reset window. */
 export function BudgetGauge({
   costTotal,
   maxBudget,

@@ -139,7 +139,6 @@ export function ModelDetailDrawer({
       }
     >
       <div className="flex flex-col gap-5 text-xs">
-        {/* Active Toggle & Endpoint Type */}
         <div className="flex items-center justify-between rounded-lg border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-900/40">
           <div className="flex items-center gap-2">
             <Bot className="size-4 text-zinc-500" />
@@ -164,7 +163,6 @@ export function ModelDetailDrawer({
           </div>
         </div>
 
-        {/* Section: Identity */}
         <div className="flex flex-col gap-2">
           <h3 className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
             Identity & Provider
@@ -199,7 +197,6 @@ export function ModelDetailDrawer({
           </div>
         </div>
 
-        {/* Section: Pricing */}
         <div className="flex flex-col gap-2">
           <h3 className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
             Pricing (per 1 Million Tokens)
@@ -232,7 +229,6 @@ export function ModelDetailDrawer({
           </div>
         </div>
 
-        {/* Section: Limits */}
         <div className="flex flex-col gap-2">
           <h3 className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
             Token & Context Limits
@@ -257,7 +253,6 @@ export function ModelDetailDrawer({
           </div>
         </div>
 
-        {/* Section: Capabilities */}
         <div className="flex flex-col gap-2">
           <h3 className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
             Capabilities
@@ -269,7 +264,6 @@ export function ModelDetailDrawer({
           </div>
         </div>
 
-        {/* Description */}
         {model.description && (
           <div className="flex flex-col gap-1.5">
             <h3 className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">

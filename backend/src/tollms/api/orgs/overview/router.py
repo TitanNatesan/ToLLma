@@ -12,9 +12,9 @@ from tollms.core.deps import get_db
 from tollms.core.security import require_active_user
 from tollms.models.user import User
 
-# NOTE: no settings/ package — PATCH /{org_id} (update_organization:
-# description / website / industry / location / size) is the whole
-# org-settings surface (no other settings functions exist).
+# NOTE: there is no org-settings subpackage — PATCH /{org_id}
+# (update_organization: description / website / industry / location /
+# size) is the entire org-settings surface.
 router = APIRouter()
 
 

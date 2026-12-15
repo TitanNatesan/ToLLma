@@ -75,7 +75,8 @@ export function MemberAnalyticsSection({ orgId, userId, canView }: {
     );
   }
   if (query.isError && query.error instanceof ApiError && query.error.status === 404) {
-    // Backend landing in parallel: no analytics read yet → honest empty state.
+    // 404 while the analytics backend lands (see useMemberAnalytics):
+  // honest empty state, not an error panel.
     return <p className="text-zinc-500">No usage recorded for this member in range.</p>;
   }
   if (query.isError || !query.data) {

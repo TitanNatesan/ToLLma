@@ -9,7 +9,7 @@ import { parseApiError } from "@/lib/errors";
 import { useAuthStore } from "@/store/auth";
 import { daysRemainingUntil } from "@/components/ui/DeletionWarningScreen";
 
-/** Phase 7 re-auth copy: mirrors the Phase 6 email-change shapes. */
+/** Account-deletion re-auth copy (mirrors the email-change shapes in ProfileSection). */
 const DELETE_PASSWORD_REQUIRED = "Enter your current password to confirm deletion.";
 const DELETE_PASSWORD_MISSING = "Current password is required to schedule deletion.";
 const DELETE_PASSWORD_WRONG = "Incorrect current password. Check it and try again.";
@@ -79,7 +79,7 @@ export function DangerZoneSection() {
   async function confirmDelete() {
     if (pending || !acknowledged) return;
     clearError();
-    // Phase 6 parity: local-with-password accounts must confirm; the backend
+    // Local-with-password accounts must confirm; the backend
     // 422s without it, so short-circuit with the same inline copy.
     if (hasPassword && currentPassword === "") {
       setError(DELETE_PASSWORD_MISSING);

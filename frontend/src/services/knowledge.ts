@@ -1,15 +1,12 @@
 /**
  * Knowledge-base API client (`/api/v1/kb/*`).
  *
- * Mirrors TOLLMA_V2_API_CONTRACTS.md §4 exactly: field names, shapes, and
- * lifecycle (documents versioned, reindex spawns a new ingest job, migration
- * cutover/rollback are pointer moves, retire is terminal for the old
- * collection).
+ * Mirrors TOLLMA_V2_API_CONTRACTS.md §4 and the backend shapes in
+ * backend/src/tollms/api/kb/schemas.py + models/kb.py exactly: field names,
+ * shapes, and lifecycle (documents versioned, reindex spawns a new ingest
+ * job, migration cutover/rollback are pointer moves, retire is terminal for
+ * the old collection).
  *
- * Backend shapes mirrored from backend/src/tollms/api/kb/schemas.py +
- * models/kb.py: field names, lifecycle (documents versioned, reindex spawns
- * a new ingest job, migration cutover/rollback are pointer moves, retire is
- * terminal for the old collection).
  * Every getter treats 404 as "not available yet" so pages degrade to honest
  * empty/error states instead of crashing. Authz is server-owned
  * (404-oracle); this client never gates on roles.

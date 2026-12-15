@@ -61,6 +61,8 @@ def generate_reset_token() -> str:
 
 
 def verify_password(password: str, password_hash: str | None) -> bool:
+    """Argon2 check, fail-closed: False for a missing hash, a mismatch, or a
+    verifier crash (logged, never raised) — callers deny on False."""
     if not password_hash:
         return False
     try:

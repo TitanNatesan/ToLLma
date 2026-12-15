@@ -116,7 +116,6 @@ export function MediaViewer({
       onClick={onClose}
       role="dialog"
     >
-      {/* Single toolbar, top-right, aligned for both media kinds. */}
       <div
         className="absolute top-4 right-4 z-10 flex items-center gap-1 rounded-full border border-white/10 bg-black/40 p-1 backdrop-blur-md"
         onClick={(event) => event.stopPropagation()}

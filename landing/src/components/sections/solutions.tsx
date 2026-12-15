@@ -71,9 +71,9 @@ type MDProvider = {
 const WALL_ITEMS: DriftItem[] = (modelsDev.providers as MDProvider[]).map((p) => {
   const adapter = p.tollmaId ? PROVIDERS.find((a) => a.id === p.tollmaId) : undefined;
   const display = adapter?.name ?? p.name;
-  // Endpoint line: our adapter surface for verified providers ("as like
-  // now"), the models.dev endpoint host for the rest, model count when
-  // neither exists.
+  // Endpoint line: the matched ToLLma adapter's API surface for mapped
+  // providers, else the models.dev endpoint host (p.api), else the
+  // model count when neither exists.
   const sub = adapter?.api ?? p.api ?? `${p.models} models`;
   return {
     title: display,

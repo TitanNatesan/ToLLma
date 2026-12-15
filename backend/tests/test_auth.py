@@ -36,7 +36,12 @@ def test_signup_creates_unverified_user(client: TestClient, db: Session) -> None
     assert body["verification_sent"] is True
 
     dup = client.post("/auth/signup", json={"email": "a@tollma.ai", "password": "Password123", "age_confirmed": True})
-    assert dup.status_code == 422
+    assert dup.status_code == 200
+    dup_body = dup.json()
+    assert dup_body["accepted"] is True
+    assert "user" not in dup_body
+    assert "debug_verification_token" not in dup_body
+    assert "access_token" not in dup_body
 
     bad = client.post("/auth/signup", json={"email": "not-an-email", "password": "Password123", "age_confirmed": True})
     assert bad.status_code == 422

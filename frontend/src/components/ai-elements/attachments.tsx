@@ -15,10 +15,6 @@ import { Button } from "@/components/ui/primitives";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "./hover-card";
 import { cn } from "@/lib/utils";
 
-// ============================================================================
-// Types
-// ============================================================================
-
 export type AttachmentData =
   | {
       type: "file";
@@ -97,10 +93,6 @@ export const useAttachmentContext = () => {
   return ctx;
 };
 
-// ============================================================================
-// Attachments - Container
-// ============================================================================
-
 export type AttachmentsProps = HTMLAttributes<HTMLDivElement> & {
   variant?: AttachmentVariant;
 };
@@ -124,10 +116,6 @@ export const Attachments = ({ variant = "grid", className, children, ...props }:
     </AttachmentsContext.Provider>
   );
 };
-
-// ============================================================================
-// Attachment - Item
-// ============================================================================
 
 export type AttachmentProps = HTMLAttributes<HTMLDivElement> & {
   data: AttachmentData;
@@ -172,10 +160,6 @@ export const Attachment = ({
     </AttachmentContext.Provider>
   );
 };
-
-// ============================================================================
-// AttachmentPreview - Media preview
-// ============================================================================
 
 export type AttachmentPreviewProps = HTMLAttributes<HTMLDivElement> & {
   fallbackIcon?: ReactNode;
@@ -222,10 +206,6 @@ export const AttachmentPreview = ({ fallbackIcon, className, ...props }: Attachm
   );
 };
 
-// ============================================================================
-// AttachmentInfo - Name and type display
-// ============================================================================
-
 export type AttachmentInfoProps = HTMLAttributes<HTMLDivElement> & {
   showMediaType?: boolean;
 };
@@ -249,10 +229,6 @@ export const AttachmentInfo = ({ showMediaType = false, className, ...props }: A
     </div>
   );
 };
-
-// ============================================================================
-// AttachmentRemove - Remove button
-// ============================================================================
 
 export type AttachmentRemoveProps = ComponentProps<typeof Button> & {
   label?: string;
@@ -300,10 +276,6 @@ export const AttachmentRemove = ({
   );
 };
 
-// ============================================================================
-// AttachmentHoverCard - Hover preview
-// ============================================================================
-
 export type AttachmentHoverCardProps = ComponentProps<typeof HoverCard>;
 
 export const AttachmentHoverCard = ({ openDelay = 0, closeDelay = 0, ...props }: AttachmentHoverCardProps) => (
@@ -325,10 +297,6 @@ export const AttachmentHoverCardContent = ({
 }: AttachmentHoverCardContentProps) => (
   <HoverCardContent align={align} className={cn("w-auto p-2", className)} {...props} />
 );
-
-// ============================================================================
-// AttachmentEmpty - Empty state
-// ============================================================================
 
 export type AttachmentEmptyProps = HTMLAttributes<HTMLDivElement>;
 

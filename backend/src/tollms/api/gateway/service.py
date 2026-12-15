@@ -5,13 +5,12 @@ Streaming is backend-owned: POST /stream creates the user + assistant rows
 connection only subscribes to progress events — disconnects never stop the
 generation, and refresh reattaches to it.
 
-Split layout (PY-02): stream lifecycle lives in stream_service (split 2),
-non-streaming chat in chat_service (split 5: run_chat + adoption),
-tree/regeneration in tree_service (split 5: siblings + regen), the key
-policy surface in policy_service (split 7: key gate + key picker), and the
-media/attachment surface in media_service + attachments (split 8).
-This module keeps
-thin same-signature delegates so existing import paths
+Split layout (PY-02): stream lifecycle lives in stream_service,
+non-streaming chat in chat_service (run_chat + adoption),
+tree/regeneration in tree_service (siblings + regen), the key
+policy surface in policy_service (key gate + key picker), and the
+media/attachment surface in media_service + attachments.
+This module keeps thin same-signature delegates so existing import paths
 (router, messages, prompts, tests) keep working.
 """
 

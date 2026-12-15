@@ -12,6 +12,11 @@ import type { PermissionSet } from "@/types/orgs";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+/** Two-step invite dialog: edit (email + permission sets) → review →
+ *  send. The set picker constrains choices to sets the caller may
+ *  delegate (non-root callers only see sets whose permissions are a
+ *  subset of their own; the server re-checks on submit). The email is
+ *  trimmed for display and lowercased before calling onInvite. */
 export function InviteModal({ open, onClose, orgId, sets, myPermissions, isRoot, onInvite }: {
   open: boolean;
   onClose: () => void;

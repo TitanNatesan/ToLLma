@@ -58,7 +58,10 @@ const DELIVERY = [
 
 const STEPS = ["Basics", "Detection", "Evaluator", "Scope & enforcement", "Review"];
 
-/** Searchable checkbox picker for key-scoped rows. */
+/** Searchable checkbox picker for key-scoped rows. Renders at most 100
+ * matches (search narrows the list); selected ids missing from `items` stay
+ * visible as removable "Unknown target" rows so stale/foreign preloads can
+ * be removed. */
 function TargetPicker({
   label,
   items,
@@ -197,6 +200,8 @@ export function GuardrailFormDialog({
 
   async function handleSave() {
     setSaveError(null);
+    // Re-validate every step at save (step tabs only gate leaving the current
+    // step) and jump to the first failure.
     for (let i = 0; i < STEPS.length; i++) {
       const err = validateWizardStep(i, draft, { isEditing });
       if (err) {
@@ -223,6 +228,10 @@ export function GuardrailFormDialog({
         toast.success(`Guardrail "${draft.name.trim()}" updated.`);
       } else {
         const created = await mut.create.mutateAsync(body);
+        // Two-phase create: policy first, then each evaluator row sequentially.
+        // If an evaluator call fails, the policy already exists — the catch
+        // below shows the error with the dialog still open, and saving again
+        // creates a new policy rather than editing the created one.
         for (const evaluator of buildEvaluatorConfigs(draft)) {
           await mut.createEvaluator.mutateAsync({ policyId: created.id, body: evaluator });
         }

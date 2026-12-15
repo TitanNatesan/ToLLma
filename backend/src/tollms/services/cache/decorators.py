@@ -26,7 +26,11 @@ def _resolve_key(spec: KeySpec, args: tuple, kwargs: dict) -> str | None:
 
 
 def cached(key: KeySpec, ttl: int | None = None) -> Callable[[Callable[P, Awaitable[R]]], Callable[P, Awaitable[R]]]:
-    """Cache an async function's return value. Miss -> compute, store, return."""
+    """Cache an async function's return value. Miss -> compute, store, return.
+
+    ``None`` results are never cached: a stored None would be
+    indistinguishable from a miss on read.
+    """
 
     def decorator(func: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
         @functools.wraps(func)

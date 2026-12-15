@@ -4,8 +4,9 @@ Fail CLOSED: every helper denies with 503 when Valkey is unreachable, since
 sessions already require Valkey. Audit logs never carry passwords, tokens,
 credentials or keys — only scopes, counters and non-reversible digests.
 
-Phase 3 hook: a verification-resend endpoint reuses `limit("auth:resend")`
-with no changes to this module.
+Reuse: the verification-resend path applies its own fixed-window cooldown
+(`auth:resend-cooldown` scope) via `check_fixed_window`, with no changes
+to this module.
 """
 
 import hashlib

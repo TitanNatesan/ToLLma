@@ -62,7 +62,8 @@ async def extract(
         if err:
             decode_errors[doc.doc_id] = err
         docs.append(item)
-    # Native-text shortcut: sufficient embedded text skips image decoding cost.
+    # Engine routing decides native-text vs OCR: sufficient native text
+    # skips OCR inference (the base64 decode above has already run).
     results = await engine.extract_documents(docs, idempotency_key=idempotency_key)
     out = []
     for item in results:

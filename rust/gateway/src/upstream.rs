@@ -1,9 +1,15 @@
-//! Provider-runtime invoke client (`POST /internal/v1/invoke`, §4).
+//! Provider-runtime invoke client (`POST /internal/v1/invoke`).
 //!
-//! Contract: `UnifiedProviderRequest` (+ `credential_ref`, never raw secrets),
-//! streaming relay of `ProviderStreamChunk` frames with backpressure, cancel =
-//! connection drop, provider timeout family table, no retry after the first
-//! streamed byte. Stubbed for tests; `ReqwestUpstream` is the cutover path.
+//! The gateway forwards a `UnifiedProviderRequest` carrying a
+//! `credential_ref` (an opaque broker reference, never raw provider
+//! secrets). Streaming responses are relayed as `ProviderStreamChunk`
+//! values parsed from SSE `data:` frames; dropping the stream cancels the
+//! call because the connection closes with it. Timeouts are supplied by
+//! the caller and clamped to the remaining request deadline. This client
+//! performs no retries itself: breaker policy belongs to the caller, and
+//! a caller must not retry once streaming has begun. `StubUpstream`
+//! replays canned chunks for tests; `ReqwestUpstream` is the production
+//! path.
 
 use crate::{
     costing::UsageTokens,
@@ -124,9 +130,10 @@ impl std::fmt::Debug for InvokeRequest {
     }
 }
 
-/// Short-lived single-use broker ref (§17): opaque, bound to request_id,
-/// never the secret, never persisted outside the in-flight span.
-/// `Debug` redacts the ref: it never reaches a log line.
+/// Short-lived single-use broker reference: opaque, minted for one
+/// request (bound to its request id server-side), never the raw secret,
+/// and never persisted outside the in-flight request. `Debug` redacts
+/// the reference so it never reaches a log line.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct CredentialRef {
     #[serde(rename = "ref")]
@@ -163,8 +170,9 @@ pub struct InvokeMessage {
     pub media: Vec<MediaPart>,
 }
 
-/// One non-text attachment on the invoke contract (§4 `MediaPartIn`).
-/// Serializes the bytes; `Debug` redacts them so they never reach a log line.
+/// One non-text attachment on the invoke contract (`MediaPartIn`).
+/// Serializes the bytes (an empty `filename` is omitted on the wire);
+/// `Debug` redacts them so they never reach a log line.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct MediaPart {
     #[serde(default)]
@@ -311,6 +319,12 @@ pub fn normalized_tool_calls(calls: &[serde_json::Value]) -> Vec<serde_json::Val
         })
         .collect()
 }
+/// Fold one streamed tool-call delta into the accumulated calls. Deltas
+/// are matched by the `id` they carry, else by `index`, else appended as
+/// a new call; the internal `_key` field records that identity and is
+/// stripped by [`normalized_tool_calls`]. `arguments_delta` fragments
+/// append to the call's JSON-string arguments, the first non-empty
+/// `name` wins, and a non-empty `id` overwrites.
 pub fn accumulate_tool_call(calls: &mut Vec<serde_json::Value>, delta: Option<&serde_json::Value>) {
     let Some(d) = delta else { return };
     let key = d
@@ -418,16 +432,9 @@ impl StreamUpstream for StubUpstream {
     }
 }
 
-/// Cutover HTTP client: `POST {invoke}/internal/v1/invoke`, SSE `data:` frames.
-///
-/// BUG-1: every request carries `Authorization: Bearer` with the short-lived
-/// service JWT when `SERVICE_JWT_SECRET` is configured, else
-/// `<INTERNAL_SERVICE_TOKEN>` (provider-runtime `require_internal_auth`: 401
-/// without it, 503 when unset server-side) plus the split §3 service headers.
-/// With neither credential the call fails closed with 503 locally —
-/// provider-runtime is never sent an unauthenticated request.
-/// Cap on concurrent provider-runtime calls (RS-04): streaming holds a permit
-/// for the whole stream, not just response headers.
+/// Maximum concurrent provider-runtime calls. A streaming call holds its
+/// permit until the stream ends (or is dropped), not merely until the
+/// response headers arrive; see `ReqwestUpstream::acquire_upstream_permit`.
 pub const MAX_INFLIGHT_UPSTREAM: usize = 64;
 
 /// SSE frame bounds (RS-04, bytes): a delimiter-free tail past
@@ -439,6 +446,13 @@ const MAX_SSE_BUFFERED_BYTES: usize = 4 * 1024 * 1024;
 /// amortized-linear (no per-frame reallocation of the tail).
 const SSE_COMPACT_AFTER: usize = 64 * 1024;
 
+/// Production upstream client: `POST {base_url}/internal/v1/invoke`, with
+/// SSE `data:` frames on streaming calls. Every request carries an
+/// `Authorization: Bearer` credential — the short-lived service JWT when
+/// `SERVICE_JWT_SECRET` is configured, otherwise the shared internal
+/// service token — plus the split service name/version headers. With
+/// neither credential configured the call fails closed with 503 locally;
+/// provider-runtime is never sent an unauthenticated request.
 #[derive(Clone)]
 pub struct ReqwestUpstream {
     pub base_url: String,
@@ -489,12 +503,11 @@ impl ReqwestUpstream {
         self
     }
 
-    /// Fail fast (429 + `Retry-After`) when every permit is in flight —
-    /// queueing unbounded streams would just move the pile-up in-process.
-    /// W2-06: fail-closed 422 when `credential_ref` is missing/blank — before
-    /// any network I/O, same `VALIDATION_ERROR` code the server path surfaces
-    /// for a missing ref. Single-use refs are minted per attempt upstream
-    /// (`routes.rs`); an invoke without one is never sent.
+    /// Fail closed (422) when `credential_ref` is missing or blank — before
+    /// any network I/O, with the same validation code the server path
+    /// surfaces for a missing ref. Single-use refs are minted by the gate
+    /// and refreshed per retry attempt (`routes.rs`); an invoke without
+    /// one is never sent.
     fn require_credential_ref(req: &InvokeRequest) -> Result<(), AppError> {
         let ok = req
             .credential_ref
@@ -508,6 +521,9 @@ impl ReqwestUpstream {
         }
     }
 
+    /// Take one in-flight permit without waiting. When every permit is in
+    /// use, fail fast with 429 and `Retry-After: 1` instead of queueing:
+    /// unbounded queued streams would only move the pile-up in-process.
     fn acquire_upstream_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, AppError> {
         self.inflight.clone().try_acquire_owned().map_err(|_| {
             AppError::new(
@@ -519,6 +535,11 @@ impl ReqwestUpstream {
         })
     }
 
+    /// Send one invoke request and return the response head. Fails closed
+    /// (503) before sending when no service credential is configured.
+    /// Non-success statuses are mapped by [`classify_upstream_error`];
+    /// transport failures carry the transport timeout flag into
+    /// classification even when the error text has no timeout wording.
     async fn post(
         &self,
         req: &InvokeRequest,
@@ -555,7 +576,7 @@ impl ReqwestUpstream {
             .send()
             .await
             .map_err(|e| {
-                // M2: the transport timeout flag travels with the error even
+                // The transport timeout flag travels with the error even
                 // when the message carries no timeout wording.
                 crate::error::classify_provider_failure_with_timeout(
                     &e.to_string(),
@@ -572,12 +593,24 @@ impl ReqwestUpstream {
     }
 }
 
-/// Gateway→provider-runtime contract §7 error mapping (pure, unit-tested): a 502 carrying the
-/// classified internal envelope propagates provider-runtime's code/message/retryable
-/// (provider taxonomy), never re-derived from the transport status — the
-/// same classification the same-process Python edge surfaces.
-/// Infra statuses (401/404/503) keep transport classification (fail-closed;
-/// internal auth/topology never leaks to edge clients).
+/// Map a non-success provider-runtime response to an edge error (pure,
+/// unit-tested).
+///
+/// A 502 carrying the classified internal envelope propagates
+/// provider-runtime's code, message, and retryable flag for the provider
+/// taxonomy codes (`PROVIDER_ERROR`, `MODEL_UNAVAILABLE`,
+/// `MODEL_NOT_FOUND`, `INVALID_CREDENTIALS`, `TIMEOUT`, `RATE_LIMITED`)
+/// instead of re-deriving a classification from the transport status —
+/// the same classification the in-process Python edge surfaces. Any other
+/// 502, and every other status, falls back to transport-side
+/// classification of the body text, with the transport status preserved
+/// on `provider_status`.
+///
+/// Credential redemption failures (403/404: expired, already redeemed, or
+/// unknown ref, and request-bound refusals) fail closed as a
+/// non-retryable 502 `MODEL_NOT_FOUND` with a fixed message: the edge
+/// never surfaces 403/404 for them, never retries with the same
+/// single-use ref, and never echoes server text that could carry the ref.
 pub fn classify_upstream_error(status: i64, text: &str) -> AppError {
     if status == 502 {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
@@ -664,6 +697,8 @@ impl StreamUpstream for ReqwestUpstream {
             timeout_secs
         }
         .max(0.001);
+        // The deadline clock starts here — after the response headers —
+        // and bounds each subsequent read from the provider stream.
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs_f64(budget_secs);
         let chunk_stream = async_stream::stream! {
@@ -734,6 +769,8 @@ impl StreamUpstream for ReqwestUpstream {
         timeout_secs: f64,
     ) -> Result<ChatResultData, AppError> {
         Self::require_credential_ref(req)?;
+        // Held until the JSON body has been decoded, not just until the
+        // response headers arrive.
         let _permit = self.acquire_upstream_permit()?;
         let resp = self
             .post(
@@ -837,7 +874,7 @@ mod tests {
     }
     #[test]
     fn invoke_request_debug_redacts_prompt_system_and_message_text() {
-        // M3: prompt/system/message bodies are lengths only — no content.
+        // Prompt/system/message bodies are lengths only — no content.
         let req = InvokeRequest {
             system: Some("canary-system-phrase".into()),
             prompt: "canary-prompt-phrase".into(),
@@ -895,7 +932,7 @@ mod tests {
     }
     #[test]
     fn credential_ref_debug_never_logs_the_ref() {
-        // W2-06: the opaque ref is never log-visible; expires_at stays for
+        // The opaque ref is never log-visible; expires_at stays for
         // expiry debugging.
         let cref = CredentialRef {
             reference: "vault:s3-cred:super-secret-abc123".into(),
@@ -932,7 +969,7 @@ mod tests {
     }
     #[test]
     fn redeem_failures_map_to_model_not_found_fail_closed() {
-        // W2-06: expired / already-redeemed / unknown (404) and request-bound
+        // Expired / already-redeemed / unknown (404) and request-bound
         // (403) never surface as edge 403/404 and never retry with the same
         // single-use ref.
         for status in [403, 404] {
@@ -1064,12 +1101,12 @@ mod live_shape_tests {
         let out = upstream.invoke_once(&invoke(), 5.0).await.unwrap();
         assert_eq!(out.text, "ok");
         let (headers, body) = &hits.lock().unwrap()[0];
-        // BUG-1: internal bearer present (provider-runtime 401s without it).
+        // Internal bearer present (provider-runtime 401s without it).
         assert_eq!(
             headers.get("authorization").map(String::as_str),
             Some("Bearer internal-test-token")
         );
-        // BUG-2: §3 headers present, split service name/version.
+        // Request-context headers present, with split service name/version.
         assert_eq!(
             headers.get("x-request-id").map(String::as_str),
             Some("req-9")
@@ -1086,7 +1123,7 @@ mod live_shape_tests {
             headers.get("x-service-version").map(String::as_str),
             Some("0.1.0")
         );
-        // BUG-1: credential_ref is a dict (provider-runtime 422s on None/missing).
+        // credential_ref is a dict (provider-runtime 422s on None/missing).
         let cref = body.get("credential_ref").expect("credential_ref attached");
         assert!(cref.is_object(), "ref must be a dict, never None");
         assert_eq!(
@@ -1257,7 +1294,7 @@ mod live_shape_tests {
 
     #[tokio::test]
     async fn missing_credential_ref_fails_422_before_network() {
-        // W2-06: every invoke carries credential_ref; a missing/blank ref
+        // Every invoke carries credential_ref; a missing/blank ref
         // fails closed locally with the server-path code (422
         // VALIDATION_ERROR) before any network I/O — unary and streaming.
         let (base, hits) = mock_upstream().await;

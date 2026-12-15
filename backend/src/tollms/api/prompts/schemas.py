@@ -1,4 +1,4 @@
-"""Prompt library DTOs. Field names mirror the frontend contract (§3)."""
+"""Prompt library DTOs. Field names mirror the frontend contract."""
 
 import uuid
 from datetime import datetime

@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["LimitsDecision", "check_request", "current_spend", "record_usage"]
 
-_bridge_checked = False  # process-wide: the shared sync bridge warms up once
+_bridge_checked = False  # process-wide marker: set after the first bridge call (informational; nothing gates on it)
 
 _SECTION = "apilim"
 _MICROS_PER_USD = Decimal(1_000_000)
@@ -460,6 +460,7 @@ def _check_money(
     reason: str,
     retry_after: int | None,
 ) -> LimitsDecision | None:
+    """Reserve money against one cap. None = allowed, a 403 decision = over cap."""
     if limit is None:
         return None
     allowed = _reserve_money(applied, key, amount, _to_micros(limit))
@@ -767,6 +768,10 @@ def _stash_reservation(
     cost_micros: int,
     request_id: str | None = None,
 ) -> None:
+    """Store the pre-flight estimate so `record_usage` can settle against it.
+
+    Best-effort: a failed stash only emits an event — the reservation is
+    then unknown at settle time and reconciles from (0, 0)."""
     try:
         _cache_call(
             lambda: get_manager().set(
@@ -907,6 +912,8 @@ def check_request(
 
 
 def _apply_delta(key: str, delta: int, ttl: int | None) -> None:
+    """Apply one signed delta; negative results clamp the counter to zero
+    (an over-refund must never leave a negative spend counter behind)."""
     if delta == 0:
         return
     if delta > 0:

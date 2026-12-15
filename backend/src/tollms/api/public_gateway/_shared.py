@@ -630,7 +630,7 @@ async def execute_unified(
     """Authorize and run one public media request.
 
     Always records one API log row: success or failure. Replays of a stored
-    idempotent outcome return with no new audit/usage rows. (B1 chat execution
+    idempotent outcome return with no new audit/usage rows. (Chat execution
     was removed: the Rust gateway owns chat now; only media dispatches here.)
     """
     started = time.monotonic()

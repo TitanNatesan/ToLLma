@@ -33,6 +33,10 @@ fn finding(category: &str, severity: &str, confidence: f64, reason: &str) -> Fin
     }
 }
 
+/// Compile a fixed pattern list once per expansion site. Invalid literals
+/// are dropped silently (`.ok()`), so call sites that index the result
+/// (`scan_pii` reads `[0]`) depend on their literals being pinned by the
+/// scan unit tests — a broken literal fails `cargo test`, never a request.
 macro_rules! res {
     ($($p:expr),+) => {{
         static RES: OnceLock<Vec<Regex>> = OnceLock::new();
@@ -507,7 +511,6 @@ pub fn evaluate_deterministic(
             positive = true; // evaluator failure degrades per failure_action
         }
     }
-    // dedupe categories, cap reason at 500
     let mut seen = std::collections::HashSet::new();
     categories.retain(|c| seen.insert(c.clone()));
     let mut seen_reasons = std::collections::HashSet::new();

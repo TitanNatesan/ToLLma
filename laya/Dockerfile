@@ -16,7 +16,7 @@ COPY --chown=laya:laya app.py config.py questions.py engine.py mapping.py MODEL_
 USER laya
 
 EXPOSE 8001
-# Checkpoint downloads on first start into HF_HUB_CACHE; to persist across
-# restarts, mount a named volume at /app/.cache (documents the requirement —
-# root docker-compose.yml is intentionally untouched).
+# Checkpoint downloads on first start into HF_HUB_CACHE; the root
+# docker-compose.yml `laya` service persists it across restarts by mounting
+# the named volume `laya_model_cache` at /app/.cache.
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8001"]

@@ -79,7 +79,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex h-dvh w-screen overflow-hidden bg-white text-zinc-950 antialiased dark:bg-zinc-950 dark:text-zinc-50">
       <ScopeSync />
-      {/* Primary Navigation: context-aware left sidebar */}
       <Sidebar onOpenCommandPalette={() => setCmdOpen(true)} />
 
       {/* Collapsed-state rail (desktop): the single shared reveal control.
@@ -90,7 +89,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </Suspense>
       )}
 
-      {/* Off-canvas backdrop below md; tapping it closes the sidebar. */}
       {leftSidebarOpen && (
         <div
           className="fixed inset-0 z-30 bg-black/40 md:hidden"
@@ -100,7 +98,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         />
       )}
 
-      {/* Main Workspace: page content */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <OfflineBanner />
         <VerificationBanner />

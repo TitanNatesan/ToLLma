@@ -221,7 +221,6 @@ export function EmbeddingServiceSection() {
 
   return (
     <div className="flex flex-col gap-4" data-testid="emb-section">
-      {/* Active model card */}
       <div className="rounded-lg border border-zinc-200 p-3.5 dark:border-zinc-800" data-testid="emb-active-card">
         <div className="mb-2 flex flex-wrap items-center gap-2">
           <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Active model</span>
@@ -262,7 +261,6 @@ export function EmbeddingServiceSection() {
         )}
       </div>
 
-      {/* Config form */}
       <div className="rounded-lg border border-zinc-200 p-3.5 dark:border-zinc-800" data-testid="emb-config">
         <div className="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">Configuration</div>
         {busy && (
@@ -381,7 +379,6 @@ export function EmbeddingServiceSection() {
         </div>
       </div>
 
-      {/* Downloads */}
       <div className="rounded-lg border border-zinc-200 p-3.5 dark:border-zinc-800" data-testid="emb-downloads">
         <div className="mb-2 flex items-center gap-2">
           <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Downloads</span>
@@ -442,7 +439,6 @@ export function EmbeddingServiceSection() {
         </div>
       )}
 
-      {/* Benchmark */}
       <div className="rounded-lg border border-zinc-200 p-3.5 dark:border-zinc-800" data-testid="emb-benchmark">
         <div className="mb-2 flex items-center gap-2">
           <FlaskConical className="size-3.5 text-zinc-500" />
@@ -490,7 +486,6 @@ export function EmbeddingServiceSection() {
         )}
       </div>
 
-      {/* Plan confirmation modal */}
       <Dialog open={planOpen} onOpenChange={(next) => { if (!next && !switchModel.isPending) { setPlanOpen(false); setPlanError(null); } }}>
         <DialogContent className="max-w-md p-4" data-testid="emb-plan-dialog">
           <DialogTitle className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">

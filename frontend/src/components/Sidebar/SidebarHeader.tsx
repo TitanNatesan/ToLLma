@@ -21,8 +21,7 @@ export function SidebarHeader({ onOpenCommandPalette }: { onOpenCommandPalette?:
   const unreadCount = unread.data?.unread ?? 0;
   // Single source of truth: the glass engine owns appearance. The toggle
   // flips light<->dark through the store so CSS vars, classes, persistence,
-  // and Theme Studio all stay in sync (black is studio-only; toggling from
-  // black lands on light).
+  // and Theme Studio all stay in sync.
   const appearance = useGlassStore((s) => s.config.appearance);
   const updateGlass = useGlassStore((s) => s.update);
   const isDark = appearance !== "light";

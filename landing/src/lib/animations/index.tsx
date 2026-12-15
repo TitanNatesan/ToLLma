@@ -68,8 +68,6 @@ export function useInViewOnce<T extends Element>(
  * Animates every `[data-reveal]` descendant once the container scrolls
  * into view. Elements start hidden ONLY when motion is allowed (set in
  * JS), so reduced-motion users and no-JS crawlers see content immediately.
- *
- * options.animateTo: raw anime targets object (default fade + 24px rise).
  */
 export function useRevealOnScroll(
   options: { threshold?: number; staggerMs?: number; y?: number } = {}

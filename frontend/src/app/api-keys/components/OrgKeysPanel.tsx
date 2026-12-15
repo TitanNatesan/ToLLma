@@ -28,9 +28,8 @@ import { parseApiError } from "@/lib/errors";
 import { ApiError } from "@/services/api";
 import type { Member, OrgKey } from "@/types/orgs";
 
-/** Key gates for the org view. Mirrors the old operations-tab derivation:
- * read needs root or Keys.Read, create needs Keys.Create,
- * revoke accepts Keys.Revoke or Keys.Delete, edits need Keys.Update. */
+/** Key gates for the org view: read needs root or Keys.Read, create needs
+ * Keys.Create, revoke accepts Keys.Revoke or Keys.Delete, edits need Keys.Update. */
 export interface OrgKeysPerms {
   canCreateKeys: boolean;
   canReadKeys: boolean;
@@ -123,9 +122,9 @@ function extractRawKey(res: unknown): string | null {
   return null;
 }
 
-/** Organization key inventory. Same table/flows as the old operations tab —
- * hosted here so /api-keys serves org scope with identical UI and org data.
- * Personal rows never reach this tree (separate query keys + remount per scope). */
+/** Organization key inventory: /api-keys serves org scope with the same UI
+ * shape as the personal console but org data. Personal rows never reach this
+ * tree (separate query keys + remount per scope). */
 export function OrgKeysPanel({ orgId, members, perms }: { orgId: string; members: Member[]; perms: OrgKeysPerms }) {
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(0);
@@ -382,6 +381,8 @@ function OrgKeyCreateDialog({ orgId, members, onClose, onCreated }: {
     });
     const raw = extractRawKey(res);
     const newKeyId = (res as { key?: { id?: string }; id?: string })?.key?.id ?? (res as { id?: string })?.id;
+    // Guardrail/logging attach run after creation: failures toast but do not
+    // fail the create — the raw secret is still shown below.
     if (newKeyId && result.guardrail_ids.length > 0) {
       try {
         await attachKeyToGuardrails(result.guardrail_ids, newKeyId, orgId);

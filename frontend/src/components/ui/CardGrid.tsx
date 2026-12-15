@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
-/** Shared card grid: 1 col → sm:2 → lg:3 → xl:3/4. */
+/** Shared card grid: 1 col → sm:2 → lg:3 → xl:3. */
 export function CardGrid({
   children,
   id,

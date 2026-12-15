@@ -58,6 +58,8 @@ export const Context = ({
 }: ContextProps) => {
   const contextValue = useMemo<ContextContextValue>(() => {
     const resolvedUsage = usage ?? {};
+    // Fallback aggregation: without an explicit `usedTokens`, "used" is
+    // the sum of every usage bucket the caller supplied.
     const resolvedUsed =
       usedTokens ??
       (resolvedUsage.inputTokens ?? 0) +

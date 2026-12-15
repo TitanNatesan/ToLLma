@@ -8,6 +8,7 @@ import { ShieldCheck } from "lucide-react";
 import { useChatStore } from "@/store/chat";
 import { useAuthStore } from "@/store/auth";
 import { useOrgStore } from "@/store/org";
+import { useOrgs } from "@/hooks/useOrgs";
 import { cn } from "@/lib/utils";
 import { SidebarHeader } from "./SidebarHeader";
 import { SidebarPersonalNav, SidebarLogoutNav } from "./SidebarNavigation";
@@ -55,9 +56,10 @@ function analyticsReportFromHash(hash: string): AnalyticsReportId {
 /**
  * Primary application navigation (ChatGPT-style).
  * Content switches on the active route; the header and profile footer persist.
- * Layout: scrollable middle = route-aware body ONLY; bottom-anchored section
- * = personal nav always + (when an org is selected) the collapsible org
- * group. Nothing ever swaps the body.
+ * Layout: scrollable middle = route-aware body ONLY (empty off the routes
+ * below); bottom-anchored nav = personal links, or — when an org scope is
+ * selected — ONLY the flat org navigation instead. It is hidden on /admin
+ * and only via the footer chevron. Nothing ever swaps the body.
  *
  *   /c/*, /      -> conversations context + full nav
  *   /admin*      -> admin section navigator (platform admins only)
@@ -71,8 +73,9 @@ export function Sidebar({ onOpenCommandPalette }: { onOpenCommandPalette?: () =>
   const sidebarWidth = useChatStore((s) => s.sidebarWidth);
   const setSidebarWidth = useChatStore((s) => s.setSidebarWidth);
   // Bottom-anchored navigation visibility. The footer chevron toggles (pins)
-  // it; hovering the chevron while hidden only peeks until pointer + focus
-  // leave the chevron/nav area for 1s. The sidebar itself is unaffected.
+  // it; hovering/focusing the chevron while hidden only peeks, and leaving
+  // the chevron/nav area hides the peek again after a 150ms grace period.
+  // The sidebar itself is unaffected.
   const navVisible = useChatStore((s) => s.navVisible);
   const setNavVisible = useChatStore((s) => s.setNavVisible);
   const [peekNav, setPeekNav] = useState(false);
@@ -124,11 +127,16 @@ export function Sidebar({ onOpenCommandPalette }: { onOpenCommandPalette?: () =>
   const orgSegment = pathname.split("/")[2] ?? "";
   const isOrgDetailPage = /^\/organizations\/[^/]+$/.test(pathname) && orgSegment !== "invites";
   const context = useOrgStore((s) => s.context);
-  // Org scope wins everywhere; URL-derived org is a fallback until the detail
-  // page writes the context itself (it owns setContext on direct visits).
-  const scopeOrgId = context.type === "org" ? context.orgId : isOrgDetailPage ? orgSegment : null;
+  const orgs = useOrgs();
+  // Org scope wins everywhere; URL-derived org is a fallback only while the
+  // membership list loads or when the org is actually in it. A loaded list
+  // without the URL org (403/404/suspended) must not keep stale org chrome.
+  const urlOrgInList =
+    isOrgDetailPage && (orgs.data ?? []).some((o) => o.id === orgSegment);
+  const urlOrgFallback =
+    isOrgDetailPage && (orgs.isPending || urlOrgInList) ? orgSegment : null;
+  const scopeOrgId = context.type === "org" ? context.orgId : urlOrgFallback;
 
-  // Resizing state
   const [isResizing, setIsResizing] = useState(false);
 
   useEffect(() => {
@@ -216,9 +224,6 @@ export function Sidebar({ onOpenCommandPalette }: { onOpenCommandPalette?: () =>
         <SidebarContextSlot />
       </div>
 
-      {/* Bottom-anchored nav above the footer: personal links always, plus
-          the org group when an org is selected. Never scrolls, never swaps
-          the body above. Hidden only via the footer chevron. */}
       {/* Bottom-anchored nav: org scope shows ONLY the org navigation
           (unified pages included); personal scope shows the personal nav.
           Hidden only via the footer chevron. */}

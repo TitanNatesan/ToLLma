@@ -405,7 +405,6 @@ export function ChatComposer({ streaming, keyEntries, keyEntriesPending, disable
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Auto-resize textarea
   const resize = useCallback(() => {
     const ta = textareaRef.current;
     if (!ta) return;
@@ -417,7 +416,6 @@ export function ChatComposer({ streaming, keyEntries, keyEntriesPending, disable
     resize();
   }, [draft, resize]);
 
-  // Focus on mount
   useEffect(() => {
     textareaRef.current?.focus();
   }, []);
@@ -576,7 +574,6 @@ export function ChatComposer({ streaming, keyEntries, keyEntriesPending, disable
       if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
     }
     setAttachments([]);
-    // Reset height
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
     }
@@ -908,7 +905,6 @@ export function ChatComposer({ streaming, keyEntries, keyEntriesPending, disable
           />
         </PromptInputBody>
 
-        {/* Toolbar: message-creation controls only */}
         <PromptInputFooter className="flex-wrap pb-2">
           <PromptInputTools>
             <ModelSelectorMenu

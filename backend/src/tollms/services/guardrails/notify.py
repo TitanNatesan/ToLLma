@@ -23,6 +23,8 @@ EMAIL_RATE_CAP_SECONDS = 300
 
 
 def _repeat_minutes(policy) -> int:
+    """Per-policy repeat interval in minutes. Non-int/bool and out-of-range
+    values (accepted window 1..1440) fall back to the 60-minute default."""
     raw = getattr(policy, "notify_repeat_minutes", REPEAT_DEFAULT_MINUTES)
     if isinstance(raw, bool):
         return REPEAT_DEFAULT_MINUTES
@@ -40,6 +42,8 @@ def _repeat_seconds(policy) -> int:
 
 
 def _notify_bucket(policy, now: datetime | None = None) -> str:
+    """Dedupe bucket for the current repeat window: UTC hour for the default
+    interval, else the epoch-aligned bucket index for the configured one."""
     minutes = _repeat_minutes(policy)
     if minutes == REPEAT_DEFAULT_MINUTES:
         return (now or datetime.now(timezone.utc)).strftime("%Y%m%d%H")
@@ -137,6 +141,8 @@ def _send_recovery(db: Session, policy, recipients: list[Any]) -> None:
 
 
 def _recipients(db: Session, policy) -> list[Any]:
+    """Notification targets: the personal owner, or up to 10 ACTIVE root
+    members of the policy's org. Lookup failure yields nobody (fail-open)."""
     from tollms.models.organization import Membership, MembershipState
     from tollms.models.user import User
 

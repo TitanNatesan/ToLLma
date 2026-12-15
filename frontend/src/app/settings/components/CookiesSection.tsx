@@ -18,7 +18,7 @@ function readPrefs(): CookiePrefs {
   }
 }
 
-/** Local-first cookie prefs (this device only — no backend, F4 categories). */
+/** Local-first cookie prefs (this device only — no backend). */
 export function CookiesSection() {
   const [prefs, setPrefs] = useState<CookiePrefs>(readPrefs);
 

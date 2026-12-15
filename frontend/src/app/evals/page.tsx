@@ -38,9 +38,9 @@ export default function EvalsPage() {
 
   const rows = useMemo(() => {
     const items = list.data?.items ?? [];
-    // Org scope is server-filtered via org_id when provided; without it the
-    // backend returns personal + visible org rows, so the personal view
-    // filters client-side (same pattern as the knowledge page).
+    // The datasets list call sends no org filter (useEvalDatasets has no
+    // org_id parameter): the org view renders rows as returned, while the
+    // personal view drops org-owned rows client-side.
     const scoped =
       context.type === "org" ? items : items.filter((d) => d.owner_org_id == null);
     const needle = q.trim().toLowerCase();

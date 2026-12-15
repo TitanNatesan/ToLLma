@@ -24,8 +24,8 @@ keyword-list, or heuristic content classifier in this service.
 
 First start downloads the checkpoint (~0.8–1.7 GB) into `HF_HUB_CACHE`
 (`/app/.cache`). To persist across restarts, mount a named volume at
-`/app/.cache` (compose change is the deployer's call — the stock
-`docker-compose.yml` is intentionally untouched).
+`/app/.cache`; the stock compose mounts the persistent volume `laya_model_cache`
+at `/app/.cache`, so checkpoints survive restarts.
 
 ## Configuration
 

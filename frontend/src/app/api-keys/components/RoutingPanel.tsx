@@ -56,7 +56,8 @@ function DecisionRow({ decision }: { decision: KeyRoutingDecision }) {
 /**
  * Per-key routing switch: strategy select + enabled toggle, plus the
  * decision audit trail. Editing the pinned default model stays server-side
- * (shown read-only when present); strategy/enabled cover the GW-04 contract.
+ * (shown read-only when present); only strategy, enabled and
+ * allow_user_override are editable here and PUT on save.
  */
 export const RoutingPanel = memo(function RoutingPanel({ keyId }: { keyId: string }) {
   const qc = useQueryClient();
@@ -76,6 +77,9 @@ export const RoutingPanel = memo(function RoutingPanel({ keyId }: { keyId: strin
   const [strategy, setStrategy] = useState<RoutingStrategy | null>(null);
   const [allowOverride, setAllowOverride] = useState<boolean | null>(null);
 
+  // Null local state = untouched: effective values fall back to the saved
+  // config, then to defaults (disabled, cost strategy — also used when the
+  // saved strategy is unknown here — and caller override allowed).
   const effectiveEnabled = enabled ?? saved?.enabled ?? false;
   const effectiveStrategy = strategy ?? (saved && isKnownStrategy(saved.strategy) ? saved.strategy : "cost");
   const effectiveOverride = allowOverride ?? saved?.allow_user_override ?? true;

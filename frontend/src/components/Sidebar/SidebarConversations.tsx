@@ -300,7 +300,6 @@ export function SidebarConversations() {
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden" aria-label="Conversations">
-      {/* New Chat Button */}
       <div className="p-2.5 pb-2">
         <button
           onClick={newChat}
@@ -312,7 +311,6 @@ export function SidebarConversations() {
         </button>
       </div>
 
-      {/* Conversation Search Input */}
       <div className="px-2 pb-2">
         <SearchInput
           ref={searchRef}
@@ -325,9 +323,7 @@ export function SidebarConversations() {
         />
       </div>
 
-      {/* Conversation List */}
       <div ref={listRef} className="flex-1 overflow-y-auto px-2 py-2 pt-0 space-y-0.5">
-        {/* Pinned section */}
         <AnimatePresence>
           {pinnedConvs.length > 0 && (
             <motion.div
@@ -358,7 +354,6 @@ export function SidebarConversations() {
           )}
         </AnimatePresence>
 
-        {/* Recent section */}
         {recentConvs.length > 0 && (
           <div>
             {pinnedConvs.length > 0 && (

@@ -139,6 +139,9 @@ export function rehypeCitations({ maxIndex }: { maxIndex: number }) {
   return (tree: unknown) => transform(tree as HastNode);
 }
 
+/** Flattens a ReactNode tree to plain text (strings/numbers and element
+ *  children recursively; anything else contributes ""). Used to recover
+ *  source text from syntax-highlighted code elements for copy/download. */
 export function extractText(node: React.ReactNode): string {
   if (typeof node === "string") return node;
   if (typeof node === "number") return String(node);
@@ -277,7 +280,6 @@ function RichCodeBlock({
 
   return (
     <div className="group relative my-2 overflow-hidden rounded-[var(--radius-sm,8px)] border border-zinc-800 bg-zinc-950 text-xs shadow-md">
-      {/* Code Header Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-y-1 border-b border-zinc-800 bg-zinc-900/80 px-2.5 py-1 select-none">
         <div className="flex items-center gap-2">
           <span className="font-mono text-[11px] font-semibold tracking-wide text-zinc-300">
@@ -379,7 +381,6 @@ function RichCodeBlock({
           </button>
         </div>
       </div>
-      {/* Code Content */}
       {view === "preview" ? (
         <>
           <HtmlPreview

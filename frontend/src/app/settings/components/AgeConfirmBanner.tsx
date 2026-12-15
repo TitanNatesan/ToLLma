@@ -10,7 +10,7 @@ import { useAuthStore } from "@/store/auth";
 import type { UserWithAge } from "@/types/trust";
 
 /**
- * F3 one-click 18+ confirmation for legacy/OAuth accounts (`age_confirmed`
+ * One-click 18+ confirmation for legacy/OAuth accounts (`age_confirmed`
  * NULL). Hidden once confirmed. Posts to /auth/confirm-age and reloads the
  * user into the store.
  */

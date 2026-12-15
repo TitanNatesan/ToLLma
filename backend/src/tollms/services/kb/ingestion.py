@@ -16,8 +16,10 @@ raises for pipeline callers that must not proceed.
 
 Idempotency: :class:`IdempotentJobStore` dedupes on ``idempotency_key`` and
 on ``(kb_id, content_hash)`` duplicate detection (ERD §7
-``UNIQUE(kb_id, content_hash)``). In-process only — the durable
-``kb_ingest_jobs`` rows land with the models scope; swap the store then.
+``UNIQUE(kb_id, content_hash)``). In-process only: durable
+``kb_ingest_jobs`` rows (``tollms.models.kb.KbIngestJob``) are owned by the
+API ingest worker; this store mirrors that contract for engine-level
+callers and tests, and its state does not survive a restart.
 """
 
 from __future__ import annotations
@@ -217,19 +219,26 @@ def _finalize(
     tables: list[dict[str, Any]], headings: list[dict[str, Any]],
     method: str, adapter: str, model: str,
     warnings: list[str] | None = None,
+    enforce_sufficiency: bool = True,
 ) -> IngestResult:
     """Truncate + extraction validation + result build (fail-closed)."""
     cap = max_doc_chars()
     if len(text) > cap:
         text = text[:cap]  # ponytail: hard cap, paginate docs if it matters
     # Extraction validation: never silently index empty/corrupt content.
-    from tollms.services.ocr.routing import text_sufficiency
+    if enforce_sufficiency:
+        from tollms.services.ocr.routing import text_sufficiency
 
-    check = text_sufficiency(text)
-    if not check.sufficient:
+        check = text_sufficiency(text)
+        if not check.sufficient:
+            return IngestResult(
+                status="failed", source=source, method=method, model=model,
+                error=f"extracted text unusable: {check.reason}",
+                error_code="VALIDATION_ERROR")
+    elif not text.strip():
         return IngestResult(
             status="failed", source=source, method=method, model=model,
-            error=f"extracted text unusable: {check.reason}",
+            error="document has no extractable text (empty or unsupported content)",
             error_code="VALIDATION_ERROR")
     return IngestResult(
         status="ready", source=source, text=text, pages=pages,
@@ -393,12 +402,17 @@ async def ingest_document(
             extraction_service=extraction_service, force_ocr=force_ocr)
 
     native_text: str | None = None
-    if ext in NATIVE_EXTS and source.file_type == "document":
+    if ext in NATIVE_EXTS and source.file_type == "document" and not force_ocr:
         try:
             native_text = attachment_engine.extract_text(data, source.filename)
         except ValidationError as exc:
             logger.warning("native extraction failed for %s: %s", source.filename, exc)
             native_text = None
+        return _finalize(
+            source, text=normalize_text(native_text or ""), pages=[],
+            tables=[], headings=[], method="native-text",
+            adapter="native-text", model="native-text",
+            enforce_sufficiency=False)
 
     method, _check = route_input(native_text if not force_ocr else "")
     text, pages, tables, headings = "", [], [], []
@@ -453,7 +467,9 @@ class IdempotentJobStore:
     """In-process ingest-job dedupe on ``idempotency_key`` + content hash.
 
     Mirrors the ``kb_ingest_jobs`` contract (``queued|running|done|failed`` +
-    ``UNIQUE(idempotency_key)``); durable rows land with the models scope.
+    ``UNIQUE(kb_id, idempotency_key)`` on the durable table). The API ingest
+    worker owns durable rows; this in-memory store is the engine-level
+    mirror and loses state on restart.
     """
 
     def __init__(self) -> None:

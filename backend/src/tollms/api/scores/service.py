@@ -130,7 +130,7 @@ def create_score(db: Session, caller_id: uuid.UUID, data: ScoreCreate,
     existing = (db.execute(stmt.order_by(
         Score.created_at.desc(), Score.id.desc())).scalars().first())
     if existing is not None:
-        # Rewrite wins on the full mutable set (M4): same subject+day is one
+        # Rewrite wins on the full mutable set: same subject+day is one
         # judgment, so data_type/source/session_key/experiment/config/env
         # follow the latest write instead of lingering stale.
         existing.data_type = data.data_type
@@ -155,7 +155,7 @@ def create_score(db: Session, caller_id: uuid.UUID, data: ScoreCreate,
     try:
         return _commit(db, row)
     except IntegrityError:
-        # H3: concurrent same-subject-day INSERTs both miss the SELECT. The
+        # Concurrent same-subject-day INSERTs can both miss the SELECT. The
         # rewrite UQ collapses the loser here — re-read and update instead.
         db.rollback()
         loser = (db.execute(stmt.order_by(

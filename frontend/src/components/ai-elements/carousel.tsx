@@ -64,6 +64,7 @@ export function Carousel({ className, children, setApi, ...props }: CarouselProp
     (next: number) => {
       const total = countRef.current;
       if (total <= 0) return;
+      // Wrap around: scrolling past either end cycles to the other side.
       const bounded = ((next % total) + total) % total;
       indexRef.current = bounded;
       setIndex(bounded);

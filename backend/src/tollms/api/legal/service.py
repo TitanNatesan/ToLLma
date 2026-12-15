@@ -119,6 +119,10 @@ def _publish(db: Session, doc: LegalDocument) -> None:
 
 
 def _truncate_ip(ip: str | None) -> str | None:
+    """Pseudonym for an IP in the acceptance ledger: a truncated SHA-256 hex
+    digest of the salted address (``hash:<16 hex>``), never the raw IP and
+    never a reversible truncation. None/blank input stores None; hashing
+    failures store None rather than the raw value."""
     if not ip:
         return None
     try:

@@ -208,6 +208,7 @@ class GenerationManager(DriverMixin, FinalizeMixin):
         return self._active.get(generation_id)
 
     def conv_lock(self, conversation_id: uuid.UUID) -> asyncio.Lock:
+        """Get-or-create the per-conversation lock serializing spawns there."""
         lock = self._conv_locks.get(conversation_id)
         if lock is None:
             lock = asyncio.Lock()
@@ -321,6 +322,10 @@ class GenerationManager(DriverMixin, FinalizeMixin):
 
     # -- lifecycle --------------------------------------------------------
     def spawn(self, spec: GenerationSpec, session_factory: Callable | None = None) -> ActiveGeneration:
+        """Start the driver task for `spec` and register it as active.
+
+        Requires a running event loop (``asyncio.create_task``); registering
+        replaces any prior entry for the same generation id."""
         active = ActiveGeneration(spec=spec, session_factory=session_factory)
         active.task = asyncio.create_task(self._run(active), name=f"generation-{spec.generation_id}")
         self._active[spec.generation_id] = active
@@ -498,6 +503,8 @@ class GenerationManager(DriverMixin, FinalizeMixin):
         )
 
     def _invalidate_usage(self, spec: GenerationSpec) -> None:
+        """Best-effort: drop cached usage totals and the owner's analytics
+        aggregates after a terminal write. Never raises."""
         try:
             from tollms.services.cache.manager import cache_delete_sync, cache_invalidate_sync
 
@@ -561,6 +568,8 @@ def sweep_stale_running(db, *, reason: str) -> int:
 
 
 def touch_conversation(db, conversation_id: uuid.UUID) -> None:
+    """Best-effort ``updated_at`` bump (sidebar ordering). No-op when the
+    conversation is gone; errors roll back and log instead of raising."""
     try:
         conv = db.get(Conversation, conversation_id)
         if conv is not None:

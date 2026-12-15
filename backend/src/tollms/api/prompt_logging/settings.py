@@ -334,6 +334,9 @@ def set_key_state(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID | None,
 
 
 def decrypt_body(cipher: str | None) -> str | None:
+    """Decrypt one stored body. Any failure (missing cipher, bad
+    key/material) logs and returns None instead of raising, so callers
+    can treat undecryptable bodies as absent/restricted."""
     if not cipher:
         return None
     try:

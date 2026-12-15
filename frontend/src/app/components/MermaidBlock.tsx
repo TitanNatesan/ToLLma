@@ -9,6 +9,11 @@ interface MermaidBlockProps {
   chart: string;
 }
 
+/** Renders a Mermaid code fence as SVG with a Diagram/Code toggle.
+ *  Mermaid is dynamically imported so it stays out of the initial chat
+ *  bundle; a `cancelled` flag discards stale async renders when the chart
+ *  changes mid-import. Parse failures switch to the code view with the
+ *  error inline (see `suppressErrorRendering` below). */
 export function MermaidBlock({ chart }: MermaidBlockProps) {
   const [svg, setSvg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -77,7 +82,6 @@ export function MermaidBlock({ chart }: MermaidBlockProps) {
 
   return (
     <div className="relative my-3 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950" data-testid="mermaid-block">
-      {/* Header toolbar */}
       <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/60 px-3 py-1.5 text-xs">
         <div className="flex items-center gap-1.5">
           <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -129,7 +133,6 @@ export function MermaidBlock({ chart }: MermaidBlockProps) {
         </div>
       </div>
 
-      {/* Content view */}
       {activeTab === "diagram" && !error ? (
         <div className="flex min-h-[140px] items-center justify-center overflow-x-auto p-4">
           {svg ? (

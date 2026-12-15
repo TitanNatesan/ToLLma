@@ -206,17 +206,17 @@ def list_owner_models(
 ) -> list[dict]:
     """Active provider/model rows one key owner can see (allow-list excluded).
 
-    Owner scope is the public edge's rule (``list_public_models``,
-    ``api/public_gateway/service.py``): non-empty ``org_ids`` means an
-    org-scoped key and selects exactly those orgs
+    Owner scope mirrors the public edge's key pin
+    (``_caller_org_ids`` in ``public_gateway/_shared.py``): non-empty
+    ``org_ids`` selects exactly those orgs
     (``Provider.org_id IN org_ids``); otherwise the key is personal
     (``Provider.org_id IS NULL AND Provider.user_id == user_id``). Provider and
     model rows must both be live: ``is_deleted = false`` and
     ``is_active = true``.
 
-    Ordering: ``(Provider.name, AIModel.model_id)`` ascending -- the same order
-    the Python ``GET /v1/models`` query uses, so the gateway's allow-list filter
-    and its re-sort on the same pair see an identical sequence.
+    Ordering: ``(Provider.name, AIModel.model_id)`` ascending, so the
+    gateway's allow-list filter and its re-sort on the same pair see an
+    identical sequence.
 
     Rows come back as plain dicts for the internal transport models;
     ``created_at`` is unix seconds (``int(model.created_at.timestamp())``, the

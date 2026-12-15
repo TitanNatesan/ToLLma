@@ -327,7 +327,12 @@ def _start_run(
     ``check_can_run``; ``public_invoke`` runs the key-owner/grant checks, both
     404-oracle before any replay read), then ``create_run`` replays only
     within this agent's owner scope — a client key from another tenant can
-    never resolve (or leak trace/cost from) a foreign run."""
+    never resolve (or leak trace/cost from) a foreign run.
+
+    Failure handling: if the spend gate, guardrail pre-check, or executor
+    raises after the run row exists, the run is marked failed
+    (``invocation_failed``) before the error re-raises; a failed status
+    write is logged and swallowed so the original error still propagates."""
     run, replayed = executor_engine.create_run(
         db, agent_id=agent["id"], agent_version_id=version["id"],
         owner_user_id=agent["owner_user_id"], owner_org_id=agent["owner_org_id"],
@@ -337,22 +342,33 @@ def _start_run(
     )
     if replayed:
         return run, True
-    if spend_gate is None and spend_gate_factory is not None:
-        spend_gate = spend_gate_factory(run)
-    _guardrail_pre(db, input_text, run, trace_id)
-    started = datetime.now(timezone.utc)
-    finished = executor_engine.run_loop(
-        db, run["id"], input_text, model_call=model_call,
-        tool_call=tool_call, spend_gate=spend_gate, grant_check=grant_check,
-    )
-    latency_ms = int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
     try:
-        db.execute(text("UPDATE agent_runs SET latency_ms = :ms WHERE id = :id"),
-                   {"ms": latency_ms, "id": run["id"]})
-        db.commit()
+        if spend_gate is None and spend_gate_factory is not None:
+            spend_gate = spend_gate_factory(run)
+        _guardrail_pre(db, input_text, run, trace_id)
+        started = datetime.now(timezone.utc)
+        finished = executor_engine.run_loop(
+            db, run["id"], input_text, model_call=model_call,
+            tool_call=tool_call, spend_gate=spend_gate, grant_check=grant_check,
+        )
+        latency_ms = int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
+        try:
+            db.execute(text("UPDATE agent_runs SET latency_ms = :ms WHERE id = :id"),
+                       {"ms": latency_ms, "id": run["id"]})
+            db.commit()
+        except Exception:
+            db.rollback()
+        return executor_engine.get_run(db, run["id"]) or finished, False
     except Exception:
-        db.rollback()
-    return executor_engine.get_run(db, run["id"]) or finished, False
+        try:
+            db.rollback()
+            executor_engine.set_run_status(
+                db, run["id"], "failed", error_code="invocation_failed",
+                finished=True)
+        except Exception:
+            logger.warning("agent_runs: failed to mark run failed",
+                           exc_info=True)
+        raise
 
 
 def test_invoke(
@@ -372,11 +388,21 @@ def test_invoke(
         _check_conversation(db, conversation_id, user_id)
     key = idempotency_key or f"test-{uuid.uuid4().hex}"
     trace_id = f"tr_{uuid.uuid4().hex[:24]}"
+    gateway_call = model_call or DEFAULT_MODEL_CALL
+    if gateway_call is None:
+        try:
+            gateway_call = _gateway_model_call(
+                db, version, user_id, agent.get("owner_org_id"))
+        except (NotFoundError, ValidationError):
+            raise
+        except Exception:
+            logger.warning("agent_runs: model seam setup failed", exc_info=True)
+            raise ValidationError("agent model is not available") from None
     return _start_run(
         db, agent=agent, version=version, initiated_by=user_id,
         api_key_id=None, conversation_id=conversation_id,
         idempotency_key=key, trace_id=trace_id, input_text=input_text,
-        model_call=model_call or DEFAULT_MODEL_CALL,
+        model_call=gateway_call,
         tool_call=tool_call or DEFAULT_TOOL_CALL, spend_gate=None,
         spend_gate_factory=lambda run: _session_spend_gate(db, run),
         grant_check=None,

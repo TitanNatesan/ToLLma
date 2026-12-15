@@ -1,4 +1,4 @@
-"""Model-aware progressive context compaction (spec sections 4-8, 10-11, 13-14).
+"""Model-aware progressive context compaction.
 
 Single owner for compaction logic under ``api/conversations``: the manual
 ``POST /compact`` endpoint funnels through :func:`compact_request`, and the

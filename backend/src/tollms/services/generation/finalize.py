@@ -175,6 +175,9 @@ class FinalizeMixin:
     """Terminal-path half of ``GenerationManager`` (verbatim ``_finish_*`` etc.)."""
 
     async def _finish_completed(self, db, spec: GenerationSpec, result: ChatResult) -> dict:
+        """Completed path: price provider-reported actuals, store the terminal
+        row, reconcile the key reservation to actuals, feed breaker success,
+        persist inline images, and refresh active-state/usage caches."""
         tokens, breakdown, estimated, price_pin, priced = self._price(db, spec, result, partial=False)
         latency_ms = (datetime.now(timezone.utc) - self._started(db, spec)).total_seconds() * 1000
         await self._store_final(db, spec, result.text, tokens, breakdown, latency_ms, MessageStatus.COMPLETED, None, estimated,
@@ -189,7 +192,9 @@ class FinalizeMixin:
     async def _finish_cancelled(
         self, db, spec: GenerationSpec, active: ActiveGeneration, result: ChatResult, failed: bool = False
     ) -> dict:
-        """User cancel (or shutdown): persist partial text, estimate usage."""
+        """User cancel (or shutdown/interruption) path: persist partial text
+        with estimated usage; `failed=True` stores FAILED instead of
+        CANCELLED and records the fail reason as the row error."""
         reason = active.fail_reason
         status = MessageStatus.FAILED if failed or reason else MessageStatus.CANCELLED
         error = reason if failed else None
@@ -203,6 +208,9 @@ class FinalizeMixin:
         return _terminal_payload(spec, result, tokens, breakdown, estimated, status, latency_ms, error)
 
     async def _finish_failed(self, db, spec: GenerationSpec, result: ChatResult, error: str) -> dict:
+        """Failed path: classify the provider failure into `spec.error_code`,
+        feed the breaker, price any partial output as estimated, store the
+        FAILED terminal row, and reconcile the key reservation for it."""
         classified = classify_provider_failure(RuntimeError(error))
         self._breaker_done(spec, RuntimeError(error))
         spec.error_code = classified.code.value
@@ -263,6 +271,11 @@ class FinalizeMixin:
         finish_reason: str | None = None, pricing_version: str | None = None,
         priced: bool = True,
     ) -> None:
+        """Terminal write sequence (owns the commit on this path):
+        port save -> run row -> request log -> prompt-log capture -> commit,
+        then the audit-only guardrail post for completed/cancelled text.
+        Returns without writing when the port reports the row is gone; any
+        failure rolls the whole terminal write back and is swallowed."""
         try:
             wrote = self._persist.save_terminal(
                 db, spec,

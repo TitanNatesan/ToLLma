@@ -127,7 +127,6 @@ export function ChatHeader() {
 
   return (
     <header className="flex h-12 w-full min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-[var(--glass-border)] bg-[var(--glass-bg)] px-4 backdrop-blur-[var(--glass-blur)]">
-      {/* Left: Title & Inline Rename */}
       <div className="flex items-center gap-2 min-w-0 flex-1">
         {!leftSidebarOpen && (
           <Tooltip content="Show sidebar">
@@ -194,7 +193,6 @@ export function ChatHeader() {
           </span>
         )}
 
-        {/* Model & Provider Badges in Header */}
         <div className="hidden sm:flex min-w-0 items-center gap-1.5 ml-2">
           {activeModel && (
             <Badge variant="secondary" className="gap-1 text-[10px] font-medium font-mono">
@@ -210,9 +208,7 @@ export function ChatHeader() {
         </div>
       </div>
 
-      {/* Right: Metrics & Actions */}
       <div className="flex items-center gap-2 shrink-0">
-        {/* Telemetry Stats */}
         {usage && usage.total_tokens > 0 && (
           <div className="hidden md:flex items-center gap-3 text-xs text-zinc-500 font-mono pr-2 border-r border-zinc-200 dark:border-zinc-800">
             <span title="Total tokens used in this conversation">
@@ -224,7 +220,6 @@ export function ChatHeader() {
           </div>
         )}
 
-        {/* Action Controls */}
         <div className="flex items-center gap-1">
           <Tooltip content="Start new conversation">
             <Button
@@ -243,7 +238,6 @@ export function ChatHeader() {
             </Button>
           </Tooltip>
 
-          {/* Export & Manage Dropdown */}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
@@ -300,7 +294,6 @@ export function ChatHeader() {
             </Button>
           </Tooltip>
 
-          {/* Open Intelligence Panel (only shown when panel is closed) */}
           {!rightSidebarOpen && (
             <Tooltip content="Show Intelligence">
               <Button

@@ -92,8 +92,10 @@ def _build_chat_adapter(
 ) -> BaseProviderAdapter:
     """Provider adapter for a chat turn; media generations wrap it later.
 
-    SEAM: platform mints the credential and provider-runtime builds the adapter (POST
-    /internal/v1/invoke with credential_ref); in-process until the broker exists.
+    SEAM: adapter construction stays in-process here. When provider-runtime
+    HTTP-cut is armed, execution goes through services/clients/provider_runtime
+    (POST /internal/v1/invoke with a broker-minted credential_ref) instead of
+    this locally built adapter; see that client's same-process fallback.
     """
     credentials = decrypted_credentials(provider)
     adapter = build_adapter(provider, model, credentials, transport)

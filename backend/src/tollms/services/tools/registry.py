@@ -73,6 +73,8 @@ _SIMPLE_TYPES = {
 
 
 def _check_type(value: Any, type_name: str, path: str) -> None:
+    """JSON-schema primitive check. Bools are rejected for integer/number
+    (``bool`` subclasses ``int`` in Python but is never a JSON number)."""
     expected = _SIMPLE_TYPES.get(type_name)
     if expected is None:
         raise ValidationError(f"unsupported schema type '{type_name}' at {path}")
@@ -186,6 +188,8 @@ def requires_approval(tool: Tool | dict) -> bool:
 def _audit(db: Session, *, tool_id: uuid.UUID, invoked_by: uuid.UUID,
            digest: str, status: str, latency_ms: int | None,
            error_code: str | None) -> None:
+    """Append the invocation audit row and commit it on its own; failures
+    roll back and log (audit must never mask the invocation outcome)."""
     db.add(ToolInvocation(tool_id=tool_id, invoked_by=invoked_by,
                           args_hash=digest, status=status,
                           latency_ms=latency_ms, error_code=error_code))
@@ -230,6 +234,9 @@ def default_http_transport(request: TransportRequest,
 
 def _credential_for(db: Session, tool: Tool, *,
                     invoked_by: uuid.UUID) -> str | None:
+    """Resolve the tool's bound secret material in memory (audited), or
+    None when the tool has no credential row. The secret must live in the
+    tool's own owner scope; material is never logged or persisted here."""
     credential = db.query(ToolCredential).filter(
         ToolCredential.tool_id == tool.id).first()
     if credential is None:

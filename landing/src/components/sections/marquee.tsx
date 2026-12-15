@@ -1,7 +1,8 @@
 "use client";
 
 // Infinite auto-scroll capability strip — runs on its own slow clock,
-// independent of page scroll. Pauses on hover AND keyboard focus; each
+// independent of page scroll. Runs only while in view (data-playing
+// from useInViewToggle) and pauses on hover (globals.css); each
 // name brightens on hover. Capability nouns only (no verbs of superiority,
 // no customer claims): every item names a shipped surface — gateway shapes
 // (public_gateway/router.py), governance (keys/budgets/guardrails), and

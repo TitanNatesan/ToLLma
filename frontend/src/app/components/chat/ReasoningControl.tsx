@@ -13,10 +13,10 @@ const INDICATOR_CLASS = cn(
   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-tollma-500/50",
 );
 
-/** Dynamic reasoning control from the model's reasoning_options. Renders
- *  nothing when the control is null (unknown model or model without
- *  reasoning) — callers gate on caps.reasoningControl, so a missing backend
- *  field hides the UI instead of crashing it. Effort reuses the scale with
+/** Dynamic reasoning control from the model's reasoning_options. Callers
+ *  must gate on caps.reasoningControl (this component requires a non-null
+ *  control): a missing backend field yields null there, which hides the
+ *  UI instead of crashing it. Effort reuses the scale with
  *  none first; budget pairs a number input with an explicit None switch;
  *  toggle is an on/off switch where off persists as "none". Values flow as
  *  strings (the gateway takes reasoning_level as str); "none" is the

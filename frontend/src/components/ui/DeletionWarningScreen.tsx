@@ -13,9 +13,10 @@ const PASSWORD_WRONG = "Incorrect current password. Check it and try again.";
 const GOOGLE_REAUTH_HINT = "Sign in with Google again, then retry.";
 
 /**
- * Shared countdown helper (also used by settings badges): whole days left
- * until `scheduledFor` (ISO string), floored at 0. Lives in the screen module
- * so no new global store is needed.
+ * Shared countdown helper (also used by settings badges): ceiled whole
+ * days until `scheduledFor` (ISO string) — any partial day counts as a
+ * full day left — floored at 0. Lives in the screen module so no new
+ * global store is needed.
  */
 export function daysRemainingUntil(scheduledFor: string | null | undefined): number {
   if (!scheduledFor) return 0;
