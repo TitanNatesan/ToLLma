@@ -15,7 +15,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.models.message import Message
+from tollms.models.accounting import UsageLedger
 from tollms.services.admin import AdminWindow
 from tollms.services.admin import models as models_service
 from tollms.services.admin.usage import bucket_expr, scope_conditions, window_range
@@ -29,14 +29,14 @@ def _series(db: Session, window: AdminWindow) -> list[dict[str, Any]]:
     rows = db.execute(
         select(
             bucket,
-            func.coalesce(func.sum(Message.prompt_tokens), 0),
-            func.coalesce(func.sum(Message.completion_tokens), 0),
-            func.coalesce(func.sum(Message.cache_read_tokens), 0),
-            func.coalesce(func.sum(Message.cache_write_tokens), 0),
-            func.coalesce(func.sum(Message.reasoning_tokens), 0),
-            func.coalesce(func.sum(Message.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.prompt_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.completion_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.cache_read_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.cache_write_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.reasoning_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
         )
-        .select_from(Message)
+        .select_from(UsageLedger)
         .where(*scope_conditions(window))
         .group_by(bucket)
         .order_by(bucket)
@@ -60,14 +60,14 @@ def tokens(db: Session, window: AdminWindow, *, limit: int = 10) -> dict[str, An
     """Token totals, cached share, trend and top models (matches ``AdminTokens``)."""
     prompt, completion, cache_read, cache_write, reasoning, total = db.execute(
         select(
-            func.coalesce(func.sum(Message.prompt_tokens), 0),
-            func.coalesce(func.sum(Message.completion_tokens), 0),
-            func.coalesce(func.sum(Message.cache_read_tokens), 0),
-            func.coalesce(func.sum(Message.cache_write_tokens), 0),
-            func.coalesce(func.sum(Message.reasoning_tokens), 0),
-            func.coalesce(func.sum(Message.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.prompt_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.completion_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.cache_read_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.cache_write_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.reasoning_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
         )
-        .select_from(Message)
+        .select_from(UsageLedger)
         .where(*scope_conditions(window))
     ).one()
     prompt, completion = int(prompt or 0), int(completion or 0)

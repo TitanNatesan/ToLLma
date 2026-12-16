@@ -5,8 +5,9 @@ event, unlike the internal-seam refunds (``api/budgets/internal.py``).
 
 * ``executor.cancel_run`` refunds open holds -> one ``hold.refunded`` event
   per refunded hold (reason ``cancel``).
-* ``agent_runs.settle_run_holds`` refunds open holds -> one
-  ``hold.refunded`` event per refunded hold (reason mapped from run status).
+* ``executor.cancel_run`` with N open holds -> N ``hold.refunded`` events
+  (``settle_run_holds`` was removed in Phase 4/5; cancel is the surviving
+  terminal refund path for run holds).
 * Replays emit no second event (row-guard + money-event partial-UQ adopt).
 
 Isolation: TOLLMS_TEST_DB=tollms_test_workspace VALKEY_DB=6.
@@ -103,7 +104,10 @@ def test_cancel_run_emits_hold_refunded(db):
     assert _count(db, "hold.refunded") == 1
 
 
-def test_settle_run_holds_emits_hold_refunded(db):
+def test_cancel_run_refunds_all_open_holds(db):
+    """Phase 4/5 equivalent of settle_run_holds coverage: cancelling a run
+    refunds EVERY open hold -> one hold.refunded event per hold with
+    distinct request_ids; replay emits no second event."""
     owner = _user(db)
     agent, version = _agent(db, owner)
     run = _run(db, agent, version, owner, "tr-money004-settle", "k-m004-settle")
@@ -114,8 +118,8 @@ def test_settle_run_holds_emits_hold_refunded(db):
         db, scope_type="user", scope_id=owner,
         amount_usd=Decimal("0.01"), run_id=run["id"])
     # N holds -> N events with distinct request_ids (no UQ collapse).
-    runs_service.settle_run_holds(
-        db, {**run, "status": "failed"}, ctx=None)
+    cancelled = executor.cancel_run(db, run["id"], cancelled_by=owner)
+    assert cancelled is not None and cancelled["status"] == "cancelled"
     db.refresh(hold_a)
     db.refresh(hold_b)
     assert hold_a.status == "refunded" and hold_b.status == "refunded"
@@ -123,9 +127,9 @@ def test_settle_run_holds_emits_hold_refunded(db):
     evt_a, evt_b = _refund_events(db, hold_a.id), _refund_events(db, hold_b.id)
     assert len(evt_a) == 1 and len(evt_b) == 1
     assert evt_a[0].request_id != evt_b[0].request_id
-    assert evt_a[0].payload["reason"] == "fail"
+    assert evt_a[0].payload["reason"] == "cancel"
     assert evt_a[0].payload["run_id"] == str(run["id"])
-    # Replay (no held rows left): no second event.
-    runs_service.settle_run_holds(
-        db, {**run, "status": "failed"}, ctx=None)
+    # Replay (terminal run): no second event.
+    again = executor.cancel_run(db, run["id"], cancelled_by=owner)
+    assert again is not None and again["status"] == "cancelled"
     assert _count(db, "hold.refunded") == 2

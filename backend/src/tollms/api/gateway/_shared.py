@@ -1,4 +1,7 @@
-"""Gateway shared helpers: key policy, media intent, adapters, estimates.
+"""In-app gateway shared helpers: key policy, media intent, adapters, estimates.
+
+Ownership: platform-workspace owns session/app chat, in-app streaming,
+media/attachments, and pickers; the Rust gateway owns public LLM ingress.
 
 Split out of tollms.api.gateway.service (full-remediation import-boundary
 fix): stream_service and service both import from here. This module depends
@@ -58,6 +61,7 @@ from tollms.services.adapters.base import (
     MediaPart,
     StreamChunk,
 )
+from tollms.services.adapters.unified import UnifiedRequest
 from tollms.services.gateway.costing import UsageTokens, calculate, prices_for_model
 from tollms.api.models.service import get_model
 from tollms.services.provider_credentials import get_provider
@@ -231,7 +235,7 @@ def media_cost_estimate(db: Session, provider, model, endpoint: str, options: di
     Reservation-only pre-flight figure (never persisted as billed); the media
     adapter upgrades it to actual provider usage when the endpoint reports it.
     """
-    # SEAM: workspace model-entry (GET /internal/v1/model-entry).
+    # SEAM: workspace model-entry (POST /internal/v1/model-entry).
     repo = _repo_for(db, provider.provider_type.value, model.model_id)
     card = media_rate_card(model, repo)
     if endpoint == "images/generations":
@@ -262,7 +266,7 @@ def caching_for_model(db: Session, provider, model, conversation_id=None, repo=_
     """
     if _is_media_model(model):
         return caching_engine.plan(provider.provider_type.value, supported=False)
-    # SEAM: workspace model-entry (GET /internal/v1/model-entry).
+    # SEAM: workspace model-entry (POST /internal/v1/model-entry).
     repo = _repo_for(db, provider.provider_type.value, model.model_id, repo)
     return caching_engine.plan(
         provider.provider_type.value,
@@ -279,8 +283,11 @@ class _MediaGenerationAdapter(BaseProviderAdapter):
 
     The generation runner only calls `chat_stream`, so this adapter produces
     the same StreamChunk contract while emitting human-readable progress and
-    linking the finished media to the assistant message.
+    linking the finished media to the assistant message. The facade itself is
+    a local orchestrator; every provider call rides provider-runtime client.
     """
+
+    local_orchestrator = True
 
     def __init__(
         self,
@@ -301,6 +308,9 @@ class _MediaGenerationAdapter(BaseProviderAdapter):
         options: dict | None = None,
         cost_estimate: CostEstimate | None = None,
         session_factory=None,
+        provider=None,
+        offline_adapter_factory=None,
+        offline_credentials=None,
     ) -> None:
         super().__init__(credentials={}, model_id=model.model_id)
         self.model = model
@@ -323,6 +333,11 @@ class _MediaGenerationAdapter(BaseProviderAdapter):
 
             session_factory = SessionLocal
         self.session_factory = session_factory
+        self.provider = provider
+        self.provider_id = getattr(provider, "id", None)
+        self.offline_adapter_factory = offline_adapter_factory
+        self.offline_credentials = offline_credentials
+        self.media_usage: dict = {}
         self.reasoning_level = None
         # Final cost used by the generation runner: actual provider usage when
         # the endpoint reports it, otherwise the rate-card estimate. Stays None
@@ -332,7 +347,7 @@ class _MediaGenerationAdapter(BaseProviderAdapter):
     def _actual_cost(self, kind: str) -> CostEstimate | None:
         if kind != "image":
             return None
-        usage = getattr(self.adapter, "last_media_usage", None)
+        usage = self.media_usage or getattr(self.adapter, "last_media_usage", None)
         if not isinstance(usage, dict):
             return None
         details = usage.get("input_tokens_details") or {}
@@ -389,11 +404,30 @@ class _MediaGenerationAdapter(BaseProviderAdapter):
                 # multi-image runs; single generations keep the plain label.
                 if kind == "image" and self.count > 1:
                     yield StreamChunk(delta=f"Generating image ({index + 1} of {self.count})…\n")
+                unified = UnifiedRequest(
+                    endpoint=(
+                        "image_edits" if endpoint == "images/edits"
+                        else ("videos" if kind == "video" else "images")
+                    ),
+                    model_identifier=f"{self.provider_type.lower()}/{self.model.model_id}",
+                    prompt=self.prompt,
+                    media_options=dict(options),
+                    provider_type=self.provider_type,
+                    model_metadata=provider_runtime_client.model_metadata(self.model),
+                )
                 payloads.append(
-                    # SEAM: provider-runtime invoke (media endpoint) via the client.
+                    # SEAM: provider-runtime media invoke via the canonical client.
                     await provider_runtime_client.call_endpoint(
-                        self.adapter, endpoint, provider_key=None,
-                        prompt=self.prompt, options=options,
+                        self.adapter, endpoint,
+                        provider_key=str(self.provider_id) if self.provider_id else None,
+                        request_id=uuid.uuid4().hex,
+                        unified=unified,
+                        provider_id=self.provider_id,
+                        provider_type=self.provider_type,
+                        model_metadata=provider_runtime_client.model_metadata(self.model),
+                        offline_adapter_factory=self.offline_adapter_factory,
+                        offline_credentials=self.offline_credentials,
+                        media_usage_out=self.media_usage,
                     )
                 )
         except Exception as exc:
@@ -653,7 +687,7 @@ def _chat_estimate(
     available at this layer, so this is a floor, not the bytes-aware figure.
     """
     tokens = estimate_tokens(text) + max(0, media_tokens)
-    # SEAM: workspace model-entry (GET /internal/v1/model-entry).
+    # SEAM: workspace model-entry (POST /internal/v1/model-entry).
     repo = _repo_for(db, provider.provider_type.value, model.model_id, repo)
     cost = calculate(UsageTokens(prompt=tokens), prices_for_model(model, repo)).total_cost
     return tokens, cost
@@ -711,6 +745,28 @@ def _enforce_chat_key(
         except Exception:
             logger.warning("guardrail pre-check hook failed (fail-open)", exc_info=True)
     if api_key is None:
+        # Keyless traffic still reserves in canonical accounting so pools and
+        # the usage ledger see every provider call (single authority) — when
+        # a scope exists to attach the hold to. Legacy unscoped callers skip
+        # the hold and finalize still records the ledger row.
+        org_id = org_attribution(db, provider, pre_user_id)
+        if request_id and (pre_user_id is not None or org_id is not None):
+            from tollms.services import accounting
+
+            accounting.reserve(
+                db,
+                request_id=request_id,
+                source="internal_chat",
+                user_id=pre_user_id,
+                organization_id=org_id,
+                provider_id=provider.id,
+                model_id=model.id,
+                endpoint=getattr(model, "primary_endpoint", None),
+                estimated_tokens=max(0, int(estimated_tokens or 0)),
+                estimated_cost=Decimal(str(estimated_cost or 0)),
+                provider_label=provider.provider_type.value,
+                model_label=model.model_id,
+            )
         return None, None
     ctx = key_policy.chat_key_context(db, api_key)
     org_cap = key_policy.org_cap_usd(db, ctx)
@@ -727,12 +783,35 @@ def _release_chat_reservation(
     model: AIModel,
     request_id: str | None,
     org_cap: Decimal | None,
+    *,
+    db: Session | None = None,
+    reason: str = "cancel",
 ) -> None:
-    """Refund the pre-flight Valkey reservation (provider failure/cancel)."""
-    key_policy.reconcile_chat_usage(
-        ctx, provider_id=provider.id, model_id=model.id,
-        tokens=0, cost=Decimal(0), request_id=request_id, org_cap=org_cap,
-    )
+    """Release the canonical hold (zero-usage refund) on failure/cancel."""
+    del ctx, provider, model, org_cap
+    if not request_id:
+        return
+    from tollms.services import accounting
+
+    owns = db is None
+    session = db
+    if session is None:
+        from tollms.db.session import SessionLocal
+
+        session = SessionLocal()
+    try:
+        accounting.refund(
+            session,
+            request_id=request_id,
+            reason=reason,
+            source="internal_chat",
+            projection="none",
+        )
+    except Exception:
+        logger.warning("gateway: reservation release failed for %s", request_id, exc_info=True)
+    finally:
+        if owns:
+            session.close()
 
 
 def validated_reasoning_level(model: AIModel, level: str | None) -> str | None:
@@ -794,18 +873,77 @@ def _adapter_reasoning_level(provider: Provider, model: AIModel, level: str | No
     return level
 
 
-def _transcriber(provider, credentials: dict) -> tuple[str, str] | None:
-    """(base_url, api_key) for Whisper transcription via the provider's own
-    OpenAI-compatible endpoint. None when the provider has no such path."""
+class _TranscriptionContext:
+    """Runtime transcription target (no raw base_url/api_key plumbing)."""
+
+    def __init__(self, provider, provider_type: str, *, credentials=None,
+                 adapter_factory=None, transport=None):
+        self.provider = provider
+        self.provider_id = getattr(provider, "id", None)
+        self.provider_type = provider_type
+        self.offline_credentials = (lambda: dict(credentials)) if isinstance(credentials, dict) else None
+        self.offline_adapter_factory = None
+        if credentials is not None or adapter_factory is not None:
+            factory = adapter_factory
+
+            def _offline_factory(provider_type_value, endpoint, model_identifier, creds, t=None):
+                from types import SimpleNamespace
+
+                from tollms.services.adapters.factory import build_adapter as canonical_build
+
+                shim = SimpleNamespace(
+                    model_id="whisper-1",
+                    primary_endpoint="audio/transcriptions",
+                    endpoint_type="audio_transcriptions",
+                )
+                builder = factory or canonical_build
+                return builder(provider, shim, creds or {}, t if t is not None else transport)
+
+            self.offline_adapter_factory = _offline_factory
+
+
+def _transcriber(provider, credentials: dict | None, *, adapter_factory=None, transport=None) -> _TranscriptionContext | None:
+    """Runtime audio-transcription target for OpenAI-compatible providers."""
     match provider.provider_type:
         case ProviderType.OPENAI:
-            base = credentials.get("base_url") or "https://api.openai.com/v1"
-            return (base, credentials.get("api_key") or "")
+            return _TranscriptionContext(
+                provider, provider.provider_type.value, credentials=credentials,
+                adapter_factory=adapter_factory, transport=transport,
+            )
         case ProviderType.CUSTOM:
-            base = credentials.get("base_url")
-            return (base, credentials.get("api_key") or "") if base else None
+            if isinstance(credentials, dict) and not credentials.get("base_url"):
+                return None
+            return _TranscriptionContext(
+                provider, provider.provider_type.value, credentials=credentials,
+                adapter_factory=adapter_factory, transport=transport,
+            )
         case _:
             return None
+
+
+async def _transcribe_via_runtime(ctx: _TranscriptionContext, data: bytes, filename: str, mime_type: str) -> str:
+    unified = UnifiedRequest(
+        endpoint="audio/transcriptions",
+        model_identifier=f"{ctx.provider_type.lower()}/whisper-1",
+        prompt="",
+        media_options={
+            "audio_b64": base64.b64encode(data).decode(),
+            "filename": filename,
+            "mime_type": mime_type or "audio/mpeg",
+        },
+        provider_type=ctx.provider_type,
+    )
+    return await provider_runtime_client.call_endpoint(
+        adapter=None,
+        endpoint="audio/transcriptions",
+        provider_key=str(ctx.provider_id) if ctx.provider_id else None,
+        request_id=uuid.uuid4().hex,
+        unified=unified,
+        provider_id=ctx.provider_id,
+        provider_type=ctx.provider_type,
+        offline_adapter_factory=ctx.offline_adapter_factory,
+        offline_credentials=ctx.offline_credentials,
+    )
 
 
 def _doc_block(filename: str, text: str | None) -> str:
@@ -875,16 +1013,13 @@ async def _assemble_attachments(
     return texts, media
 
 
-async def _transcribe_or_fail(row, data: bytes, transcriber: tuple[str, str] | None, transport) -> str:
+async def _transcribe_or_fail(row, data: bytes, transcriber: _TranscriptionContext | None, transport) -> str:
     if transcriber is None:
         raise ValidationError(
             "audio is not supported here and transcription is unavailable "
             "(upload to an OpenAI-compatible provider or use an audio-capable model)"
         )
-    base_url, api_key = transcriber
-    text = await attachment_engine.transcribe_audio(
-        data, row.filename, row.mime_type, base_url=base_url, api_key=api_key or "", transport=transport,
-    )
+    text = await _transcribe_via_runtime(transcriber, data, row.filename, row.mime_type)
     row.extracted_text = text  # persisted at link time; history reuses it
     return f'[Attached audio transcript "{row.filename}":\n{text}]'
 
@@ -902,11 +1037,9 @@ async def _video_fallback(row, data: bytes, model, adapter, transcriber, transpo
                                filename=f"{row.filename} [frame]"))
     transcript: str | None = None
     if transcriber is not None and (audio := attachment_engine.extract_video_audio(data)) is not None:
-        base_url, api_key = transcriber
         try:
-            transcript = await attachment_engine.transcribe_audio(
-                audio, row.filename, "audio/wav", base_url=base_url, api_key=api_key,
-                transport=transport,
+            transcript = await _transcribe_via_runtime(
+                transcriber, audio, row.filename, "audio/wav",
             )
         except (ProviderError, ValidationError):
             logger.warning("video audio transcription failed for %s", row.id, exc_info=True)

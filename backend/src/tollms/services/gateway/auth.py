@@ -2,7 +2,7 @@
 
 ``finish_key_context`` is the single gate implementation (fail-closed +
 404-oracle); the ``api_key_required`` Depends wrappers here and in
-``api.public_gateway.service`` only resolve (header parse, client IP) and
+``api.public_gateway._shared`` only resolve (header parse, client IP) and
 delegate. Each wrapper consults its own module-level ``policy_client_ip``
 seam so the long-standing test patch surface
 (``pg_service.policy_client_ip``) stays effective.

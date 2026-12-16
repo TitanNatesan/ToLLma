@@ -11,6 +11,7 @@ from typing import Any, ClassVar
 import httpx
 
 from tollms.core.egress import assert_safe_url
+from tollms.core.exceptions import ProviderError, ProviderHTTPError
 from tollms.services.adapters.caching import CachingPlan
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,19 @@ def validated_join(base_url: str, path: str = "") -> str:
     if "PYTEST_CURRENT_TEST" in os.environ:
         return url
     return assert_safe_url(url)
+
+
+def provider_http_error(
+    status_code: int, detail: str = "", *, provider_code: str | None = None
+) -> ProviderHTTPError:
+    """Build a sanitized typed upstream HTTP error (never leaks secrets/bodies)."""
+    from tollms.core.sanitize import sanitize_validation_message
+
+    text = sanitize_validation_message((detail or "").strip()) or ""
+    message = f"provider error {int(status_code)}"
+    if text:
+        message = f"{message}: {text}"
+    return ProviderHTTPError(int(status_code), provider_code=provider_code, message=message)
 
 
 @dataclass
@@ -202,6 +216,13 @@ class BaseProviderAdapter:
     # usage); None when the provider reported none. Actual cost wins over
     # estimates when this is present.
     last_media_usage: dict | None = None
+    # Per-request sampling controls from the unified envelope. Kept separate
+    # from ``max_output_tokens`` (the model's declared capability used to
+    # clamp thinking budgets): request limits never rewrite metadata.
+    request_max_tokens: int | None = None
+    request_temperature: float | None = None
+    request_top_p: float | None = None
+    request_stop: list[str] | None = None
 
     # Native wire support per media kind. Document text needs no wire support:
     # the gateway injects extracted text as plain content (supports_files=True).
@@ -219,8 +240,31 @@ class BaseProviderAdapter:
         kwargs.setdefault("follow_redirects", False)
         return httpx.AsyncClient(transport=self.transport, timeout=self.timeout, **kwargs)
 
+    def sampling_params(
+        self,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        stop: list[str] | None = None,
+    ) -> tuple[int | None, float | None, float | None, list[str] | None]:
+        """Effective per-call sampling controls (explicit args win over attrs)."""
+        return (
+            max_tokens if max_tokens is not None else self.request_max_tokens,
+            temperature if temperature is not None else self.request_temperature,
+            top_p if top_p is not None else self.request_top_p,
+            stop if stop is not None else self.request_stop,
+        )
+
     async def chat_stream(
-        self, messages: list[ChatMessage], tools: list[dict] | None = None, tool_choice: Any = None
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict] | None = None,
+        tool_choice: Any = None,
+        *,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        stop: list[str] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         raise NotImplementedError
         yield  # make it an async generator for type checkers
@@ -234,14 +278,35 @@ class BaseProviderAdapter:
         raise NotImplementedError
 
     async def chat(
-        self, messages: list[ChatMessage], tools: list[dict] | None = None, tool_choice: Any = None
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict] | None = None,
+        tool_choice: Any = None,
+        *,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        stop: list[str] | None = None,
     ) -> ChatResult:
         """Non-streaming convenience built on chat_stream. No duplicate logic."""
         parts: list[str] = []
         usage = ChatResult(text="")
-        if "tools" in inspect.signature(self.chat_stream).parameters:
-            stream = self.chat_stream(messages, tools=tools, tool_choice=tool_choice)
-        else:  # pragma: no cover - legacy adapters without tool passthrough
+        params = inspect.signature(self.chat_stream).parameters
+        kwargs: dict[str, Any] = {}
+        if "tools" in params:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = tool_choice
+        for key, value in (
+            ("max_tokens", max_tokens),
+            ("temperature", temperature),
+            ("top_p", top_p),
+            ("stop", stop),
+        ):
+            if key in params and value is not None:
+                kwargs[key] = value
+        if kwargs:
+            stream = self.chat_stream(messages, **kwargs)
+        else:  # pragma: no cover - legacy adapters without any passthrough
             stream = self.chat_stream(messages)
         async for chunk in stream:
             parts.append(chunk.delta)
@@ -268,6 +333,49 @@ class BaseProviderAdapter:
         usage.text = "".join(parts)
         return usage
 
+    # --- Non-chat endpoints (embeddings, images, audio, video) --------------
+    # Adapters implement only what their endpoint supports; unsupported calls
+    # fail explicitly with a provider error (never silently dropped).
+
+    async def embed(self, inputs: list[str]) -> list[list[float]]:
+        """Embedding vectors for each input. Unsupported on this endpoint."""
+        raise ProviderError(f"{self.endpoint} does not support embeddings")
+
+    async def generate_image(
+        self,
+        prompt: str,
+        *,
+        size: str = "1024x1024",
+        quality: str = "low",
+        image_bytes: bytes | None = None,
+        **kwargs: Any,
+    ) -> bytes:
+        """Raw image bytes for one prompt. Unsupported on this endpoint."""
+        raise ProviderError(f"{self.endpoint} does not support image generation")
+
+    async def transcribe(self, audio: bytes, filename: str, mime_type: str) -> str:
+        """Audio -> text. Unsupported on this endpoint."""
+        raise ProviderError(f"{self.endpoint} does not support transcription")
+
+    async def speak(self, text: str, *, voice: str = "alloy", response_format: str = "mp3") -> bytes:
+        """Text -> audio bytes. Unsupported on this endpoint."""
+        raise ProviderError(f"{self.endpoint} does not support speech")
+
+    async def generate_video(
+        self,
+        prompt: str,
+        *,
+        size: str = "1280x720",
+        seconds: str = "4",
+        image: bytes | None = None,
+        image_filename: str = "input_reference.png",
+        image_mime: str = "image/png",
+        poll_interval: float = 5.0,
+        deadline: float = 900.0,
+    ) -> bytes:
+        """Text (optionally + reference image) -> video bytes. Unsupported here."""
+        raise ProviderError(f"{self.endpoint} does not support video generation")
+
 
 def _accumulate_tool_call(calls: list[dict[str, Any]], delta: dict[str, Any]) -> None:
     """Append one tool-call fragment to the normalized call list, in order."""
@@ -289,44 +397,6 @@ def _accumulate_tool_call(calls: list[dict[str, Any]], delta: dict[str, Any]) ->
     if delta.get("name"):
         entry["name"] = delta["name"]
     entry["arguments"] += delta.get("arguments_delta") or ""
-
-
-    # --- Non-chat endpoints (embeddings, images, audio) ---------------------
-    # Adapters implement only what their endpoint supports; the gateway
-    # dispatches by endpoint and lets unsupported calls fail clearly.
-
-    async def embed(self, inputs: list[str]) -> list[list[float]]:
-        """Embedding vectors for each input. Unsupported on this endpoint."""
-        raise NotImplementedError(f"{self.endpoint} does not support embeddings")
-
-    async def generate_image(
-        self, prompt: str, *, size: str = "1024x1024", quality: str = "low"
-    ) -> bytes:
-        """Raw image bytes for one prompt. Unsupported on this endpoint."""
-        raise NotImplementedError(f"{self.endpoint} does not support image generation")
-
-    async def transcribe(self, audio: bytes, filename: str, mime_type: str) -> str:
-        """Audio -> text. Unsupported on this endpoint."""
-        raise NotImplementedError(f"{self.endpoint} does not support transcription")
-
-    async def speak(self, text: str, *, voice: str = "alloy", response_format: str = "mp3") -> bytes:
-        """Text -> audio bytes. Unsupported on this endpoint."""
-        raise NotImplementedError(f"{self.endpoint} does not support speech")
-
-    async def generate_video(
-        self,
-        prompt: str,
-        *,
-        size: str = "1280x720",
-        seconds: str = "4",
-        image: bytes | None = None,
-        image_filename: str = "input_reference.png",
-        image_mime: str = "image/png",
-        poll_interval: float = 5.0,
-        deadline: float = 900.0,
-    ) -> bytes:
-        """Text (optionally + reference image) -> video bytes. Unsupported here."""
-        raise NotImplementedError(f"{self.endpoint} does not support video generation")
 
 
 def sse_data_lines(text: str) -> list[str]:

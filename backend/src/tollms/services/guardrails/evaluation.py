@@ -20,6 +20,33 @@ from tollms.services.guardrails import deterministic as det
 logger = logging.getLogger(__name__)
 
 _LEVEL_RANK = {"allow": 0, "warn": 1, "block": 2}
+_DEFAULT_EVALUATOR_TIMEOUT_MS = 5000
+
+
+def _effective_timeout_ms(policy: GuardrailPolicy, config=None) -> int:
+    """Timeout precedence: evaluator config > policy > Settings.laya default.
+
+    Applies uniformly to Laya/JEV/OpenAI moderation/LLM evaluator execution;
+    the LLM judge receives the same value as the canonical provider-runtime
+    deadline_ms (Phase 2 client). Positive ints only; invalid/zero values are
+    treated as unset so a misconfigured row cannot disable timeout protection.
+    """
+    per = getattr(config, "timeout_ms", None) if config is not None else None
+    if isinstance(per, int) and not isinstance(per, bool) and per > 0:
+        return per
+    policy_ms = getattr(policy, "evaluator_timeout_ms", None)
+    if isinstance(policy_ms, int) and not isinstance(policy_ms, bool) and policy_ms > 0:
+        return policy_ms
+    try:
+        from tollms.core.config import get_settings
+
+        configured = int(get_settings().laya_timeout_ms or 0)
+        if configured > 0:
+            return configured
+    except Exception:
+        logger.warning("guardrail timeout setting read failed; using default",
+                       exc_info=True)
+    return _DEFAULT_EVALUATOR_TIMEOUT_MS
 
 
 async def evaluate_policy(
@@ -54,7 +81,6 @@ async def evaluate_policy(
         if selected is None or "tool_action" in selected:
             findings += det.scan_tool_action(action_text or "")
     findings += _structure_findings(policy, text or "")
-    timeout_ms = policy.evaluator_timeout_ms or 5000
     worst = "allow"
     confidence = 1.0
     categories: list[str] = []
@@ -73,6 +99,7 @@ async def evaluate_policy(
         if etype == "llm":
             continue  # escalation round only
         try:
+            timeout_ms = _effective_timeout_ms(policy, config)
             result = await _run_evaluator(etype, config, text or "", timeout_ms)
             # Category isolation: out-of-scope engine signals never fire.
             # Rule-less policies (selected None) keep match-all behavior.
@@ -108,7 +135,7 @@ async def evaluate_policy(
                 provider_id=llm_config.provider_id,
                 model_ref=llm_config.model_ref,
                 ctx=ctx,
-                timeout_ms=llm_config.timeout_ms or timeout_ms,
+                timeout_ms=_effective_timeout_ms(policy, llm_config),
                 user_id=llm_user_id,
                 scope_org_id=policy.org_id,
             )

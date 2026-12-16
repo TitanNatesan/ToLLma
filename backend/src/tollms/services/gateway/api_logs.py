@@ -28,9 +28,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from tollms.core.exceptions import NotFoundError
-from tollms.models.api_key import ApiKey, ApiRequestLog
+from tollms.models.accounting import UsageLedger
+from tollms.models.api_key import ApiKey
 from tollms.services.analytics import presets as preset_vocab
-from tollms.services.request_logs import touch_key_last_used
 
 logger = logging.getLogger(__name__)
 
@@ -259,58 +259,54 @@ def _savepoint(db: Session) -> Iterator[None]:
 
 
 def log_request(db: Session, entry: ApiLogEntry) -> None:
-    """Insert one request-log row. Never raises and never stores content."""
+    """Legacy compatibility writer delegating to canonical accounting finalize.
+
+    Persists one usage_ledger row plus the api_request_logs projection in the
+    same transaction. Production callers write through canonical accounting
+    directly; this legacy helper keeps its never-raises observability contract
+    (failures roll back and are logged, never poison the caller's session).
+    """
+    from tollms.services import accounting
+
     try:
-        meta = parse_client_meta(entry.user_agent, entry.ip_address)
-        row = ApiRequestLog(
+        accounting.finalize(
+            db,
             request_id=entry.request_id,
-            api_key_id=entry.api_key_id,
-            user_id=entry.user_id,
-            org_id=entry.org_id,
-            provider=entry.provider,
-            model=entry.model,
-            endpoint=entry.endpoint,
+            source="public",
             status=entry.status,
-            error_code=entry.error_code,
-            latency_ms=entry.latency_ms,
-            cost=entry.cost,
-            input_tokens=entry.input_tokens,
-            output_tokens=entry.output_tokens,
+            user_id=entry.user_id,
+            organization_id=entry.org_id,
+            api_key_id=entry.api_key_id,
+            provider_label=entry.provider,
+            model_label=entry.model,
+            endpoint=entry.endpoint,
+            prompt_tokens=entry.input_tokens,
+            completion_tokens=entry.output_tokens,
             cache_read_tokens=entry.cache_read_tokens,
             cache_write_tokens=entry.cache_write_tokens,
             reasoning_tokens=entry.reasoning_tokens,
-            total_tokens=entry.total_tokens if entry.total_tokens is not None else _derive_total(entry),
+            total_tokens=entry.total_tokens,
+            total_cost=entry.cost,
+            usage_estimated=entry.usage_estimated,
+            latency_ms=entry.latency_ms,
+            error_code=entry.error_code,
+            is_streaming=entry.is_streaming,
             ip_address=entry.ip_address,
             user_agent=entry.user_agent,
-            device_type=meta["device_type"],
-            platform=meta["platform"],
-            browser=meta["browser"],
-            country=meta["country"],
-            city=meta["city"],
-            region=meta["region"],
-            is_streaming=entry.is_streaming,
-            usage_estimated=entry.usage_estimated,
+            projection="api_request_logs",
         )
-        with _savepoint(db):
-            db.add(row)
-            db.flush()
-            # last_used_at = most recent SUCCESSFULLY COMPLETED request only:
-            # failed/cancelled rows (NULL tokens/cost) leave the stamp alone.
-            # Inside the same savepoint = same commit as the log row; the helper
-            # never raises so a stale key can never lose the usage row.
-            if entry.status == "success":
-                touch_key_last_used(db, entry.api_key_id)
-        # The public gateway performs no other writes; commit here so the log
-        # row survives the request-session teardown (callers never commit).
-        db.commit()
     except Exception:
         logger.warning(
-            "api_logs: request log write failed (request_id=%s)", entry.request_id, exc_info=True
+            "api_logs: request log write failed (request_id=%s)",
+            entry.request_id,
+            exc_info=True,
         )
         try:
             db.rollback()
         except Exception:
-            logger.warning("api_logs: rollback after failed log write failed", exc_info=True)
+            logger.warning(
+                "api_logs: rollback after failed log write failed", exc_info=True
+            )
 
 
 # --- per-key analytics -------------------------------------------------------
@@ -357,9 +353,9 @@ def _resolve_range(preset: str, timezone_name: str, now: datetime | None = None)
 
 def _scope(key_id: uuid.UUID, rng: _Range):
     return (
-        ApiRequestLog.api_key_id == key_id,
-        ApiRequestLog.created_at >= rng.start,
-        ApiRequestLog.created_at < rng.end,
+        UsageLedger.api_key_id == key_id,
+        UsageLedger.created_at >= rng.start,
+        UsageLedger.created_at < rng.end,
     )
 
 
@@ -394,13 +390,13 @@ def key_analytics(
 
     totals_row = db.execute(
         select(
-            func.count(ApiRequestLog.id),
-            func.coalesce(func.sum(ApiRequestLog.total_tokens), 0),
-            func.coalesce(func.sum(ApiRequestLog.cost), 0),
-            func.avg(ApiRequestLog.latency_ms),
-            func.percentile_cont(0.95).within_group(ApiRequestLog.latency_ms),
-            func.count(ApiRequestLog.id).filter(ApiRequestLog.status == "failed"),
-            func.count(ApiRequestLog.id).filter(ApiRequestLog.status == "cancelled"),
+            func.count(UsageLedger.id),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.cost), 0),
+            func.avg(UsageLedger.latency_ms),
+            func.percentile_cont(0.95).within_group(UsageLedger.latency_ms),
+            func.count(UsageLedger.id).filter(UsageLedger.status == "failed"),
+            func.count(UsageLedger.id).filter(UsageLedger.status == "cancelled"),
         ).where(*scope)
     ).one()
     requests = int(totals_row[0] or 0)
@@ -408,15 +404,15 @@ def key_analytics(
     cancelled = int(totals_row[6] or 0)
     errors = failed + cancelled
 
-    bucket = func.date_trunc("day", func.timezone("UTC", ApiRequestLog.created_at))
+    bucket = func.date_trunc("day", func.timezone("UTC", UsageLedger.created_at))
     series_rows = db.execute(
         select(
             bucket,
-            func.count(ApiRequestLog.id),
-            func.coalesce(func.sum(ApiRequestLog.total_tokens), 0),
-            func.coalesce(func.sum(ApiRequestLog.cost), 0),
-            func.avg(ApiRequestLog.latency_ms),
-            func.count(ApiRequestLog.id).filter(ApiRequestLog.status != "success"),
+            func.count(UsageLedger.id),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.cost), 0),
+            func.avg(UsageLedger.latency_ms),
+            func.count(UsageLedger.id).filter(UsageLedger.status != "success"),
         )
         .where(*scope)
         .group_by(bucket)
@@ -425,48 +421,48 @@ def key_analytics(
 
     model_rows = db.execute(
         select(
-            ApiRequestLog.model,
-            func.count(ApiRequestLog.id),
-            func.coalesce(func.sum(ApiRequestLog.total_tokens), 0),
-            func.coalesce(func.sum(ApiRequestLog.cost), 0),
+            UsageLedger.model,
+            func.count(UsageLedger.id),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.cost), 0),
         )
         .where(*scope)
-        .group_by(ApiRequestLog.model)
+        .group_by(UsageLedger.model)
         .order_by(
-            func.count(ApiRequestLog.id).desc(),
-            func.coalesce(func.sum(ApiRequestLog.cost), 0).desc(),
+            func.count(UsageLedger.id).desc(),
+            func.coalesce(func.sum(UsageLedger.cost), 0).desc(),
         )
         .limit(_TOP_LIMIT)
     ).all()
 
     endpoint_rows = db.execute(
         select(
-            ApiRequestLog.endpoint,
-            func.count(ApiRequestLog.id),
-            func.count(ApiRequestLog.id).filter(ApiRequestLog.status != "success"),
-            func.coalesce(func.sum(ApiRequestLog.cost), 0),
+            UsageLedger.endpoint,
+            func.count(UsageLedger.id),
+            func.count(UsageLedger.id).filter(UsageLedger.status != "success"),
+            func.coalesce(func.sum(UsageLedger.cost), 0),
         )
         .where(*scope)
-        .group_by(ApiRequestLog.endpoint)
+        .group_by(UsageLedger.endpoint)
         .order_by(
-            func.count(ApiRequestLog.id).desc(),
-            func.coalesce(func.sum(ApiRequestLog.cost), 0).desc(),
+            func.count(UsageLedger.id).desc(),
+            func.coalesce(func.sum(UsageLedger.cost), 0).desc(),
         )
         .limit(_TOP_LIMIT)
     ).all()
 
     country_rows = db.execute(
         select(
-            ApiRequestLog.country,
-            func.count(ApiRequestLog.id),
-            func.coalesce(func.sum(ApiRequestLog.total_tokens), 0),
-            func.coalesce(func.sum(ApiRequestLog.cost), 0),
+            UsageLedger.country,
+            func.count(UsageLedger.id),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.cost), 0),
         )
         .where(*scope)
-        .group_by(ApiRequestLog.country)
+        .group_by(UsageLedger.country)
         .order_by(
-            func.count(ApiRequestLog.id).desc(),
-            func.coalesce(func.sum(ApiRequestLog.cost), 0).desc(),
+            func.count(UsageLedger.id).desc(),
+            func.coalesce(func.sum(UsageLedger.cost), 0).desc(),
         )
         .limit(_TOP_LIMIT)
     ).all()

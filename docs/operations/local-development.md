@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Linux host with Docker Engine + Docker Compose v2 (native Linux daemon; do not use a second daemon/context or duplicate stack — fixed container names/ports).
-- Free loopback host ports (defaults): `3000` frontend, `8000` platform-workspace, `8001` laya, `5432` postgres, `6379` valkey, `8101` Rust gateway, `8102` provider-runtime, `8103` gateway-python-legacy. Internal-only services (`qdrant :6333`, `embd :8002`, `tei :80`, `ocr :8003`) publish no host ports.
+- Free loopback host ports (defaults): `3000` frontend, `8000` platform-workspace, `8001` laya, `5432` postgres, `6379` valkey, `8101` Rust gateway, `8102` provider-runtime. Internal-only services (`qdrant :6333`, `embd :8002`, `tei :80`, `ocr :8003`) publish no host ports. `gateway-python-legacy`/`8103` no longer exists.
 - Disk/RAM for PostgreSQL, Qdrant, uploads, and model caches. First boot downloads default embedding weights (~127 MB for bge-small) and OCR bundle (~22 MB); Laya checkpoint downloads on first start (~0.8–1.7 GB) into `laya_model_cache`; gated models need `HF_TOKEN`.
 - Node.js 22 / Python 3.12 if running tests outside compose (compose has the backend image). Backend venv may live at `backend/.venv`; frontend dependencies use `frontend/node_modules`.
 
@@ -16,20 +16,20 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-Bare `up -d` starts all 13 services (no compose profiles; no monolith `backend`). `migrate` runs one-shot `alembic upgrade heads` after Postgres becomes healthy; platform-workspace, provider-runtime, gateway-python-legacy, and gateway depend on migrations completing. For the Rust gateway to start, `SERVICE_JWT_SECRET` must be set (compose gateway starts by default and refuses boot without it) and `INTERNAL_SERVICE_TOKEN` should be set for internal calls; see [configuration.md](configuration.md).
+Bare `up -d` starts 12 service definitions (11 long-running + one-shot `migrate`; no compose profiles; no monolith `backend`, no Python legacy edge). `migrate` runs one-shot `alembic upgrade heads` (current head `p4a_async_runtime`) after Postgres becomes healthy; `platform-workspace` depends on migrations completing and on `provider-runtime` healthy; `gateway` starts after `platform-workspace`/`provider-runtime`/Valkey healthy. For the Rust gateway to start, `SERVICE_JWT_SECRET` must be set (compose gateway starts by default and refuses boot without it) and `INTERNAL_SERVICE_TOKEN` should be set for internal calls; see [configuration.md](configuration.md).
 
 Verify:
 
 ```bash
 docker compose ps
+curl -fsS http://127.0.0.1:8000/health/live      # platform-workspace liveness (alias of /health)
 curl -fsS http://127.0.0.1:8000/health/ready     # platform-workspace
 curl -fsS http://127.0.0.1:8101/health/live      # Rust gateway
 curl -fsS http://127.0.0.1:8101/health/ready     # requires platform + runtime + valkey
-curl -fsS http://127.0.0.1:8102/health/ready     # provider-runtime
-curl -fsS http://127.0.0.1:8103/health/ready     # gateway-python-legacy
+curl -fsS http://127.0.0.1:8102/health/ready     # provider-runtime (always 200; Valkey reachable/bypass)
 ```
 
-Open `http://localhost:3000`, sign up, and verify your email. Without SMTP configured, verification emails are logged/appended to the dev outbox (pytest captures to memory; local sandbox reroutes to `SMTP_FROM`). Google OAuth requires `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`; otherwise OAuth routes return config errors.
+Open `http://localhost:3000`, sign up, and verify your email. Without SMTP configured, verification emails are logged/appended to the dev outbox (pytest captures to memory; local sandbox reroutes to `SMTP_FROM`). Google OAuth requires `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`; otherwise OAuth routes return config errors. Public API edges: `http://127.0.0.1:8101` is the Rust public LLM chat edge; `http://127.0.0.1:8000/v1/images/*` and `/v1/videos/generations` are the platform public media API edge (own policy pipeline; both share canonical runtime/accounting).
 
 Promote a local platform admin only when needed:
 
@@ -40,16 +40,15 @@ docker compose exec -T platform-workspace python scripts/promote_admin.py <email
 ## Frontend development
 
 - Compose `frontend` runs the Next dev server on `:3000` and SSR targets `http://platform-workspace:8000`. Day-to-day development may run host `next dev :3000` from `frontend/` (`npm run dev`); stop/avoid the compose frontend if the port is in use (do not remap ports per `.opencode/rules/docker.md`).
-- Browser API base `NEXT_PUBLIC_API_URL` defaults to `http://localhost:8000`; `NEXT_PUBLIC_GATEWAY_URL` defaults to `http://localhost:8103` for stateless gateway calls. `frontend/AGENTS.md` contains the Next.js version-specific agent block — do not remove it.
+- Browser API base `NEXT_PUBLIC_API_URL` defaults to `http://localhost:8000`; all browser calls (including streaming, attachments, chat pickers, media) use `apiBase()` to platform `:8000`. `NEXT_PUBLIC_GATEWAY_URL` was removed. `frontend/AGENTS.md` contains the Next.js version-specific agent block — do not remove it.
 
 ## Backend development
 
 - Compose mounts `./backend:/app` and `./docs:/docs:ro`; code edits do not require rebuilds (uvicorn reloads per backend Dockerfile dev target). Rebuild only after Dockerfile/dependency changes:
-  `docker compose build platform-workspace provider-runtime gateway-python-legacy && docker compose up -d --force-recreate platform-workspace provider-runtime gateway-python-legacy`
+  `docker compose build platform-workspace provider-runtime && docker compose up -d --force-recreate platform-workspace provider-runtime`
 - Standalone uvicorn from `backend/` (venv at `backend/.venv`):
-  - `apps.platform_app.main:app --port 8100 --reload` (use 8100 locally to avoid colliding with compose `platform-workspace:8000`)
+  - `apps.platform_app.main:app --port 8100 --reload` (use 8100 locally to avoid colliding with compose `platform-workspace:8000`; set `PROVIDER_RUNTIME_BASE_URL=http://localhost:8102` for HTTP runtime calls, or set `PROVIDER_RUNTIME_ALLOW_EMBEDDED=true` only for tests/offline embedded core — missing URL without that opt-in refuses platform boot)
   - `apps.runtime_app.main:app --port 8102 --reload`
-  - `apps.gateway_app.main:app --port 8103 --reload`
   - From repo root: `PYTHONPATH=backend:backend/src backend/.venv/bin/python -m uvicorn apps.platform_app.main:app --port 8000 --reload`
 - Rust gateway: `cd rust/gateway && cargo test --locked --offline`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`; run with `cargo run` with env vars (`SERVICE_JWT_SECRET` required).
 - Sidecars: each has its own README/tests (`embd/README.md`, `ocr/README.md`, `laya/README.md`).
@@ -104,5 +103,5 @@ OCR readiness requires `OCR_CAPABILITY_CONFIRMED=true` after verifying extractio
 ## Common host-level notes
 
 - Port conflicts: find and stop the overlapping container/stack; never remap host ports (fixed compose port contract, `.opencode/rules/docker.md`).
-- Container-to-container URLs use service names (`platform-workspace`, `provider-runtime`, `gateway-python-legacy`, `embd`, `ocr`, `laya`, `qdrant`, `postgres`, `valkey`); browser-facing URLs use `localhost` host ports.
-- `platform-workspace` must leave `PLATFORM_BASE_URL`/`WORKSPACE_BASE_URL` unset (same-process fallbacks) — setting them to self deadlocks the single uvicorn worker.
+- Container-to-container URLs use service names (`platform-workspace`, `provider-runtime`, `gateway`, `embd`, `ocr`, `laya`, `qdrant`, `postgres`, `valkey`); browser-facing URLs use `localhost` host ports.
+- `platform-workspace` Compose env pins `PROVIDER_RUNTIME_BASE_URL=http://provider-runtime:8000` and explicitly forces `PLATFORM_BASE_URL=""`, `WORKSPACE_BASE_URL=""`, `PLATFORM_WORKSPACE_BASE_URL=""` (same-process fallbacks) — setting them to self deadlocks the single uvicorn worker.

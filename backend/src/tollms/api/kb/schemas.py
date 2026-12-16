@@ -98,6 +98,7 @@ class JobRead(BaseModel):
     attempt: int
     error: str | None = None
     last_error: str | None = None
+    next_attempt_at: datetime | None = None
     updated_at: datetime
 
 

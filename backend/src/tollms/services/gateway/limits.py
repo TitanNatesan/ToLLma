@@ -492,6 +492,7 @@ def _build_specs(
     tokens: int,
     cost_micros: int,
     org_max_spend_usd: Decimal | None = None,
+    include_money: bool = True,
 ) -> tuple[list[_Spec], int]:
     """Ordered spec list mirroring the legacy `_evaluate_sequential` dimensions."""
     policy = ctx.policy
@@ -517,6 +518,8 @@ def _build_specs(
             specs.append(
                 _Spec("window", reason, key, getattr(override, base), amount, window, None)
             )
+    if not include_money:
+        return specs, epoch
     specs.append(
         _Spec(
             "money", "daily_spend", _daily_spend_key(ctx, now), policy.daily_spend_limit,
@@ -646,22 +649,19 @@ def _evaluate(
     cost_micros: int,
     applied: _Applied,
     org_max_spend_usd: Decimal | None = None,
+    include_money: bool = True,
 ) -> LimitsDecision | None:
-    """Run every dimension in order; return the first denial or None when allowed.
-
-    Fast path first (single batched round-trip); legacy sequential path when
-    the cache is unreachable — identical dimensions, order, and polarity.
-    """
+    """Run every dimension in order; return the first denial or None when allowed."""
     specs, epoch = _build_specs(
         ctx, now, provider_id, model_id, provider, model, tokens, cost_micros,
-        org_max_spend_usd=org_max_spend_usd,
+        org_max_spend_usd=org_max_spend_usd, include_money=include_money,
     )
     handled, decision = _evaluate_fast(specs, epoch)
     if handled:
         return decision
     return _evaluate_sequential(
         ctx, now, provider_id, model_id, provider, model, tokens, cost_micros, applied,
-        org_max_spend_usd=org_max_spend_usd,
+        org_max_spend_usd=org_max_spend_usd, include_money=include_money,
     )
 
 
@@ -676,6 +676,7 @@ def _evaluate_sequential(
     cost_micros: int,
     applied: _Applied,
     org_max_spend_usd: Decimal | None = None,
+    include_money: bool = True,
 ) -> LimitsDecision | None:
     """Run every dimension in order; return the first denial or None when allowed."""
     policy = ctx.policy
@@ -706,6 +707,8 @@ def _evaluate_sequential(
             if denied is not None:
                 return denied
 
+    if not include_money:
+        return None
     daily = _check_money(
         applied,
         _daily_spend_key(ctx, now),
@@ -880,9 +883,15 @@ def check_request(
     estimated_cost: Decimal,
     request_id: str | None = None,
     org_max_spend_usd: Decimal | None = None,
+    include_money: bool = True,
 ) -> LimitsDecision:
-    """Check every limit and reserve the estimate. Never raises; fails open."""
-    if _is_overbudget(ctx):
+    """Check limits and reserve the estimate.
+
+    ``include_money=False`` is the production rate-limit-only mode: money
+    authority lives in canonical accounting; legacy money reservation remains
+    available for compatibility tests/callers.
+    """
+    if include_money and _is_overbudget(ctx):
         _count_denied("budget")
         return LimitsDecision(allowed=False, reason="budget", status_code=403)
     now = _now()
@@ -895,6 +904,7 @@ def check_request(
         denial = _evaluate(
             ctx, now, provider_id, model_id, provider, model, tokens, cost_micros, applied,
             org_max_spend_usd=org_max_spend_usd,
+            include_money=include_money,
         )
         if denial is not None:
             applied.rollback()
@@ -933,8 +943,9 @@ def record_usage(
     model_id: uuid.UUID | str | None,
     request_id: str | None = None,
     org_max_spend_usd: Decimal | None = None,
+    include_money: bool = True,
 ) -> None:
-    """Reconcile the reservation with actual usage. Never raises."""
+    """Reconcile rate windows (+ legacy money counters when included). Never raises."""
     now = _now()
     actual_tokens = max(0, _as_int(tokens))
     actual_micros = _to_micros(cost)
@@ -964,7 +975,7 @@ def record_usage(
         if override is not None and delta_tokens and override.tpm is not None:
             scope = _model_scope(provider_id, model_id)
             _add(_window_key(ctx.key_id, "tpm", epoch, 60, scope=scope), delta_tokens, 60)
-        if delta_micros:
+        if delta_micros and include_money:
             period_ttl = _period_ttl(policy.budget_reset_days)
             if policy.max_budget_usd is not None:
                 _add(_spend_key(ctx, now), delta_micros, period_ttl)
@@ -989,7 +1000,8 @@ def record_usage(
                         if delta < 0 and value is not None and value < 0
                     ]
                 )
-        _post_call_budget_check(ctx, now, provider_id, model_id, override, org_max_spend_usd)
+        if include_money:
+            _post_call_budget_check(ctx, now, provider_id, model_id, override, org_max_spend_usd)
     except Exception:
         logger.warning("limits: usage reconciliation failed for key %s", ctx.key_id, exc_info=True)
 

@@ -23,6 +23,7 @@ TEST_TOKEN = "contracts-pytest-token"
 def _auth(headers: dict | None = None) -> dict:
     base = dict(headers or {})
     base.setdefault("Authorization", f"Bearer {TEST_TOKEN}")
+    base.setdefault("X-Service-Name", "gateway")
     return base
 
 

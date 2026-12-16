@@ -1,7 +1,7 @@
 """Database engine and session factory.
 
-Single QueuePool engine shared by every DB-touching deployable (monolith,
-gateway_app, platform_app); per-deployable sizing is env-driven
+Single QueuePool engine shared by DB-touching deployables (platform_app,
+one-shot migrate); per-deployable sizing is env-driven
 (DB_POOL_SIZE / DB_MAX_OVERFLOW / DB_POOL_TIMEOUT_S / DB_POOL_RECYCLE_S,
 BE-13). provider-runtime opens no engine by design (broker cutover REQ-P0-01:
 HTTP-only credential seam, no SessionLocal borrow, zero PG connections).

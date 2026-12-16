@@ -34,10 +34,27 @@ function parseJson(raw: string, fallback: Record<string, unknown>): Record<strin
   return JSON.parse(t) as Record<string, unknown>;
 }
 
+/** Mirror the backend endpoint gate: optional, but when present a real http(s) URL. */
+function validateEndpoint(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 2000) return "Endpoint must be 2000 characters or fewer.";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "Endpoint must start with http:// or https://.";
+    }
+    if (!parsed.hostname) return "Endpoint must include a host.";
+  } catch {
+    return "Endpoint must be a valid http:// or https:// URL.";
+  }
+  return null;
+}
+
 /** Tool registry for the current scope (`ownerOrgId` null = personal): HTTP and
  *  MCP-backed tools that agents can bind. Kind and arguments schema are fixed
- *  at creation — editing patches name, risk, and approval only. Credential
- *  binding stores a secret id, never material. */
+ *  at creation — editing patches name, risk, approval, and (HTTP only) the
+ *  stored endpoint. Credential binding stores a secret id, never material. */
 export function RegistrySection({ ownerOrgId }: { ownerOrgId: string | null }) {
   const mut = useToolMutations();
   const list = useTools(ownerOrgId);
@@ -113,6 +130,15 @@ export function RegistrySection({ ownerOrgId }: { ownerOrgId: string | null }) {
                       <Badge variant="outline" className="text-[10px]">
                         approval
                       </Badge>
+                    )}
+                    {r.kind === "http" && r.endpoint && (
+                      <span
+                        className="w-full truncate font-mono text-[11px] text-zinc-500"
+                        title={r.endpoint}
+                        data-testid={`tool-endpoint-${r.id}`}
+                      >
+                        {r.endpoint}
+                      </span>
                     )}
                   </span>
                 ),
@@ -239,11 +265,22 @@ function ToolFormDialog({
   const [schema, setSchema] = useState(JSON.stringify(tool?.schema ?? { type: "object" }, null, 2));
   const [risk, setRisk] = useState<"low" | "high">(tool?.risk === "high" ? "high" : "low");
   const [approval, setApproval] = useState(tool?.approval_required ?? false);
+  const [endpoint, setEndpoint] = useState(tool?.endpoint ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const isHttpTool = tool ? tool.kind === "http" : kind === "http";
+
   async function submit() {
     if (!name.trim() || busy) return;
+    const trimmedEndpoint = isHttpTool ? endpoint.trim() : "";
+    if (isHttpTool) {
+      const endpointError = validateEndpoint(trimmedEndpoint);
+      if (endpointError) {
+        setError(endpointError);
+        return;
+      }
+    }
     setBusy(true);
     setError(null);
     try {
@@ -251,7 +288,12 @@ function ToolFormDialog({
       if (tool) {
         await mut.patch.mutateAsync({
           id: tool.id,
-          body: { name: name.trim(), risk, approval_required: approval },
+          body: {
+            name: name.trim(),
+            risk,
+            approval_required: approval,
+            ...(isHttpTool ? { endpoint: trimmedEndpoint || null } : {}),
+          },
         });
         toast.success(`Tool "${name.trim()}" updated.`);
       } else {
@@ -261,6 +303,7 @@ function ToolFormDialog({
           schema: parsed,
           risk,
           approval_required: approval,
+          ...(kind === "http" ? { endpoint: trimmedEndpoint || null } : {}),
           owner_org_id: ownerOrgId,
         });
         toast.success(`Tool "${name.trim()}" created.`);
@@ -295,6 +338,20 @@ function ToolFormDialog({
                 <option value="http">HTTP</option>
                 <option value="mcp">MCP</option>
               </Select>
+            </label>
+          )}
+          {isHttpTool && (
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="font-medium">Endpoint URL (optional)</span>
+              <Input
+                value={endpoint}
+                onChange={(e) => setEndpoint(e.target.value)}
+                placeholder="https://api.example.com/v1/run"
+                data-testid="tool-endpoint"
+              />
+              <span className="text-[11px] text-zinc-500">
+                Stored for test invoke and agent runs. Must be an http(s) URL.
+              </span>
             </label>
           )}
           <label className="flex flex-col gap-1 text-sm">
@@ -358,13 +415,21 @@ function TestInvokeDialog({ tool, onClose }: { tool: Tool; onClose: () => void }
 
   async function submit() {
     if (busy) return;
+    const trimmedEndpoint = endpoint.trim();
+    if (tool.kind === "http" && trimmedEndpoint) {
+      const endpointError = validateEndpoint(trimmedEndpoint);
+      if (endpointError) {
+        setError(endpointError);
+        return;
+      }
+    }
     setBusy(true);
     setError(null);
     try {
       const out = await mut.testInvoke.mutateAsync({
         id: tool.id,
         args: parseJson(args, {}),
-        endpoint: endpoint.trim() || null,
+        endpoint: trimmedEndpoint || null,
       });
       setResult(out);
     } catch (e) {
@@ -374,27 +439,11 @@ function TestInvokeDialog({ tool, onClose }: { tool: Tool; onClose: () => void }
     }
   }
 
-  async function decide(approved: boolean) {
-    if (!result?.approval_id) return;
-    try {
-      if (approved) {
-        await mut.approve.mutateAsync({ id: result.approval_id });
-        toast.success("Approved.");
-      } else {
-        await mut.reject.mutateAsync({ id: result.approval_id });
-        toast.success("Rejected.");
-      }
-      setResult({ ...result, approval_id: null, status: approved ? "approved" : "rejected" });
-    } catch (e) {
-      toastApiError(e, { title: "Decision failed" });
-    }
-  }
-
   return (
     <Dialog open onOpenChange={(v) => !v && onClose()}>
       <DialogContent data-testid="tool-invoke-dialog" className="max-w-md p-4">
         <DialogTitle className="text-sm font-semibold">Test invoke · {tool.name}</DialogTitle>
-        <DialogDescription>Runs once against the tool. Approval-gated tools park for a decision.</DialogDescription>
+        <DialogDescription>Runs once against the tool. Approval-gated tools must be invoked from an agent run and are rejected here (422).</DialogDescription>
         <div className="mt-3 flex flex-col gap-3">
           <label className="flex flex-col gap-1 text-sm">
             <span className="font-medium">Arguments (JSON)</span>
@@ -411,10 +460,27 @@ function TestInvokeDialog({ tool, onClose }: { tool: Tool; onClose: () => void }
               <Input
                 value={endpoint}
                 onChange={(e) => setEndpoint(e.target.value)}
-                placeholder="/v1/run"
+                placeholder={tool.endpoint ? "Leave empty to use the stored endpoint" : "https://api.example.com/v1/run"}
                 data-testid="tool-invoke-endpoint"
               />
+              {tool.endpoint ? (
+                <span
+                  className="break-all text-[11px] text-zinc-500"
+                  data-testid="tool-invoke-stored-endpoint"
+                >
+                  Stored endpoint: {tool.endpoint}
+                </span>
+              ) : (
+                <span className="text-[11px] text-zinc-500">
+                  No stored endpoint configured — enter a URL to test this HTTP tool.
+                </span>
+              )}
             </label>
+          )}
+          {tool.approval_required && (
+            <p className="text-xs text-amber-700 dark:text-amber-300" data-testid="tool-invoke-approval-note">
+              This tool requires approval — test invoke is rejected with 422. Invoke it from an agent run instead.
+            </p>
           )}
           {error && (
             <p className="text-xs text-red-600 dark:text-red-400" data-testid="tool-invoke-error">
@@ -436,16 +502,6 @@ function TestInvokeDialog({ tool, onClose }: { tool: Tool; onClose: () => void }
                 <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-[11px]">
                   {result.output.slice(0, 2000)}
                 </pre>
-              )}
-              {result.approval_id && (
-                <div className="mt-2 flex gap-2">
-                  <Button size="sm" onClick={() => void decide(true)} data-testid="tool-invoke-approve">
-                    Approve
-                  </Button>
-                  <Button size="sm" variant="outline" onClick={() => void decide(false)} data-testid="tool-invoke-reject">
-                    Reject
-                  </Button>
-                </div>
               )}
             </div>
           )}

@@ -12,7 +12,7 @@ export default function DocsPage() {
       <DocSection title="Setup" testId="docs-setup">
         <ol className="list-decimal space-y-1 pl-5">
           <li>Create a key at API Keys — it is shown once, then only a hash is stored.</li>
-          <li>Point any compatible client at <code>http://localhost:8000/v1</code>.</li>
+          <li>Point any compatible client at <code>http://localhost:8101/v1</code>.</li>
           <li>Send the key as <code>Authorization: Bearer</code> (or <code>x-api-key</code>).</li>
           <li>Pick a model as <code>provider/model</code>, e.g. <code>openai/gpt-5</code>.</li>
         </ol>
@@ -21,7 +21,7 @@ export default function DocsPage() {
         <DocCode testId="docs-quickstart-code">
           {`from openai import OpenAI
 
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="tma_sk_live_...")
+client = OpenAI(base_url="http://localhost:8101/v1", api_key="tma_sk_live_...")
 response = client.chat.completions.create(
     model="my-provider/gpt-oss-20b",
     messages=[{"role": "user", "content": "Hello!"}],

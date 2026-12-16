@@ -77,10 +77,12 @@ class RunRead(BaseModel):
     dataset_id: uuid.UUID
     target_type: str
     target_id: str
+    model_id: uuid.UUID | None = None
     status: str
     aggregate: dict[str, Any] | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    finished_at: datetime | None = None
 
 
 class RunList(BaseModel):

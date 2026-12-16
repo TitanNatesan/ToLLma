@@ -36,7 +36,8 @@ Test report sections: Feature, Components, Baseline State, Test Steps, Response 
 
 - Schema changes require single-head Alembic migration; `alembic check` green; upgrade/downgrade tested on isolated DB; readiness head check behavior.
 - Contract changes require JSON schema + fixture updates and validation against live models; Rust differential fixtures must pass; additive-only within v1.
-- Internal route auth-gate tests ensure all `/internal/v1/*` routes require token + request id + caller identity; OpenAPI duplicate route check stays green.
+- Internal route auth-gate tests ensure all `/internal/v1/*` routes require token/shared-or-service-JWT + compile-time exact service identity (env allowlist vars do not widen) + route-specific request-id binding; removed-seam tests and OpenAPI duplicate route check stay green. Canonical accounting tests cover reserve/finalize/refund/snapshot idempotency, fail-closed DB behavior, legacy projection/outbox consistency (incl. 180-day retention purge and money-event best-effort rejection); durable worker tests cover row claims/recovery.
+- Dual public edge surfaces: Rust public LLM chat tests (`rust/gateway/tests/**`) and platform public media edge tests (`backend/tests/public_gateway/**`) are separate. Changes to API-key policy, guardrails, idempotency, operational limits, prompt-log capture, or error normalization must update both edge test surfaces; cross-edge parity contract-test ownership is a roadmap follow-up. Tests/offline provider execution requires explicit `PROVIDER_RUNTIME_ALLOW_EMBEDDED=true` when `PROVIDER_RUNTIME_BASE_URL` is unset (fail-closed otherwise).
 
 ## Commands (concise)
 

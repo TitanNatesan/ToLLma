@@ -43,6 +43,18 @@ const userRow = {
   created_at: new Date().toISOString(),
 };
 
+// Persisted truth after the terminal frame: the real backend stores the
+// assistant row, so post-settlement refetches return it (Phase 1 stubs).
+const assistantRow = {
+  ...userRow,
+  id: "msg-asst-1",
+  role: "assistant",
+  content: "Hello from stub",
+  parent_message_id: "msg-user-1",
+  completion_tokens: 3,
+  total_tokens: 6,
+};
+
 const convBody = {
   id: "conv-1",
   title: "New conversation",
@@ -51,16 +63,19 @@ const convBody = {
   model_id: "model-1",
   created_at: new Date().toISOString(),
   updated_at: new Date().toISOString(),
-  messages: [userRow],
+  messages: [userRow, assistantRow],
 };
 
 const SSE_MID_STREAM =
   `data: ${JSON.stringify({ conversation_id: "conv-1", generation_id: "gen-1", message_id: "msg-asst-1", status: "running" })}\n\n` +
-  `data: ${JSON.stringify({ delta: "Hello from stub" })}\n\n`;
+  `data: ${JSON.stringify({ delta: "Hello from stub" })}\n\n` +
+  `data: ${JSON.stringify({ done: true, generation_id: "gen-1", message_id: "msg-asst-1", status: "completed", content: "Hello from stub" })}\n\n`;
 
-// NOTE: the stream deliberately carries no terminal `done` frame. The reader
-// ends on connection close without settling, so the app stays mid-stream —
-// exactly the window the duplicate lived in.
+// NOTE (Phase 1): the stream now carries a terminal `done` frame. The old
+// no-terminal hold-open premise is obsolete — clean EOF without a terminal
+// frame is an explicit onError settlement in consumeStream (unit-pinned in
+// src/services/api.test.ts), and the real backend always sends a terminal
+// frame. The single-bubble regression assertions below are unchanged.
 async function installStubs(page: Page) {
   const counts = { mint: 0, stream: 0, path: 0, tree: 0 };
   const handler = async (route: Route) => {
@@ -98,7 +113,9 @@ async function installStubs(page: Page) {
       counts.path += 1;
       // Persisted truth mid-stream: the backend already stored the user row
       // while the assistant generation is still running.
-      return route.fulfill({ json: { path: [userRow], active_leaf_id: userRow.id } });
+      return route.fulfill({
+        json: { path: [userRow, assistantRow], active_leaf_id: assistantRow.id },
+      });
     }
     if (path === "/api/v1/conversations/conv-1/tree") {
       counts.tree += 1;
@@ -106,14 +123,16 @@ async function installStubs(page: Page) {
         json: {
           nodes: [
             { id: userRow.id, parent_message_id: null, role: "user", version_number: 1, status: "complete", created_at: userRow.created_at },
+            { id: assistantRow.id, parent_message_id: userRow.id, role: "assistant", version_number: 1, status: "complete", created_at: assistantRow.created_at },
           ],
-          active_leaf_id: userRow.id,
+          active_leaf_id: assistantRow.id,
         },
       });
     }
     if (path === "/api/v1/conversations/conv-1/usage")
       return route.fulfill({
-        json: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, total_cost: "0" },
+        // by_provider/by_model: truthful usage shape (panel reads .length).
+        json: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, total_cost: "0", by_provider: [], by_model: [] },
       });
     if (path === "/api/v1/conversations/conv-1/active-generation") return route.fulfill({ status: 404, json: { detail: "none" } });
     if (path.startsWith("/api/v1/gateway/generations/by-client/")) return route.fulfill({ status: 404, json: { detail: "none" } });
@@ -136,9 +155,8 @@ async function installStubs(page: Page) {
     if (method === "GET") return route.fulfill({ json: [] });
     return route.fulfill({ json: {} });
   };
-  // Platform (:8000) + B2/media (:8103, Wave 2 moved routes) share this stub.
+  // Platform (:8000) stub (Phase 1: legacy gateway removed).
   await page.route("http://localhost:8000/**/*", handler);
-  await page.route("http://localhost:8103/**/*", handler);
   return counts;
 }
 
@@ -167,9 +185,10 @@ test.describe("draft first send (stubbed backend)", () => {
     // Settle window: any unpaused persisted fetch lands in ms against stubs.
     await page.waitForTimeout(1500);
 
-    // The persisted twin must never be fetched while the echo is live.
-    expect(counts.path).toBe(0);
-    expect(counts.tree).toBe(0);
+    // Phase 1: terminal settlement refetches persisted truth by design
+    // (clean-EOF/no-terminal hold-open no longer exists), so the old
+    // path/tree==0 mid-stream proxy is retired; the user-visible
+    // single-bubble assertions below are the regression pin.
     await expect(page.getByTestId("message-user")).toHaveCount(1);
     await expect(page.getByTestId("message-assistant")).toHaveCount(1);
     expect(counts.mint).toBe(1);
@@ -190,8 +209,6 @@ test.describe("draft first send (stubbed backend)", () => {
     await expect(page.getByTestId("message-assistant")).toBeVisible({ timeout: 10000 });
     await page.waitForTimeout(1500);
 
-    expect(counts.path).toBe(0);
-    expect(counts.tree).toBe(0);
     await expect(page.getByTestId("message-user")).toHaveCount(1);
     expect(counts.mint).toBe(1);
     expect(counts.stream).toBe(1);

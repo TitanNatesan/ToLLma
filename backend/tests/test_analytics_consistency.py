@@ -24,7 +24,8 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from tollms.models.api_key import ApiKey, ApiRequestLog
+from tollms.models.accounting import UsageLedger
+from tollms.models.api_key import ApiKey
 from tollms.models.user import PlatformRole, User
 from tollms.services.analytics import presets as preset_vocab
 from tollms.services.cache import constants as cache_ttl
@@ -67,19 +68,20 @@ def _seed_log(
     cost: str = "0.02",
     tokens: int = 200,
     model: str = "consistency-model",
-) -> ApiRequestLog:
-    row = ApiRequestLog(
+) -> UsageLedger:
+    row = UsageLedger(
         request_id=f"req-{uuid.uuid4().hex[:12]}",
+        source="public",
         api_key_id=key.id,
         user_id=key.user_id,
-        provider="openai",
-        model=model,
+        provider_label="openai",
+        model_label=model,
         endpoint="/v1/chat/completions",
         status="success",
         latency_ms=120.0,
-        cost=Decimal(cost),
-        input_tokens=tokens // 2,
-        output_tokens=tokens - tokens // 2,
+        total_cost=Decimal(cost),
+        prompt_tokens=tokens // 2,
+        completion_tokens=tokens - tokens // 2,
         total_tokens=tokens,
         created_at=when,
     )

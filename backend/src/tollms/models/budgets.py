@@ -85,9 +85,19 @@ class BudgetEvent(TimestampedModel):
 class BudgetHold(TimestampedModel):
     """Durable mirror of an outstanding spend reservation.
 
-    `run_id` references agent_runs.id (nullable, SET NULL on delete; money rows are never cascaded).
-    Terminal states: settled (success), refunded (cancel/fail), expired
-    (reconciler closed a stale held row; Valkey counters self-heal by TTL).
+    ``run_id`` references agent_runs.id (nullable, SET NULL on delete; money
+    rows are never cascaded). Terminal states: settled (success), refunded
+    (cancel/fail), expired (reconciler closed a stale held row; Valkey counters
+    self-heal by TTL).
+
+    Deliberate accounting exemptions: holds are immutable audit records (no
+    soft-delete/delete API). ``user_id``, ``organization_id``, ``provider_id``
+    and ``model_id`` are historical UUID attribution columns with no FKs so
+    history survives tenant/provider hard deletes; legacy backfill only copies
+    scope ids into non-FK columns and copies ``api_key_id`` only when the
+    referenced key row still exists. Attribution that cannot be determined
+    deterministically stays NULL. The amount check allows zero-amount canonical
+    holds (zero-cost reservations); legacy ``create_hold`` still rejects zero.
     """
 
     __tablename__ = "budget_holds"
@@ -96,7 +106,7 @@ class BudgetHold(TimestampedModel):
         CheckConstraint(
             "status IN ('held', 'settled', 'refunded', 'expired')", name="ck_budget_holds_status"
         ),
-        CheckConstraint("amount_micros > 0", name="ck_budget_holds_amount_positive"),
+        CheckConstraint("amount_micros >= 0", name="ck_budget_holds_amount_positive"),
         Index(
             "uq_budget_holds_request_id",
             "request_id",
@@ -108,6 +118,11 @@ class BudgetHold(TimestampedModel):
         Index("ix_budget_holds_key", "api_key_id"),
         Index("ix_budget_holds_run_id", "run_id"),
         Index("ix_budget_holds_created", "created_at"),
+        Index("ix_budget_holds_org", "organization_id"),
+        Index("ix_budget_holds_user", "user_id"),
+        Index("ix_budget_holds_provider_id", "provider_id"),
+        Index("ix_budget_holds_model_id", "model_id"),
+        Index("ix_budget_holds_status_expires_at", "status", "expires_at"),
     )
 
     scope_type: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -120,6 +135,17 @@ class BudgetHold(TimestampedModel):
     )
     amount_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
     request_id: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
+    # Canonical lifecycle attribution + actuals (additive; legacy rows NULL).
+    request_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    source: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    provider_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    model_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    estimated_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    actual_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    actual_cost_micros: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    terminal_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="held", nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 

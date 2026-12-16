@@ -1,9 +1,9 @@
-"""gateway -> platform client: key-context, spend/budget gates, api-log ledger rows.
+"""gateway -> platform client: spend/budget gates and api-log ledger rows.
 
-Ownership (§13, §8, §11): platform owns ``api_request_logs``, key validation, and
-budget holds/pools. same-process runs the same engines in-process (identical
-semantics); each function is marked with its target ``/internal/v1`` endpoint
-for the HTTP-cut cutover.
+Ownership (§13, §8, §11): platform-workspace owns ``api_request_logs``, key
+validation, and budget holds/pools. Same-process runs the same engines
+in-process (identical semantics); each function is marked with its target
+``/internal/v1`` endpoint for the HTTP-cut cutover.
 """
 
 import logging
@@ -14,39 +14,7 @@ from tollms.services.clients.transport import base_url, internal_post
 
 logger = logging.getLogger(__name__)
 
-KEY_CONTEXT_PATH = "/internal/v1/key-context"
 LEDGER_APPEND_PATH = "/internal/v1/ledger-append"
-
-
-def authenticate_key(db: Any, raw_key: str, *, deadline_ms: int | None = None) -> Any | None:
-    """Resolve a raw bearer key to its ``KeyContext`` (401 oracle stays None).
-
-    SEAM: ``GET /internal/v1/key-context`` (bulk, cached
-    ``CONTEXT_TTL_SECONDS``; tombstones outlive cache at +60s — §8). Until platform
-    deploys, the same-process engine below is authoritative.
-    """
-    from tollms.services.api_keys import keys as key_engine
-
-    if base_url("platform") is not None:
-        return _http_authenticate(raw_key, deadline_ms=deadline_ms)
-    return key_engine.authenticate(db, raw_key)
-
-
-def _http_authenticate(raw_key: str, *, deadline_ms: int | None = None) -> Any | None:
-    """HTTP-cut transport. Unreached until platform deploys (no base URL in same-process)."""
-    from tollms.services.api_keys import keys as key_engine
-    from tollms.services.clients.transport import run_blocking
-
-    body = run_blocking(
-        internal_post(
-            "platform", KEY_CONTEXT_PATH, request_id="key-context",
-            payload={"key_hash": key_engine.hash_key(raw_key)},
-            deadline_ms=deadline_ms,
-        )
-    )
-    if not body:
-        return None
-    return _context_from_wire(body)
 
 
 def _context_from_wire(body: dict) -> Any:
@@ -133,30 +101,24 @@ def append_api_log(
 
     SEAM: ``POST /internal/v1/ledger-append`` with
     ``target=api_request_logs``. Same-process runs the ledger seam
-    in-process (adopt-on-``request_id`` + ``ledger.persisted`` outbox, same
-    savepoint-isolated commit-inside semantics as the engine); the verbatim
-    ``log_request`` engine stays as the fallback. Never raises.
+    in-process (adopt-on-``request_id`` + ``ledger.persisted`` outbox) and
+    persists via canonical accounting finalize. Persistence failures propagate
+    (fail closed).
     """
-    from tollms.services.gateway import api_logs as api_logs_engine
-
     if base_url("platform") is not None:
         _http_append_api_log(entry, deadline_ms=deadline_ms, idempotency_key=idempotency_key)
         return
-    try:
-        from tollms.services.ledger.seams import ledger_append
+    from tollms.services.ledger.seams import ledger_append
 
-        row = dict(entry.__dict__) if not isinstance(entry, dict) else dict(entry)
-        ledger_append(db, target="api_request_logs", request_id=row.get("request_id") or "", row=row)
-    except Exception:
-        logger.warning("platform append_api_log: ledger-append failed, direct fallback", exc_info=True)
-        api_logs_engine.log_request(db, entry)
+    row = dict(entry.__dict__) if not isinstance(entry, dict) else dict(entry)
+    ledger_append(db, target="api_request_logs", request_id=row.get("request_id") or "", row=row)
 
 
 def _http_append_api_log(
     entry: Any, *, deadline_ms: int | None = None,
     idempotency_key: str | None = None,
 ) -> None:
-    """HTTP-cut transport. Unreached until platform deploys (no base URL in same-process)."""
+    """HTTP-cut transport (armed when PLATFORM_BASE_URL is configured)."""
     from tollms.services.gateway.api_logs import ApiLogEntry
 
     row: dict[str, Any] = dict(entry.__dict__) if not isinstance(entry, dict) else dict(entry)

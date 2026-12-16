@@ -203,7 +203,9 @@ test.describe("api keys status + analytics seams", () => {
     await expect(page.getByTestId("key-details-panel")).toBeVisible({ timeout: 20000 });
     await expect(page.getByTestId("key-tab-analytics")).toBeVisible();
     // Wait for the first analytics fetch (empty or not, the query must have run).
-    await expect(page.getByTestId("key-analytics").or(page.getByTestId("key-analytics-empty"))).toBeVisible({ timeout: 45000 });
+    // key-analytics-empty nests INSIDE the key-analytics container, so
+    // assert the container (strict .or() would match both at once).
+    await expect(page.getByTestId("key-analytics")).toBeVisible({ timeout: 45000 });
     const before = hits;
     expect(before).toBeGreaterThan(0);
     await page.getByTestId("key-range-refresh").click();

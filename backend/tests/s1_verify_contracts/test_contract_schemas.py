@@ -21,12 +21,7 @@ from tollms.api.conversations.schemas import CompactResponse
 from tollms.api.evals.internal import GuardrailVerdict
 from tollms.api.keys.internal import CredentialMintOut, CredentialResolveOut
 from tollms.api.keys.schemas import CredentialRedeemOut
-from tollms.api.providers.internal import ProviderEntryOut
-from tollms.api.repository.internal import (
-    ModelEntryResponse,
-    ModelListResponse,
-    PricingSnapshotResponse,
-)
+from tollms.api.repository.internal import ModelListResponse
 from tollms.api.request_logs.internal import (
     LedgerAppendRequest,
     PromptLogAppendRequest,
@@ -242,11 +237,25 @@ def test_schema_required_covered_by_live_models():
         "unified_provider_request.schema.json": set(UnifiedProviderRequest.model_fields),
         "provider_response.schema.json": set(ProviderResponseBody.model_fields),
         "key_context.schema.json": {f.name for f in dataclasses.fields(KeyContext)},
-        "model_entry.schema.json": set(ModelEntryResponse.model_fields),
-        "model_entry_post.schema.json": set(ModelEntryResponse.model_fields) | {
-            "model_row_id", "owner_scope", "pricing", "supports_prompt_caching",
+        "model_entry.schema.json": {
+            "model_id", "name", "input_price", "output_price", "priced",
+            "provider_id", "model_row_id", "owner_scope", "provider_type",
+            "primary_endpoint", "supported_endpoints", "cache_read_price",
+            "cache_write_price", "context_window", "max_output_tokens",
+            "repository_model_key", "pricing_pin", "capabilities",
         },
-        "pricing_snapshot.schema.json": set(PricingSnapshotResponse.model_fields),
+        "model_entry_post.schema.json": {
+            "model_id", "name", "input_price", "output_price", "priced",
+            "provider_id", "model_row_id", "owner_scope", "provider_type",
+            "primary_endpoint", "supported_endpoints", "cache_read_price",
+            "cache_write_price", "context_window", "max_output_tokens",
+            "repository_model_key", "pricing_pin", "capabilities",
+            "pricing", "supports_prompt_caching",
+        },
+        "pricing_snapshot.schema.json": {
+            "input", "output", "cache_read", "cache_write", "reasoning",
+            "pricing_pin", "priced",
+        },
         "spend_snapshot.schema.json": set(SpendSnapshotOut.model_fields),
         "probe.schema.json": set(ProbeRequest.model_fields),
         "credential_mint.schema.json": set(CredentialMintOut.model_fields),
@@ -256,7 +265,9 @@ def test_schema_required_covered_by_live_models():
         "budget_settlement.schema.json": set(BudgetSettlementIn.model_fields),
         "budget_refund.schema.json": set(BudgetRefundIn.model_fields),
         "pool_check.schema.json": set(PoolCheckIn.model_fields),
-        "provider_entry.schema.json": set(ProviderEntryOut.model_fields),
+        # Phase 1 removed GET /provider-entry + ProviderEntryOut; the
+        # versioned fixture stays the contract golden for the removed shape.
+        "provider_entry.schema.json": set(_fixture("provider_entry.valid.json")),
         "summarize.schema.json": set(CompactResponse.model_fields),
         "model_list.schema.json": set(ModelListResponse.model_fields),
         "prompt_log_append.schema.json": set(PromptLogAppendRequest.model_fields),

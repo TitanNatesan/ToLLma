@@ -238,6 +238,20 @@ test("shortcuts overlay exposes every registered command", async ({ page }) => {
   await apiLoginAs(page, "shortcut-all");
   await page.goto("/settings");
   await page.waitForLoadState("networkidle");
+  // Wait for hydration (global key listener lives in AppShell), matching the
+  // sibling Ctrl+/ test: an immediate keypress can be lost before React attaches.
+  await expect(page.getByTestId("profile-name")).toBeVisible({ timeout: 30000 });
+  await page.waitForFunction(
+    () => {
+      const el = document.querySelector('[data-testid="profile-name"]');
+      return !!el && Object.keys(el).some(
+        (k) => k.startsWith("__reactProps$") || k.startsWith("__reactFiber$"),
+      );
+    },
+    undefined,
+    { timeout: 30000 },
+  );
+  await page.waitForTimeout(500);
   await page.keyboard.press("Control+/");
   for (const id of [
     "new_chat",

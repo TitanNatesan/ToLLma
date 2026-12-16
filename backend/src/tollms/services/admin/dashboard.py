@@ -15,7 +15,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.models.message import Message, Role
+from tollms.models.accounting import UsageLedger
 from tollms.services.admin import AdminWindow
 from tollms.services.admin import cache as cache_service
 from tollms.services.admin import errors as errors_service
@@ -26,7 +26,6 @@ from tollms.services.admin import usage as usage_service
 
 logger = logging.getLogger(__name__)
 
-_ASSISTANT = [Message.role == Role.ASSISTANT, Message.is_deleted.is_(False)]
 
 
 def _kpi(value: Any, previous: Any) -> dict[str, Any]:
@@ -42,14 +41,13 @@ def _previous_totals(db: Session, window: AdminWindow) -> dict[str, Any]:
     """Requests/tokens/cost/active users for the preceding window (one query)."""
     row = db.execute(
         select(
-            func.count(Message.id),
-            func.coalesce(func.sum(Message.total_tokens), 0),
-            func.coalesce(func.sum(Message.total_cost), 0),
-            func.count(func.distinct(Message.user_id)),
+            func.count(UsageLedger.id),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.total_cost), 0),
+            func.count(func.distinct(UsageLedger.user_id)),
         ).where(
-            *_ASSISTANT,
-            Message.created_at >= window.prev_start,
-            Message.created_at < window.prev_end,
+            UsageLedger.created_at >= window.prev_start,
+            UsageLedger.created_at < window.prev_end,
         )
     ).one()
     return {

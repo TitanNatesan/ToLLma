@@ -246,6 +246,9 @@ class KbIngestJob(TimestampedModel):
     )
     stage: Mapped[str] = mapped_column(Text, default=JOB_QUEUED, nullable=False)
     attempt: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
 

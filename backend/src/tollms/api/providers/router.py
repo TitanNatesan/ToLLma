@@ -10,6 +10,7 @@ from tollms.core.deps import get_db
 from tollms.core.security import require_active_user
 from tollms.models.user import User
 from tollms.api.providers import service
+from tollms.api import rate_limits
 from tollms.api.providers.schemas import (
     ProviderReliabilityRead,
     ProviderSecurityRead,
@@ -47,7 +48,7 @@ def _read(p) -> ProviderRead:
 
 
 @router.post("", response_model=ProviderRead, status_code=201)
-def create(data: ProviderCreate, db: Session = Depends(get_db), user: User = Depends(require_active_user)) -> ProviderRead:
+def create(data: ProviderCreate, db: Session = Depends(get_db), user: User = Depends(require_active_user), _: None = Depends(rate_limits.high_risk("providers:create"))) -> ProviderRead:
     return _read(service.create_provider(db, data, user.id))
 
 
@@ -62,18 +63,19 @@ def get(provider_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depe
 
 
 @router.patch("/{provider_id}", response_model=ProviderRead)
-def update(provider_id: uuid.UUID, data: ProviderUpdate, db: Session = Depends(get_db), user: User = Depends(require_active_user)) -> ProviderRead:
+def update(provider_id: uuid.UUID, data: ProviderUpdate, db: Session = Depends(get_db), user: User = Depends(require_active_user), _: None = Depends(rate_limits.high_risk("providers:update"))) -> ProviderRead:
     return _read(service.update_provider(db, provider_id, data, user.id, personal_only=True))
 
 
 @router.delete("/{provider_id}", status_code=204)
-def delete(provider_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(require_active_user)) -> None:
+def delete(provider_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(require_active_user), _: None = Depends(rate_limits.high_risk("providers:delete"))) -> None:
     service.delete_provider(db, provider_id, user.id, personal_only=True)
 
 
 @router.post("/draft-validate", response_model=DraftValidationResult)
 async def draft_validate(
-    data: DraftValidate, db: Session = Depends(get_db), user: User = Depends(require_active_user)
+    data: DraftValidate, db: Session = Depends(get_db), user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("providers:validate")),
 ) -> DraftValidationResult:
     """Validate credentials without persisting anything (wizard step 3)."""
     # Audit carries user + provider type only — never credentials, tokens or keys.
@@ -102,7 +104,7 @@ async def draft_validate(
 
 
 @router.post("/register", response_model=RegisterResult, status_code=201)
-def register(data: ProviderRegister, db: Session = Depends(get_db), user: User = Depends(require_active_user)) -> RegisterResult:
+def register(data: ProviderRegister, db: Session = Depends(get_db), user: User = Depends(require_active_user), _: None = Depends(rate_limits.high_risk("providers:create"))) -> RegisterResult:
     """Atomic wizard registration (step 5): provider + selected models or nothing."""
     provider, models, match_stats = service.register_provider(db, data, user.id)
     return RegisterResult(
@@ -111,13 +113,13 @@ def register(data: ProviderRegister, db: Session = Depends(get_db), user: User =
 
 
 @router.post("/{provider_id}/validate", response_model=ValidationResult)
-async def validate(provider_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(require_active_user)) -> ValidationResult:
+async def validate(provider_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(require_active_user), _: None = Depends(rate_limits.high_risk("providers:validate"))) -> ValidationResult:
     valid, message, latency = await service.validate_provider(db, provider_id, user_id=user.id)
     return ValidationResult(valid=valid, message=message, latency_ms=latency)
 
 
 @router.post("/{provider_id}/discover", response_model=DiscoveryResult)
-async def discover(provider_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(require_active_user)) -> DiscoveryResult:
+async def discover(provider_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(require_active_user), _: None = Depends(rate_limits.high_risk("providers:validate"))) -> DiscoveryResult:
     return await service.discover_provider_models(db, provider_id, user_id=user.id)
 
 

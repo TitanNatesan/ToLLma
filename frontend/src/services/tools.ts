@@ -6,8 +6,7 @@
  * MCP discovery. Authz is server-owned (404-oracle); never gate on roles.
  */
 
-import { ApiError, apiRequest, apiUrl } from "@/services/api";
-import { getAccessToken } from "@/store/auth";
+import { ApiError, apiFetch, apiRequest } from "@/services/api";
 
 export const TOOLS_BASE = "/api/v1/tools";
 export const MCP_BASE = "/api/v1/mcp-servers";
@@ -22,6 +21,8 @@ export interface Tool {
   risk: string;
   approval_required: boolean;
   has_credential: boolean;
+  /** Stored HTTP endpoint URL (null/absent for MCP tools). */
+  endpoint?: string | null;
   mcp_server_id: string | null;
   owner_org_id: string | null;
   created_at: string;
@@ -36,6 +37,8 @@ export interface ToolCreateInput {
   max_concurrency?: number;
   risk?: "low" | "high";
   approval_required?: boolean;
+  /** Stored HTTP endpoint URL (omit for MCP tools). */
+  endpoint?: string | null;
   mcp_server_id?: string | null;
   owner_org_id?: string | null;
 }
@@ -46,6 +49,8 @@ export interface ToolUpdateInput {
   max_concurrency?: number;
   risk?: "low" | "high";
   approval_required?: boolean;
+  /** Stored HTTP endpoint URL; null clears it (HTTP tools only). */
+  endpoint?: string | null;
 }
 
 export interface ToolInvocation {
@@ -113,20 +118,7 @@ function pageQuery(params: Record<string, string | number | boolean | null | und
 }
 
 async function listPaged<T>(path: string): Promise<{ items: T[]; nextCursor: string | null }> {
-  const headers = new Headers();
-  const token = getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(apiUrl(path), { cache: "no-store", credentials: "include", headers });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let data: unknown = body;
-    try {
-      data = JSON.parse(body);
-    } catch {
-      /* not JSON */
-    }
-    throw new ApiError(res.status, res.statusText, data, `GET ${path} -> ${res.status}`);
-  }
+  const res = await apiFetch(path);
   const payload: unknown = await res.json().catch(() => []);
   const items = Array.isArray(payload) ? (payload as T[]) : [];
   return { items, nextCursor: res.headers.get("X-Next-Cursor") };

@@ -31,6 +31,11 @@ from tollms.core.exceptions import (
 from tollms.models.embedding_models import ACTIVE, EmbeddingModel
 from tollms.models.kb import KnowledgeBase
 from tollms.services.embedding_mappings.mapping import collection_name_for
+from tollms.services.embeddings import executor as embedding_executor
+from tollms.services.embeddings.errors import (
+    EmbeddingDimensionError,
+    EmbeddingModelUnavailableError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -206,9 +211,19 @@ async def switch_model(db: Session, data: SwitchIn, *,
     await client.admin_switch(embd_model_id,
                               revision=data.revision or entry.get("revision"))
     live = _active_view(await client.get_status())
-    probe = await client.embed_texts(embd_model_id, ["ok"], kind="query")
-    vectors = probe.get("embeddings") if isinstance(probe, dict) else None
-    live_dims = len(vectors[0])  # client already validated the shape
+    from types import SimpleNamespace
+
+    probe_model = SimpleNamespace(
+        provider="local", model_key=registry_key,
+        deployment_ref=embd_model_id, dimensions=live["dimensions"],
+        status="active", modalities=["text"], query_prefix="",
+        doc_prefix="", normalize=True, max_batch=None, max_input_chars=None)
+    try:
+        vectors = await embedding_executor.embed_texts(
+            db, probe_model, ["ok"], kind="query", client=client)
+    except (EmbeddingDimensionError, EmbeddingModelUnavailableError):
+        raise ServiceUnavailableError("embedding service unavailable") from None
+    live_dims = len(vectors[0])
     if live_dims != live["dimensions"]:
         raise ServiceUnavailableError("embedding service unavailable")
 

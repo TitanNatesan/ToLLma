@@ -22,7 +22,7 @@
 
 1. Recursion guard: `ctx.skip_guardrails` immediate allow.
 2. Deterministic scans always run (cheap, sync): `scan_secrets`, `scan_pii`, `scan_prompt_injection`, `scan_unsafe_output`, and `scan_tool_action` (action corpus only: user content + tool invocation names/inputs; capability definitions do not trigger tool_action); structure findings (`validate_structure` / JSON schema for structured-output policies). Category selection narrows findings when policy selects categories.
-3. Non-LLM evaluator configs run with policy timeout (`evaluator_timeout_ms`, default 5000): `laya` (HTTP), `openai_moderation`, `jev`; category isolation drops out-of-scope matches (rule-less policy keeps match-all). An evaluator failure logs and follows `failure_action` (`allow` → degrade; `block` → positive/block with `failure_kind` recorded).
+3. Non-LLM evaluator configs run with **timeout precedence: per-evaluator config > policy `evaluator_timeout_ms` (default 5000) > Laya `LAYA_TIMEOUT_MS`/default**: `laya` (HTTP), `openai_moderation`, `jev`; category isolation drops out-of-scope matches (rule-less policy keeps match-all). An evaluator failure logs and follows `failure_action` (`allow` → degrade; `block` → positive/block with `failure_kind` recorded).
 4. Optional LLM escalation when a policy requires operation `escalate` or combined confidence below threshold; uses `llm.py` provider/model with caller visibility checks, decrypted credentials in memory; recursion guarded.
 5. Verdict: worst level wins (`allow` < `warn` < `block`), confidence min; categories deduped; reasons redacted/capped; `effective_action` floors per enforcement: `monitor` = log-only, `warn` = warned, `block` = blocked; deterministic positive + enforcement decides floor.
 
@@ -36,16 +36,16 @@
 
 ## Remote evaluators
 
-- **Laya**: `laya.py` calls Laya `/evaluate` with `LAYA_URL`/`LAYA_TIMEOUT_MS` (default 5000ms; explicit config overrides may be used by evaluator config), health cached 30s with semaphore limiting; response mapping categories/verdict/confidence/reason; unknown/invalid structure treated as unevaluated, failure never becomes allow silently (policy failure_action decides).
-- **OpenAI moderation**: credentials validation and evaluate call to moderation endpoint, category mapping with policy thresholds.
-- **JEV**: configured endpoint validation (SSRF/looks-like-blocked-host guard) and evaluation call.
-- **LLM judge**: provider/model resolution scoped to caller-visible providers/models, credentials decrypted in memory, prompt template parse to verdict JSON, timeouts/parse failures degrade per failure_action; `llm_user_id` passed for visibility.
+- **Laya**: `laya.py` calls Laya `/evaluate` with `LAYA_URL`/`LAYA_TIMEOUT_MS` (default 5000ms; timeout precedence per-evaluator > policy > setting/default), health cached 30s with semaphore limiting; response mapping categories/verdict/confidence/reason; unknown/invalid structure treated as unevaluated, failure never becomes allow silently (policy failure_action decides). Laya `/ready` is real readiness (200 loaded+warmed, 503 unloaded/failed); `/health` also 503 when unloaded.
+- **OpenAI moderation**: credentials validation and evaluate call to moderation endpoint, category mapping with policy thresholds; encrypted evaluator credentials.
+- **JEV**: configured endpoint validation with numeric/DNS SSRF checks blocking localhost/private/reserved before attaching bearer API key (no auth leak); NAT64 well-known prefix `64:ff9b::/96` and IPv4-mapped IPv6 addresses are unwrapped and validated by embedded IPv4 (public allowed; private/loopback/link-local/CGNAT/metadata rejected); evaluation call.
+- **LLM judge**: provider/model resolution scoped to caller-visible providers/models, credentials decrypted in memory, prompt template requires strict one-line verdict JSON; invalid/unparseable/non-object/missing-or-invalid verdict/confidence out of range raises `GuardrailEvaluationError` so the orchestrator's `failure_action` (allow fallback vs fail-closed block) and `failure_kind` decide — never a fabricated allow verdict; `llm_user_id` passed for visibility.
 
 ## Gateway integration and API
 
-- Python gateway `_shared`/`generation` call `check_pre_sync` before rows/provider I/O and `record_post_sync` on terminal/cancel paths; streaming limitation documented (post cannot withhold).
-- Rust edge runs deterministic scans natively (`guardrails.rs`) and calls platform `POST /internal/v1/guardrail-eval` for policies; local `PolicySource::policies()` is staged empty, so remote seam is the live path. Remote failures remain fail-open unless an applied blocking pre policy demands block.
-- Management API `/api/v1/guardrails`: CRUD policies, templates list/from-template, clone, enable/disable, test, triggers list/detail, effective summary, evaluators list/create/update/revalidate/delete, health/laya, credentials/validate. Org policy writes require appropriate org permissions; policy/trigger reads scope-pinned 404-oracle.
+- Platform in-app chat/streaming/media paths (`api/gateway`, `api/public_gateway`, `services/generation`) call `check_pre_sync` before rows/provider I/O and `record_post_sync` on terminal/cancel paths; streaming limitation documented (post cannot withhold). Agent runs apply guardrail bindings.
+- Rust edge runs deterministic scans natively (`guardrails.rs`) and calls platform `POST /internal/v1/guardrail-eval` for policies; local `PolicySource::policies()` is staged empty, so remote seam is the live path. Remote failures remain fail-open unless an applied blocking pre policy demands block. The Rust public LLM chat edge and platform public media API edge invoke guardrails through separate pipelines (Rust remote seam vs Python in-process/sync bridge with shared policy resolution); policy/guardrail parity across the two public edges is a tracked dual-edge drift risk (`../../architecture/TOLLMA_SERVICE_CONNECTION_ARCHITECTURE.md` §14.1).
+- Management API `/api/v1/guardrails`: CRUD policies, templates list/from-template, clone, enable/disable, test, triggers list/detail, effective summary, evaluators list/create/update/revalidate/delete, health/laya, credentials/validate. Org policy writes require org root/appropriate org permissions with org audit events; policy/trigger reads scope-pinned 404-oracle.
 
 ## Tests
 
@@ -56,6 +56,6 @@ Backend: guardrail engine tests (`test_guardrails_engines.py`, deterministic sca
 - Streaming post-policy blocks cannot withhold already-delivered output; they are recorded/notified as blocked audit only.
 - Guardrail outage can silently disable safety for `failure_action=allow` policies (fail-open availability trade-off; warnings logged, no alert metric configured).
 - Laya held-out accuracy is modest (~0.76 upstream reported); validate policies before blocking production traffic.
-- Rust local policy resolution is staged (`policies()` empty); live policies go through remote seam, so local deterministic scans alone do not enforce configured platform policies on Rust edge until resolution is wired.
+- Rust local policy resolution is staged (`policies()` empty); live configured policies go through the remote seam. JEV/OpenAI moderation/Laya live external calls are credential/config-gated and not live-exercised in local docs.
 - Excerpts/metadata persist per retention; no full content recovery from triggers.
 - Organization mandatory-wins overrides allow verdicts; team-scoped guardrails are intentionally unsupported.

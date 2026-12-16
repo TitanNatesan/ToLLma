@@ -24,7 +24,7 @@ def find_model_entry(
 ) -> Any | None:
     """Repository intelligence for one model (per-token prices, pin, flags).
 
-    SEAM: ``GET /internal/v1/model-entry`` (§9; miss ⇒ gateway uses
+    SEAM: ``POST /internal/v1/model-entry`` (§9; miss ⇒ gateway uses
     registered-model prices with pin ``registered-model``, never blocks — §9).
     Same-process fallback below is today's ``find_for_model`` verbatim.
     """
@@ -38,7 +38,7 @@ def find_model_entry(
 def _http_model_entry(
     provider_type: str, model_label: str, *, deadline_ms: int | None = None,
 ) -> Any | None:
-    """HTTP-cut transport. Unreached until workspace deploys (no base URL in same-process)."""
+    """HTTP-cut transport (armed when WORKSPACE_BASE_URL is configured)."""
     from types import SimpleNamespace
 
     body = run_blocking(
@@ -165,7 +165,7 @@ def _http_append(
     target: str, row: dict[str, Any], entry: Any, *, deadline_ms: int | None = None,
     idempotency_key: str | None = None,
 ) -> None:
-    """HTTP-cut transport. Unreached until workspace deploys (no base URL in same-process)."""
+    """HTTP-cut transport (armed when WORKSPACE_BASE_URL is configured)."""
     request_id = getattr(entry, "request_id", None) or str(
         getattr(entry, "message_id", "") or getattr(entry, "conversation_id", "")
     )
@@ -210,7 +210,7 @@ def guardrail_post(db: Any, *args: Any, deadline_ms: int | None = None, **kwargs
 def _http_guardrail(
     stage: str, *args: Any, deadline_ms: int | None = None, **kwargs: Any,
 ) -> Any:
-    """HTTP-cut transport. Unreached until workspace deploys (no base URL in same-process)."""
+    """HTTP-cut transport (armed when WORKSPACE_BASE_URL is configured)."""
     payload = {"stage": stage}
     for key in (
         "text", "action_text", "user_id", "org_id", "provider_id", "model_id",
@@ -230,14 +230,14 @@ def _http_guardrail(
     return body.get("action", "allowed")
 
 
-def enqueue_promptlog(db: Any, **kwargs: Any) -> str | None:
+def enqueue_promptlog(db: Any, **kwargs: Any) -> str:
     """Immutable prompt-log ledger write (fail-open, never content-logging).
 
     SEAM: ``POST /internal/v1/prompt-log-append`` (adopt on
     ``(request_id, generation_id)``; policy-disabled stores nothing).
-    Same-process runs the prompt-log seam in-process (adopt + capture
-    engine, committed by the seam); the verbatim
-    ``queue.enqueue_post`` engine stays as the fallback (fail-open).
+    Same-process runs the prompt-log seam in-process synchronously (adopt +
+    capture engine, committed by the seam). Fail-open: a seam failure logs
+    and returns ``skipped`` — there is no in-memory queue fallback.
     CUTOVER-only: ignores WORKSPACE_BASE_URL even when set — a startup
     warning is logged when the URL is set so the silent-ignore is visible.
     """
@@ -245,21 +245,11 @@ def enqueue_promptlog(db: Any, **kwargs: Any) -> str | None:
         from tollms.services.ledger.seams import prompt_log_append
 
         _, _, stored = prompt_log_append(db, payload=dict(kwargs))
-        if stored:
-            return "stored"
-        return "skipped"
+        return "stored" if stored else "skipped"
     except Exception:
         logger.warning(
-            "workspace enqueue_promptlog: prompt-log-append seam failed, queue fallback",
-            exc_info=True,
-        )
-    try:
-        from tollms.services.prompt_logging import queue as promptlog_queue
-
-        return promptlog_queue.enqueue_post(db, **kwargs)
-    except Exception:
-        logger.warning(
-            "workspace enqueue_promptlog: queue fallback failed (fail-open)",
+            "workspace enqueue_promptlog: prompt-log-append seam failed "
+            "(fail-open)",
             exc_info=True,
         )
         return "skipped"

@@ -7,9 +7,8 @@ from decimal import Decimal
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from tollms.models.api_key import ApiRequestLog
+from tollms.models.accounting import UsageLedger
 from tollms.models.guardrail import GuardrailTrigger
-from tollms.models.request_log import RequestLog
 from tests.test_prompt_logging import _assign, _invite, _me, _mk_key, _org, _other, _set
 
 ORG = "/api/v1/orgs"
@@ -22,26 +21,35 @@ def _seed_member_traffic(db: Session, oid: str, member_id: str, key_id: str) -> 
     t10 = day_start + timedelta(hours=10)
     t11 = day_start + timedelta(hours=11)
     t12 = day_start + timedelta(hours=12)
-    db.add(RequestLog(user_id=uuid.UUID(member_id), org_id=uuid.UUID(oid),
-                      api_key_id=uuid.UUID(key_id), total_tokens=100,
-                      prompt_tokens=60, completion_tokens=40,
-                      cache_read_tokens=10, cache_write_tokens=5,
-                      total_cost=Decimal("0.5"), status="success",
-                      created_at=t10))
-    db.add(RequestLog(user_id=uuid.UUID(member_id), org_id=uuid.UUID(oid),
-                      api_key_id=None, total_tokens=50,
-                      prompt_tokens=30, completion_tokens=20,
-                      total_cost=Decimal("0.1"), status="failed",
-                      created_at=t11))
-    db.add(ApiRequestLog(request_id=f"ma-{uuid.uuid4().hex[:8]}",
-                         user_id=uuid.UUID(member_id), org_id=uuid.UUID(oid),
-                         api_key_id=uuid.UUID(key_id), endpoint="chat_completions",
-                         status="success", model="mock", provider="mockprov",
-                         input_tokens=20, output_tokens=10, total_tokens=30,
-                         cost=Decimal("0.25"), created_at=t12))
+    # Phase 3+: org member analytics reads the canonical usage_ledger
+    # (organization_id scope; personal rows carry NULL org and never leak).
+    db.add(UsageLedger(request_id=f"ma-chat-{uuid.uuid4().hex[:8]}",
+                       source="internal_chat", endpoint="chat",
+                       user_id=uuid.UUID(member_id), organization_id=uuid.UUID(oid),
+                       api_key_id=uuid.UUID(key_id), total_tokens=100,
+                       prompt_tokens=60, completion_tokens=40,
+                       cache_read_tokens=10, cache_write_tokens=5,
+                       total_cost=Decimal("0.5"), status="success",
+                       created_at=t10))
+    db.add(UsageLedger(request_id=f"ma-fail-{uuid.uuid4().hex[:8]}",
+                       source="internal_chat", endpoint="chat",
+                       user_id=uuid.UUID(member_id), organization_id=uuid.UUID(oid),
+                       api_key_id=None, total_tokens=50,
+                       prompt_tokens=30, completion_tokens=20,
+                       total_cost=Decimal("0.1"), status="failed",
+                       created_at=t11))
+    db.add(UsageLedger(request_id=f"ma-{uuid.uuid4().hex[:8]}",
+                       source="public",
+                       user_id=uuid.UUID(member_id), organization_id=uuid.UUID(oid),
+                       api_key_id=uuid.UUID(key_id), endpoint="chat_completions",
+                       status="success", model_label="mock", provider_label="mockprov",
+                       prompt_tokens=20, completion_tokens=10, total_tokens=30,
+                       total_cost=Decimal("0.25"), created_at=t12))
     # Personal-key traffic must not leak in.
-    db.add(RequestLog(user_id=uuid.UUID(member_id), org_id=None,
-                      total_tokens=999, total_cost=Decimal("9"), status="success"))
+    db.add(UsageLedger(request_id=f"ma-personal-{uuid.uuid4().hex[:8]}",
+                       source="internal_chat", endpoint="chat",
+                       user_id=uuid.UUID(member_id), organization_id=None,
+                       total_tokens=999, total_cost=Decimal("9"), status="success"))
     db.commit()
 
 
@@ -86,8 +94,10 @@ def test_member_analytics_personal_and_others_excluded(
     other_client = _other(f"ma-{uuid.uuid4().hex[:8]}@tollma.ai")
     _invite(client, other_client, db, oid)
     other_id = _me(other_client)["id"]
-    db.add(RequestLog(user_id=uuid.UUID(other_id), org_id=uuid.UUID(oid),
-                      total_tokens=500, total_cost=Decimal("5"), status="success"))
+    db.add(UsageLedger(request_id=f"ma-other-{uuid.uuid4().hex[:8]}",
+                       source="internal_chat", endpoint="chat",
+                       user_id=uuid.UUID(other_id), organization_id=uuid.UUID(oid),
+                       total_tokens=500, total_cost=Decimal("5"), status="success"))
     db.commit()
     body = client.get(f"{ORG}/{oid}/members/{member_id}/analytics").json()
     assert body["requests"] == 3  # other's 500-token row not counted
@@ -162,9 +172,11 @@ def test_member_by_key_excludes_personal_key_rows(
     oid, member_id, _, key = _setup(client, db, user_factory)
     personal = _mk_pl_key(db, uuid.UUID(member_id))  # org_id None
     db.commit()
-    db.add(RequestLog(user_id=uuid.UUID(member_id), org_id=uuid.UUID(oid),
-                      api_key_id=personal.id, total_tokens=77,
-                      total_cost=Decimal("0.7"), status="success"))
+    db.add(UsageLedger(request_id=f"ma-personal-key-{uuid.uuid4().hex[:8]}",
+                       source="internal_chat", endpoint="chat",
+                       user_id=uuid.UUID(member_id), organization_id=uuid.UUID(oid),
+                       api_key_id=personal.id, total_tokens=77,
+                       total_cost=Decimal("0.7"), status="success"))
     db.commit()
     body = client.get(f"{ORG}/{oid}/members/{member_id}/analytics").json()
     key_ids = {row["key_id"] for row in body["by_key"]}

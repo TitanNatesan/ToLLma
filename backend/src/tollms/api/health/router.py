@@ -57,6 +57,7 @@ def _expected_heads() -> frozenset[str] | None:
     return frozenset(revisions - downs)
 
 
+@router.get("/health/live")
 @router.get("/health")
 def liveness() -> dict[str, str]:
     return {"status": "ok"}

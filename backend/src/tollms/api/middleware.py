@@ -1,22 +1,13 @@
-"""Shared HTTP entrypoint middleware (PY-06).
+"""Shared HTTP entrypoint middleware.
 
 Single home for the ``csrf_protection`` + ``security_headers`` + ``access_log``
-middleware and the
-``admin_actor`` helper previously duplicated across ``tollms.main``,
-``apps.platform_app.main`` and ``apps.gateway_app.main``.
-
-Per-app divergences are preserved via parameters — not unified away:
-
-- gateway ``Permissions-Policy`` omits the trailing ``geolocation=()`` and its
-  HSTS value spells ``includeSubdomains`` (lowercase ``d``);
-- gateway ``access_log`` neither tracks ``admin_activity`` nor emits
-  ``admin.read`` events (``emit_admin_events=False``).
+middleware and the ``admin_actor`` helper used by the platform-workspace app.
 
 Registration order is the caller's responsibility: call
 :func:`add_csrf_protection` first, then :func:`add_security_headers` before
-:func:`add_access_log` (as the original ``@app.middleware`` blocks did — last
-registered runs outermost). CSRF runs innermost so its 403 denies still
-pass through the security headers and the access log on the way out.
+:func:`add_access_log` (last registered runs outermost). CSRF runs innermost
+so its 403 denies still pass through the security headers and the access log
+on the way out.
 """
 
 import logging
@@ -29,9 +20,7 @@ from tollms.core.config import effective_allowed_origins, get_settings, normaliz
 from tollms.core.security import ACCESS_COOKIE, REFRESH_COOKIE, decode_token
 
 DEFAULT_PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=()"
-GATEWAY_PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation()"
 DEFAULT_HSTS_VALUE = "max-age=31536000; includeSubDomains"
-GATEWAY_HSTS_VALUE = "max-age=31536000; includeSubdomains"
 
 
 def admin_actor(request: Request) -> str:
@@ -79,39 +68,17 @@ def add_security_headers(
     return security_headers
 
 
-def add_access_log(app: FastAPI, *, logger: logging.Logger, emit_admin_events: bool = True):
+def add_access_log(app: FastAPI, *, logger: logging.Logger):
     """Register the shared ``access_log`` HTTP middleware on *app*.
 
-    ``emit_admin_events=True`` (monolith + platform) tracks
-    ``admin_activity`` and emits ``admin.read`` observability events for
-    ``/api/admin`` reads. The gateway passes ``False`` and keeps its
-    lighter log-only shape.
+    Tracks ``admin_activity`` and emits ``admin.read`` observability events
+    for ``/api/admin`` reads.
     """
-    if not emit_admin_events:
-
-        @app.middleware("http")
-        async def access_log(request: Request, call_next):
-            request_id = uuid.uuid4().hex[:8]
-            start = time.monotonic()
-            try:
-                response = await call_next(request)
-                logger.info(
-                    "%s %s %s -> %s %.0fms",
-                    request_id, request.method, request.url.path,
-                    response.status_code, (time.monotonic() - start) * 1000,
-                )
-                return response
-            except Exception:
-                logger.exception("%s %s %s failed", request_id, request.method, request.url.path)
-                raise
-
-        return access_log
-
     from tollms.services.admin import activity as admin_activity
     from tollms.services.observability.events import emit as emit_event
 
     @app.middleware("http")
-    async def access_log(request: Request, call_next):  # noqa: F811
+    async def access_log(request: Request, call_next):
         request_id = uuid.uuid4().hex[:8]
         start = time.monotonic()
         admin_activity.request_started()

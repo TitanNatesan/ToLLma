@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from tollms.core.exceptions import NotFoundError
 from tollms.models.organization import Membership, MembershipState, Organization
 from tollms.services.orgs import guards
 from tollms.services.orgs.audit import audit as _audit
@@ -46,6 +47,26 @@ def require_org_perm(
 ) -> set[str]:
     """404 unless `code` (plus its prereq-ladder read) is held."""
     return guards.require_perm(db, org, mem, user_id, code)
+
+
+def require_org_root(
+    db: Session, org_id: uuid.UUID, user_id: uuid.UUID, *,
+    not_found: str | None = None,
+) -> Membership:
+    """ACTIVE membership with organization-root authority (least privilege).
+
+    Non-root members and strangers get the same 404 oracle so callers cannot
+    use a high-risk mutation endpoint to probe org membership.
+    """
+    try:
+        _org, mem = require_org_member(db, org_id, user_id)
+    except NotFoundError:
+        if not_found is not None:
+            raise NotFoundError(not_found) from None
+        raise
+    if not mem.is_root:
+        raise NotFoundError(not_found or guards.ORG_NOT_FOUND)
+    return mem
 
 
 def list_active_org_ids(db: Session, user_id: uuid.UUID) -> set[uuid.UUID]:

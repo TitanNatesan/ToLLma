@@ -13,33 +13,16 @@ import uuid
 from sqlalchemy.orm import Session
 
 import tollms.api.kb.kbs as _kbs
+from tollms.services.kb import ingest_worker as _ingest_service
 from tollms.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
-from tollms.models.kb import (
-    DOC_PURGED,
-    JOB_DONE,
-    JOB_FAILED,
-    JOB_QUEUED,
-    JOB_STAGES,
-    JOB_TERMINAL,
-    KbDocument,
-    KbIngestJob,
-)
+from tollms.models.kb import JOB_STAGES, KbDocument, KbIngestJob
 
 logger = logging.getLogger(__name__)
 
-_STAGE_TO_DOC = {
-    JOB_QUEUED: "uploaded",
-    "upload": "uploaded",
-    "extract": "extracting",
-    "chunk": "chunking",
-    "embed": "embedding",
-    "index": "embedding",
-    JOB_DONE: "ready",
-    JOB_FAILED: "failed",
-}
+_STAGE_TO_DOC = _ingest_service._STAGE_TO_DOC
 
 
 def get_job(db: Session, job_id: uuid.UUID, user_id: uuid.UUID) -> dict:
@@ -68,16 +51,6 @@ def advance_job(
         doc = db.get(KbDocument, job.doc_id)
         if doc is None:
             raise NotFoundError("job not found")
-        _kbs.get_kb(db, doc.kb_id, user_id)
-    if job.stage in JOB_TERMINAL and stage != job.stage:
-        raise ValidationError(f"job is terminal ({job.stage})")
-    if stage != job.stage:
-        job.attempt += 1
-        job.stage = stage
-    job.error = error
-    doc = db.get(KbDocument, job.doc_id)
-    if doc is not None and doc.status != DOC_PURGED:
-        doc.status = _STAGE_TO_DOC[stage]
-        doc.error = error if stage == JOB_FAILED else None
-    db.commit()
-    return _kbs._read_job(job)
+        kb = _kbs.get_kb(db, doc.kb_id, user_id)
+        _kbs._require_kb_mutator(db, kb, user_id)
+    return _ingest_service.advance_job_record(db, job_id, stage, error=error)

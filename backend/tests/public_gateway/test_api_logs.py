@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from tollms.core.exceptions import NotFoundError
+from tollms.models.accounting import UsageLedger
 from tollms.models.api_key import ApiKey, ApiRequestLog
 from tollms.models.user import User
 from tollms.services.gateway.api_logs import (
@@ -215,18 +216,19 @@ def _seed_log(
     country: str = "US",
 ) -> None:
     db.add(
-        ApiRequestLog(
+        UsageLedger(
             request_id=f"req-{uuid.uuid4().hex[:12]}",
+            source="public",
             api_key_id=key_id,
             user_id=user_id,
-            provider="openai",
-            model=model,
+            provider_label="openai",
+            model_label=model,
             endpoint=endpoint,
             status=status,
             latency_ms=latency,
-            cost=Decimal(cost),
-            input_tokens=tokens // 2,
-            output_tokens=tokens - tokens // 2,
+            total_cost=Decimal(cost),
+            prompt_tokens=tokens // 2,
+            completion_tokens=tokens - tokens // 2,
             total_tokens=tokens,
             country=country,
             created_at=when,

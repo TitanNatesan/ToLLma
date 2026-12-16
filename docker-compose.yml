@@ -1,10 +1,8 @@
 # ToLLma compose stack (dev-grade; production cutover NOT AUTHORIZED).
 # IN-11 port map (all host ports loopback-bound 127.0.0.1; container ports fixed):
 #   3000  frontend (compose; day-to-day UI is host `next dev :3000`)
-#   8000  platform-workspace (sole holder since R-1 cutover; also the fixed
-#         container port — gateway-python-legacy host is 8103, gateway host is 8101)
+#   8000  platform-workspace (sole holder since R-1 cutover; fixed container port)
 #   8101  gateway (GATEWAY_PORT, Rust edge)   8102  provider-runtime (RUNTIME_PORT)
-#   8103  gateway-python-legacy fallback (GATEWAY_FALLBACK_PORT)
 #   8001  laya (fixed, loopback debugging affordance)   5432  postgres   6379  valkey
 # Internal-only (no host port): qdrant :6333, embd :8002, tei :80, ocr :8003.
 # IN-08 networks: `edge` (host-facing entrypoints) / `app-data` (postgres,
@@ -66,50 +64,11 @@ services:
       postgres: { condition: service_healthy }
     volumes: [ "./backend:/app", "./docs:/docs:ro" ]
 
-  gateway-python-legacy:
-    build: { context: ./backend, target: dev }  # IN-03: pin dev target (prod via --target prod)
-    container_name: tollms-gateway-python-legacy
-    env_file: [ .env ]  # IN-08: broad by design for now (same Settings surface as backend)
-    extra_hosts: [ "host.docker.internal:host-gateway" ]
-    restart: unless-stopped
-    stop_grace_period: 30s
-    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
-    ports: [ "127.0.0.1:${GATEWAY_FALLBACK_PORT:-8103}:8000" ]
-    command: [ "uvicorn", "apps.gateway_app.main:app", "--host", "0.0.0.0", "--port", "8000" ]
-    mem_limit: 4g
-    cpus: 2.0
-    environment:
-      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
-      PROVIDER_RUNTIME_BASE_URL: ${PROVIDER_RUNTIME_BASE_URL:-}
-      PLATFORM_BASE_URL: ${PLATFORM_BASE_URL:-}
-      WORKSPACE_BASE_URL: ${WORKSPACE_BASE_URL:-}
-    depends_on:
-      postgres: { condition: service_healthy }
-      valkey: { condition: service_healthy }
-      qdrant: { condition: service_started }
-      embd: { condition: service_started }
-      ocr: { condition: service_started }
-      migrate: { condition: service_completed_successfully }
-    volumes: [ "./backend:/app" ]
-    networks:
-      edge:
-        aliases: [ gateway-py ]
-      app-data: {}
-      ml: {}
-    healthcheck:
-      test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)\"" ]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-      start_period: 2s
-
   # LIVE Rust edge gateway (rust/gateway, production Dockerfile). Authoritative
-  # edge on host ${GATEWAY_PORT:-8101} (loopback-only); gateway-python-legacy
-  # remains as fallback on ${GATEWAY_FALLBACK_PORT:-8103}. Neither service
-  # carries a `profiles:` key, so a bare `up -d` starts both — do NOT add a
-  # profile gate without an orchestrator decision. Host 8101 never collides
-  # with the fallback (8103), provider-runtime (8102) or platform-workspace
-  # (8000). SERVICE_JWT_SECRET comes from .env
+  # edge on host ${GATEWAY_PORT:-8101} (loopback-only). No `profiles:` key, so
+  # a bare `up -d` starts it — do NOT add a profile gate without an
+  # orchestrator decision. Host 8101 never collides with provider-runtime
+  # (8102) or platform-workspace (8000). SERVICE_JWT_SECRET comes from .env
   # (shared env_file) and is required at boot (fail-closed; see
   # rust/gateway/src/main.rs).
   gateway:
@@ -136,9 +95,9 @@ services:
       VALKEY_HOST: valkey
       VALKEY_PORT: "6379"
     depends_on:
-      postgres: { condition: service_healthy }
+      # Boot readiness probes invoke (runtime), broker+catalog (platform) and
+      # Valkey PING; no direct Postgres/SQL or migration dependency.
       valkey: { condition: service_healthy }
-      migrate: { condition: service_completed_successfully }
       platform-workspace: { condition: service_healthy }
       provider-runtime: { condition: service_healthy }
     # The gateway image installs curl for this probe (rust/gateway/Dockerfile
@@ -171,20 +130,10 @@ services:
       PLATFORM_BASE_URL: ${PLATFORM_BASE_URL:-http://platform-workspace:8000}
       WORKSPACE_BASE_URL: ${WORKSPACE_BASE_URL:-}
     depends_on:
-      postgres: { condition: service_healthy }
+      # Valkey probe cache only; provider-runtime has no DB or sidecar clients.
       valkey: { condition: service_healthy }
-      qdrant: { condition: service_started }
-      embd: { condition: service_started }
-      ocr: { condition: service_started }
-      # Same schema gate as gateway-python-legacy/platform-workspace: this
-      # service must never boot against an unmigrated database.
-      migrate: { condition: service_completed_successfully }
     volumes: [ "./backend:/app" ]
-    networks:
-      edge:
-        aliases: [ runtime-py ]
-      app-data: {}
-      ml: {}
+    networks: [ edge, app-data ]
     healthcheck:
       test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)\"" ]
       interval: 10s
@@ -206,26 +155,29 @@ services:
     cpus: 2.0
     environment:
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-}
-      PROVIDER_RUNTIME_BASE_URL: ${PROVIDER_RUNTIME_BASE_URL:-}
-      # PLATFORM/WORKSPACE (shared PLATFORM_WORKSPACE_BASE_URL)
-      # intentionally UNSET here (DECOMP-SELF-001): platform-workspace hosts
-      # the platform + workspace routers in-process, so the clients use same-process
-      # fallbacks. Setting them to self would deadlock the single uvicorn
-      # worker (HTTP call into its own server loop → 50s ReadTimeout → 502
-      # on every generation). gateway-python-legacy/provider-runtime keep cross-process URLs.
+      # Canonical provider execution runs cross-process on provider-runtime.
+      PROVIDER_RUNTIME_BASE_URL: http://provider-runtime:8000
+      # Explicit empty overrides defeat shared .env env_file values
+      # (DECOMP-SELF-001): platform-workspace hosts the platform + workspace
+      # routers in-process, so the clients use same-process fallbacks. Setting
+      # them to self would deadlock the single uvicorn worker (HTTP call into
+      # its own server loop → 50s ReadTimeout → 502 on every generation).
+      PLATFORM_BASE_URL: ""
+      WORKSPACE_BASE_URL: ""
+      PLATFORM_WORKSPACE_BASE_URL: ""
     depends_on:
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
       qdrant: { condition: service_started }
       embd: { condition: service_started }
       ocr: { condition: service_started }
+      # Optional guardrail evaluator: ordering only, never health-gated (cold
+      # model load can take minutes without blocking platform health).
+      laya: { condition: service_started }
       migrate: { condition: service_completed_successfully }
+      provider-runtime: { condition: service_healthy }
     volumes: [ "./backend:/app", "./docs:/docs:ro" ]
-    networks:
-      edge:
-        aliases: [ platform-py ]
-      app-data: {}
-      ml: {}
+    networks: [ edge, app-data, ml ]
     healthcheck:
       test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)\"" ]
       interval: 10s
@@ -298,8 +250,7 @@ services:
       EMBD_TEXT_BACKEND: ${EMBD_TEXT_BACKEND:-auto}
       HF_TOKEN: ${HF_TOKEN:-}
     volumes: [ embd_model_cache:/models ]
-    # IF-02 gate scope: the 3 python dependents (gateway-python-legacy,
-    # provider-runtime, platform-workspace) order on
+    # IF-02 gate scope: the Python dependent (platform-workspace) orders on
     # service_started (process up ~= /health liveness), NOT on this probe.
     # /ready is 503 through the first model download + load, so a
     # service_healthy gate would wedge the whole stack behind it. This probe
@@ -458,10 +409,6 @@ services:
       # monolith backend deleted). Override via BACKEND_URL in .env to repoint SSR.
       BACKEND_URL: ${BACKEND_URL:-http://platform-workspace:8000}
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
-      # R-5 carve-out: stateless-only gateway origin (attachments, key/model
-      # pickers). Generation streaming stays on :8000 (see api.ts gatewayBase;
-      # default http://localhost:8103).
-      NEXT_PUBLIC_GATEWAY_URL: ${NEXT_PUBLIC_GATEWAY_URL:-http://localhost:8103}
       NEXT_PUBLIC_APP_NAME: ${NEXT_PUBLIC_APP_NAME:-ToLLma}
       NEXT_PUBLIC_APP_DESCRIPTION: ${NEXT_PUBLIC_APP_DESCRIPTION:-Toll to your Large Language Models & Agents}
     networks: [ edge ]  # IN-08: reaches only edge services (platform-workspace:8000)
@@ -482,7 +429,7 @@ services:
       # wget ships with node:22-alpine (busybox); / is the cheapest 200.
       # 60s start_period covers the first Turbopack compile. No dependents,
       # so this probe is informational only (never gates the stack).
-      test: [ "CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:3000/ || exit 1" ]
+      test: [ "CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:3000/ || exit 1" ]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -505,14 +452,3 @@ networks:
   edge: {}
   app-data: {}
   ml: {}
-
-# IN-09 fail-open observability wiring (OFF by default; no collector exists).
-# Nothing references this anchor yet — to opt a service in, merge it into that
-# service's `environment:` (all values empty = log-only, today's behavior).
-# JSON logs (json-file, 10m x3 per service) remain the only sink; see
-# docs/quality/METRICS_TRACING_PLAN.md. No new external services.
-x-observability:
-  otel-off: &otel-off
-    OTEL_SDK_DISABLED: "true"
-    OTEL_EXPORTER_OTLP_ENDPOINT: ""
-    OTEL_SERVICE_NAME: ""

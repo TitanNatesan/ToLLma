@@ -415,9 +415,16 @@ def test_session_api_flow(client: TestClient, agent_tables, user_factory,
         headers={"Idempotency-Key": "k-api-flow"})
     assert response.status_code == 202, response.text
     body = response.json()
-    assert body["status"] == "succeeded"
-    assert body["initiated_by_user_id"] == user["id"]
-    assert body["owner_user_id"] == user["id"]
+    # Phase 4/5 truthful async: enqueue returns queued; the durable worker
+    # executes (seams registered at enqueue from DEFAULT_* monkeypatches).
+    assert body["status"] == "queued"
+    from tollms.services.agents import worker as agent_worker
+
+    agent_worker.run_pass(db)
+    body = executor.get_run(db, body["id"])
+    assert body["status"] == "succeeded", body
+    assert str(body["initiated_by_user_id"]) == user["id"]
+    assert str(body["owner_user_id"]) == user["id"]
     assert body["trace_id"].startswith("tr_")
     assert body["idempotency_key"] == "k-api-flow"
     steps = client.get(f"/api/v1/agent-runs/{body['id']}/steps")
@@ -433,7 +440,7 @@ def test_session_api_flow(client: TestClient, agent_tables, user_factory,
         json={"agent_id": str(agent["id"]), "input": "hello",
               "idempotency_key": "k-api-flow"})
     assert replay.status_code == 202, replay.text
-    assert replay.json()["id"] == body["id"]
+    assert replay.json()["id"] == str(body["id"])
     assert replay.json()["replayed"] is True
 
 
@@ -457,9 +464,14 @@ def test_public_invoke_key_authed(client: TestClient, agent_tables,
         headers={"x-api-key": raw})
     assert response.status_code == 202, response.text
     body = response.json()
-    assert body["status"] == "succeeded"
+    assert body["status"] == "queued"  # truthful async enqueue (Phase 4/5)
+    from tollms.services.agents import worker as agent_worker
+
+    agent_worker.run_pass(db)
+    body = executor.get_run(db, body["id"])
+    assert body["status"] == "succeeded", body
     assert body["api_key_id"] is not None
-    assert body["initiated_by_user_id"] == user["id"]
+    assert str(body["initiated_by_user_id"]) == user["id"]
     ghost = client.post(
         f"/v1/agents/{uuid.uuid4()}/invoke", json={"input": "hi"},
         headers={"x-api-key": raw})
@@ -480,8 +492,12 @@ def test_cancel_endpoint_on_parked_run(client: TestClient, agent_tables,
         json={"agent_id": str(agent["id"]), "input": "hi"},
         headers={"Idempotency-Key": "k-park-api"})
     assert started.status_code == 202, started.text
-    assert started.json()["status"] == "awaiting_approval"
+    assert started.json()["status"] == "queued"
     run_id = started.json()["id"]
+    from tollms.services.agents import worker as agent_worker
+
+    agent_worker.run_pass(db)  # worker parks the run at the approval gate
+    assert executor.get_run(db, run_id)["status"] == "awaiting_approval"
     approvals = client.get(f"/api/v1/agent-runs/{run_id}/approvals")
     assert approvals.status_code == 200, approvals.text
     assert len(approvals.json()) == 1
@@ -526,8 +542,12 @@ def test_approval_comment_round_trip_shows_decision_note(
         json={"agent_id": str(agent["id"]), "input": "hi"},
         headers={"Idempotency-Key": "k-approve-note"})
     assert started.status_code == 202, started.text
-    assert started.json()["status"] == "awaiting_approval"
+    assert started.json()["status"] == "queued"
     run_id = started.json()["id"]
+    from tollms.services.agents import worker as agent_worker
+
+    agent_worker.run_pass(db)  # worker parks the run at the approval gate
+    assert executor.get_run(db, run_id)["status"] == "awaiting_approval"
     approvals = client.get(f"/api/v1/agent-runs/{run_id}/approvals")
     assert approvals.status_code == 200, approvals.text
     assert len(approvals.json()) == 1
@@ -585,9 +605,13 @@ def test_cross_tenant_same_key_isolated_runs(agent_tables):
         executor.get_run_by_key(db, "k-shared-cross-tenant")
 
 
-def test_session_spend_gate_fail_closed_on_lookup_error(agent_tables, monkeypatch):
-    """H2: unreadable pool position denies (503), never allows unseen spend."""
-    from tollms.core.exceptions import ServiceUnavailableError
+def test_step_reserve_fails_closed_on_accounting_error(agent_tables, monkeypatch):
+    """Phase 3: the duplicate ``_session_spend_gate`` was removed; per-step
+    canonical ``accounting.reserve`` is the enforcement point. An accounting
+    outage (503 DATABASE_ERROR) fails the run BEFORE any model call — never
+    unseen spend (fail-closed polarity preserved)."""
+    from tollms.core.exceptions import ErrorCode, ServiceUnavailableError
+    from tollms.services import accounting as accounting_engine
 
     db = agent_tables
     owner = _user_id(db)
@@ -597,21 +621,35 @@ def test_session_spend_gate_fail_closed_on_lookup_error(agent_tables, monkeypatc
         owner_user_id=owner, owner_org_id=None, initiated_by_user_id=owner,
         trace_id="tr-gate-fc", idempotency_key="k-gate-fc")
 
-    def _boom(*args, **kwargs):
-        raise RuntimeError("pool store down")
+    def _down(*args, **kwargs):
+        raise ServiceUnavailableError(
+            "accounting ledger unavailable", code=ErrorCode.DATABASE_ERROR)
 
-    monkeypatch.setattr("tollms.services.budgets.pools.matching_pools", _boom)
-    with pytest.raises(ServiceUnavailableError):
-        runs_service._session_spend_gate(db, run)(Decimal("0.01"))
+    called = {"n": 0}
+
+    async def _never(messages, tools=None):
+        called["n"] += 1
+        return {"text": "x", "tokens": {}, "tool_calls": []}
+
+    monkeypatch.setattr(accounting_engine, "reserve", _down)
+    finished = executor.run_loop(db, run["id"], "hi", model_call=_never)
+    assert finished["status"] == "failed"
+    assert finished["error_code"] == ErrorCode.DATABASE_ERROR.value
+    assert called["n"] == 0  # model never invoked on accounting outage
 
 
-def test_session_spend_gate_pool_breach_denies(agent_tables):
-    """H2: breached user pool denies the session step (429)."""
+def test_step_reserve_pool_breach_denies(agent_tables):
+    """Phase 3: breached user pool denies the agent step at canonical
+    reserve (429 pool_limit_exceeded -> RATE_LIMITED run failure), model
+    never invoked, no ledger row written for the denied step."""
     from decimal import Decimal as _Decimal
 
-    from tollms.core.exceptions import TooManyRequestsError
-    from tollms.models.budgets import BudgetPool
-    from tollms.services.budgets import holds as holds_engine
+    from sqlalchemy import func, select
+
+    from datetime import datetime, timedelta, timezone
+
+    from tollms.models.accounting import UsageLedger
+    from tollms.models.budgets import BudgetHold, BudgetPool
 
     db = agent_tables
     owner = _user_id(db)
@@ -619,11 +657,63 @@ def test_session_spend_gate_pool_breach_denies(agent_tables):
     db.add(BudgetPool(scope_type="user", scope_id=owner, window="rolling",
                       limit_usd=_Decimal("0.01"), notify_at_pct=80))
     db.commit()
-    holds_engine.create_hold(
-        db, scope_type="user", scope_id=owner, amount_usd=_Decimal("1.00"))
+    # Pre-existing open hold consuming the pool (direct insert: canonical
+    # reserve would itself reject this over-limit hold at creation time).
+    db.add(BudgetHold(
+        scope_type="user", scope_id=owner, user_id=owner,
+        amount_micros=1_000_000, request_id="p5b-breach-seed",
+        status="held",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1)))
+    db.commit()
     run, _ = executor.create_run(
         db, agent_id=agent["id"], agent_version_id=version["id"],
         owner_user_id=owner, owner_org_id=None, initiated_by_user_id=owner,
         trace_id="tr-gate-breach", idempotency_key="k-gate-breach")
-    with pytest.raises(TooManyRequestsError):
-        runs_service._session_spend_gate(db, run)(_Decimal("0.01"))
+
+    called = {"n": 0}
+
+    async def _never(messages, tools=None):
+        called["n"] += 1
+        return {"text": "x", "tokens": {}, "tool_calls": []}
+
+    finished = executor.run_loop(db, run["id"], "hi", model_call=_never)
+    assert finished["status"] == "failed"
+    assert finished["error_code"] == "RATE_LIMITED"
+    assert called["n"] == 0
+    assert db.scalar(
+        select(func.count()).select_from(UsageLedger)
+        .where(UsageLedger.agent_run_id == run["id"])) == 0
+
+
+def test_step_accounting_records_real_cost_in_canonical_ledger(agent_tables):
+    """Phase 3: a completed agent LLM step reserves + finalizes through the
+    canonical accounting service with the outcome's REAL cost (never the
+    estimate), attributed to the run (agent_run_id) with a settled hold."""
+    from sqlalchemy import func, select
+
+    from tollms.models.accounting import UsageLedger
+    from tollms.models.budgets import BudgetHold
+
+    db = agent_tables
+    owner = _user_id(db)
+    agent, version = _agent(db, owner)
+    run, _ = executor.create_run(
+        db, agent_id=agent["id"], agent_version_id=version["id"],
+        owner_user_id=owner, owner_org_id=None, initiated_by_user_id=owner,
+        trace_id="tr-acct-step", idempotency_key="k-acct-step")
+    finished = executor.run_loop(
+        db, run["id"], "hi", model_call=_final(cost="0.42"))
+    assert finished["status"] == "succeeded", finished
+    rows = list(db.scalars(select(UsageLedger)
+                          .where(UsageLedger.agent_run_id == run["id"])))
+    assert len(rows) == 1
+    assert rows[0].source == "agent_step"
+    assert rows[0].total_cost == Decimal("0.42")
+    assert rows[0].total_tokens == 2
+    hold = db.scalar(select(BudgetHold)
+                     .where(BudgetHold.request_id == rows[0].request_id))
+    assert hold is not None and hold.status == "settled"
+    assert hold.actual_cost_micros == 420_000
+    db.expire_all()
+    assert db.scalar(select(func.count()).select_from(UsageLedger)
+                     .where(UsageLedger.agent_run_id == run["id"])) == 1

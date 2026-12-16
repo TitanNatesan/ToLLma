@@ -31,6 +31,47 @@ logger = logging.getLogger(__name__)
 DISTANCES = {"cosine": "Cosine", "dot": "Dot"}
 PAYLOAD_KEYS = ("org_id", "user_id", "kb_id", "doc_id", "chunk_id",
                 "embedding_model_id")
+KB_PAYLOAD_KEYS = PAYLOAD_KEYS
+# Memory payload schema (ERD §24b): scope tenant first, fact id allow-list,
+# model pin in payload; ``agent_id`` is provenance only and NEVER a filter.
+# No text, no secrets.
+MEMORY_PAYLOAD_KEYS = ("scope_type", "scope_id", "agent_id", "fact_id",
+                       "embedding_model_id")
+_MEMORY_REQUIRED_KEYS = ("scope_type", "scope_id", "fact_id",
+                         "embedding_model_id")
+
+
+def collection_kind(collection: str) -> str:
+    """Infer payload/filter contract from the collection naming convention."""
+    return "memory_facts" if str(collection or "").startswith("memory_facts__") else "kb_chunks"
+
+
+def _sanitize_payload(kind: str, payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValidationError("point payload must be an object")
+    if kind == "memory_facts":
+        unknown = sorted(set(payload) - set(MEMORY_PAYLOAD_KEYS))
+        if unknown:
+            raise ValidationError(
+                "memory point payload may only carry "
+                f"{MEMORY_PAYLOAD_KEYS} (never text/secrets); got extra {unknown}")
+        clean = {k: payload.get(k) for k in MEMORY_PAYLOAD_KEYS}
+        if any(clean.get(k) in (None, "") for k in _MEMORY_REQUIRED_KEYS):
+            raise ValidationError(
+                "memory point payload must carry the full tenant/routing set "
+                f"{_MEMORY_REQUIRED_KEYS} (no text, no secrets)")
+        return clean
+    unknown = sorted(set(payload) - set(KB_PAYLOAD_KEYS))
+    if unknown:
+        raise ValidationError(
+            "kb point payload may only carry "
+            f"{KB_PAYLOAD_KEYS} (no text, no secrets); got extra {unknown}")
+    clean = {k: payload.get(k) for k in KB_PAYLOAD_KEYS}
+    if any(v is None for v in clean.values()):
+        raise ValidationError(
+            "point payload must carry the full tenant/routing set "
+            f"{KB_PAYLOAD_KEYS} (no text, no secrets)")
+    return clean
 
 
 def collection_name(model_key: str, kind: str = "kb_chunks") -> str:
@@ -89,9 +130,12 @@ class QdrantStore(Protocol):
 
     async def search(self, collection: str, vector: list[float], *,
                      model: Any,
-                     tenant: dict[str, str],
+                     tenant: dict[str, str] | None = None,
                      allowed_ids: set[str],
-                     top_k: int, score_threshold: float | None = None) -> SearchResult:
+                     top_k: int, score_threshold: float | None = None,
+                     kind: str | None = None,
+                     scope_type: str | None = None,
+                     scope_id: Any = None) -> SearchResult:
         """Vector search with server-built filter (tenant + allow-list + pin)."""
         ...
 
@@ -116,9 +160,40 @@ def check_space(collection: str, model: Any,
             "refusing cross-space write/query (never mix spaces)")
 
 
-def build_filter(*, tenant: dict[str, str], allowed_ids: set[str],
-                 model: Any) -> dict[str, Any]:
+def build_memory_filter(*, scope_type: str, scope_id: Any,
+                        allowed_ids: set[str], model: Any) -> dict[str, Any]:
+    """Server-built memory filter: scope tenant FIRST + fact allow-list + pin."""
+    if not str(scope_type or "").strip():
+        raise ValidationError("memory retrieval requires scope_type")
+    if scope_id is None or not str(scope_id).strip():
+        raise ValidationError("memory retrieval requires scope_id")
+    if not allowed_ids:
+        raise ValidationError("retrieval requires a non-empty authorized ID set")
+    return {"must": [
+        {"key": "scope_type", "match": {"value": str(scope_type)}},
+        {"key": "scope_id", "match": {"value": str(scope_id)}},
+        {"key": "fact_id", "match": {"any": sorted(allowed_ids)}},
+        {"key": "embedding_model_id", "match": {"value": model.model_key}},
+    ]}
+
+
+def build_filter(*, tenant: dict[str, str] | None = None, allowed_ids: set[str],
+                 model: Any, kind: str = "kb_chunks",
+                 scope_type: str | None = None,
+                 scope_id: Any = None) -> dict[str, Any]:
     """Server-built Qdrant filter (ADR-17 step 3). Tenant predicate mandatory."""
+    tenant_scope = (
+        isinstance(tenant, dict)
+        and ("scope_type" in tenant or "scope_id" in tenant)
+    )
+    if kind == "memory_facts" or tenant_scope or (
+            tenant is None and scope_type is not None):
+        if tenant_scope and isinstance(tenant, dict):
+            scope_type = scope_type or tenant.get("scope_type")
+            scope_id = scope_id if scope_id is not None else tenant.get("scope_id")
+        return build_memory_filter(
+            scope_type=str(scope_type or ""), scope_id=scope_id,
+            allowed_ids=allowed_ids, model=model)
     if not tenant or not any(tenant.values()):
         raise ValidationError("retrieval requires a tenant predicate")
     if not allowed_ids:
@@ -130,9 +205,48 @@ def build_filter(*, tenant: dict[str, str], allowed_ids: set[str],
     return {"must": must}
 
 
-def check_payload(payload: dict[str, Any], *, tenant: dict[str, str],
-                  allowed_ids: set[str], model: Any) -> bool:
+def check_memory_payload(payload: dict[str, Any], *, scope_type: str,
+                         scope_id: Any, allowed_ids: set[str],
+                         model: Any) -> bool:
+    """Memory payload validation (ADR-17 step 4; fail closed, no text keys)."""
+    if not isinstance(payload, dict):
+        return False
+    if set(payload) - set(MEMORY_PAYLOAD_KEYS):
+        return False
+    fact_id = payload.get("fact_id")
+    if fact_id not in allowed_ids:
+        return False
+    if payload.get("embedding_model_id") != model.model_key:
+        return False
+    if str(payload.get("scope_type") or "") != str(scope_type):
+        return False
+    if str(payload.get("scope_id") or "") != str(scope_id):
+        return False
+    agent_id = payload.get("agent_id")
+    if agent_id is not None and not isinstance(agent_id, str):
+        return False
+    return True
+
+
+def check_payload(payload: dict[str, Any], *, tenant: dict[str, str] | None = None,
+                  allowed_ids: set[str], model: Any, kind: str = "kb_chunks",
+                  scope_type: str | None = None, scope_id: Any = None) -> bool:
     """ADR-17 step 4: membership + tenant match, else drop (fail closed)."""
+    tenant_scope = (
+        isinstance(tenant, dict)
+        and ("scope_type" in tenant or "scope_id" in tenant)
+    )
+    if (kind == "memory_facts" or tenant_scope
+            or (tenant is None and scope_type is not None)
+            or "fact_id" in payload):
+        if tenant_scope and isinstance(tenant, dict):
+            scope_type = scope_type or tenant.get("scope_type")
+            scope_id = scope_id if scope_id is not None else tenant.get("scope_id")
+        return check_memory_payload(
+            payload, scope_type=str(scope_type or ""), scope_id=scope_id,
+            allowed_ids=allowed_ids, model=model)
+    if not tenant:
+        return False
     if payload.get("chunk_id") not in allowed_ids:
         return False
     if payload.get("embedding_model_id") != model.model_key:
@@ -177,30 +291,38 @@ class HttpQdrantStore:
         return name
 
     async def upsert(self, collection: str, points: list[dict[str, Any]]) -> int:
+        kind = collection_kind(collection)
+        sanitized: list[dict[str, Any]] = []
         for p in points:
-            payload = {k: p["payload"].get(k) for k in PAYLOAD_KEYS}
-            if any(v is None for v in payload.values()):
-                raise ValidationError(
-                    "point payload must carry the full tenant/routing set "
-                    f"{PAYLOAD_KEYS} (no text, no secrets)")
+            if not isinstance(p, dict) or "id" not in p or "vector" not in p:
+                raise ValidationError("point must carry id/vector/payload")
+            clean = _sanitize_payload(kind, p.get("payload"))
+            sanitized.append({
+                "id": p["id"], "vector": list(p["vector"]), "payload": clean,
+            })
         async with self._client() as client:
             r = await client.put(f"/collections/{collection}/points",
-                                 json={"points": points})
+                                 json={"points": sanitized})
         if r.status_code >= 400:
             raise ValidationError(
                 f"qdrant upsert failed ({r.status_code}): {r.text[:300]}")
-        return len(points)
+        return len(sanitized)
 
     async def search(self, collection: str, vector: list[float], *,
                      model: Any,
-                     tenant: dict[str, str],
+                     tenant: dict[str, str] | None = None,
                      allowed_ids: set[str],
-                     top_k: int, score_threshold: float | None = None) -> SearchResult:
+                     top_k: int, score_threshold: float | None = None,
+                     kind: str | None = None,
+                     scope_type: str | None = None,
+                     scope_id: Any = None) -> SearchResult:
         check_space(collection, model, vector)
+        resolved_kind = kind or collection_kind(collection)
         body: dict[str, Any] = {
             "vector": vector, "limit": max(1, min(top_k, 100)),
-            "filter": build_filter(tenant=tenant, allowed_ids=allowed_ids,
-                                   model=model),
+            "filter": build_filter(
+                tenant=tenant, allowed_ids=allowed_ids, model=model,
+                kind=resolved_kind, scope_type=scope_type, scope_id=scope_id),
             "with_payload": True,
         }
         if score_threshold is not None:
@@ -267,11 +389,12 @@ class InMemoryQdrantStore:
         if space is None:
             raise ValidationError(f"unknown collection {collection!r}")
         dims, _metric, model_key = space
+        kind = collection_kind(collection)
         for p in points:
             if len(p["vector"]) != dims:
                 raise ValidationError(
                     f"dims mismatch for {collection}: refusing cross-space write")
-            payload = dict(p.get("payload") or {})
+            payload = _sanitize_payload(kind, p.get("payload"))
             if payload.get("embedding_model_id", model_key) != model_key:
                 raise ValidationError(
                     f"payload model {payload.get('embedding_model_id')!r} does not "
@@ -281,9 +404,12 @@ class InMemoryQdrantStore:
 
     async def search(self, collection: str, vector: list[float], *,
                      model: Any,
-                     tenant: dict[str, str],
+                     tenant: dict[str, str] | None = None,
                      allowed_ids: set[str],
-                     top_k: int, score_threshold: float | None = None) -> SearchResult:
+                     top_k: int, score_threshold: float | None = None,
+                     kind: str | None = None,
+                     scope_type: str | None = None,
+                     scope_id: Any = None) -> SearchResult:
         space = self._spaces.get(collection)
         if space is None:
             raise ValidationError(f"unknown collection {collection!r}")
@@ -294,14 +420,17 @@ class InMemoryQdrantStore:
                 f"{collection!r} pins {model_key!r} (never silent switch)")
         check_space(collection, model, vector)
         if dims != len(vector):
-            raise ValidationError("dims mismatch for {collection}: refusing query")
-        filt = build_filter(tenant=tenant, allowed_ids=allowed_ids, model=model)
-        _ = filt  # server filter is structural; fake enforces via check_payload
+            raise ValidationError(f"dims mismatch for {collection}: refusing query")
+        resolved_kind = kind or collection_kind(collection)
+        build_filter(
+            tenant=tenant, allowed_ids=allowed_ids, model=model,
+            kind=resolved_kind, scope_type=scope_type, scope_id=scope_id)
         scored = [
             (pid, _score(vector, vec, metric), payload)
             for pid, (vec, payload) in self._data[collection].items()
-            if check_payload(payload, tenant=tenant, allowed_ids=allowed_ids,
-                             model=model)
+            if check_payload(
+                payload, tenant=tenant, allowed_ids=allowed_ids, model=model,
+                kind=resolved_kind, scope_type=scope_type, scope_id=scope_id)
         ]
         scored.sort(key=lambda t: t[1], reverse=True)
         if score_threshold is not None:

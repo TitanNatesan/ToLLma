@@ -62,13 +62,17 @@ def _hold_count(db: Session, request_id: str) -> int:
 
 
 def test_reserve_duplicate_request_id_adopts(db: Session) -> None:
+    # Phase 3 canonical semantics: a true retry (same request_id AND same
+    # payload fingerprint) dedupes/adopts; a different payload conflicts
+    # (covered in phase3 accounting tests). Same scope here = true retry.
     rid = f"db05-{uuid.uuid4().hex}"
+    scope_id = uuid.uuid4()
     first = holds_engine.create_hold(
-        db, scope_type="user", scope_id=uuid.uuid4(),
+        db, scope_type="user", scope_id=scope_id,
         amount_usd=Decimal("1.00"), request_id=rid,
     )
     second = holds_engine.create_hold(
-        db, scope_type="user", scope_id=uuid.uuid4(),
+        db, scope_type="user", scope_id=scope_id,
         amount_usd=Decimal("1.00"), request_id=rid,
     )
     assert second.id == first.id

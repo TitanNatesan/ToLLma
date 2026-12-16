@@ -73,20 +73,19 @@ export default function EvalDetailPage() {
   const id = params.id;
   const context = useOrgStore((s) => s.context);
   const orgId = context.type === "org" ? context.orgId : null;
-  const mut = useEvalMutations();
   const [itemOpen, setItemOpen] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
   const [runOpen, setRunOpen] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
 
-  const dataset = useEvalDataset(id);
+  const dataset = useEvalDataset(id, orgId);
   const items = useEvalItems(id, { org_id: orgId });
   const runs = useEvalRuns(id, { org_id: orgId });
   const runIds = useMemo(() => (runs.data?.items ?? []).map((r) => r.id), [runs.data]);
   const effectiveRunId =
     selectedRunId && runIds.includes(selectedRunId) ? selectedRunId : (runIds[0] ?? null);
-  const run = useEvalRun(effectiveRunId);
+  const run = useEvalRun(effectiveRunId, orgId);
   const results = useEvalRunResults(effectiveRunId, orgId);
   const failures = useEvalRunFailures(effectiveRunId, orgId);
 
@@ -174,9 +173,9 @@ export default function EvalDetailPage() {
         )}
       </PageContainer>
 
-      {itemOpen && <AddItemDialog datasetId={id} onClose={() => setItemOpen(false)} />}
-      {bulkOpen && <BulkAddDialog datasetId={id} onClose={() => setBulkOpen(false)} />}
-      {runOpen && <StartRunDialog datasetId={id} onClose={() => setRunOpen(false)} />}
+      {itemOpen && <AddItemDialog datasetId={id} orgId={orgId} onClose={() => setItemOpen(false)} />}
+      {bulkOpen && <BulkAddDialog datasetId={id} orgId={orgId} onClose={() => setBulkOpen(false)} />}
+      {runOpen && <StartRunDialog datasetId={id} orgId={orgId} onClose={() => setRunOpen(false)} />}
       {compareOpen && (
         <CompareRunsDialog
           runIds={runIds}
@@ -623,8 +622,16 @@ function CompareRunsDialog({
   );
 }
 
-function AddItemDialog({ datasetId, onClose }: { datasetId: string; onClose: () => void }) {
-  const mut = useEvalMutations();
+function AddItemDialog({
+  datasetId,
+  orgId,
+  onClose,
+}: {
+  datasetId: string;
+  orgId: string | null;
+  onClose: () => void;
+}) {
+  const mut = useEvalMutations(orgId);
   const [inputRef, setInputRef] = useState("");
   const [expected, setExpected] = useState("");
   const [busy, setBusy] = useState(false);
@@ -696,8 +703,16 @@ function AddItemDialog({ datasetId, onClose }: { datasetId: string; onClose: () 
   );
 }
 
-function BulkAddDialog({ datasetId, onClose }: { datasetId: string; onClose: () => void }) {
-  const mut = useEvalMutations();
+function BulkAddDialog({
+  datasetId,
+  orgId,
+  onClose,
+}: {
+  datasetId: string;
+  orgId: string | null;
+  onClose: () => void;
+}) {
+  const mut = useEvalMutations(orgId);
   const [raw, setRaw] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -761,8 +776,16 @@ function BulkAddDialog({ datasetId, onClose }: { datasetId: string; onClose: () 
   );
 }
 
-function StartRunDialog({ datasetId, onClose }: { datasetId: string; onClose: () => void }) {
-  const mut = useEvalMutations();
+function StartRunDialog({
+  datasetId,
+  orgId,
+  onClose,
+}: {
+  datasetId: string;
+  orgId: string | null;
+  onClose: () => void;
+}) {
+  const mut = useEvalMutations(orgId);
   const [targetType, setTargetType] = useState<string>(EVAL_TARGET_TYPES[0]);
   const [targetId, setTargetId] = useState("");
   const [modelId, setModelId] = useState("");

@@ -15,14 +15,14 @@ scale-out would need a worker handoff (documented, not implemented).
 
 S1-05 generation lifecycle (inter-service split, same-process):
 
-* Who creates IDs: gateway creates the assistant message row first (QUEUED) and the
-  row id IS the generation id (``generation_id == message.id``) — unchanged.
-  HTTP-cut hands row creation to workspace (workspace owner of ``messages``); the
-  equality invariant stays.
-* State ownership: gateway owns the in-memory registry (``GenerationManager``) plus
-  the Valkey session pointers (``generation:*``, ``GENERATION_TTL``); workspace will
-  own the row status. The durable ``cancel_requested`` Valkey flag stays
-  readable by whoever drives the stream.
+* Who creates IDs: platform-workspace creates the assistant message row first
+  (QUEUED) and the row id IS the generation id (``generation_id == message.id``)
+  — unchanged. HTTP-cut hands row creation to workspace (workspace owner of
+  ``messages``); the equality invariant stays.
+* State ownership: platform-workspace owns the in-memory registry
+  (``GenerationManager``) plus the Valkey session pointers (``generation:*``,
+  ``GENERATION_TTL``); workspace owns the row status. The durable
+  ``cancel_requested`` Valkey flag stays readable by whoever drives the stream.
 * Cancel propagation: in-process ``cancel_event`` + durable Valkey
   ``cancel_requested`` flag (polled every ``CANCEL_POLL_EVERY_CHUNKS``);
   in-flight chunks may persist (documented). Client disconnect sets the flag
@@ -30,8 +30,7 @@ S1-05 generation lifecycle (inter-service split, same-process):
 * Reattach: ``current_buffer`` + subscriber queues serve live deltas by
   ``generation_id``; refresh-after-terminal backfills from the workspace row.
 * Restart: startup/shutdown sweep ``QUEUED/RUNNING -> FAILED``
-  (``sweep_stale_running``); the gateway lifespan runs it, same as the
-  monolith.
+  (``sweep_stale_running``); the platform-workspace lifespan runs it.
 * Exactly-once finalize: one terminal path per outcome (completed/cancelled/
   failed); replays adopt via the ``client_key`` unique index, never a second
   row; idempotent streams replay with zero accounting touch. Message-row
@@ -52,8 +51,6 @@ from sqlalchemy import select
 from tollms.db.session import SessionLocal
 from tollms.models.conversation import Conversation
 from tollms.models.message import Message, MessageStatus
-from tollms.models.request_log import RequestStatus
-from tollms.services import request_logs as request_log_engine
 from tollms.services import attachments as attachment_store
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.manager import get_manager
@@ -101,8 +98,8 @@ SubscriberEvent = tuple[str, object]  # ("delta", str) | ("terminal", dict)
 class PersistPort(Protocol):
     """Message-row persistence seam (S1-05 cut point).
 
-    gateway owns the SSE session, buffers, and cancel signalling; the durable
-    ``messages`` row belongs to workspace. same-process runs ``DbPersistPort`` in-process
+    platform-workspace owns the SSE session, buffers, and cancel signalling;
+    the durable ``messages`` row belongs to workspace. same-process runs ``DbPersistPort`` in-process
     (same session, same commit boundaries as today). HTTP-cut replaces it with
     an HTTP port: ``POST /internal/v1/ledger-append`` with
     ``target=messages`` — ``save_progress`` becomes upsert-by-generation-id,
@@ -390,7 +387,7 @@ class GenerationManager(DriverMixin, FinalizeMixin):
             # SEAM: workspace prompt-log-append (POST /internal/v1/prompt-log-append,
             # adopt on (request_id, generation_id)); same-process runs the seam
             # in-process (committed by the seam, fail-open); the verbatim
-            # queue.enqueue_post engine stays as the fallback.
+            # synchronous capture is the only path (no in-memory queue).
             workspace_client.enqueue_promptlog(
                 db, input_text=spec.history_text, output_text=text,
                 user_id=spec.user_id, org_id=spec.org_id,
@@ -456,51 +453,6 @@ class GenerationManager(DriverMixin, FinalizeMixin):
                 "generation %s: inline image persistence failed", spec.generation_id, exc_info=True
             )
             return []
-
-    def _log_request(self, db, spec, tokens, breakdown, latency_ms, status, estimated: bool = False) -> None:
-        """One request-log row per finished generation (success/cancel/fail)."""
-        status_map = {
-            MessageStatus.COMPLETED: RequestStatus.SUCCESS,
-            MessageStatus.CANCELLED: RequestStatus.CANCELLED,
-            MessageStatus.FAILED: RequestStatus.FAILED,
-        }
-        cost = breakdown.legacy_triplet()
-        # SEAM: workspace request_logs (POST /internal/v1/ledger-append,
-        # target=request_logs) via the client; same-process runs the ledger
-        # seam in-process (adopt + same-txn outbox), engine stays fallback.
-        workspace_client.append_request_log(
-            db,
-            request_log_engine.RequestLogEntry(
-                user_id=spec.user_id,
-                org_id=spec.org_id,
-                api_key_id=spec.api_key_id,
-                conversation_id=spec.conversation_id,
-                message_id=spec.generation_id,
-                provider_id=spec.provider_id,
-                model_id=spec.model_id,
-                request_started_at=getattr(spec, "request_started_at", None),
-                request_completed_at=_utcnow(),
-                latency_ms=latency_ms,
-                prompt_tokens=tokens.prompt,
-                completion_tokens=tokens.completion,
-                total_tokens=tokens.prompt + tokens.completion,
-                cache_read_tokens=tokens.cache_read,
-                cache_write_tokens=tokens.cache_write,
-                reasoning_tokens=tokens.reasoning,
-                input_cost=cost[0],
-                output_cost=cost[1],
-                total_cost=cost[2],
-                status=status_map.get(status, RequestStatus.SUCCESS),
-                error_code=spec.error_code,
-                is_regeneration=spec.is_regeneration,
-                is_streaming=True,
-                usage_estimated=estimated,
-            ),
-            # The key request id keys the seam's money event (single money
-            # authority per request_id); keyless runs derive it from the
-            # generation identity inside the client.
-            request_id=getattr(spec, "key_request_id", None),
-        )
 
     def _invalidate_usage(self, spec: GenerationSpec) -> None:
         """Best-effort: drop cached usage totals and the owner's analytics

@@ -358,6 +358,43 @@ async fn chat_stream_sse_shape() {
     assert!(text.contains("\"delta\":{\"content\":\"Hello\"}"));
     assert!(text.contains("\"total_tokens\":15"));
     assert!(text.ends_with("data: [DONE]\n\n"));
+    // Text-only completed stream emits a terminal finish chunk before usage
+    // and [DONE] (OpenWebUI/OpenAI clients rely on non-null finish_reason).
+    let finish = text
+        .find("\"finish_reason\":\"stop\"")
+        .expect("terminal finish_reason frame");
+    let usage = text.find("\"usage\"").expect("usage chunk");
+    let done = text.rfind("data: [DONE]").expect("[DONE]");
+    assert!(
+        finish < usage && usage < done,
+        "order finish < usage < [DONE]"
+    );
+}
+
+#[tokio::test]
+async fn stream_without_provider_finish_reason_defaults_to_stop() {
+    let invoke = StubUpstream::with_chunks(vec![ProviderStreamChunk {
+        delta: "Hello".into(),
+        prompt_tokens: Some(10),
+        completion_tokens: Some(5),
+        total_tokens: Some(15),
+        finish_reason: None,
+        ..Default::default()
+    }]);
+    let app = app_with(invoke, |_| {});
+    let (s, _, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", true),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let text = String::from_utf8(b).unwrap();
+    assert_eq!(text.matches("\"finish_reason\":\"stop\"").count(), 1);
+    let finish = text.find("\"finish_reason\":\"stop\"").unwrap();
+    let usage = text.find("\"usage\"").unwrap();
+    assert!(finish < usage, "{text}");
 }
 
 #[tokio::test]
@@ -444,6 +481,44 @@ async fn auth_and_policy_order() {
 }
 
 #[tokio::test]
+async fn spoofed_forwarding_headers_from_private_or_loopback_peer_are_ignored() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+    // Key allows only 10/8; spoofed XFF/X-Real-IP claims 10.1.2.3 from a
+    // private bridge / loopback socket peer. No implicit private trust exists,
+    // so the socket peer is used and IP policy denies (403).
+    for peer in ["172.17.0.2", "127.0.0.1", "192.168.1.5"] {
+        let app = app_with(StubUpstream::with_chunks(chunks()), |p| {
+            p.base.ctx.as_mut().unwrap().allow_rules = vec!["10.0.0.0/8".into()];
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("authorization", "Bearer tok")
+            .header("x-forwarded-for", "10.1.2.3")
+            .header("x-real-ip", "10.1.2.3")
+            .body(Body::from(
+                serde_json::to_vec(&chat_body("default/m", false)).unwrap(),
+            ))
+            .unwrap();
+        let mut req = req;
+        let addr: SocketAddr = format!("{peer}:40000").parse().unwrap();
+        req.extensions_mut().insert(ConnectInfo(addr));
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "spoofed XFF from {peer} must not bypass IP allow-list"
+        );
+        let b = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["error"]["code"], "FORBIDDEN");
+        assert!(v["error"]["message"].as_str().unwrap().contains("IP rules"));
+    }
+}
+
+#[tokio::test]
 async fn rate_limit_denial_carries_retry_after() {
     let app = app_with(StubUpstream::with_chunks(chunks()), |p| {
         p.base.ctx.as_mut().unwrap().policy.rpm = Some(1);
@@ -476,6 +551,7 @@ async fn rate_limit_denial_carries_retry_after() {
 async fn idempotency_replay_is_zero_touch() {
     let invoke = StubUpstream::with_chunks(chunks());
     let calls = invoke.calls.clone();
+    let timeouts = invoke.timeouts.clone();
     let app = app_with(invoke, |_| {});
     let headers = [("authorization", "Bearer tok"), ("idempotency-key", "k-1")];
     let (s, _, _b1) = post_json(
@@ -506,7 +582,8 @@ async fn idempotency_replay_is_zero_touch() {
     assert_eq!(v2["usage"]["total_tokens"], 15);
     assert!(v2.get("replayed").is_none());
     assert_eq!(calls.lock().await.len(), 1); // zero provider I/O on replay
-                                             // Fingerprint mismatch → 422.
+    assert_eq!(timeouts.lock().await.len(), 1);
+    // Fingerprint mismatch → 422.
     let (s, _, _) = post_json(
         app,
         "/v1/chat/completions",
@@ -535,6 +612,46 @@ async fn provider_error_passthrough_preserves_signal() {
     let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(v["error"]["code"], "RATE_LIMITED");
     let _ = h;
+}
+
+#[tokio::test]
+async fn retryable_invoke_error_is_single_attempt_no_outer_retry() {
+    // Provider-runtime owns provider retries; the gateway makes exactly one
+    // logical /internal/v1/invoke call per request even on a retryable error
+    // (no outer guarded_call retry loop, no fresh credential ref minting).
+    let invoke = StubUpstream {
+        error: Some("Rate limit exceeded".into()),
+        ..Default::default()
+    };
+    let calls = invoke.calls.clone();
+    let (app, _) = app_probe(invoke, |_| {});
+    let (s, _, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::BAD_GATEWAY,
+        "{}",
+        String::from_utf8_lossy(&b)
+    );
+    let recorded = calls.lock().await;
+    assert_eq!(
+        recorded.len(),
+        1,
+        "retryable provider error must not retry at the Rust edge"
+    );
+    assert_eq!(
+        recorded[0]
+            .credential_ref
+            .as_ref()
+            .expect("credential ref attached")
+            .reference,
+        "vault:s3-cred:test"
+    );
 }
 
 #[tokio::test]
@@ -754,8 +871,42 @@ async fn cross_org_catalog_row_404_denies() {
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{}", String::from_utf8_lossy(&b));
-    assert!(String::from_utf8_lossy(&b).contains("NOT_FOUND"));
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["error"]["code"], "MODEL_NOT_FOUND");
+    assert_eq!(v["error"]["retryable"], false);
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("model not found"));
     assert_eq!(provider_calls.lock().await.len(), 0);
+}
+
+#[tokio::test]
+async fn unknown_model_maps_to_model_not_found_while_other_404s_stay_not_found() {
+    let invoke = StubUpstream::with_chunks(chunks());
+    let provider_calls = invoke.calls.clone();
+    let app = app_with(invoke, |p| {
+        p.base.entry_error = Some(gateway::error::AppError::not_found(
+            "model not found: nope/missing",
+        ));
+    });
+    let (s, _, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("nope/missing", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["error"]["code"], "MODEL_NOT_FOUND");
+    assert_eq!(provider_calls.lock().await.len(), 0);
+    // Unmatched-route 404 keeps generic NOT_FOUND (unchanged).
+    let (app, _) = app_probe(StubUpstream::default(), |_| {});
+    let (s, b) = get_with(app, "/definitely-not-a-route", &[]).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["error"]["code"], "NOT_FOUND");
 }
 
 fn blocked_outcome() -> RemoteEvalOutcome {
@@ -1226,10 +1377,10 @@ async fn ledger_failure_refunds_with_no_settle() {
         expires_at: Some("2026-11-27T00:00:00+00:00".into()),
     });
     ports.base.fail_ledger = true;
+    let accounting_calls = ports.base.accounting_calls.clone();
     let cache = MemoryCache::new();
-    let ledger = ports.base.ledger.clone();
     let state = Arc::new(AppState {
-        cache: cache.clone(),
+        cache,
         deps: ports,
         breakers: gateway::breaker::Breakers::new(),
         config: Arc::new(test_settings()),
@@ -1249,15 +1400,16 @@ async fn ledger_failure_refunds_with_no_settle() {
         String::from_utf8_lossy(&b)
     );
     assert_eq!(invoke_calls.lock().await.len(), 1);
-    assert!(
-        ledger.lock().await.is_empty(),
-        "no ledger row on failed append"
-    );
-    let spent = gateway::limits::current_spend(&cache, &key_ctx(), &chrono::Utc::now()).await;
+    let calls = accounting_calls.lock().await.clone();
     assert_eq!(
-        spent,
-        rust_decimal::Decimal::ZERO,
-        "estimate refunded, no settle"
+        calls.iter().filter(|(op, _)| op == "finalize").count(),
+        1,
+        "finalize attempted once: {calls:?}"
+    );
+    assert_eq!(
+        calls.iter().filter(|(op, _)| op == "refund").count(),
+        1,
+        "failed finalize releases the hold via refund: {calls:?}"
     );
 }
 
@@ -1315,8 +1467,8 @@ async fn credential_ref_attached_to_invoke() {
 
 #[tokio::test]
 async fn stream_prebytes_failure_releases_and_fails_claim() {
-    // BUG-6: pre-bytes upstream failure on a stream must mirror the non-stream
-    // path — reservation released (0/0 refund) + idempotency claim failed,
+    // Pre-bytes upstream failure on a stream must refund the canonical hold
+    // with a failed zero ledger + projection and fail the idempotency claim,
     // so a same-key retry never 409s on a stale in-progress claim.
     use gateway::routes::AppState;
     use std::sync::Arc;
@@ -1347,10 +1499,12 @@ async fn stream_prebytes_failure_releases_and_fails_claim() {
         ports
     }
     let cache = MemoryCache::new();
-    let make_app = |cache: MemoryCache| {
+    let ports = failing_ports();
+    let accounting_calls = ports.base.accounting_calls.clone();
+    let make_app = |cache: MemoryCache, ports: TestPorts| {
         gateway::routes::app(Arc::new(AppState {
             cache,
-            deps: failing_ports(),
+            deps: ports,
             breakers: gateway::breaker::Breakers::new(),
             config: Arc::new(test_settings()),
         }))
@@ -1360,31 +1514,29 @@ async fn stream_prebytes_failure_releases_and_fails_claim() {
         ("idempotency-key", "stream-fail-1"),
     ];
     let (s, _, b) = post_json(
-        make_app(cache.clone()),
+        make_app(cache.clone(), ports.clone()),
         "/v1/chat/completions",
         chat_body("default/m", true),
         &headers,
     )
     .await;
-    // Streams surface provider errors as SSE error frames on 200.
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     let text = String::from_utf8_lossy(&b).into_owned();
     assert!(
         text.contains("RATE_LIMITED"),
         "error frame surfaced: {text}"
     );
-    // Reservation released: spend back at pre-request zero.
-    let spent = gateway::limits::current_spend(&cache, &key_ctx(), &chrono::Utc::now()).await;
-    assert_eq!(
-        spent,
-        rust_decimal::Decimal::ZERO,
-        "pre-bytes failure refunds the reservation"
-    );
-    // Same-key retry must not 409 on a stale in-progress claim: the claim
-    // was failed, so the duplicate resolves immediately (422 under the
-    // fail-drop fingerprint rule, never a 30s wait into 409).
+    let calls = accounting_calls.lock().await.clone();
+    assert_eq!(calls.iter().filter(|(op, _)| op == "reserve").count(), 1);
+    assert_eq!(calls.iter().filter(|(op, _)| op == "refund").count(), 1);
+    assert_eq!(calls.iter().filter(|(op, _)| op == "finalize").count(), 0);
+    let refund = calls.iter().find(|(op, _)| op == "refund").unwrap();
+    assert_eq!(refund.1["reason"], "fail");
+    assert_eq!(refund.1["error_code"], "RATE_LIMITED");
+    assert_eq!(refund.1["projection"], "api_request_logs");
+    // Same-key retry must not 409 on a stale in-progress claim.
     let (retry_status, _, b2) = post_json(
-        make_app(cache.clone()),
+        make_app(cache, ports),
         "/v1/chat/completions",
         chat_body("default/m", true),
         &headers,
@@ -1424,7 +1576,7 @@ async fn full_model_identifier_reaches_entry_and_ledger() {
         reference: "vault:s3-cred:test".into(),
         expires_at: Some("2026-11-27T00:00:00+00:00".into()),
     });
-    let ledger = ports.base.ledger.clone();
+    let accounting_calls = ports.base.accounting_calls.clone();
     let entry_calls = ports.base.entry_calls.clone();
     let state = Arc::new(AppState {
         cache: MemoryCache::new(),
@@ -1441,14 +1593,17 @@ async fn full_model_identifier_reaches_entry_and_ledger() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-    let rows = ledger.lock().await;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, "api_request_logs");
+    let calls = accounting_calls.lock().await.clone();
+    let (_, fin) = calls
+        .iter()
+        .find(|(op, _)| op == "finalize")
+        .expect("finalize recorded");
     assert_eq!(
-        rows[0].2.get("model").and_then(|v| v.as_str()),
+        fin.get("model_label").and_then(|v| v.as_str()),
         Some("openai/gpt-4o"),
-        "ledger model must be the full identifier"
+        "ledger model label must be the full identifier"
     );
+    assert_eq!(fin["projection"], "api_request_logs");
     // Valid hint resolves unchanged AND maps to the ProviderType spelling
     // (uppercase enum), never the bare "openai" label.
     let calls = entry_calls.lock().await;
@@ -1459,7 +1614,6 @@ async fn full_model_identifier_reaches_entry_and_ledger() {
 
 #[tokio::test]
 async fn idempotency_replay_never_reserves_counters() {
-    use gateway::limits::current_spend;
     use gateway::routes::AppState;
     use std::sync::Arc;
     let cache = MemoryCache::new();
@@ -1491,6 +1645,7 @@ async fn idempotency_replay_never_reserves_counters() {
             config: Arc::new(test_settings()),
         }))
     };
+    let accounting_calls = ports.base.accounting_calls.clone();
     let headers = [("authorization", "Bearer tok"), ("idempotency-key", "k-1")];
     let (s, _, _) = post_json(
         make_app(cache.clone(), ports.clone()),
@@ -1500,10 +1655,20 @@ async fn idempotency_replay_never_reserves_counters() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    let after_first = current_spend(&cache, &key_ctx(), &chrono::Utc::now()).await;
-    assert!(after_first > rust_decimal::Decimal::ZERO);
+    let after_first = accounting_calls.lock().await.clone();
+    assert_eq!(
+        after_first.iter().filter(|(op, _)| op == "reserve").count(),
+        1
+    );
+    assert_eq!(
+        after_first
+            .iter()
+            .filter(|(op, _)| op == "finalize")
+            .count(),
+        1
+    );
     // Replay through a fresh app sharing the same cache: zero provider I/O and
-    // zero reservation (claim-first: losers never touch the counters).
+    // zero accounting calls (claim-first: replays never touch money).
     let (s, _, _) = post_json(
         make_app(cache.clone(), ports),
         "/v1/chat/completions",
@@ -1517,10 +1682,21 @@ async fn idempotency_replay_never_reserves_counters() {
         1,
         "replay performs no provider I/O"
     );
+    let after_replay = accounting_calls.lock().await.clone();
+    assert_eq!(after_replay.len(), after_first.len());
     assert_eq!(
-        current_spend(&cache, &key_ctx(), &chrono::Utc::now()).await,
-        after_first,
-        "replay must not reserve/settle anything"
+        after_replay
+            .iter()
+            .filter(|(op, _)| op == "reserve")
+            .count(),
+        1
+    );
+    assert_eq!(
+        after_replay
+            .iter()
+            .filter(|(op, _)| op == "finalize")
+            .count(),
+        1
     );
 }
 
@@ -1652,6 +1828,7 @@ async fn stream_ledger_failure_fails_claim() {
         expires_at: Some("2026-11-27T00:00:00+00:00".into()),
     });
     ports.base.fail_ledger = true;
+    let accounting_calls = ports.base.accounting_calls.clone();
     let app = gateway::routes::app(Arc::new(AppState {
         cache: cache.clone(),
         deps: ports,
@@ -1682,12 +1859,10 @@ async fn stream_ledger_failure_fails_claim() {
         text.find("\"event\":\"interrupted\"").unwrap() < text.find("DATABASE_ERROR").unwrap(),
         "interrupt envelope precedes the error frame: {text}"
     );
-    // Reservation refunded, nothing settled.
-    assert_eq!(
-        gateway::limits::current_spend(&cache, &key_ctx(), &chrono::Utc::now()).await,
-        rust_decimal::Decimal::ZERO,
-        "failed ledger write refunds the estimate"
-    );
+    // Accounting failed closed: finalize attempted, refund attempted.
+    let calls = accounting_calls.lock().await.clone();
+    assert_eq!(calls.iter().filter(|(op, _)| op == "finalize").count(), 1);
+    assert_eq!(calls.iter().filter(|(op, _)| op == "refund").count(), 1);
     // Stored record contract (`idempotency::record_key`): tollma:idem:{key}:{idem}.
     let rec = cache
         .get("tollma:idem:k1:stream-ledger-fail")
@@ -1698,15 +1873,15 @@ async fn stream_ledger_failure_fails_claim() {
 }
 
 #[tokio::test]
-async fn org_spend_cap_denies_from_key_context_and_none_allows() {
-    // Cap below the priced estimate (1 prompt token x 2.5/1M = 0.0000025)
-    // → 403 org_budget from the Valkey gate, after the Postgres spend check.
+async fn canonical_reserve_cap_denial_preserves_status_retry_after_and_allows_none() {
+    // Cap enforcement lives in canonical accounting reserve; a 403 budget
+    // denial preserves the backend reason and Retry-After header.
+    use gateway::error::{AppError, ErrorCode};
     let app = app_with(StubUpstream::with_chunks(chunks()), |p| {
-        let c = p.base.ctx.as_mut().unwrap();
-        c.org_id = Some("11111111-1111-4111-8111-111111111111".into());
-        c.org_max_spend_usd = Some(rust_decimal::Decimal::from_str("0.000001").unwrap());
+        p.base.reserve_error =
+            Some(AppError::new(ErrorCode::Forbidden, 403, "org_budget").with_retry_after(42));
     });
-    let (s, _, b) = post_json(
+    let (s, h, b) = post_json(
         app,
         "/v1/chat/completions",
         chat_body("default/m", false),
@@ -1715,10 +1890,9 @@ async fn org_spend_cap_denies_from_key_context_and_none_allows() {
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&b));
     assert!(String::from_utf8_lossy(&b).contains("org_budget"));
-    // No cap (null) on the same org-scoped key → allowed.
-    let app = app_with(StubUpstream::with_chunks(chunks()), |p| {
-        p.base.ctx.as_mut().unwrap().org_id = Some("11111111-1111-4111-8111-111111111111".into());
-    });
+    assert_eq!(h.get(header::RETRY_AFTER).unwrap(), "42");
+    // No reserve error → allowed.
+    let app = app_with(StubUpstream::with_chunks(chunks()), |_| {});
     let (s, _, b) = post_json(
         app,
         "/v1/chat/completions",
@@ -1730,13 +1904,14 @@ async fn org_spend_cap_denies_from_key_context_and_none_allows() {
 }
 
 #[tokio::test]
-async fn pool_breach_denies_429_and_pool_failure_fails_open() {
+async fn canonical_pool_breach_denies_429_and_reserve_db_failure_fails_closed() {
+    use gateway::error::{AppError, ErrorCode};
     let app = app_with(StubUpstream::with_chunks(chunks()), |p| {
-        p.base.pool_verdict = Some(gateway::providers::PoolVerdict {
-            breached: true,
-            reason: Some("pool_limit_exceeded:key".into()),
-            pool_id: Some("11111111-1111-4111-8111-111111111111".into()),
-        });
+        p.base.reserve_error = Some(AppError::new(
+            ErrorCode::RateLimited,
+            429,
+            "pool_limit_exceeded:key",
+        ));
     });
     let (s, h, b) = post_json(
         app,
@@ -1752,14 +1927,15 @@ async fn pool_breach_denies_429_and_pool_failure_fails_open() {
         String::from_utf8_lossy(&b)
     );
     assert!(String::from_utf8_lossy(&b).contains("pool_limit_exceeded:key"));
-    // Python passes retry_after=None for a pool denial: no forced Retry-After.
+    // Backend pool denial has retry_after=None: no forced Retry-After.
     assert!(!h.contains_key(header::RETRY_AFTER));
-    // Unreadable pool position → FAIL-OPEN (`pools.py:228`): request proceeds.
+    // Unreadable accounting/database position FAILS CLOSED (503), never
+    // fail-open.
     let app = app_with(StubUpstream::with_chunks(chunks()), |p| {
-        p.base.pool_error = Some(gateway::error::AppError::new(
-            gateway::error::ErrorCode::DatabaseError,
+        p.base.reserve_error = Some(AppError::new(
+            ErrorCode::DatabaseError,
             503,
-            "pool check unavailable",
+            "accounting reserve unavailable",
         ));
     });
     let (s, _, b) = post_json(
@@ -1771,8 +1947,8 @@ async fn pool_breach_denies_429_and_pool_failure_fails_open() {
     .await;
     assert_eq!(
         s,
-        StatusCode::OK,
-        "fail-open: {}",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "fail-closed: {}",
         String::from_utf8_lossy(&b)
     );
 }
@@ -2076,14 +2252,11 @@ async fn prompt_log_stream_captures_failed_when_the_ledger_write_fails() {
 }
 
 #[tokio::test]
-async fn stream_client_disconnect_refunds_the_reservation_once() {
-    // RW-14: dropping the SSE body mid-stream (client went away) releases the
-    // pre-flight reservation exactly once, like Python's GeneratorExit /
-    // CancelledError paths (`_shared.py:1536-1579`). Also covers a body
-    // dropped before its first poll: the guard is armed at stream
-    // construction, not on first poll.
+async fn stream_client_disconnect_refunds_or_bills_partial_once() {
+    // Dropping before any output/usage: zero-usage refund(cancel). Dropping
+    // after assistant text was delivered: finalize cancelled with estimated
+    // partial consumption (never an unconditional 0/0 refund after output).
     use futures::StreamExt;
-    use gateway::limits::current_spend;
     use gateway::routes::AppState;
     use std::sync::Arc;
     let cache = MemoryCache::new();
@@ -2097,6 +2270,7 @@ async fn stream_client_disconnect_refunds_the_reservation_once() {
         reference: "vault:s3-cred:test".into(),
         expires_at: Some("2026-11-27T00:00:00+00:00".into()),
     });
+    let accounting_calls = ports.base.accounting_calls.clone();
     let state = Arc::new(AppState {
         cache: cache.clone(),
         deps: ports,
@@ -2104,8 +2278,8 @@ async fn stream_client_disconnect_refunds_the_reservation_once() {
         config: Arc::new(test_settings()),
     });
     let app = gateway::routes::app(state);
-    let now = chrono::Utc::now();
-    for read_first_frame in [true, false] {
+    for (i, read_first_frame) in [false, true].into_iter().enumerate() {
+        let before = accounting_calls.lock().await.len();
         let req = Request::builder()
             .method("POST")
             .uri("/v1/chat/completions")
@@ -2117,30 +2291,42 @@ async fn stream_client_disconnect_refunds_the_reservation_once() {
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        // The estimate is reserved before the first byte reaches the client.
-        assert!(
-            current_spend(&cache, &key_ctx(), &now).await > rust_decimal::Decimal::ZERO,
-            "reservation must be live while streaming"
-        );
         if read_first_frame {
             let mut body = resp.into_body().into_data_stream();
             let first = body.next().await.expect("first frame").unwrap();
-            assert!(!first.is_empty());
-            drop(body); // client disconnect: the stream body is dropped mid-flight
+            assert!(String::from_utf8_lossy(&first).contains("Hello"));
+            drop(body);
         } else {
-            drop(resp.into_body()); // dropped before its first poll
+            drop(resp.into_body());
         }
         for _ in 0..500 {
-            if current_spend(&cache, &key_ctx(), &now).await == rust_decimal::Decimal::ZERO {
+            let new_calls = accounting_calls.lock().await.len().saturating_sub(before);
+            if new_calls >= 2 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
-        assert_eq!(
-            current_spend(&cache, &key_ctx(), &now).await,
-            rust_decimal::Decimal::ZERO,
-            "disconnect refunds the estimate exactly once (read_first_frame={read_first_frame})"
-        );
+        let calls = accounting_calls.lock().await[before..].to_vec();
+        if read_first_frame {
+            let finals: Vec<_> = calls.iter().filter(|(op, _)| op == "finalize").collect();
+            let refunds: Vec<_> = calls.iter().filter(|(op, _)| op == "refund").collect();
+            assert_eq!(finals.len(), 1, "partial finalize once: {calls:?}");
+            assert_eq!(refunds.len(), 0, "no 0/0 refund after output: {calls:?}");
+            let fin = &finals[0].1;
+            assert_eq!(fin["status"], "cancelled");
+            assert_eq!(fin["reason"], "cancel");
+            assert_eq!(fin["usage_estimated"], true);
+            assert!(fin["total_tokens"].as_i64().unwrap() > 0);
+            assert!(fin["total_cost_usd"].is_string());
+            assert_eq!(fin["is_streaming"], true);
+        } else {
+            let refunds: Vec<_> = calls.iter().filter(|(op, _)| op == "refund").collect();
+            assert_eq!(refunds.len(), 1, "drop-before-poll refund once: {calls:?}");
+            assert_eq!(calls.iter().filter(|(op, _)| op == "finalize").count(), 0);
+            assert_eq!(refunds[0].1["reason"], "cancel");
+            assert_eq!(refunds[0].1["projection"], "api_request_logs");
+        }
+        let _ = i;
     }
 }
 
@@ -2331,25 +2517,18 @@ async fn me_omits_only_listing_fields_when_catalog_listing_is_unavailable() {
 }
 
 #[tokio::test]
-async fn me_reports_spend_with_python_decimal_scale() {
-    // Python `str(Decimal(micros) * Decimal("0.000001"))` keeps six decimals.
-    use gateway::store::Cache;
-    let cache = MemoryCache::new();
-    let now = chrono::Utc::now();
-    cache
-        .set(
-            &gateway::limits::spend_key("k1", None, &now),
-            "2500000",
-            None,
-        )
-        .await;
+async fn me_reports_spend_from_canonical_snapshot() {
+    // Canonical snapshot response is authoritative; stub derives scale-6
+    // decimal string from its spend hook.
     let mut ports = TestPorts {
         invoke: StubUpstream::default(),
         ..Default::default()
     };
     ports.base.ctx = Some(key_ctx());
+    ports.base.spend = rust_decimal::Decimal::from_str("2.5").unwrap();
+    let accounting_calls = ports.base.accounting_calls.clone();
     let app = gateway::routes::app(std::sync::Arc::new(gateway::routes::AppState {
-        cache,
+        cache: MemoryCache::new(),
         deps: ports,
         breakers: gateway::breaker::Breakers::new(),
         config: std::sync::Arc::new(test_settings()),
@@ -2358,6 +2537,31 @@ async fn me_reports_spend_with_python_decimal_scale() {
     assert_eq!(s, StatusCode::OK);
     let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(v["spend_usd"], "2.500000");
+    let calls = accounting_calls.lock().await.clone();
+    let snap = calls
+        .iter()
+        .find(|(op, _)| op == "snapshot")
+        .expect("snapshot called");
+    assert_eq!(snap.1["scope_type"], "key");
+    assert_eq!(snap.1["scope_id"], "k1");
+    assert_eq!(snap.1["include_holds"], true);
+}
+
+#[tokio::test]
+async fn me_snapshot_failure_is_503_never_fabricated_zero() {
+    use gateway::error::{AppError, ErrorCode};
+    let (app, _) = app_probe(StubUpstream::default(), |p| {
+        p.base.snapshot_error = Some(AppError::new(
+            ErrorCode::DatabaseError,
+            503,
+            "accounting snapshot unavailable",
+        ));
+    });
+    let (s, b) = get_with(app, "/v1/me", &[("authorization", "Bearer tok")]).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["error"]["code"], "DATABASE_ERROR");
+    assert!(v.get("spend_usd").is_none());
 }
 
 #[tokio::test]
@@ -2519,12 +2723,10 @@ async fn stored_outcomes_carry_cost_and_labels_for_either_edge() {
 }
 
 #[tokio::test]
-async fn disconnect_appends_one_cancelled_ledger_row() {
-    // Python `CancelledError`/`GeneratorExit` paths (`_shared.py:1536-1579`):
-    // a dropped stream still leaves one best-effort `status="cancelled"`
-    // ledger row (NULL tokens/cost, streaming) beside the refund and the
-    // prompt-log capture.
-    use futures::StreamExt;
+async fn disconnect_refunds_one_cancelled_hold_without_duplicate_projection() {
+    // Dropping the SSE body before output/usage releases the hold once via
+    // canonical refund(reason=cancel, projection=api_request_logs); no separate
+    // cancelled ledger append exists anymore.
     use gateway::routes::AppState;
     use std::sync::Arc;
     let cache = MemoryCache::new();
@@ -2538,9 +2740,9 @@ async fn disconnect_appends_one_cancelled_ledger_row() {
         reference: "vault:s3-cred:test".into(),
         expires_at: Some("2026-11-27T00:00:00+00:00".into()),
     });
-    let ledger = ports.base.ledger.clone();
+    let accounting_calls = ports.base.accounting_calls.clone();
     let app = gateway::routes::app(Arc::new(AppState {
-        cache: cache.clone(),
+        cache,
         deps: ports,
         breakers: gateway::breaker::Breakers::new(),
         config: Arc::new(test_settings()),
@@ -2556,33 +2758,29 @@ async fn disconnect_appends_one_cancelled_ledger_row() {
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let mut body = resp.into_body().into_data_stream();
-    assert!(body.next().await.is_some(), "first frame consumed");
-    drop(body); // client went away mid-stream
+    drop(resp.into_body()); // dropped before its first poll: no output/usage
     for _ in 0..500 {
-        if !ledger.lock().await.is_empty() {
+        if accounting_calls
+            .lock()
+            .await
+            .iter()
+            .any(|(op, _)| op == "refund")
+        {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
-    let rows = ledger.lock().await.clone();
-    assert_eq!(
-        rows.len(),
-        1,
-        "one cancelled row, never duplicates: {rows:?}"
-    );
-    assert_eq!(rows[0].0, "api_request_logs");
-    assert_eq!(rows[0].2["status"], "cancelled");
-    assert!(rows[0].2["input_tokens"].is_null());
-    assert!(rows[0].2["output_tokens"].is_null());
-    assert!(rows[0].2["cost"].is_null());
-    assert_eq!(rows[0].2["is_streaming"], true);
+    let calls = accounting_calls.lock().await.clone();
+    assert_eq!(calls.iter().filter(|(op, _)| op == "refund").count(), 1);
+    assert_eq!(calls.iter().filter(|(op, _)| op == "finalize").count(), 0);
+    let (_, refund) = calls.iter().find(|(op, _)| op == "refund").unwrap();
+    assert_eq!(refund["reason"], "cancel");
+    assert_eq!(refund["projection"], "api_request_logs");
+    assert_eq!(refund["error_code"], serde_json::Value::Null);
 }
 
 #[tokio::test]
-async fn stream_success_never_logs_a_cancelled_duplicate() {
-    // The terminal success append disarms the disconnect guard: exactly one
-    // `success` row, never a trailing `cancelled` one.
+async fn stream_success_finalizes_once_without_cancelled_duplicate() {
     let (app, probe) = app_probe(StubUpstream::with_chunks(chunks()), |_| {});
     let (s, _, _) = post_json(
         app,
@@ -2593,9 +2791,163 @@ async fn stream_success_never_logs_a_cancelled_duplicate() {
     .await;
     assert_eq!(s, StatusCode::OK);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    let rows = probe.base.ledger.lock().await.clone();
-    assert_eq!(rows.len(), 1, "one success row: {rows:?}");
-    assert_eq!(rows[0].2["status"], "success");
+    let calls = probe.base.accounting_calls.lock().await.clone();
+    assert_eq!(calls.iter().filter(|(op, _)| op == "finalize").count(), 1);
+    assert_eq!(calls.iter().filter(|(op, _)| op == "refund").count(), 0);
+    let (_, fin) = calls.iter().find(|(op, _)| op == "finalize").unwrap();
+    assert_eq!(fin["status"], "success");
+    assert_eq!(fin["is_streaming"], true);
+    assert_eq!(fin["projection"], "api_request_logs");
+}
+
+#[tokio::test]
+async fn mid_stream_error_finalizes_partial_estimated_consumption() {
+    // Mid-stream provider failure after delivered text bills partial
+    // consumption with finalize(partial) using the estimate fallback — not a
+    // zero-usage refund.
+    let invoke = StubUpstream {
+        chunks: chunks(),
+        error_after_chunks: Some(1),
+        ..Default::default()
+    };
+    let (app, probe) = app_probe(invoke, |_| {});
+    let (s, _, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", true),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let text = String::from_utf8_lossy(&b).into_owned();
+    assert!(text.contains("MODEL_UNAVAILABLE"), "{text}");
+    let calls = probe.base.accounting_calls.lock().await.clone();
+    assert_eq!(calls.iter().filter(|(op, _)| op == "refund").count(), 0);
+    let (_, fin) = calls
+        .iter()
+        .find(|(op, _)| op == "finalize")
+        .expect("partial finalize recorded");
+    assert_eq!(fin["status"], "partial");
+    assert_eq!(fin["error_code"], "MODEL_UNAVAILABLE");
+    assert_eq!(fin["usage_estimated"], true);
+    assert!(fin["total_tokens"].as_i64().unwrap() > 0);
+    assert!(fin["total_cost_usd"].is_string());
+    assert_eq!(fin["projection"], "api_request_logs");
+    assert_eq!(fin["is_streaming"], true);
+}
+
+#[tokio::test]
+async fn mid_stream_error_with_provider_usage_bills_actual() {
+    let invoke = StubUpstream {
+        chunks: vec![ProviderStreamChunk {
+            delta: "Hi".into(),
+            prompt_tokens: Some(10),
+            completion_tokens: Some(5),
+            total_tokens: Some(15),
+            ..Default::default()
+        }],
+        error_after_chunks: Some(1),
+        ..Default::default()
+    };
+    let (app, probe) = app_probe(invoke, |_| {});
+    let (s, _, _) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", true),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let calls = probe.base.accounting_calls.lock().await.clone();
+    let (_, fin) = calls
+        .iter()
+        .find(|(op, _)| op == "finalize")
+        .expect("finalize recorded");
+    assert_eq!(fin["status"], "partial");
+    assert_eq!(fin["usage_estimated"], false);
+    assert_eq!(fin["prompt_tokens"], 10);
+    assert_eq!(fin["completion_tokens"], 5);
+    assert_eq!(fin["total_tokens"], 15);
+}
+
+#[tokio::test]
+async fn rate_limits_never_enforce_money_and_reserve_denial_releases_on_rate_block() {
+    // Money caps live in canonical accounting: a tiny policy cap does not
+    // deny when accounting reserve allows.
+    let app = app_with(StubUpstream::with_chunks(chunks()), |p| {
+        p.base.ctx.as_mut().unwrap().policy.max_budget_usd =
+            Some(rust_decimal::Decimal::from_str("0.000001").unwrap());
+        p.base.ctx.as_mut().unwrap().policy.rpm = Some(100);
+    });
+    let (s, _, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+
+    // Operational rpm=0 denies 429 after reserve and refunds the hold; the
+    // provider is never invoked.
+    let invoke = StubUpstream::with_chunks(chunks());
+    let calls = invoke.calls.clone();
+    let (app, probe) = app_probe(invoke, |p| {
+        p.base.ctx.as_mut().unwrap().policy.rpm = Some(0);
+    });
+    let (s, h, _) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert!(h.contains_key(header::RETRY_AFTER));
+    assert_eq!(
+        calls.lock().await.len(),
+        0,
+        "no provider I/O on rate denial"
+    );
+    let acct = probe.base.accounting_calls.lock().await.clone();
+    assert_eq!(acct.iter().filter(|(op, _)| op == "reserve").count(), 1);
+    assert_eq!(acct.iter().filter(|(op, _)| op == "refund").count(), 1);
+    assert_eq!(
+        acct.iter().find(|(op, _)| op == "refund").unwrap().1["projection"],
+        "none"
+    );
+}
+
+#[tokio::test]
+async fn guardrail_block_refunds_the_reserved_hold() {
+    let (app, probe) = app_probe(StubUpstream::with_chunks(chunks()), |p| {
+        p.base.policies = vec![PolicyView {
+            name: "pii-block".into(),
+            enforcement: "block".into(),
+            failure_action: "allow".into(),
+            stage: "pre".into(),
+            severity: "high".into(),
+            delivery_mode: "".into(),
+            categories: Some(vec!["pii".into()]),
+        }];
+    });
+    let (s, _, _) = post_json(
+        app,
+        "/v1/chat/completions",
+        serde_json::json!({
+            "model": "default/m",
+            "messages": [{"role": "user", "content": "mail me at a@b.com"}],
+        }),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let calls = probe.base.accounting_calls.lock().await.clone();
+    assert_eq!(calls.iter().filter(|(op, _)| op == "reserve").count(), 1);
+    assert_eq!(calls.iter().filter(|(op, _)| op == "refund").count(), 1);
+    assert_eq!(calls.iter().filter(|(op, _)| op == "finalize").count(), 0);
+    let refund = &calls.iter().find(|(op, _)| op == "refund").unwrap().1;
+    assert_eq!(refund["projection"], "none");
 }
 
 #[tokio::test]
@@ -2717,4 +3069,245 @@ async fn edge_cors_echoes_allowlisted_origins_and_answers_preflight() {
         h.get("content-security-policy").unwrap(),
         "default-src 'none'; frame-ancestors 'none'"
     );
+}
+
+async fn recorded_provider_call(
+    model: &str,
+    provider_type: Option<&str>,
+    deadline_ms: Option<&str>,
+    stream: bool,
+) -> (f64, u64) {
+    let invoke = StubUpstream::with_chunks(chunks());
+    let timeouts = invoke.timeouts.clone();
+    let calls = invoke.calls.clone();
+    let app = app_with(invoke, |p| {
+        p.base.entry.as_mut().unwrap().provider_type = provider_type.map(str::to_string);
+    });
+    let mut headers = vec![("authorization", "Bearer tok")];
+    if let Some(deadline) = deadline_ms {
+        headers.push(("x-deadline-ms", deadline));
+    }
+    let (s, _, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body(model, stream),
+        &headers,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let recorded = timeouts.lock().await.clone();
+    assert_eq!(recorded.len(), 1, "one upstream call");
+    let sent_deadline_ms = calls.lock().await[0].deadline_ms;
+    (recorded[0], sent_deadline_ms)
+}
+
+#[tokio::test]
+async fn provider_family_timeout_resolution_and_deadline_clamp() {
+    // No inbound X-Deadline-Ms: the resolved provider family timeout governs
+    // the invoke (never truncated to the configured 120s default), and the
+    // outgoing deadline_ms mirrors the effective timeout for body/header and
+    // the stream read budget.
+    for (model, provider_type, stream, expected) in [
+        ("gemini/m", Some("GEMINI"), false, 180.0),
+        ("vertex_ai/m", Some("VERTEX_AI"), true, 180.0),
+        ("bedrock_converse/m", Some("BEDROCK_CONVERSE"), false, 300.0),
+        (
+            "anthropic_messages/m",
+            Some("ANTHROPIC_MESSAGES"),
+            false,
+            120.0,
+        ),
+    ] {
+        let (got, sent_deadline_ms) =
+            recorded_provider_call(model, provider_type, None, stream).await;
+        assert!(
+            (got - expected).abs() < 1.0,
+            "{model} ({provider_type:?}) timeout {got}, expected {expected}"
+        );
+        assert_eq!(
+            sent_deadline_ms,
+            (expected * 1000.0) as u64,
+            "{model} outgoing deadline_ms must match effective timeout"
+        );
+    }
+    // An explicit deadline longer than the family cap still stops at the cap.
+    let (got, deadline_ms) =
+        recorded_provider_call("gemini/m", Some("GEMINI"), Some("600000"), false).await;
+    assert!(
+        (got - 180.0).abs() < 1.0,
+        "explicit 600s must still cap at Gemini 180s, got {got}"
+    );
+    assert_eq!(deadline_ms, 180_000);
+    // Without a catalog provider_type, the model identifier hint resolves the
+    // family; unknown inputs keep the 120s fallback.
+    let (hinted, hinted_deadline) =
+        recorded_provider_call("bedrock_converse/m", None, None, false).await;
+    assert!((hinted - 300.0).abs() < 1.0, "hint fallback: {hinted}");
+    assert_eq!(hinted_deadline, 300_000);
+    let (unknown, _) = recorded_provider_call("mystery/m", None, None, false).await;
+    assert!((unknown - 120.0).abs() < 1.0, "unknown fallback: {unknown}");
+    // A caller-explicit deadline clamps the family timeout — including an
+    // explicit 120s deadline that equals the configured default.
+    let (clamped, clamped_deadline) =
+        recorded_provider_call("gemini/m", Some("GEMINI"), Some("5000"), false).await;
+    assert!(
+        clamped > 4.5 && clamped <= 5.0,
+        "deadline must clamp Gemini 180s to ~5s, got {clamped}"
+    );
+    assert!(
+        clamped_deadline <= 5_000 && clamped_deadline > 4_500,
+        "explicit deadline must also clamp outgoing deadline_ms, got {clamped_deadline}"
+    );
+    let (explicit_default, explicit_deadline) =
+        recorded_provider_call("gemini/m", Some("GEMINI"), Some("120000"), false).await;
+    assert!(
+        explicit_default > 119.0 && explicit_default <= 120.0,
+        "explicit 120s deadline must clamp Gemini 180s, got {explicit_default}"
+    );
+    assert!(
+        explicit_deadline <= 120_000 && explicit_deadline > 119_000,
+        "explicit 120s deadline must clamp outgoing deadline_ms, got {explicit_deadline}"
+    );
+}
+
+#[tokio::test]
+async fn request_id_is_validated_propagated_and_echoed_consistently() {
+    let id = "client-Req_01.A-B:C";
+    let (app, probe) = app_probe(StubUpstream::with_chunks(chunks()), |_| {});
+    let (s, h, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok"), ("x-request-id", id)],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(h.get("x-request-id").unwrap(), id);
+    let calls = probe.base.accounting_calls.lock().await.clone();
+    let (_, fin) = calls
+        .iter()
+        .find(|(op, _)| op == "finalize")
+        .expect("canonical finalize recorded");
+    assert_eq!(
+        fin["request_id"], id,
+        "accounting request id matches propagated id"
+    );
+    let entry_ids = probe.base.entry_request_ids.lock().await.clone();
+    assert!(!entry_ids.is_empty());
+    assert!(
+        entry_ids.iter().all(|v| v == id),
+        "model-entry must propagate the ingress id, got {entry_ids:?}"
+    );
+
+    // /v1/models propagates the ingress id to model-list too.
+    let (app, probe) = app_probe(StubUpstream::default(), |p| {
+        p.base.models = vec![catalog_model(
+            "p1", "Prov", "m1", "model-a", "Model A", None,
+        )];
+    });
+    let (s, h, b) = get_headers(
+        app,
+        "/v1/models",
+        &[
+            ("authorization", "Bearer tok"),
+            ("x-request-id", "list-req-9"),
+        ],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(h.get("x-request-id").unwrap(), "list-req-9");
+    assert_eq!(
+        probe.base.list_request_ids.lock().await.clone(),
+        vec!["list-req-9".to_string()]
+    );
+
+    // Invalid (space/unsupported char) and overlong ids are regenerated; the
+    // response echo, ledger, and downstream calls all share the new id.
+    for bad in ["has spaces", &"a".repeat(200)] {
+        let (app, probe) = app_probe(StubUpstream::with_chunks(chunks()), |_| {});
+        let (s, h, b) = post_json(
+            app,
+            "/v1/chat/completions",
+            chat_body("default/m", false),
+            &[("authorization", "Bearer tok"), ("x-request-id", bad)],
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let echoed = h.get("x-request-id").unwrap().to_str().unwrap().to_string();
+        assert_eq!(echoed.len(), 32, "bad id regenerated: {bad:?}");
+        assert!(echoed.bytes().all(|c| c.is_ascii_hexdigit()));
+        let calls = probe.base.accounting_calls.lock().await.clone();
+        let (_, fin) = calls
+            .iter()
+            .find(|(op, _)| op == "finalize")
+            .expect("canonical finalize recorded");
+        assert_eq!(fin["request_id"], echoed.as_str());
+        let entry_ids = probe.base.entry_request_ids.lock().await.clone();
+        assert!(!entry_ids.is_empty());
+        assert!(
+            entry_ids.iter().all(|v| v == &echoed),
+            "downstream id must match regenerated echo: {entry_ids:?} vs {echoed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn readiness_hides_internal_transport_details() {
+    let mut settings = test_settings();
+    let base = "http://user:secret@127.0.0.1:1/internal?token=sk-leak12345678";
+    settings.invoke_base_url = base.into();
+    settings.broker_base_url = base.into();
+    settings.catalog_base_url = base.into();
+    let ports = TestPorts {
+        invoke: StubUpstream::default(),
+        ..Default::default()
+    };
+    let app = gateway::routes::app(std::sync::Arc::new(AppState {
+        cache: MemoryCache::new(),
+        deps: ports,
+        breakers: gateway::breaker::Breakers::new(),
+        config: std::sync::Arc::new(settings),
+    }));
+    let (s, b) = get(app, "/health/ready").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    let text = String::from_utf8_lossy(&b);
+    for leak in ["127.0.0.1", "secret", "http", "sk-leak"] {
+        assert!(
+            !text.contains(leak),
+            "internal detail leaked ({leak}): {text}"
+        );
+    }
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    for key in ["invoke", "broker", "catalog"] {
+        assert_eq!(v[key]["status"], "unreachable");
+        assert!(
+            v[key]["detail"].is_null(),
+            "{key} detail must be null, got {}",
+            v[key]["detail"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn provider_error_wire_message_is_sanitized() {
+    let invoke = StubUpstream {
+        error: Some(
+            "upstream failed Authorization: Bearer super-secret-token api_key=sk-live-WIRE123456"
+                .into(),
+        ),
+        ..Default::default()
+    };
+    let app = app_with(invoke, |_| {});
+    let (s, _, b) = post_json(
+        app,
+        "/v1/chat/completions",
+        chat_body("default/m", false),
+        &[("authorization", "Bearer tok")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    let text = String::from_utf8_lossy(&b);
+    assert!(!text.contains("super-secret-token"), "{text}");
+    assert!(!text.contains("sk-live-WIRE123456"), "{text}");
+    assert!(text.contains("[redacted]"), "{text}");
 }

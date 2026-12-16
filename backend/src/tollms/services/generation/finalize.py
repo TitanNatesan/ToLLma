@@ -182,7 +182,6 @@ class FinalizeMixin:
         latency_ms = (datetime.now(timezone.utc) - self._started(db, spec)).total_seconds() * 1000
         await self._store_final(db, spec, result.text, tokens, breakdown, latency_ms, MessageStatus.COMPLETED, None, estimated,
                                 finish_reason=result.finish_reason, pricing_version=price_pin, priced=priced)
-        _reconcile_key_policy(spec, completed=True, result=result, tokens=tokens, breakdown=breakdown)
         self._breaker_done(spec, None)
         attachments = self._store_inline_images(db, spec, result)
         await self._cache_write_state(spec, MessageStatus.COMPLETED.value, result.text)
@@ -202,7 +201,6 @@ class FinalizeMixin:
         latency_ms = (datetime.now(timezone.utc) - self._started(db, spec)).total_seconds() * 1000
         await self._store_final(db, spec, result.text, tokens, breakdown, latency_ms, status, error, estimated,
                                 finish_reason=result.finish_reason, pricing_version=price_pin, priced=priced)
-        _reconcile_key_policy(spec, completed=False, result=result, tokens=tokens, breakdown=breakdown)
         await self._cache_write_state(spec, status.value, result.text)
         self._invalidate_usage(spec)
         return _terminal_payload(spec, result, tokens, breakdown, estimated, status, latency_ms, error)
@@ -218,7 +216,6 @@ class FinalizeMixin:
         latency_ms = (datetime.now(timezone.utc) - self._started(db, spec)).total_seconds() * 1000
         await self._store_final(db, spec, result.text, tokens, breakdown, latency_ms, MessageStatus.FAILED, error, estimated,
                                 finish_reason=result.finish_reason, pricing_version=price_pin, priced=priced)
-        _reconcile_key_policy(spec, completed=False, result=result, tokens=tokens, breakdown=breakdown)
         await self._cache_write_state(spec, MessageStatus.FAILED.value, result.text)
         self._invalidate_usage(spec)
         return _terminal_payload(spec, result, tokens, breakdown, estimated, MessageStatus.FAILED, latency_ms, error)
@@ -256,7 +253,7 @@ class FinalizeMixin:
             reasoning=result.reasoning_tokens or 0,
         )
         try:
-            # SEAM: workspace model-entry (GET /internal/v1/model-entry) via
+            # SEAM: workspace model-entry (POST /internal/v1/model-entry) via
             # the client; same-process fallback keeps pricing byte-identical.
             repo = workspace_client.find_model_entry(db, spec.provider_type, spec.model_label)
         except Exception:
@@ -271,11 +268,12 @@ class FinalizeMixin:
         finish_reason: str | None = None, pricing_version: str | None = None,
         priced: bool = True,
     ) -> None:
-        """Terminal write sequence (owns the commit on this path):
-        port save -> run row -> request log -> prompt-log capture -> commit,
-        then the audit-only guardrail post for completed/cancelled text.
-        Returns without writing when the port reports the row is gone; any
-        failure rolls the whole terminal write back and is swallowed."""
+        """Terminal write: persist row/run -> prompt log -> canonical accounting
+        finalize (ledger + compatibility projection + outbox in one tx).
+        Failures propagate so a generation is never reported successful
+        without a committed ledger row."""
+        from tollms.services import accounting
+
         try:
             wrote = self._persist.save_terminal(
                 db, spec,
@@ -289,10 +287,6 @@ class FinalizeMixin:
             if not wrote:
                 return
             self._store_run(db, spec, text, tokens, breakdown, latency_ms, status, error)
-            self._log_request(db, spec, tokens, breakdown, latency_ms, status, estimated)
-            # Streaming delivery already happened, so the ledger captures the
-            # actually-delivered bytes (honest audit) — never a withheld
-            # marker. Only non-streaming buffer_then_inspect callers withhold.
             await self._promptlog_capture(
                 db, spec, text, tokens,
                 status=_promptlog_status(status, text),
@@ -302,15 +296,58 @@ class FinalizeMixin:
                 priced=priced,
                 finish_reason=finish_reason,
                 status_message=error if status == MessageStatus.FAILED else None)
+            status_value = {
+                MessageStatus.COMPLETED: "success",
+                MessageStatus.CANCELLED: "cancelled",
+                MessageStatus.FAILED: "failed",
+            }.get(status, "failed")
+            error_code = spec.error_code if status == MessageStatus.FAILED else None
+            request_id = spec.key_request_id or f"generation:{spec.generation_id}"
+            cost = breakdown.legacy_triplet()
+            accounting.finalize(
+                db,
+                request_id=request_id,
+                source="internal_chat",
+                status=status_value,
+                user_id=spec.user_id,
+                organization_id=spec.org_id,
+                api_key_id=spec.api_key_id,
+                provider_id=spec.provider_id,
+                model_id=spec.model_id,
+                conversation_id=spec.conversation_id,
+                message_id=spec.generation_id,
+                endpoint="chat",
+                prompt_tokens=tokens.prompt,
+                completion_tokens=tokens.completion,
+                cache_read_tokens=tokens.cache_read,
+                cache_write_tokens=tokens.cache_write,
+                reasoning_tokens=tokens.reasoning,
+                total_tokens=tokens.prompt + tokens.completion,
+                input_cost=cost[0] if priced else None,
+                output_cost=cost[1] if priced else None,
+                total_cost=cost[2] if priced else None,
+                cache_read_cost=breakdown.cache_read_cost if priced else None,
+                cache_write_cost=breakdown.cache_write_cost if priced else None,
+                reasoning_cost=breakdown.reasoning_cost if priced else None,
+                usage_estimated=estimated,
+                pricing_version=pricing_version if priced else None,
+                latency_ms=latency_ms,
+                request_started_at=self._started(db, spec),
+                request_completed_at=_utcnow(),
+                error_code=error_code,
+                provider_label=spec.provider_type.lower(),
+                model_label=spec.model_label,
+                is_streaming=True,
+                is_regeneration=spec.is_regeneration,
+                projection="request_logs",
+            )
             db.commit()
-            # Guardrail post: streaming delivery cannot be withheld, so this is
-            # audit-only (allow_block=False) — a blocked verdict is still
-            # recorded with action=blocked, never downgraded.
             if status in (MessageStatus.COMPLETED, MessageStatus.CANCELLED) and (text or "").strip():
                 self._guardrail_post(db, spec, text)
         except Exception:
             db.rollback()
             logger.warning("generation %s: final store failed", spec.generation_id, exc_info=True)
+            raise
 
     def _store_run(
         self, db, spec, text, tokens, breakdown, latency_ms, status, error

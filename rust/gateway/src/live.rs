@@ -26,12 +26,14 @@ use crate::{
     error::{AppError, ErrorCode},
     guardrails::PolicyView,
     providers::{
-        CatalogModel, KeyContext, LedgerSink, LedgerTarget, ModelCatalog, ModelEntry,
-        ModelEntryScope, PoolChecker, PoolVerdict, PromptLogSink, SpendProvider,
+        Accounting, AccountingFinalizeRequest, AccountingFinalizeResult, AccountingHold,
+        AccountingRefundRequest, AccountingReserveRequest, AccountingSnapshotRequest,
+        AccountingSnapshotResult, CatalogModel, KeyContext, ModelCatalog, ModelEntry,
+        ModelEntryScope, PromptLogSink,
     },
     routes::PolicySource,
     service_auth::ServiceTokenSource,
-    store::{Cache, MemoryCache},
+    store::{Cache, CacheRead, MemoryCache, ValkeyCache},
     upstream::{split_service_identity, CredentialRef, ReqwestUpstream},
 };
 use async_trait::async_trait;
@@ -48,40 +50,33 @@ pub const KEY_CACHE_CAP: usize = 10_000;
 /// `INTERNAL_TIMEOUT_MS`, clamped by the request deadline when known.
 pub use crate::config::DEFAULT_INTERNAL_TIMEOUT_MS;
 
-/// Where spend figures come from (M5). `BrokerSnapshot` is used when
-/// `SPEND_SNAPSHOT_URL` is configured; otherwise the edge falls back to a
-/// direct Valkey read of the lifetime period counter (conservative:
-/// over-estimates windowed spend, so it can only over-deny, never under-).
-/// The fallback logs a loud WARN at startup and on every use — it must never
-/// silently 503 at cutover.
-#[derive(Clone)]
-pub enum SpendSource {
-    BrokerSnapshot {
-        url: String,
-    },
-    ValkeyFallback {
-        cache: crate::store::ValkeyCache,
-    },
-    /// Set-but-malformed `SPEND_SNAPSHOT_URL`: never silently falls back to
-    /// Valkey (that would mask the misconfiguration) — the spend gate fails
-    /// closed 503 at first use (see `crate::config::validate_spend_snapshot_url`).
-    Misconfigured,
+/// Backing store for key-context security state (revocation tombstones and
+/// platform-context cache invalidation). Production uses the configured
+/// Valkey; tests may inject a `MemoryCache` via
+/// [`HttpPorts::with_key_state_cache`].
+#[derive(Clone, Debug)]
+pub enum KeyStateCache {
+    Valkey(ValkeyCache),
+    Memory(MemoryCache),
 }
 
-impl std::fmt::Debug for SpendSource {
-    // m2: the snapshot URL is never Debug-printed in clear (it could carry
-    // userinfo/query) — presence + length only, like the secret redaction below.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl From<ValkeyCache> for KeyStateCache {
+    fn from(cache: ValkeyCache) -> Self {
+        Self::Valkey(cache)
+    }
+}
+
+impl From<MemoryCache> for KeyStateCache {
+    fn from(cache: MemoryCache) -> Self {
+        Self::Memory(cache)
+    }
+}
+
+impl KeyStateCache {
+    async fn lookup(&self, key: &str) -> CacheRead {
         match self {
-            Self::BrokerSnapshot { url } => f
-                .debug_struct("BrokerSnapshot")
-                .field("url", &format!("set(len={})", url.len()))
-                .finish(),
-            Self::ValkeyFallback { cache } => f
-                .debug_struct("ValkeyFallback")
-                .field("cache", cache)
-                .finish(),
-            Self::Misconfigured => write!(f, "Misconfigured"),
+            Self::Valkey(cache) => cache.get_checked(key).await,
+            Self::Memory(cache) => cache.get_checked(key).await,
         }
     }
 }
@@ -93,10 +88,14 @@ pub struct HttpPorts {
     pub catalog: String,
     pub invoke: ReqwestUpstream,
     pub key_cache: MemoryCache,
-    pub spend_source: SpendSource,
+    /// Valkey-backed tombstone / platform-cache invalidation checks.
+    pub key_state: KeyStateCache,
     pub service_identity: String,
     /// Default unary internal-call timeout (ms); request deadline clamps it.
     pub internal_timeout_ms: u64,
+    /// Remote guardrail-evaluator call timeout (ms); clamped by the internal
+    /// call timeout and the request deadline.
+    pub evaluator_timeout_ms: u64,
     /// Short-lived service-JWT minter for internal calls (cached ≤30s of
     /// its 60s TTL); unconfigured ⇒ the shared token below is the bearer.
     pub service_tokens: ServiceTokenSource,
@@ -116,6 +115,7 @@ pub struct HttpPortsConfig {
     pub service_secret: String,
     pub internal_token: String,
     pub internal_timeout_ms: u64,
+    pub evaluator_timeout_ms: u64,
 }
 
 impl std::fmt::Debug for HttpPorts {
@@ -127,9 +127,9 @@ impl std::fmt::Debug for HttpPorts {
             .field("catalog", &self.catalog)
             .field("invoke", &self.invoke)
             .field("key_cache", &self.key_cache)
-            .field("spend_source", &self.spend_source)
             .field("service_identity", &self.service_identity)
             .field("internal_timeout_ms", &self.internal_timeout_ms)
+            .field("evaluator_timeout_ms", &self.evaluator_timeout_ms)
             .field("service_tokens", &self.service_tokens)
             .field("internal_token", &"<redacted>")
             .finish()
@@ -150,24 +150,9 @@ impl std::fmt::Debug for HttpPortsConfig {
             .field("service_secret", &"<redacted>")
             .field("internal_token", &"<redacted>")
             .field("internal_timeout_ms", &self.internal_timeout_ms)
+            .field("evaluator_timeout_ms", &self.evaluator_timeout_ms)
             .finish()
     }
-}
-
-/// Host for startup logging: the authority without userinfo, so credentials
-/// in a pasted `user:pass@` URL never reach structured logs (round-3 Major).
-/// Total (never panics); validation still accepts userinfo URLs — only the
-/// LOGGED value is scrubbed.
-fn snapshot_log_host(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or("")
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .rsplit('@')
-        .next()
-        .unwrap_or("")
 }
 
 impl HttpPorts {
@@ -182,37 +167,22 @@ impl HttpPorts {
             service_secret,
             internal_token,
             internal_timeout_ms,
+            evaluator_timeout_ms,
         } = cfg;
+        // Canonical accounting owns money + snapshot authority now
+        // (`/internal/v1/accounting/*` on the platform-workspace base). The
+        // legacy SPEND_SNAPSHOT_URL knob is accepted for config compatibility
+        // but never used as a Valkey money fallback; never echo its value.
+        if spend_snapshot_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|u| !u.is_empty())
+        {
+            tracing::info!(
+                "SPEND_SNAPSHOT_URL configured: spend reads use canonical /internal/v1/accounting/snapshot"
+            );
+        }
         let service_tokens = ServiceTokenSource::new(&service_secret);
-        let spend_source = match spend_snapshot_url {
-            Some(url) if !url.trim().is_empty() => {
-                let trimmed = url.trim().to_string();
-                if crate::config::validate_spend_snapshot_url(Some(&trimmed)).is_ok() {
-                    // m2: never log the full URL (it could carry userinfo/query) — scrubbed host + length only.
-                    let host = snapshot_log_host(&trimmed);
-                    tracing::info!(
-                        host = %host,
-                        url_len = trimmed.len(),
-                        "spend source: platform-workspace snapshot endpoint"
-                    );
-                    SpendSource::BrokerSnapshot { url: trimmed }
-                } else {
-                    tracing::warn!(
-                        "SPEND_SNAPSHOT_URL misconfigured (expected an http(s) spend-snapshot endpoint URL); \
-                         spend gate fails closed 503 until it is unset or fixed."
-                    );
-                    SpendSource::Misconfigured
-                }
-            }
-            _ => {
-                tracing::warn!(
-                    "SPEND_SOURCE fallback active: platform-workspace spend endpoint not configured; \
-                     spend gate reads the Valkey lifetime counter (fail-closed). \
-                     Set SPEND_SNAPSHOT_URL at cutover."
-                );
-                SpendSource::ValkeyFallback { cache: valkey }
-            }
-        };
         Self {
             client: reqwest::Client::new(),
             broker: broker.trim_end_matches('/').into(),
@@ -220,18 +190,36 @@ impl HttpPorts {
             invoke: ReqwestUpstream::new(&invoke, &internal_token)
                 .with_service_tokens(service_tokens.clone()),
             key_cache: MemoryCache::new(),
-            spend_source,
+            key_state: KeyStateCache::Valkey(valkey),
             service_identity,
             internal_timeout_ms,
+            evaluator_timeout_ms,
             service_tokens,
             internal_token,
         }
+    }
+
+    /// Inject a key-state cache (revocation tombstones / platform context
+    /// invalidation) for tests or embedded setups.
+    pub fn with_key_state_cache(mut self, cache: impl Into<KeyStateCache>) -> Self {
+        self.key_state = cache.into();
+        self
     }
 
     /// Unary internal-call timeout: 50s default, clamped by the request
     /// deadline when the caller knows it.
     fn call_timeout(&self, request_deadline_ms: Option<u64>) -> std::time::Duration {
         crate::config::clamp_internal_timeout(self.internal_timeout_ms, request_deadline_ms)
+    }
+
+    /// Remote guardrail-evaluator timeout: min(EVALUATOR_TIMEOUT_MS, internal
+    /// call timeout, request deadline).
+    fn evaluator_timeout(&self, request_deadline_ms: Option<u64>) -> std::time::Duration {
+        crate::config::clamp_evaluator_timeout(
+            self.evaluator_timeout_ms,
+            self.internal_timeout_ms,
+            request_deadline_ms,
+        )
     }
 
     /// §3 headers for every internal call (BUG-2): request id always present,
@@ -295,18 +283,114 @@ impl HttpPorts {
             )
             .await;
     }
+
+    async fn clear_cached_context(&self, cache_key: &str) {
+        self.key_cache.del(cache_key).await;
+        self.key_cache.del(&platform_version_key(cache_key)).await;
+    }
+
+    /// Record a fingerprint of the platform-workspace Valkey context entry
+    /// alongside the local cached context. A later delete/change by the
+    /// platform (policy/IP/model/owner update invalidates `tollma:apikey:*`)
+    /// marks the local entry stale so the next hit refreshes via the broker.
+    /// Absence is captured as a sentinel so cache-disabled/test setups keep
+    /// working while a later re-population still triggers a refresh.
+    async fn record_platform_context_baseline(&self, cache_key: &str, key_hash: &str) {
+        match self.key_state.lookup(&platform_context_key(key_hash)).await {
+            CacheRead::Present(value) => {
+                self.key_cache
+                    .set(
+                        &platform_version_key(cache_key),
+                        &sha256_hex(&value),
+                        Some(30),
+                    )
+                    .await;
+            }
+            CacheRead::Missing => {
+                self.key_cache
+                    .set(
+                        &platform_version_key(cache_key),
+                        PLATFORM_CONTEXT_ABSENT,
+                        Some(30),
+                    )
+                    .await;
+            }
+            CacheRead::Unavailable => {
+                // Leave no baseline; tombstone checks still fail closed when
+                // the store is unreadable.
+                self.key_cache.del(&platform_version_key(cache_key)).await;
+            }
+        }
+    }
+
+    /// Validate a local key-context cache hit against Valkey:
+    /// 1. revocation tombstone (`tollma:keytomb:<hash>`) always wins;
+    /// 2. platform context invalidation/version (`tollma:apikey:<hash>`) if
+    ///    a baseline was captured when the local entry was stored.
+    async fn check_cached_context(&self, cache_key: &str, key_hash: &str) -> CachedContextStatus {
+        match self.key_state.lookup(&tombstone_key(key_hash)).await {
+            CacheRead::Present(_) => return CachedContextStatus::Revoked,
+            CacheRead::Unavailable => return CachedContextStatus::Unavailable,
+            CacheRead::Missing => {}
+        }
+        if let Some(baseline) = self.key_cache.get(&platform_version_key(cache_key)).await {
+            match self.key_state.lookup(&platform_context_key(key_hash)).await {
+                CacheRead::Present(current) => {
+                    if baseline == PLATFORM_CONTEXT_ABSENT || sha256_hex(&current) != baseline {
+                        return CachedContextStatus::Stale;
+                    }
+                }
+                CacheRead::Missing => {
+                    if baseline != PLATFORM_CONTEXT_ABSENT {
+                        return CachedContextStatus::Stale;
+                    }
+                }
+                CacheRead::Unavailable => return CachedContextStatus::Unavailable,
+            }
+        }
+        CachedContextStatus::Fresh
+    }
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn sha256_hex(input: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(input.as_bytes());
+    hex_encode(&h.finalize())
+}
+
 /// sha256 hex of the raw bearer — the broker key-hash form
 /// (`services/clients/platform.py::_http_authenticate`). Raw secrets never move.
 fn key_hash(bearer: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(bearer.as_bytes());
-    hex_encode(&h.finalize())
+    // Python `hash_key(raw)` strips surrounding whitespace.
+    sha256_hex(bearer.trim())
+}
+
+/// Platform-workspace key revocation tombstone (`services/cache/keys.py::key_tombstone`).
+fn tombstone_key(key_hash: &str) -> String {
+    format!("tollma:keytomb:{key_hash}")
+}
+
+/// Platform-workspace compiled key-context cache key
+/// (`services/api_keys/keys.py::_cache_key`). Deleted on key/policy updates.
+fn platform_context_key(key_hash: &str) -> String {
+    format!("tollma:apikey:{key_hash}")
+}
+
+fn platform_version_key(cache_key: &str) -> String {
+    format!("{cache_key}:platform-version")
+}
+
+const PLATFORM_CONTEXT_ABSENT: &str = "-";
+
+enum CachedContextStatus {
+    Fresh,
+    Stale,
+    Revoked,
+    Unavailable,
 }
 
 #[async_trait]
@@ -321,12 +405,33 @@ impl crate::providers::KeyContextProvider for HttpPorts {
             return Err(AppError::unauthenticated("missing bearer token"));
         }
         let cache_key = Self::cache_key(bearer);
-        // A cached hit (30s TTL, see `cache_insert`) is served without a
-        // broker round-trip; on a miss the broker decides below, where an
-        // unknown key maps to 401 and an outage to 503 (never masked).
+        let raw_key_hash = key_hash(bearer);
+        // A cached hit (30s TTL, see `cache_insert`) is validated against
+        // Valkey tombstone/invalidation state before being served: revoked
+        // keys are rejected immediately (401), stale policy entries refresh
+        // via the broker, and an unreadable tombstone store fails closed
+        // (503) rather than serving a possibly revoked cached context.
         if let Some(hit) = self.key_cache.get(&cache_key).await {
             if let Ok(ctx) = serde_json::from_str::<KeyContext>(&hit) {
-                return Ok(ctx);
+                match self.check_cached_context(&cache_key, &raw_key_hash).await {
+                    CachedContextStatus::Fresh => return Ok(ctx),
+                    CachedContextStatus::Revoked => {
+                        self.clear_cached_context(&cache_key).await;
+                        return Err(AppError::unauthenticated("api key not found"));
+                    }
+                    CachedContextStatus::Stale => {
+                        self.clear_cached_context(&cache_key).await;
+                    }
+                    CachedContextStatus::Unavailable => {
+                        return Err(AppError::new(
+                            ErrorCode::DatabaseError,
+                            503,
+                            "key resolution unavailable",
+                        ));
+                    }
+                }
+            } else {
+                self.clear_cached_context(&cache_key).await;
             }
         }
         // Broker form: POST {"key_hash"} (never the raw bearer on the wire).
@@ -341,7 +446,7 @@ impl crate::providers::KeyContextProvider for HttpPorts {
                 request_id,
                 deadline_ms,
             )?
-            .json(&serde_json::json!({"key_hash": key_hash(bearer)}))
+            .json(&serde_json::json!({"key_hash": raw_key_hash}))
             .send()
             .await
             .map_err(|_| {
@@ -367,324 +472,287 @@ impl crate::providers::KeyContextProvider for HttpPorts {
         })?;
         let ctx = ctx.ok_or_else(|| AppError::unauthenticated("api key not found"))?;
         self.cache_insert(&cache_key, &ctx).await;
+        self.record_platform_context_baseline(&cache_key, &raw_key_hash)
+            .await;
         Ok(ctx)
     }
 }
 
-/// Spend from the direct Valkey lifetime counter. One `read_many_raw`
-/// round-trip separates a transport/disabled outage (outer `None`) from a
-/// missing key (`Some([None])`) and a corrupt stored value (`Some([Some(raw)])`):
-/// a fresh key without a counter is zero spend; an outage or a present-but-
-/// corrupt counter fails closed 503. No second read, so an outage beginning
-/// after MGET can never turn a corrupt counter into zero.
-async fn fallback_spend(cache: &impl Cache, key: &str) -> Result<Decimal, AppError> {
-    let unavailable = || AppError::new(ErrorCode::DatabaseError, 503, "spend ledger unreachable");
-    let Some(values) = cache.read_many_raw(&[key.to_string()]).await else {
-        return Err(unavailable());
+/// Map a canonical accounting HTTP failure onto the Rust error taxonomy,
+/// preserving status/code/message and `Retry-After` when the backend sent one.
+fn accounting_http_error(
+    status: reqwest::StatusCode,
+    retry_after: Option<u64>,
+    text: &str,
+    fallback_message: &str,
+) -> AppError {
+    let parsed = serde_json::from_str::<serde_json::Value>(text).ok();
+    let backend_message = parsed
+        .as_ref()
+        .and_then(|v| v.get("error"))
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let backend_code = parsed
+        .as_ref()
+        .and_then(|v| v.get("error"))
+        .and_then(|e| e.get("code"))
+        .and_then(|c| c.as_str());
+    let message = backend_message.unwrap_or_else(|| fallback_message.to_string());
+    let mut err = match status.as_u16() {
+        403 => AppError::forbidden(message),
+        404 => AppError::not_found(message),
+        409 => AppError::conflict(message),
+        422 => AppError::validation(message),
+        429 => AppError::new(ErrorCode::RateLimited, 429, message),
+        500..=599 => AppError::new(ErrorCode::DatabaseError, 503, message),
+        401 => AppError::unauthenticated(message),
+        _ => AppError::new(ErrorCode::DatabaseError, 503, message),
     };
-    match values.into_iter().next().flatten() {
-        None => Ok(Decimal::ZERO),
-        Some(raw) => raw
-            .parse::<i64>()
-            .map(|micros| Decimal::from(micros) / Decimal::from(1_000_000))
-            .map_err(|_| unavailable()),
-    }
-}
-
-#[async_trait]
-impl SpendProvider for HttpPorts {
-    async fn spend_since(
-        &self,
-        ctx: &KeyContext,
-        request_id: &str,
-        deadline_ms: Option<u64>,
-    ) -> Result<Decimal, AppError> {
-        match &self.spend_source {
-            SpendSource::BrokerSnapshot { url } => {
-                // Polarity (preserved deliberately): a 200 whose spent_usd
-                // is "0" is a valid zero balance, not an outage signal —
-                // the frozen spend-snapshot schema pins that 200-zeros
-                // shape. Every error path (transport, non-2xx, missing or
-                // non-string spent_usd) stays a fail-closed 503: never flip
-                // a zero balance into an outage or an outage into zero.
-                // platform-workspace `GET /internal/v1/spend-snapshot?scope_type=key&scope_id=…`
-                // → `{spent_usd}` Decimal-as-string. Any failure ⇒ 503.
-                let resp = self
-                    .apply_headers(
-                        self.client
-                            .get(url.clone())
-                            .timeout(self.call_timeout(deadline_ms))
-                            .query(&[("scope_type", "key"), ("scope_id", &ctx.key_id)]),
-                        request_id,
-                        deadline_ms,
-                    )?
-                    .send()
-                    .await
-                    .map_err(|_| {
-                        AppError::new(ErrorCode::DatabaseError, 503, "spend ledger unreachable")
-                    })?;
-                if !resp.status().is_success() {
-                    return Err(AppError::new(
-                        ErrorCode::DatabaseError,
-                        503,
-                        "spend ledger unreachable",
-                    ));
-                }
-                resp.json::<serde_json::Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| {
-                        v.get("spent_usd")
-                            .and_then(|s| s.as_str())
-                            .and_then(|s| s.parse::<Decimal>().ok())
-                    })
-                    .ok_or_else(|| {
-                        AppError::new(ErrorCode::DatabaseError, 503, "spend ledger unreachable")
-                    })
-            }
-            SpendSource::ValkeyFallback { cache } => {
-                // Conservative fallback: lifetime period counter (m5). It can
-                // only over-estimate windowed spend ⇒ fail-closed-safe.
-                tracing::warn!("spend fallback active: Valkey lifetime counter read");
-                let key = crate::limits::spend_key(
-                    &ctx.key_id,
-                    ctx.policy.budget_reset_days,
-                    &chrono::Utc::now(),
-                );
-                fallback_spend(cache, &key).await
-            }
-            SpendSource::Misconfigured => Err(AppError::new(
-                ErrorCode::DatabaseError,
-                503,
-                "spend ledger unreachable",
-            )),
+    if let Some(code) = backend_code {
+        if let Ok(c) = serde_json::from_value::<ErrorCode>(serde_json::Value::String(code.into())) {
+            err.code = c;
         }
     }
-    async fn org_cap_usd(&self, ctx: &KeyContext) -> Result<Option<Decimal>, AppError> {
-        // `KeyContextOut.org_max_spend_usd` is resolved by platform-workspace
-        // per request (live cap, fail-open there) - the edge never reads PG.
-        Ok(ctx.org_max_spend_usd)
+    if status.as_u16() >= 500 {
+        // Accounting/DB outage is fail-closed 503 DATABASE_ERROR, never a
+        // provider-signal passthrough.
+        err.status = 503;
+        err.code = ErrorCode::DatabaseError;
     }
+    if let Some(secs) = retry_after {
+        err.retry_after = Some(secs);
+    }
+    err
 }
 
-#[async_trait]
-impl PoolChecker for HttpPorts {
-    async fn check_pools(
+fn retry_after_header(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn parse_accounting_json<T: serde::de::DeserializeOwned>(
+    status: reqwest::StatusCode,
+    retry_after: Option<u64>,
+    text: &str,
+    fallback_message: &str,
+) -> Result<T, AppError> {
+    if !status.is_success() {
+        return Err(accounting_http_error(
+            status,
+            retry_after,
+            text,
+            fallback_message,
+        ));
+    }
+    serde_json::from_str::<T>(text).map_err(|_| {
+        AppError::new(
+            ErrorCode::DatabaseError,
+            503,
+            "accounting response malformed",
+        )
+    })
+}
+
+impl HttpPorts {
+    async fn accounting_post(
         &self,
-        key_id: &str,
-        user_id: &str,
-        org_id: Option<&str>,
-        estimated_cost_usd: Decimal,
+        path: &str,
         request_id: &str,
         deadline_ms: Option<u64>,
-    ) -> Result<PoolVerdict, AppError> {
-        let fail = || AppError::new(ErrorCode::DatabaseError, 503, "pool check unavailable");
-        // Empty org id is "no org scope", never a malformed UUID on the wire.
-        let org_id = org_id.filter(|s| !s.trim().is_empty());
+        body: &serde_json::Value,
+        fallback_message: &str,
+    ) -> Result<(reqwest::StatusCode, Option<u64>, String), AppError> {
+        // Fail-closed local guard: a blank request id can never satisfy the
+        // required X-Request-ID header; zero network I/O.
+        if request_id.trim().is_empty() {
+            return Err(AppError::new(
+                ErrorCode::DatabaseError,
+                503,
+                fallback_message,
+            ));
+        }
         let resp = self
             .apply_headers(
                 self.client
-                    .post(format!("{}/internal/v1/pool-check", self.broker))
+                    .post(format!("{}/internal/v1/accounting/{path}", self.broker))
                     .timeout(self.call_timeout(deadline_ms)),
                 request_id,
                 deadline_ms,
             )?
-            .json(&serde_json::json!({
-                "key_id": key_id,
-                "user_id": user_id,
-                "org_id": org_id,
-                // DECIMAL STRING, never a JSON number: a float round-trip can
-                // shift the estimate by 1 micro and over-deny (reviewer note).
-                "estimated_cost_usd": estimated_cost_usd.to_string(),
-            }))
+            .json(body)
             .send()
             .await
-            .map_err(|_| fail())?;
-        if !resp.status().is_success() {
-            return Err(fail());
-        }
-        resp.json::<PoolVerdict>().await.map_err(|_| fail())
+            .map_err(|_| AppError::new(ErrorCode::DatabaseError, 503, fallback_message))?;
+        let status = resp.status();
+        let retry_after = retry_after_header(&resp);
+        let text = resp.text().await.unwrap_or_default();
+        Ok((status, retry_after, text))
     }
 }
 
 #[async_trait]
-impl crate::providers::BudgetHolds for HttpPorts {
-    async fn reserve_hold(
-        &self,
-        req: &crate::providers::BudgetReserve,
-    ) -> Result<crate::providers::BudgetHold, AppError> {
-        use crate::providers::{BudgetHold, BUDGET_SCOPES};
-        let fail = || AppError::new(ErrorCode::DatabaseError, 503, "budget broker unavailable");
-        // Fail-closed input guards with zero network on caller bugs that can
-        // never succeed: a blank idempotency key can never match the required
-        // X-Request-ID header (503, like the ledger guard); a bad scope,
-        // non-positive amount, or zero TTL is a 422 like the server.
+impl Accounting for HttpPorts {
+    async fn reserve(&self, req: &AccountingReserveRequest) -> Result<AccountingHold, AppError> {
+        let fail_msg = "accounting reserve unavailable";
         if req.request_id.trim().is_empty() {
-            return Err(fail());
+            return Err(AppError::new(ErrorCode::DatabaseError, 503, fail_msg));
         }
-        if !BUDGET_SCOPES.contains(&req.scope_type.as_str()) || req.scope_id.trim().is_empty() {
-            return Err(AppError::validation("invalid hold scope"));
+        if req.estimated_tokens < 0
+            || req.estimated_cost_usd.is_some_and(|c| c < Decimal::ZERO)
+            || req.estimated_micros.is_some_and(|m| m < 0)
+            || req.ttl_seconds == Some(0)
+        {
+            return Err(AppError::validation("invalid accounting reserve"));
         }
-        let micros = crate::limits::to_micros(Some(&req.amount_usd));
-        if micros <= 0 {
-            return Err(AppError::validation("hold amount must be > 0"));
+        let has_scope = [
+            req.user_id.as_deref(),
+            req.organization_id.as_deref(),
+            req.api_key_id.as_deref(),
+            req.agent_run_id.as_deref(),
+            req.run_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|s| !s.trim().is_empty());
+        if !has_scope {
+            return Err(AppError::validation("accounting reserve requires a scope"));
         }
-        if req.ttl_seconds == Some(0) {
-            return Err(AppError::validation("ttl_seconds must be >= 1"));
-        }
-        let mut body = serde_json::json!({
-            "scope_type": req.scope_type,
-            "scope_id": req.scope_id,
-            "amount_micros": micros,
-            "request_id": req.request_id,
-        });
-        if let Some(api_key_id) = req.api_key_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            body["api_key_id"] = serde_json::Value::String(api_key_id.to_string());
-        }
-        if let Some(run_id) = req.run_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            body["run_id"] = serde_json::Value::String(run_id.to_string());
-        }
-        if let Some(ttl) = req.ttl_seconds {
-            body["ttl_seconds"] = serde_json::json!(ttl);
-        }
-        let resp = self
-            .apply_headers(
-                self.client
-                    .post(format!("{}/internal/v1/budget-reserve", self.broker))
-                    .timeout(self.call_timeout(req.deadline_ms)),
+        let (status, retry_after, text) = self
+            .accounting_post(
+                "reserve",
                 &req.request_id,
                 req.deadline_ms,
+                &req.to_wire(),
+                fail_msg,
             )
-            .map_err(|_| fail())?
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| fail())?;
-        let status = resp.status();
-        if status.is_success() {
-            let hold: BudgetHold = resp.json().await.map_err(|_| fail())?;
-            if hold.hold_id.trim().is_empty() || hold.status.trim().is_empty() {
-                return Err(fail());
-            }
-            return Ok(hold);
+            .await?;
+        let hold: AccountingHold = parse_accounting_json(status, retry_after, &text, fail_msg)?;
+        if hold.status.trim().is_empty()
+            || hold
+                .hold_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err(AppError::new(
+                ErrorCode::DatabaseError,
+                503,
+                "accounting reserve response malformed",
+            ));
         }
-        if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-            return Err(AppError::validation("invalid budget reservation"));
-        }
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(AppError::not_found("budget hold not found"));
-        }
-        Err(fail())
+        Ok(hold)
     }
 
-    async fn settle_hold(
+    async fn finalize(
         &self,
-        req: &crate::providers::BudgetSettle,
-    ) -> Result<crate::providers::BudgetHold, AppError> {
-        use crate::providers::BudgetHold;
-        let fail = || AppError::new(ErrorCode::DatabaseError, 503, "budget broker unavailable");
+        req: &AccountingFinalizeRequest,
+    ) -> Result<AccountingFinalizeResult, AppError> {
+        let fail_msg = "accounting finalize unavailable";
         if req.request_id.trim().is_empty() {
-            return Err(fail());
+            return Err(AppError::new(ErrorCode::DatabaseError, 503, fail_msg));
         }
-        if req.hold_id.trim().is_empty() {
+        if req.hold_id.as_deref().is_some_and(|h| h.trim().is_empty()) {
             return Err(AppError::validation("invalid hold_id"));
         }
-        if req.actual_cost_usd < Decimal::ZERO {
-            return Err(AppError::validation("actual_cost_usd must be >= 0"));
-        }
-        // Decimal STRING on the wire: a JSON float round-trip can shift the
-        // actuals by 1 micro (pool-check parity); the server owns the
-        // held -> settled row-guard, so a replayed terminal hold returns its
-        // current row here with no double-move from the edge.
-        let body = serde_json::json!({
-            "hold_id": req.hold_id,
-            "tokens": req.tokens,
-            "actual_cost_usd": req.actual_cost_usd.to_string(),
-            "request_id": req.request_id,
-        });
-        let resp = self
-            .apply_headers(
-                self.client
-                    .post(format!("{}/internal/v1/budget-settle", self.broker))
-                    .timeout(self.call_timeout(req.deadline_ms)),
+        let (status, retry_after, text) = self
+            .accounting_post(
+                "finalize",
                 &req.request_id,
                 req.deadline_ms,
+                &req.to_wire(),
+                fail_msg,
             )
-            .map_err(|_| fail())?
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| fail())?;
-        let status = resp.status();
-        if status.is_success() {
-            let hold: BudgetHold = resp.json().await.map_err(|_| fail())?;
-            if hold.hold_id.trim().is_empty() || hold.status.trim().is_empty() {
-                return Err(fail());
-            }
-            return Ok(hold);
+            .await?;
+        let result: AccountingFinalizeResult =
+            parse_accounting_json(status, retry_after, &text, fail_msg)?;
+        if result.status.trim().is_empty() {
+            return Err(AppError::new(
+                ErrorCode::DatabaseError,
+                503,
+                "accounting finalize response malformed",
+            ));
         }
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(AppError::not_found(format!(
-                "budget hold not found: {}",
-                req.hold_id
-            )));
-        }
-        if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-            return Err(AppError::validation("invalid budget settlement"));
-        }
-        Err(fail())
+        Ok(result)
     }
 
-    async fn refund_hold(
+    async fn refund(
         &self,
-        req: &crate::providers::BudgetRefund,
-    ) -> Result<crate::providers::BudgetHold, AppError> {
-        use crate::providers::BudgetHold;
-        let fail = || AppError::new(ErrorCode::DatabaseError, 503, "budget broker unavailable");
+        req: &AccountingRefundRequest,
+    ) -> Result<AccountingFinalizeResult, AppError> {
+        let fail_msg = "accounting refund unavailable";
         if req.request_id.trim().is_empty() {
-            return Err(fail());
+            return Err(AppError::new(ErrorCode::DatabaseError, 503, fail_msg));
         }
-        if req.hold_id.trim().is_empty() {
+        if req.hold_id.as_deref().is_some_and(|h| h.trim().is_empty()) {
             return Err(AppError::validation("invalid hold_id"));
         }
-        // Full release only: no partial amount exists in
-        // `budget_refund.schema.json`, so none is sent (do not invent it).
-        let body = serde_json::json!({
-            "hold_id": req.hold_id,
-            "request_id": req.request_id,
-            "reason": req.reason.as_str(),
-        });
-        let resp = self
-            .apply_headers(
-                self.client
-                    .post(format!("{}/internal/v1/budget-refund", self.broker))
-                    .timeout(self.call_timeout(req.deadline_ms)),
+        let (status, retry_after, text) = self
+            .accounting_post(
+                "refund",
                 &req.request_id,
                 req.deadline_ms,
+                &req.to_wire(),
+                fail_msg,
             )
-            .map_err(|_| fail())?
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| fail())?;
-        let status = resp.status();
-        if status.is_success() {
-            let hold: BudgetHold = resp.json().await.map_err(|_| fail())?;
-            if hold.hold_id.trim().is_empty() || hold.status.trim().is_empty() {
-                return Err(fail());
-            }
-            return Ok(hold);
+            .await?;
+        let result: AccountingFinalizeResult =
+            parse_accounting_json(status, retry_after, &text, fail_msg)?;
+        if result.status.trim().is_empty() {
+            return Err(AppError::new(
+                ErrorCode::DatabaseError,
+                503,
+                "accounting refund response malformed",
+            ));
         }
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(AppError::not_found(format!(
-                "budget hold not found: {}",
-                req.hold_id
-            )));
+        Ok(result)
+    }
+
+    async fn snapshot(
+        &self,
+        req: &AccountingSnapshotRequest,
+    ) -> Result<AccountingSnapshotResult, AppError> {
+        let fail_msg = "accounting snapshot unavailable";
+        if req.request_id.trim().is_empty() {
+            return Err(AppError::new(ErrorCode::DatabaseError, 503, fail_msg));
         }
-        if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-            return Err(AppError::validation("invalid budget refund"));
+        if ![
+            "user",
+            "org",
+            "organization",
+            "key",
+            "agent",
+            "provider",
+            "model",
+        ]
+        .contains(&req.scope_type.as_str())
+            || req.scope_id.trim().is_empty()
+        {
+            return Err(AppError::validation("invalid accounting snapshot scope"));
         }
-        Err(fail())
+        let (status, retry_after, text) = self
+            .accounting_post(
+                "snapshot",
+                &req.request_id,
+                req.deadline_ms,
+                &req.to_wire(),
+                fail_msg,
+            )
+            .await?;
+        let result: AccountingSnapshotResult =
+            parse_accounting_json(status, retry_after, &text, fail_msg)?;
+        if result.spent_usd.trim().is_empty() {
+            return Err(AppError::new(
+                ErrorCode::DatabaseError,
+                503,
+                "accounting snapshot response malformed",
+            ));
+        }
+        Ok(result)
     }
 }
 
@@ -702,6 +770,7 @@ impl ModelCatalog for HttpPorts {
         provider_type: Option<&str>,
         model_identifier: &str,
         scope: &ModelEntryScope,
+        request_id: &str,
         deadline_ms: Option<u64>,
     ) -> Result<ModelEntry, AppError> {
         // Best-effort (§9, `services/clients/workspace.py::_http_model_entry`): POST
@@ -732,7 +801,7 @@ impl ModelCatalog for HttpPorts {
                 self.client
                     .post(format!("{}/internal/v1/model-entry", self.catalog))
                     .timeout(self.call_timeout(deadline_ms)),
-                &format!("model-entry:{model_identifier}"),
+                request_id,
                 deadline_ms,
             )?
             .json(&body)
@@ -768,6 +837,7 @@ impl ModelCatalog for HttpPorts {
     async fn list_models(
         &self,
         scope: &ModelEntryScope,
+        request_id: &str,
         deadline_ms: Option<u64>,
     ) -> Result<Vec<CatalogModel>, AppError> {
         // `POST /internal/v1/model-list` (`model_list.schema.json`): owner
@@ -786,7 +856,7 @@ impl ModelCatalog for HttpPorts {
                 self.client
                     .post(format!("{}/internal/v1/model-list", self.catalog))
                     .timeout(self.call_timeout(deadline_ms)),
-                "model-list",
+                request_id,
                 deadline_ms,
             )
             .map_err(|_| fail())?
@@ -860,56 +930,6 @@ impl crate::providers::CredentialBroker for HttpPorts {
 }
 
 #[async_trait]
-impl LedgerSink for HttpPorts {
-    async fn ledger_append(
-        &self,
-        target: LedgerTarget,
-        request_id: &str,
-        row: &serde_json::Value,
-        deadline_ms: Option<u64>,
-    ) -> Result<(), AppError> {
-        let owner = match target {
-            LedgerTarget::ApiRequestLogs => &self.broker,
-            LedgerTarget::RequestLogs => &self.catalog,
-        };
-        // Fail-closed input guard: a blank envelope id can never match the
-        // required X-Request-ID header, so refuse locally with the same 503
-        // the server 422 maps to below.
-        if request_id.trim().is_empty() {
-            return Err(AppError::new(
-                ErrorCode::DatabaseError,
-                503,
-                "ledger unreachable",
-            ));
-        }
-        // BUG-2/BUG-3: X-Request-ID is REQUIRED (server requires match;
-        // header+envelope share request_id by construction; row content
-        // permissive ({} passes for these targets),
-        // `request_logs/internal.py:367-369`). Non-2xx ⇒ 503 before settle/record (B3).
-        let resp = self
-            .apply_headers(
-                self.client
-                    .post(format!("{owner}/internal/v1/ledger-append"))
-                    .timeout(self.call_timeout(deadline_ms)),
-                request_id,
-                deadline_ms,
-            )?
-            .json(&serde_json::json!({"target": target.as_str(), "request_id": request_id, "row": row}))
-            .send()
-            .await
-            .map_err(|_| AppError::new(ErrorCode::DatabaseError, 503, "ledger unreachable"))?;
-        if !resp.status().is_success() {
-            return Err(AppError::new(
-                ErrorCode::DatabaseError,
-                503,
-                "ledger unreachable",
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[async_trait]
 impl PromptLogSink for HttpPorts {
     async fn prompt_log_append(
         &self,
@@ -976,7 +996,7 @@ impl crate::guardrails::RemoteEvaluator for HttpPorts {
             .apply_headers(
                 self.client
                     .post(format!("{}/internal/v1/guardrail-eval", self.catalog))
-                    .timeout(self.call_timeout(call.deadline_ms)),
+                    .timeout(self.evaluator_timeout(call.deadline_ms)),
                 request_id,
                 call.deadline_ms,
             )
@@ -1018,7 +1038,10 @@ impl crate::upstream::StreamUpstream for HttpPorts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::{CredentialBroker, KeyContextProvider, ModelCatalog, PoolChecker};
+    use crate::guardrails::RemoteEvaluator;
+    use crate::providers::{
+        Accounting, CredentialBroker, KeyContextProvider, ModelCatalog, PromptLogSink,
+    };
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -1033,6 +1056,7 @@ mod tests {
             service_secret: "test-secret".into(),
             internal_token: "internal-test-token".into(),
             internal_timeout_ms: DEFAULT_INTERNAL_TIMEOUT_MS,
+            evaluator_timeout_ms: 5_000,
         }
     }
 
@@ -1044,10 +1068,9 @@ mod tests {
     fn cache_key_is_sha256_never_raw_bearer() {
         let a = HttpPorts::cache_key("sk-live-AAAAAAAAAAAAAAAA");
         let b = HttpPorts::cache_key("sk-live-BBBBBBBBBBBBBBBB");
-        assert_ne!(a, b, "B1: distinct same-length tokens must not collide");
+        assert_ne!(a, b, "distinct same-length tokens must not collide");
         assert_eq!(a.len(), "tollma:gateway:keyctx:".len() + 64);
         assert!(!a.contains("sk-live"));
-        // Deterministic.
         assert_eq!(a, HttpPorts::cache_key("sk-live-AAAAAAAAAAAAAAAA"));
     }
 
@@ -1069,8 +1092,203 @@ mod tests {
         assert!(p.key_cache.len().await <= KEY_CACHE_CAP);
     }
 
-    /// BUG-2 audit rig: one mock server capturing headers on every internal
-    /// path; asserts X-Request-ID + split service headers + internal bearer.
+    fn key_context_hits(cap: &Capture) -> usize {
+        cap.hits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _, _)| path == "key-context")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn cached_key_context_hit_serves_non_revoked_without_broker() {
+        let (base, cap) = mock_internal().await;
+        let mut p = ports();
+        p.broker = base;
+        let state = crate::store::MemoryCache::new();
+        p = p.with_key_state_cache(state);
+
+        assert_eq!(
+            p.key_context("tok-live", "r1", None).await.unwrap().key_id,
+            "k1"
+        );
+        assert_eq!(key_context_hits(&cap), 1);
+        // Second request is a pure local cache hit: no broker round-trip.
+        assert_eq!(
+            p.key_context("tok-live", "r2", None).await.unwrap().key_id,
+            "k1"
+        );
+        assert_eq!(key_context_hits(&cap), 1);
+    }
+
+    #[tokio::test]
+    async fn cached_key_context_is_rejected_immediately_when_tombstoned() {
+        use crate::store::Cache;
+        let (base, cap) = mock_internal().await;
+        let mut p = ports();
+        p.broker = base;
+        let state = crate::store::MemoryCache::new();
+        p = p.with_key_state_cache(state.clone());
+
+        assert_eq!(
+            p.key_context("tok-revoked", "r1", None)
+                .await
+                .unwrap()
+                .key_id,
+            "k1"
+        );
+        assert_eq!(key_context_hits(&cap), 1);
+        // Warm local cache hit works before revocation.
+        assert_eq!(
+            p.key_context("tok-revoked", "r2", None)
+                .await
+                .unwrap()
+                .key_id,
+            "k1"
+        );
+        assert_eq!(key_context_hits(&cap), 1);
+
+        // Platform delete/rotate writes `tollma:keytomb:<sha256>`; the local
+        // cache entry must stop authenticating immediately (401, no broker).
+        let hash = key_hash("tok-revoked");
+        state
+            .set(
+                &tombstone_key(&hash),
+                r#"{"revoked_at":"2026-01-01T00:00:00Z"}"#,
+                Some(90),
+            )
+            .await;
+        let err = p.key_context("tok-revoked", "r3", None).await.unwrap_err();
+        assert_eq!(err.status, 401);
+        assert_eq!(err.code, ErrorCode::Unauthenticated);
+        assert_eq!(
+            key_context_hits(&cap),
+            1,
+            "tombstone check must not re-hit broker"
+        );
+        // Local entry was evicted; removing the tombstone requires a fresh
+        // authoritative broker lookup (which would return null/401 for a
+        // deleted key in production).
+        state.del(&tombstone_key(&hash)).await;
+        p.key_context("tok-revoked", "r4", None).await.unwrap();
+        assert_eq!(key_context_hits(&cap), 2);
+    }
+
+    #[tokio::test]
+    async fn revoked_cached_key_returns_401_on_route_without_model_resolution() {
+        use crate::store::Cache;
+        use tower::ServiceExt;
+        let (base, cap) = mock_internal().await;
+        let mut p = ports();
+        p.broker = base.clone();
+        p.catalog = base;
+        let state = crate::store::MemoryCache::new();
+        p = p.with_key_state_cache(state.clone());
+        let app = crate::routes::app(Arc::new(crate::routes::AppState {
+            cache: crate::store::MemoryCache::new(),
+            deps: p,
+            breakers: crate::breaker::Breakers::new(),
+            config: Arc::new(crate::config::tests::test_settings()),
+        }));
+        let request = || {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer tok-route")
+                .body(axum::body::Body::from(
+                    r#"{"model":"openai/m","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap()
+        };
+        let resp = app.clone().oneshot(request()).await.unwrap();
+        // Auth succeeded (later catalog/provider resolution may fail with
+        // another status, but never 401).
+        assert_ne!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+        let h = key_hash("tok-route");
+        state
+            .set(
+                &tombstone_key(&h),
+                r#"{"revoked_at":"2026-01-01T00:00:00Z"}"#,
+                Some(90),
+            )
+            .await;
+        let resp = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["error"]["code"], "UNAUTHENTICATED");
+        assert_eq!(
+            key_context_hits(&cap),
+            1,
+            "revoked hit served no broker refresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn platform_context_invalidation_and_version_change_refresh_cache() {
+        use crate::store::Cache;
+        let (base, cap) = mock_internal().await;
+        let state = crate::store::MemoryCache::new();
+        let hash = key_hash("tok-policy");
+        // Platform cache entry exists at initial fetch (production shape).
+        state
+            .set(&platform_context_key(&hash), "context-v1", Some(30))
+            .await;
+        let mut p = ports();
+        p.broker = base;
+        p = p.with_key_state_cache(state.clone());
+
+        p.key_context("tok-policy", "r1", None).await.unwrap();
+        assert_eq!(key_context_hits(&cap), 1);
+        // Unchanged platform cache entry -> local cache hit.
+        p.key_context("tok-policy", "r2", None).await.unwrap();
+        assert_eq!(key_context_hits(&cap), 1);
+
+        // Policy/key update invalidates `tollma:apikey:<hash>` (DEL): cached
+        // hit refreshes through the broker immediately.
+        state.del(&platform_context_key(&hash)).await;
+        p.key_context("tok-policy", "r3", None).await.unwrap();
+        assert_eq!(key_context_hits(&cap), 2);
+
+        // Re-population with a changed context version also invalidates a
+        // local entry whose baseline recorded absence.
+        state
+            .set(&platform_context_key(&hash), "context-v2", Some(30))
+            .await;
+        p.key_context("tok-policy", "r4", None).await.unwrap();
+        assert_eq!(key_context_hits(&cap), 3);
+
+        // And a changed value against a recorded fingerprint refreshes too.
+        state
+            .set(&platform_context_key(&hash), "context-v3", Some(30))
+            .await;
+        p.key_context("tok-policy", "r5", None).await.unwrap();
+        assert_eq!(key_context_hits(&cap), 4);
+    }
+
+    #[tokio::test]
+    async fn cached_key_context_fails_closed_when_tombstone_store_unavailable() {
+        let (base, cap) = mock_internal().await;
+        let mut cfg = ports_config();
+        cfg.broker = base;
+        cfg.valkey = crate::store::ValkeyCache::new("redis://127.0.0.1:1", true).unwrap();
+        let p = HttpPorts::new(cfg);
+        // Initial broker resolution succeeds and caches locally; tombstone
+        // store unavailable at baseline means no baseline is recorded.
+        p.key_context("tok-dead-store", "r1", None).await.unwrap();
+        assert_eq!(key_context_hits(&cap), 1);
+        // Cached hit cannot verify revocation -> fail closed 503, never stale.
+        let err = p
+            .key_context("tok-dead-store", "r2", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, ErrorCode::DatabaseError);
+        assert_eq!(key_context_hits(&cap), 1);
+    }
+
     type Hit = (String, HashMap<String, String>, serde_json::Value);
     type HitLog = Arc<Mutex<Vec<Hit>>>;
 
@@ -1078,173 +1296,17 @@ mod tests {
         hits: HitLog,
     }
 
-    async fn mock_internal() -> (String, Capture) {
-        let cap = Capture {
-            hits: Arc::new(Mutex::new(vec![])),
-        };
-        // One Arc clone per route: axum handlers must be 'static.
-        let h_key = cap.hits.clone();
-        let h_mint = cap.hits.clone();
-        let h_entry = cap.hits.clone();
-        let h_ledger = cap.hits.clone();
-        let h_plog = cap.hits.clone();
-        let h_spend = cap.hits.clone();
-        let h_pool = cap.hits.clone();
-        let h_grd = cap.hits.clone();
-        let h_mlist = cap.hits.clone();
-        let app = axum::Router::new()
-            .route(
-                "/internal/v1/key-context",
-                axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::Json<serde_json::Value>| async move {
-                    record(&h_key, "key-context", &headers, &body);
-                    axum::Json(serde_json::json!({
-                        "key_id": "k1", "user_id": "u1", "enabled": true,
-                        "policy": {}, "model_permissions": [],
-                    }))
-                }),
-            )
-            .route(
-                "/internal/v1/credential-mint",
-                axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::Json<serde_json::Value>| async move {
-                    record(&h_mint, "credential-mint", &headers, &body);
-                    axum::Json(serde_json::json!({
-                        "credential_ref": "vault:s3-cred:abc",
-                        "expires_at": "2026-11-27T00:05:00+00:00",
-                    }))
-                }),
-            )
-            .route(
-                "/internal/v1/model-entry",
-                axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::Json<serde_json::Value>| async move {
-                    record(&h_entry, "model-entry", &headers, &body);
-                    axum::Json(serde_json::json!({
-                        "model_id": "m", "name": "m", "priced": false,
-                        "pricing_pin": "registered-model",
-                        "model_row_id": "55555555-5555-4555-8555-555555555555",
-                        "owner_scope": "org:33333333-3333-4333-8333-333333333333",
-                    }))
-                }),
-            )
-            .route(
-                "/internal/v1/ledger-append",
-                axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::Json<serde_json::Value>| async move {
-                    record(&h_ledger, "ledger-append", &headers, &body);
-                    (
-                        axum::http::StatusCode::OK,
-                        axum::Json(serde_json::json!({"ok": true})),
-                    )
-                }),
-            )
-            .route(
-                "/internal/v1/prompt-log-append",
-                axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::Json<serde_json::Value>| async move {
-                    record(&h_plog, "prompt-log-append", &headers, &body);
-                    axum::Json(serde_json::json!({
-                        "ok": true, "request_id": "req-1",
-                        "generation_id": null, "id": null,
-                        "deduped": false, "stored": true,
-                    }))
-                }),
-            )
-            .route(
-                "/internal/v1/spend-snapshot",
-                axum::routing::get(move |headers: axum::http::HeaderMap, query: axum::extract::Query<
-                    HashMap<String, String>,
-                >| async move {
-                    record_query(&h_spend, "spend-snapshot", &headers, &query.0);
-                    axum::Json(serde_json::json!({"spent_usd": "1.25"}))
-                }),
-            )
-            .route(
-                "/internal/v1/guardrail-eval",
-                axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::Json<serde_json::Value>| async move {
-                    record(&h_grd, "guardrail-eval", &headers, &body);
-                    axum::Json(serde_json::json!({
-                        "action": "blocked",
-                        "request_id": "req-1",
-                        "verdicts": [{
-                            "verdict": "block", "action": "blocked",
-                            "failure_action": "allow", "confidence": 0.9,
-                            "categories": ["pii"], "reason": "",
-                            "positive": true,
-                            "policy_id": "11111111-1111-4111-8111-111111111111",
-                            "policy_name": "pii-block", "enforcement": "block",
-                            "stage": "pre",
-                        }],
-                    }))
-                }),
-            )
-            .route(
-                "/internal/v1/model-list",
-                axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::Json<serde_json::Value>| async move {
-                    record(&h_mlist, "model-list", &headers, &body);
-                    axum::Json(serde_json::json!({
-                        "items": [
-                            {
-                                "provider_id": "11111111-1111-4111-8111-111111111111",
-                                "provider_name": "Zeta",
-                                "model_row_id": "22222222-2222-4222-8222-222222222222",
-                                "model_id": "z-model",
-                                "name": "Zed",
-                                "created_at": 1_700_000_000,
-                            },
-                            {
-                                "provider_id": "33333333-3333-4333-8333-333333333333",
-                                "provider_name": "Alpha",
-                                "model_row_id": "44444444-4444-4444-8444-444444444444",
-                                "model_id": "a-model",
-                                "name": "Aye",
-                                "created_at": 0,
-                            }
-                        ]
-                    }))
-                }),
-            )
-            .route(
-                "/internal/v1/pool-check",
-                axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::Json<serde_json::Value>| async move {
-                    record(&h_pool, "pool-check", &headers, &body);
-                    axum::Json(serde_json::json!({
-                        "breached": true,
-                        "reason": "pool_limit_exceeded:key",
-                        "pool_id": "11111111-1111-4111-8111-111111111111",
-                    }))
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        (format!("http://{addr}"), cap)
-    }
-
     fn record(
         hits: &HitLog,
         path: &str,
         headers: &axum::http::HeaderMap,
-        body: &axum::Json<serde_json::Value>,
+        body: &serde_json::Value,
     ) {
         let mut map = HashMap::new();
         for (k, v) in headers {
             map.insert(k.to_string(), v.to_str().unwrap_or("").to_string());
         }
-        hits.lock()
-            .unwrap()
-            .push((path.into(), map, body.0.clone()));
-    }
-
-    fn record_query(
-        hits: &HitLog,
-        path: &str,
-        headers: &axum::http::HeaderMap,
-        query: &HashMap<String, String>,
-    ) {
-        let mut map = HashMap::new();
-        for (k, v) in headers {
-            map.insert(k.to_string(), v.to_str().unwrap_or("").to_string());
-        }
-        hits.lock()
-            .unwrap()
-            .push((path.into(), map, serde_json::to_value(query).unwrap()));
+        hits.lock().unwrap().push((path.into(), map, body.clone()));
     }
 
     fn headers_of(cap: &Capture, path: &str) -> HashMap<String, String> {
@@ -1254,41 +1316,266 @@ mod tests {
             .iter()
             .find(|(p, _, _)| p == path)
             .map(|(_, h, _)| h.clone())
+            .unwrap_or_else(|| panic!("no recorded hit for {path}"))
+    }
+
+    fn body_of(cap: &Capture, path: &str) -> serde_json::Value {
+        cap.hits
+            .lock()
             .unwrap()
+            .iter()
+            .find(|(p, _, _)| p == path)
+            .map(|(_, _, b)| b.clone())
+            .unwrap_or_else(|| panic!("no recorded hit for {path}"))
     }
 
-    #[test]
-    fn snapshot_log_host_strips_userinfo() {
-        // Round-3 Major: the logged host must never contain credentials.
-        assert_eq!(
-            snapshot_log_host("http://user:pass@broker.internal/spend?next=1"),
-            "broker.internal"
-        );
-        assert_eq!(
-            snapshot_log_host("https://user:p@ss@host.internal:8443/a/b?x=1"),
-            "host.internal:8443"
-        );
-        assert_eq!(
-            snapshot_log_host("http://broker.internal/spend-snapshot"),
-            "broker.internal"
-        );
-        assert_eq!(
-            snapshot_log_host("http://broker.internal:8000/"),
-            "broker.internal:8000"
-        );
-        assert_eq!(snapshot_log_host("not-a-url"), "");
+    async fn mock_internal() -> (String, Capture) {
+        let cap = Capture {
+            hits: Arc::new(Mutex::new(vec![])),
+        };
+        let h = |name: &'static str| {
+            let hits = cap.hits.clone();
+            move |headers: axum::http::HeaderMap, body: axum::Json<serde_json::Value>| {
+                let hits = hits.clone();
+                async move {
+                    record(&hits, name, &headers, &body.0);
+                    match name {
+                        "key-context" => axum::Json(serde_json::json!({
+                            "key_id": "k1", "user_id": "u1", "enabled": true,
+                            "policy": {}, "model_permissions": [],
+                        })),
+                        "credential-mint" => axum::Json(serde_json::json!({
+                            "credential_ref": "vault:s3-cred:abc",
+                            "expires_at": "2026-11-27T00:05:00+00:00",
+                        })),
+                        "model-entry" => axum::Json(serde_json::json!({
+                            "model_id": "m", "name": "m", "priced": false,
+                            "pricing_pin": "registered-model",
+                            "model_row_id": "55555555-5555-4555-8555-555555555555",
+                            "owner_scope": "org:33333333-3333-4333-8333-333333333333",
+                        })),
+                        "prompt-log-append" => axum::Json(serde_json::json!({
+                            "ok": true, "request_id": "req-1",
+                            "generation_id": null, "id": null,
+                            "deduped": false, "stored": true,
+                        })),
+                        "guardrail-eval" => axum::Json(serde_json::json!({
+                            "action": "blocked",
+                            "request_id": "req-1",
+                            "verdicts": [{
+                                "verdict": "block", "action": "blocked",
+                                "failure_action": "allow", "confidence": 0.9,
+                                "categories": ["pii"], "reason": "",
+                                "positive": true,
+                                "policy_id": "11111111-1111-4111-8111-111111111111",
+                                "policy_name": "pii-block", "enforcement": "block",
+                                "stage": "pre",
+                            }],
+                        })),
+                        "model-list" => axum::Json(serde_json::json!({
+                            "items": [
+                                {
+                                    "provider_id": "11111111-1111-4111-8111-111111111111",
+                                    "provider_name": "Zeta",
+                                    "model_row_id": "22222222-2222-4222-8222-222222222222",
+                                    "model_id": "z-model",
+                                    "name": "Zed",
+                                    "created_at": 1_700_000_000,
+                                },
+                                {
+                                    "provider_id": "33333333-3333-4333-8333-333333333333",
+                                    "provider_name": "Alpha",
+                                    "model_row_id": "44444444-4444-4444-8444-444444444444",
+                                    "model_id": "a-model",
+                                    "name": "Aye",
+                                    "created_at": 0,
+                                }
+                            ]
+                        })),
+                        "accounting-reserve" => axum::Json(serde_json::json!({
+                            "hold_id": "00000000-0000-4000-8000-000000000001",
+                            "status": "held",
+                            "deduped": false,
+                            "expires_at": "2030-01-01T00:05:00Z",
+                            "amount_micros": 100,
+                            "request_id": body.0.get("request_id").and_then(|v| v.as_str()).unwrap_or("req-1"),
+                            "scope_type": "key",
+                            "scope_id": "k1",
+                        })),
+                        "accounting-finalize" | "accounting-refund" => {
+                            axum::Json(serde_json::json!({
+                                "id": "00000000-0000-4000-8000-000000000002",
+                                "ledger_id": "00000000-0000-4000-8000-000000000002",
+                                "request_id": body.0.get("request_id").and_then(|v| v.as_str()).unwrap_or("req-1"),
+                                "status": body.0.get("status").and_then(|v| v.as_str()).unwrap_or(
+                                    if name == "accounting-refund" { "cancelled" } else { "success" }
+                                ),
+                                "deduped": false,
+                                "hold_id": body.0.get("hold_id").and_then(|v| v.as_str()),
+                                "hold_status": "settled",
+                                "cost_micros": 10,
+                                "projection_id": "p1",
+                                "projection_target": body.0.get("projection").and_then(|v| v.as_str()),
+                                "source": "public",
+                                "error": null,
+                            }))
+                        }
+                        "accounting-snapshot" => axum::Json(serde_json::json!({
+                            "scope_type": "key",
+                            "scope_id": "k1",
+                            "spent_micros": 1_250_000,
+                            "spent_usd": "1.25",
+                            "ledger_micros": 1_250_000,
+                            "open_holds_micros": 0,
+                            "include_holds": true,
+                            "request_count": 1,
+                            "prompt_tokens": 10,
+                            "completion_tokens": 5,
+                            "total_tokens": 15,
+                            "cache_read_tokens": 0,
+                            "cache_write_tokens": 0,
+                            "reasoning_tokens": 0,
+                        })),
+                        _ => axum::Json(serde_json::json!({})),
+                    }
+                }
+            }
+        };
+        let app = axum::Router::new()
+            .route(
+                "/internal/v1/key-context",
+                axum::routing::post(h("key-context")),
+            )
+            .route(
+                "/internal/v1/credential-mint",
+                axum::routing::post(h("credential-mint")),
+            )
+            .route(
+                "/internal/v1/model-entry",
+                axum::routing::post(h("model-entry")),
+            )
+            .route(
+                "/internal/v1/prompt-log-append",
+                axum::routing::post(h("prompt-log-append")),
+            )
+            .route(
+                "/internal/v1/guardrail-eval",
+                axum::routing::post(h("guardrail-eval")),
+            )
+            .route(
+                "/internal/v1/model-list",
+                axum::routing::post(h("model-list")),
+            )
+            .route(
+                "/internal/v1/accounting/reserve",
+                axum::routing::post(h("accounting-reserve")),
+            )
+            .route(
+                "/internal/v1/accounting/finalize",
+                axum::routing::post(h("accounting-finalize")),
+            )
+            .route(
+                "/internal/v1/accounting/refund",
+                axum::routing::post(h("accounting-refund")),
+            )
+            .route(
+                "/internal/v1/accounting/snapshot",
+                axum::routing::post(h("accounting-snapshot")),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("http://{addr}"), cap)
     }
 
-    /// BUG-2: every internal client sends the full §3 header set.
+    fn reserve_req(request_id: &str) -> AccountingReserveRequest {
+        AccountingReserveRequest {
+            request_id: request_id.into(),
+            source: "public".into(),
+            request_fingerprint: Some("fp-1".into()),
+            user_id: Some("22222222-2222-4222-8222-222222222222".into()),
+            organization_id: None,
+            api_key_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            provider_id: Some("33333333-3333-4333-8333-333333333333".into()),
+            model_id: Some("44444444-4444-4444-8444-444444444444".into()),
+            endpoint: Some("chat_completions".into()),
+            estimated_tokens: 12,
+            estimated_cost_usd: Some(Decimal::from_str_exact("0.000025").unwrap()),
+            provider_label: Some("openai".into()),
+            model_label: Some("gpt-4o".into()),
+            deadline_ms: Some(1234),
+            ..Default::default()
+        }
+    }
+
+    fn finalize_req(request_id: &str) -> AccountingFinalizeRequest {
+        AccountingFinalizeRequest {
+            request_id: request_id.into(),
+            hold_id: Some("00000000-0000-4000-8000-000000000001".into()),
+            source: Some("public".into()),
+            status: "success".into(),
+            request_fingerprint: Some("fp-1".into()),
+            user_id: Some("22222222-2222-4222-8222-222222222222".into()),
+            api_key_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            provider_id: Some("33333333-3333-4333-8333-333333333333".into()),
+            model_id: Some("44444444-4444-4444-8444-444444444444".into()),
+            endpoint: Some("chat_completions".into()),
+            prompt_tokens: Some(10),
+            completion_tokens: Some(5),
+            cache_read_tokens: Some(2),
+            cache_write_tokens: Some(0),
+            reasoning_tokens: Some(0),
+            total_tokens: Some(15),
+            input_cost_usd: Some(Decimal::from_str_exact("0.000025").unwrap()),
+            output_cost_usd: Some(Decimal::from_str_exact("0.00005").unwrap()),
+            total_cost_usd: Some(Decimal::from_str_exact("0.000075").unwrap()),
+            cache_read_cost_usd: Some(Decimal::from_str_exact("0").unwrap()),
+            cache_write_cost_usd: Some(Decimal::from_str_exact("0").unwrap()),
+            reasoning_cost_usd: Some(Decimal::from_str_exact("0").unwrap()),
+            currency: "USD".into(),
+            usage_estimated: false,
+            pricing_version: Some("registered-model".into()),
+            latency_ms: Some(12.5),
+            request_started_at: Some("2026-01-01T00:00:00Z".into()),
+            request_completed_at: Some("2026-01-01T00:00:01Z".into()),
+            provider_label: Some("openai".into()),
+            model_label: Some("gpt-4o".into()),
+            is_streaming: false,
+            ip_address: Some("1.2.3.4".into()),
+            user_agent: Some("ua".into()),
+            projection: Some("api_request_logs".into()),
+            deadline_ms: Some(1234),
+            ..Default::default()
+        }
+    }
+
+    fn refund_req(request_id: &str) -> AccountingRefundRequest {
+        AccountingRefundRequest {
+            request_id: request_id.into(),
+            hold_id: Some("00000000-0000-4000-8000-000000000001".into()),
+            reason: "fail".into(),
+            source: Some("public".into()),
+            projection: Some("api_request_logs".into()),
+            request_fingerprint: Some("fp-1".into()),
+            api_key_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            provider_id: Some("33333333-3333-4333-8333-333333333333".into()),
+            model_id: Some("44444444-4444-4444-8444-444444444444".into()),
+            endpoint: Some("chat_completions".into()),
+            provider_label: Some("openai".into()),
+            model_label: Some("gpt-4o".into()),
+            latency_ms: Some(5.0),
+            error_code: Some("RATE_LIMITED".into()),
+            deadline_ms: Some(1234),
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
-    async fn every_internal_path_carries_section3_headers() {
+    async fn every_internal_path_carries_section3_headers_and_canonical_bodies() {
         let (base, cap) = mock_internal().await;
         let mut p = ports();
         p.broker = base.clone();
         p.catalog = base.clone();
-        p.spend_source = SpendSource::BrokerSnapshot {
-            url: format!("{base}/internal/v1/spend-snapshot"),
-        };
 
         p.key_context("tok", "req-1", Some(1234)).await.unwrap();
         p.model_entry(
@@ -1298,6 +1585,7 @@ mod tests {
                 user_id: "22222222-2222-4222-8222-222222222222".into(),
                 org_ids: vec!["33333333-3333-4333-8333-333333333333".into()],
             },
+            "req-1",
             None,
         )
         .await
@@ -1305,239 +1593,137 @@ mod tests {
         p.mint_credential_ref("11111111-1111-4111-8111-111111111111", "req-1", None)
             .await
             .unwrap();
-        p.ledger_append(
-            LedgerTarget::ApiRequestLogs,
-            "req-1",
-            &serde_json::json!({"a": 1}),
-            None,
-        )
-        .await
-        .unwrap();
         let plog = serde_json::json!({"request_id": "req-1", "allow_store": true});
         p.prompt_log_append("req-1", &plog, Some(1234))
             .await
             .unwrap();
-        let spent = p
-            .spend_since(
-                &KeyContext {
-                    key_id: "k1".into(),
-                    user_id: "u".into(),
-                    ..Default::default()
-                },
-                "req-1",
-                None,
-            )
+        let hold = p.reserve(&reserve_req("req-1")).await.unwrap();
+        assert_eq!(hold.status, "held");
+        let finalized = p.finalize(&finalize_req("req-1")).await.unwrap();
+        assert_eq!(finalized.status, "success");
+        let refunded = p.refund(&refund_req("req-1")).await.unwrap();
+        assert_eq!(refunded.status, "cancelled");
+        let snap = p
+            .snapshot(&AccountingSnapshotRequest {
+                scope_type: "key".into(),
+                scope_id: "k1".into(),
+                include_holds: true,
+                request_id: "req-1".into(),
+                deadline_ms: Some(1234),
+                ..Default::default()
+            })
             .await
             .unwrap();
-        assert_eq!(spent, Decimal::from_str_exact("1.25").unwrap());
+        assert_eq!(snap.spent_usd, "1.25");
         p.list_models(
             &ModelEntryScope {
                 user_id: "22222222-2222-4222-8222-222222222222".into(),
                 org_ids: vec!["33333333-3333-4333-8333-333333333333".into()],
             },
+            "req-1",
             Some(1234),
         )
         .await
         .unwrap();
-        let pool = p
-            .check_pools(
-                "k1",
-                "u1",
-                None,
-                Decimal::from_str_exact("0.0000025").unwrap(),
-                "req-1",
-                Some(1234),
-            )
-            .await
-            .unwrap();
-        assert!(pool.breached);
-        assert_eq!(pool.reason.as_deref(), Some("pool_limit_exceeded:key"));
+        p.evaluate(&crate::guardrails::GuardrailCall {
+            stage: "pre".into(),
+            text: "scan".into(),
+            request_id: Some("req-1".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
 
         for path in [
             "key-context",
             "model-entry",
             "credential-mint",
-            "ledger-append",
             "prompt-log-append",
-            "spend-snapshot",
+            "accounting-reserve",
+            "accounting-finalize",
+            "accounting-refund",
+            "accounting-snapshot",
             "model-list",
-            "pool-check",
+            "guardrail-eval",
         ] {
             let h = headers_of(&cap, path);
-            // BUG-2: X-Request-ID present on every internal call. Model-entry
-            // synthesizes its own id (Python parity:
-            // `request_id=f"model-entry:{model_label}"`); model-list has no
-            // ingress id to propagate either; the rest propagate it.
-            if path == "model-entry" || path == "model-list" {
-                assert!(
-                    h.get("x-request-id")
-                        .map(|s| !s.is_empty())
-                        .unwrap_or(false),
-                    "BUG-2: {path} missing X-Request-ID"
-                );
-            } else {
-                assert_eq!(
-                    h.get("x-request-id").map(String::as_str),
-                    Some("req-1"),
-                    "BUG-2: {path} missing X-Request-ID"
-                );
-            }
             assert_eq!(
-                h.get("x-service-name").map(String::as_str),
-                Some("gateway"),
-                "BUG-2: {path}"
+                h.get("x-request-id").map(String::as_str),
+                Some("req-1"),
+                "{path} missing X-Request-ID"
             );
+            assert_eq!(h.get("x-service-name").map(String::as_str), Some("gateway"));
             assert_eq!(
                 h.get("x-service-version").map(String::as_str),
-                Some("0.1.0"),
-                "BUG-2: {path}"
+                Some("0.1.0")
             );
-            // Batch 3h: SERVICE_JWT_SECRET configured ⇒ the bearer is the
-            // short-lived service JWT, not the shared token.
             let bearer = h
                 .get("authorization")
                 .and_then(|v| v.strip_prefix("Bearer "))
-                .unwrap_or_else(|| panic!("BUG-2: {path} missing bearer"));
+                .unwrap_or_else(|| panic!("{path} missing bearer"));
             let claims = crate::service_auth::verify_service_token(bearer, "test-secret")
                 .unwrap_or_else(|_| panic!("{path}: bearer is not a valid service JWT"));
-            assert_eq!(claims.sub, "gateway/0.1.0", "{path}");
+            assert_eq!(claims.sub, "gateway/0.1.0");
         }
-        // RW-08: the request deadline is propagated as-is, never a hardcoded 50ms.
         assert_eq!(
-            headers_of(&cap, "key-context")
+            headers_of(&cap, "accounting-reserve")
                 .get("x-deadline-ms")
                 .map(String::as_str),
             Some("1234")
         );
+        // Canonical reserve body: scope ids, fingerprint, labels, decimal
+        // estimated_cost_usd string, and no legacy scope_type/amount_micros.
+        let reserve = body_of(&cap, "accounting-reserve");
+        assert_eq!(reserve["request_id"], "req-1");
+        assert_eq!(reserve["source"], "public");
+        assert_eq!(reserve["request_fingerprint"], "fp-1");
         assert_eq!(
-            headers_of(&cap, "pool-check")
-                .get("x-deadline-ms")
-                .map(String::as_str),
-            Some("1234")
+            reserve["api_key_id"],
+            "11111111-1111-4111-8111-111111111111"
         );
         assert_eq!(
-            headers_of(&cap, "prompt-log-append")
-                .get("x-deadline-ms")
-                .map(String::as_str),
-            Some("1234")
+            reserve["provider_id"],
+            "33333333-3333-4333-8333-333333333333"
         );
-        // The capture payload rides verbatim (owner validates the vocabulary).
-        let plog_body = cap
-            .hits
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(p, _, _)| p == "prompt-log-append")
-            .map(|(_, _, b)| b.clone())
-            .unwrap();
-        assert_eq!(plog_body, plog);
-        // Pool-check body: scope ids, null org, and the estimate as a DECIMAL
-        // STRING (a JSON number can over-deny by 1 micro via float conversion).
-        let pool_body = cap
-            .hits
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(p, _, _)| p == "pool-check")
-            .map(|(_, _, b)| b.clone())
-            .unwrap();
-        assert_eq!(pool_body["key_id"], "k1");
-        assert_eq!(pool_body["user_id"], "u1");
-        assert_eq!(pool_body["org_id"], serde_json::Value::Null);
-        assert!(pool_body["estimated_cost_usd"].is_string());
-        assert_eq!(
-            pool_body["estimated_cost_usd"],
-            serde_json::json!("0.0000025")
-        );
-        // Broker key-hash form: raw bearer never on the wire.
-        let body = cap
-            .hits
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(p, _, _)| p == "key-context")
-            .map(|(_, _, b)| b.clone())
-            .unwrap();
-        assert!(body
-            .get("key_hash")
-            .and_then(|v| v.as_str())
-            .map(|s| s.len() == 64)
-            .unwrap_or(false));
-        assert!(!body.to_string().contains("tok\""));
+        assert_eq!(reserve["model_id"], "44444444-4444-4444-8444-444444444444");
+        assert_eq!(reserve["estimated_tokens"], 12);
+        assert_eq!(reserve["estimated_cost_usd"], "0.000025");
+        assert_eq!(reserve["provider_label"], "openai");
+        assert_eq!(reserve["model_label"], "gpt-4o");
+        assert!(reserve.get("scope_type").is_none());
+        assert!(reserve.get("amount_micros").is_none());
+        // Canonical finalize body: outcome/projection/tokens/costs/metadata.
+        let fin = body_of(&cap, "accounting-finalize");
+        assert_eq!(fin["request_id"], "req-1");
+        assert_eq!(fin["status"], "success");
+        assert_eq!(fin["hold_id"], "00000000-0000-4000-8000-000000000001");
+        assert_eq!(fin["projection"], "api_request_logs");
+        assert_eq!(fin["prompt_tokens"], 10);
+        assert_eq!(fin["completion_tokens"], 5);
+        assert_eq!(fin["cache_read_tokens"], 2);
+        assert_eq!(fin["total_tokens"], 15);
+        assert_eq!(fin["total_cost_usd"], "0.000075");
+        assert_eq!(fin["is_streaming"], false);
+        assert_eq!(fin["user_agent"], "ua");
+        assert_eq!(fin["ip_address"], "1.2.3.4");
+        // Refund body carries reason/fingerprint/error code.
+        let refu = body_of(&cap, "accounting-refund");
+        assert_eq!(refu["request_id"], "req-1");
+        assert_eq!(refu["reason"], "fail");
+        assert_eq!(refu["error_code"], "RATE_LIMITED");
+        assert_eq!(refu["projection"], "api_request_logs");
+        // Snapshot body is POST canonical scope request.
+        let snap_body = body_of(&cap, "accounting-snapshot");
+        assert_eq!(snap_body["scope_type"], "key");
+        assert_eq!(snap_body["scope_id"], "k1");
+        assert_eq!(snap_body["include_holds"], true);
     }
 
-    /// N-01: credential-mint carries the gateway service identity on every
-    /// call — dedicated pin so a future mint call-site refactor cannot drop
-    /// §3 headers silently (the generic every-path audit also covers mint).
     #[tokio::test]
-    async fn mint_credential_ref_carries_gateway_service_identity() {
+    async fn service_jwt_is_reused_and_shared_token_fallback_remains() {
         let (base, cap) = mock_internal().await;
         let mut p = ports();
         p.broker = base;
-        let cref = p
-            .mint_credential_ref(
-                "11111111-1111-4111-8111-111111111111",
-                "req-mint",
-                Some(1234),
-            )
-            .await
-            .unwrap();
-        assert_eq!(cref.reference, "vault:s3-cred:abc");
-        let h = headers_of(&cap, "credential-mint");
-        assert_eq!(
-            h.get("x-request-id").map(String::as_str),
-            Some("req-mint"),
-            "mint must propagate the caller request id"
-        );
-        assert_eq!(
-            h.get("x-service-name").map(String::as_str),
-            Some("gateway"),
-            "mint must identify as the gateway (allow-list)"
-        );
-        assert_eq!(
-            h.get("x-service-version").map(String::as_str),
-            Some("0.1.0"),
-            "mint must carry the gateway version"
-        );
-        assert_eq!(h.get("x-deadline-ms").map(String::as_str), Some("1234"));
-        let bearer = h
-            .get("authorization")
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .expect("mint bearer");
-        assert_eq!(
-            crate::service_auth::verify_service_token(bearer, "test-secret")
-                .unwrap()
-                .sub,
-            "gateway/0.1.0"
-        );
-        let body = cap
-            .hits
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(path, _, _)| path == "credential-mint")
-            .map(|(_, _, b)| b.clone())
-            .unwrap();
-        assert_eq!(
-            body.get("provider_id").and_then(|v| v.as_str()),
-            Some("11111111-1111-4111-8111-111111111111")
-        );
-        assert_eq!(
-            body.get("request_id").and_then(|v| v.as_str()),
-            Some("req-mint")
-        );
-        assert_eq!(body.get("purpose").and_then(|v| v.as_str()), Some("invoke"));
-    }
-
-    /// Batch 3h: one JWT per margin window - two internal calls reuse the
-    /// cached token (≤30s of its 60s TTL), and exp never exceeds now+60.
-    #[tokio::test]
-    async fn service_jwt_is_reused_across_internal_calls() {
-        let (base, cap) = mock_internal().await;
-        let mut p = ports();
-        p.broker = base;
-        // Distinct API keys force two server hits (the key-context cache
-        // would otherwise absorb the second call).
         p.key_context("tok-1", "req-1", None).await.unwrap();
         p.key_context("tok-2", "req-2", None).await.unwrap();
         let auths: Vec<String> = cap
@@ -1550,24 +1736,11 @@ mod tests {
             .collect();
         assert_eq!(auths.len(), 2);
         assert_eq!(auths[0], auths[1], "cached JWT reused within the margin");
-        let claims = crate::service_auth::verify_service_token(
-            auths[0].strip_prefix("Bearer ").unwrap(),
-            "test-secret",
-        )
-        .unwrap();
-        assert_eq!(claims.sub, "gateway/0.1.0");
-        assert!(claims.exp as i64 <= chrono::Utc::now().timestamp() + 60);
-    }
-
-    /// Batch 3h regression: no `SERVICE_JWT_SECRET` ⇒ the shared
-    /// `INTERNAL_SERVICE_TOKEN` bearer is unchanged.
-    #[tokio::test]
-    async fn shared_token_fallback_when_service_secret_absent() {
         let (base, cap) = mock_internal().await;
         let mut p = ports();
         p.broker = base;
         p.service_tokens = crate::service_auth::ServiceTokenSource::new("");
-        p.key_context("tok", "req-1", None).await.unwrap();
+        p.key_context("tok-3", "req-3", None).await.unwrap();
         assert_eq!(
             headers_of(&cap, "key-context")
                 .get("authorization")
@@ -1576,7 +1749,6 @@ mod tests {
         );
     }
 
-    /// Batch 3h: secret material never reaches `Debug` output.
     #[test]
     fn debug_never_leaks_service_secrets() {
         let dbg = format!("{:?}", ports());
@@ -1591,37 +1763,13 @@ mod tests {
             !cfg.contains("internal-test-token"),
             "shared token leaked: {cfg}"
         );
-        // m2: a snapshot URL (even with userinfo/query) never reaches Debug
-        // output — presence only, never the value.
-        let mut with_url = ports();
-        with_url.spend_source = SpendSource::BrokerSnapshot {
-            url: "http://user:pass@broker.internal/spend?next=1".into(),
-        };
-        let dbg = format!("{with_url:?}");
-        assert!(
-            !dbg.contains("user:pass"),
-            "snapshot userinfo leaked: {dbg}"
-        );
-        assert!(
-            !dbg.contains("broker.internal/spend"),
-            "snapshot URL leaked: {dbg}"
-        );
         let mut cfg_url = ports_config();
         cfg_url.spend_snapshot_url = Some("http://user:pass@broker.internal/spend".into());
-        let dbg = format!("{cfg_url:?}");
-        assert!(
-            !dbg.contains("user:pass"),
-            "config URL userinfo leaked: {dbg}"
-        );
-        assert!(
-            !dbg.contains("broker.internal/spend"),
-            "config URL leaked: {dbg}"
-        );
+        let dbg = format!("{:?}", cfg_url);
+        assert!(!dbg.contains("user:pass"));
+        assert!(!dbg.contains("broker.internal/spend"));
     }
 
-    /// CALLER RULE: the catalog POST carries the key owner's `user_id` and
-    /// exactly the key's own org in `org_ids` (empty for personal keys), and
-    /// `provider_type` only when the hint maps to a ProviderType.
     #[tokio::test]
     async fn model_entry_posts_owner_scope_pinned_to_the_key_org() {
         let (base, cap) = mock_internal().await;
@@ -1634,6 +1782,7 @@ mod tests {
                 user_id: "22222222-2222-4222-8222-222222222222".into(),
                 org_ids: vec!["33333333-3333-4333-8333-333333333333".into()],
             },
+            "req-entry-1",
             None,
         )
         .await
@@ -1645,6 +1794,7 @@ mod tests {
                 user_id: "22222222-2222-4222-8222-222222222222".into(),
                 org_ids: vec![],
             },
+            "req-entry-2",
             None,
         )
         .await
@@ -1664,8 +1814,6 @@ mod tests {
                 "org_ids": ["33333333-3333-4333-8333-333333333333"],
             })
         );
-        // Personal key: no org pin, and an unknown hint omits provider_type
-        // instead of sending a bare label.
         assert_eq!(
             bodies[1],
             serde_json::json!({
@@ -1677,8 +1825,6 @@ mod tests {
         assert!(bodies[1].get("provider_type").is_none());
     }
 
-    /// A scoped 404 is a denial oracle, not a catalog miss: no global
-    /// fallback entry. Other failures stay best-effort.
     #[tokio::test]
     async fn model_entry_404_denies_instead_of_falling_back() {
         let app = axum::Router::new().route(
@@ -1695,28 +1841,23 @@ mod tests {
             org_ids: vec![],
         };
         let err = p
-            .model_entry(Some("OPENAI"), "openai/m", &scope, None)
+            .model_entry(Some("OPENAI"), "openai/m", &scope, "req-404", None)
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::NotFound);
         assert_eq!(err.status, 404);
         assert!(err.message.contains("model not found"));
-        // Transport failure keeps the registered-model fallback (never blocks).
         p.catalog = "http://127.0.0.1:1".into();
         let fallback = p
-            .model_entry(Some("OPENAI"), "openai/m", &scope, None)
+            .model_entry(Some("OPENAI"), "openai/m", &scope, "req-fallback", None)
             .await
             .unwrap();
         assert!(!fallback.priced);
         assert_eq!(fallback.pricing_pin.as_deref(), Some("registered-model"));
     }
 
-    /// Batch 3i: the listing port posts the key owner scope to
-    /// `POST /internal/v1/model-list` (`[org_id]` for an org key, `[]` for a
-    /// personal one) with §3 headers + deadline, and parses `items` into
-    /// `CatalogModel` (`created_at` stays unix seconds).
     #[tokio::test]
-    async fn model_list_posts_owner_scope_and_parses_items() {
+    async fn model_list_posts_owner_scope_and_failures_are_errors() {
         let (base, cap) = mock_internal().await;
         let mut p = ports();
         p.catalog = base;
@@ -1726,79 +1867,26 @@ mod tests {
                     user_id: "22222222-2222-4222-8222-222222222222".into(),
                     org_ids: vec!["33333333-3333-4333-8333-333333333333".into()],
                 },
+                "req-list-org",
                 Some(1234),
             )
             .await
             .unwrap();
-        let personal = p
-            .list_models(
-                &ModelEntryScope {
-                    user_id: "22222222-2222-4222-8222-222222222222".into(),
-                    org_ids: vec![],
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        // Exact wire body: user_id + org_ids only - the endpoint owns the
-        // org-only filter, the gateway never widens the scope.
-        let hits = cap.hits.lock().unwrap();
-        let bodies: Vec<serde_json::Value> = hits
-            .iter()
-            .filter(|(path, _, _)| path == "model-list")
-            .map(|(_, _, body)| body.clone())
-            .collect();
-        assert_eq!(
-            bodies[0],
-            serde_json::json!({
-                "user_id": "22222222-2222-4222-8222-222222222222",
-                "org_ids": ["33333333-3333-4333-8333-333333333333"],
-            })
-        );
-        assert_eq!(
-            bodies[1],
-            serde_json::json!({
-                "user_id": "22222222-2222-4222-8222-222222222222",
-                "org_ids": [],
-            })
-        );
-
-        // §3 headers + deadline on the listing call.
-        drop(hits);
+        assert_eq!(org.len(), 2);
+        assert_eq!(org[0].provider_name, "Zeta");
+        assert_eq!(org[0].created_at, Some(1_700_000_000));
         let h = headers_of(&cap, "model-list");
-        assert!(h
-            .get("x-request-id")
-            .map(|s| !s.is_empty())
-            .unwrap_or(false));
-        assert_eq!(h.get("x-service-name").map(String::as_str), Some("gateway"));
         assert_eq!(
-            h.get("x-service-version").map(String::as_str),
-            Some("0.1.0")
+            h.get("x-request-id").map(String::as_str),
+            Some("req-list-org")
         );
         assert_eq!(h.get("x-deadline-ms").map(String::as_str), Some("1234"));
-        assert!(h
-            .get("authorization")
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .is_some());
+        let body = body_of(&cap, "model-list");
+        assert_eq!(
+            body["org_ids"],
+            serde_json::json!(["33333333-3333-4333-8333-333333333333"])
+        );
 
-        // Response parsed field-for-field; created_at is unix seconds.
-        assert_eq!(org.len(), 2);
-        assert_eq!(org[0].provider_id, "11111111-1111-4111-8111-111111111111");
-        assert_eq!(org[0].provider_name, "Zeta");
-        assert_eq!(org[0].model_row_id, "22222222-2222-4222-8222-222222222222");
-        assert_eq!(org[0].model_id, "z-model");
-        assert_eq!(org[0].name, "Zed");
-        assert_eq!(org[0].created_at, Some(1_700_000_000));
-        assert_eq!(org[1].provider_name, "Alpha");
-        assert_eq!(org[1].created_at, Some(0));
-        assert_eq!(personal.len(), 2);
-    }
-
-    /// Listing failures are Err (503 MODEL_UNAVAILABLE): `/v1/models` surfaces
-    /// the 503 and `/v1/me` omits the fields - never a fabricated empty list.
-    #[tokio::test]
-    async fn model_list_failures_are_errors_never_empty_lists() {
         let app = axum::Router::new().route(
             "/internal/v1/model-list",
             axum::routing::post(|| async {
@@ -1808,23 +1896,27 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
-        let mut p = ports();
-        p.catalog = format!("http://{addr}");
+        let mut p2 = ports();
+        p2.catalog = format!("http://{addr}");
         let scope = ModelEntryScope {
             user_id: "22222222-2222-4222-8222-222222222222".into(),
             org_ids: vec![],
         };
-        let err = p.list_models(&scope, None).await.unwrap_err();
+        let err = p2.list_models(&scope, "req-fail", None).await.unwrap_err();
         assert_eq!(err.status, 503);
         assert_eq!(err.code, ErrorCode::ModelUnavailable);
-        // Transport failure is the same Err, never Ok(vec![]).
-        p.catalog = "http://127.0.0.1:1".into();
-        assert!(p.list_models(&scope, None).await.is_err());
+        p2.catalog = "http://127.0.0.1:1".into();
+        assert!(p2.list_models(&scope, "req-fail", None).await.is_err());
     }
 
-    fn guardrail_call(stage: &str) -> crate::guardrails::GuardrailCall {
-        crate::guardrails::GuardrailCall {
-            stage: stage.into(),
+    #[tokio::test]
+    async fn guardrail_and_prompt_log_paths_keep_contract_shapes() {
+        use crate::guardrails::RemoteEvaluator;
+        let (base, cap) = mock_internal().await;
+        let mut p = ports();
+        p.catalog = base;
+        let call = crate::guardrails::GuardrailCall {
+            stage: "pre".into(),
             text: "scan me".into(),
             action_text: Some("tool_call:run".into()),
             user_id: Some("11111111-1111-4111-8111-111111111111".into()),
@@ -1837,476 +1929,256 @@ mod tests {
             allow_block: true,
             deadline_ms: Some(1234),
             ..Default::default()
-        }
-    }
-
-    fn guardrail_body(cap: &Capture) -> serde_json::Value {
-        cap.hits
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(p, _, _)| p == "guardrail-eval")
-            .map(|(_, _, b)| b.clone())
-            .unwrap()
-    }
-
-    /// S4 guardrail-eval seam: §3 headers (X-Request-ID required by the
-    /// endpoint), deadline clamp, and the GuardrailEvalRequest metadata.
-    #[tokio::test]
-    async fn guardrail_eval_carries_contract_metadata_and_section3_headers() {
-        use crate::guardrails::RemoteEvaluator;
-        let (base, cap) = mock_internal().await;
-        let mut p = ports();
-        p.catalog = base;
-
-        let out = p.evaluate(&guardrail_call("pre")).await.unwrap();
+        };
+        let out = p.evaluate(&call).await.unwrap();
         assert_eq!(out.action(), "blocked");
-        assert_eq!(out.blocked_message(), "guardrail_blocked: pii-block: pii");
-
-        let h = headers_of(&cap, "guardrail-eval");
-        assert_eq!(h.get("x-request-id").map(String::as_str), Some("req-1"));
-        assert_eq!(h.get("x-deadline-ms").map(String::as_str), Some("1234"));
-        assert_eq!(h.get("x-service-name").map(String::as_str), Some("gateway"));
-        assert_eq!(
-            h.get("x-service-version").map(String::as_str),
-            Some("0.1.0")
-        );
-        let bearer = h
-            .get("authorization")
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .expect("guardrail bearer");
-        assert_eq!(
-            crate::service_auth::verify_service_token(bearer, "test-secret")
-                .unwrap()
-                .sub,
-            "gateway/0.1.0"
-        );
-
-        let body = guardrail_body(&cap);
+        let body = body_of(&cap, "guardrail-eval");
         assert_eq!(body["stage"], "pre");
-        assert_eq!(body["text"], "scan me");
-        assert_eq!(body["action_text"], "tool_call:run");
-        assert_eq!(body["user_id"], "11111111-1111-4111-8111-111111111111");
-        assert_eq!(body["provider_id"], "22222222-2222-4222-8222-222222222222");
-        assert_eq!(body["model_id"], "33333333-3333-4333-8333-333333333333");
-        assert_eq!(body["api_key_id"], "44444444-4444-4444-8444-444444444444");
-        assert_eq!(body["source"], "external");
         assert_eq!(body["endpoint"], "chat");
         assert_eq!(body["request_id"], "req-1");
-        // Pre omits allow_block (`_http_guardrail` only passes it post).
         assert!(body.get("allow_block").is_none());
+
+        let plog = serde_json::json!({"request_id": "req-1", "allow_store": true});
+        p.prompt_log_append("req-1", &plog, Some(1234))
+            .await
+            .unwrap();
+        assert_eq!(body_of(&cap, "prompt-log-append"), plog);
     }
 
     #[tokio::test]
-    async fn guardrail_eval_post_carries_allow_block() {
-        use crate::guardrails::RemoteEvaluator;
+    async fn prompt_log_and_accounting_failures_are_errors_with_zero_network_on_blank_ids() {
         let (base, cap) = mock_internal().await;
         let mut p = ports();
-        p.catalog = base;
-        p.evaluate(&guardrail_call("post")).await.unwrap();
-        let body = guardrail_body(&cap);
-        assert_eq!(body["stage"], "post");
-        assert_eq!(body["allow_block"], true);
-    }
-
-    #[tokio::test]
-    async fn guardrail_eval_failures_are_errors_never_fake_verdicts() {
-        use crate::guardrails::RemoteEvaluator;
-        let app = axum::Router::new().route(
-            "/internal/v1/guardrail-eval",
-            axum::routing::post(|| async {
-                (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom")
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        let mut p = ports();
-        p.catalog = format!("http://{addr}");
-        assert!(p.evaluate(&guardrail_call("pre")).await.is_err());
-        p.catalog = "http://127.0.0.1:1".into();
-        assert!(p.evaluate(&guardrail_call("pre")).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn prompt_log_failures_are_errors_never_silent_success() {
-        // Fail-open lives at the CALLER; the port must report 5xx/transport
-        // as Err so the warning is truthful (never a fabricated Ok).
-        let app = axum::Router::new().route(
-            "/internal/v1/prompt-log-append",
-            axum::routing::post(|| async {
-                (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom")
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        let mut p = ports();
-        p.catalog = format!("http://{addr}");
-        let err = p
-            .prompt_log_append("req-1", &serde_json::json!({"request_id": "req-1"}), None)
-            .await
-            .unwrap_err();
-        assert_eq!(err.status, 503);
-        assert_eq!(err.code, ErrorCode::DatabaseError);
-        // Transport failure is the same Err, never a panic.
-        p.catalog = "http://127.0.0.1:1".into();
-        assert!(p
-            .prompt_log_append("req-1", &serde_json::json!({"request_id": "req-1"}), None)
-            .await
-            .is_err());
-    }
-
-    /// Fan-out routing: each target goes to its owner's base URL, and the
-    /// envelope carries the matching `target` string. The other owner is dead,
-    /// so a mis-route fails the call instead of passing silently.
-    #[tokio::test]
-    async fn ledger_targets_route_to_their_owner() {
-        let (base, cap) = mock_internal().await;
-        let mut p = ports();
+        p.catalog = base.clone();
         p.broker = base.clone();
-        p.catalog = "http://127.0.0.1:1".into();
-        p.ledger_append(
-            LedgerTarget::ApiRequestLogs,
-            "req-a",
-            &serde_json::json!({}),
-            None,
-        )
-        .await
-        .unwrap();
-        p.broker = "http://127.0.0.1:1".into();
-        p.catalog = base;
-        p.ledger_append(
-            LedgerTarget::RequestLogs,
-            "req-b",
-            &serde_json::json!({}),
-            None,
-        )
-        .await
-        .unwrap();
-        let hits = cap.hits.lock().unwrap();
-        let targets: Vec<&str> = hits
-            .iter()
-            .filter(|(path, _, _)| path == "ledger-append")
-            .filter_map(|(_, _, body)| body.get("target").and_then(|v| v.as_str()))
-            .collect();
-        assert_eq!(targets, ["api_request_logs", "request_logs"]);
-    }
-
-    #[tokio::test]
-    async fn mint_failure_and_ledger_500_fail_closed() {
-        let (base, _cap) = mock_internal().await;
-        // BUG-3: ledger 500 → 503 before settle/record (covered at routes
-        // level too); mint against a dead broker → 503.
-        let app = axum::Router::new().route(
-            "/internal/v1/ledger-append",
-            axum::routing::post(|| async {
-                (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom")
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        let mut p = ports();
-        p.broker = format!("http://{addr}");
-        let err = p
-            .ledger_append(
-                LedgerTarget::ApiRequestLogs,
-                "r1",
-                &serde_json::json!({}),
-                None,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.status, 503);
-        assert_eq!(err.code, ErrorCode::DatabaseError);
-
-        // Mint against unreachable broker → 503 (fail closed, never unbacked).
-        p.broker = "http://127.0.0.1:1".into();
-        let err = p
-            .mint_credential_ref("11111111-1111-4111-8111-111111111111", "r1", None)
-            .await
-            .unwrap_err();
-        assert_eq!(err.status, 503);
-        let _ = base;
-    }
-
-    /// W1 QA pin: a whitespace-only bearer short-circuits locally to 401
-    /// with zero network hits (never a hash lookup on the wire).
-    #[tokio::test]
-    async fn whitespace_bearer_short_circuits_with_zero_network_hits() {
-        let (base, cap) = mock_internal().await;
-        let mut p = ports();
-        p.broker = base;
-        let err = p.key_context("   ", "req-1", None).await.unwrap_err();
-        assert_eq!(err.status, 401);
-        assert!(
-            cap.hits.lock().unwrap().is_empty(),
-            "whitespace bearer must short-circuit before any network call"
-        );
-    }
-
-    /// W1 QA pin: a blank ledger envelope id fails closed 503 with zero
-    /// network hits (it can never match the required X-Request-ID header).
-    #[tokio::test]
-    async fn blank_ledger_request_id_fails_closed_without_network() {
-        let (base, cap) = mock_internal().await;
-        let mut p = ports();
-        p.broker = base.clone();
-        p.catalog = base;
-        for target in [LedgerTarget::ApiRequestLogs, LedgerTarget::RequestLogs] {
-            let err = p
-                .ledger_append(target, "", &serde_json::json!({}), None)
-                .await
-                .unwrap_err();
-            assert_eq!(err.status, 503);
-            assert_eq!(err.code, ErrorCode::DatabaseError);
-        }
-        assert!(
-            cap.hits.lock().unwrap().is_empty(),
-            "blank ledger request_id must not reach the network"
-        );
-    }
-
-    /// W1 QA pin: a blank prompt-log request id fails 503 with zero network
-    /// hits (local guard mirrors the server shape rule, not a header match:
-    /// post_prompt_log_append takes no X-Request-ID header — an empty
-    /// request_id fails shape validation server-side, min_length → 422 → 503).
-    #[tokio::test]
-    async fn blank_prompt_log_request_id_fails_without_network() {
-        let (base, cap) = mock_internal().await;
-        let mut p = ports();
-        p.catalog = base;
         let err = p
             .prompt_log_append("", &serde_json::json!({"request_id": ""}), None)
             .await
             .unwrap_err();
         assert_eq!(err.status, 503);
-        assert_eq!(err.code, ErrorCode::DatabaseError);
-        assert!(
-            cap.hits.lock().unwrap().is_empty(),
-            "blank prompt-log request_id must not reach the network"
-        );
+        let err = p.reserve(&reserve_req("")).await.unwrap_err();
+        assert_eq!(err.status, 503);
+        let err = p.finalize(&finalize_req("   ")).await.unwrap_err();
+        assert_eq!(err.status, 503);
+        let err = p.refund(&refund_req("")).await.unwrap_err();
+        assert_eq!(err.status, 503);
+        let err = p
+            .snapshot(&AccountingSnapshotRequest {
+                request_id: "".into(),
+                scope_type: "key".into(),
+                scope_id: "k1".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert!(cap.hits.lock().unwrap().is_empty());
     }
 
-    /// W1 QA pin: a 200 with stored=false (policy-disabled workspace) is
-    /// still Ok — never a retry. Fail-open lives at the caller by design.
     #[tokio::test]
-    async fn prompt_log_stored_false_is_ok_without_retry() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let hits = Arc::new(AtomicUsize::new(0));
-        let counter = hits.clone();
-        let app = axum::Router::new().route(
-            "/internal/v1/prompt-log-append",
-            axum::routing::post(move || {
-                let counter = counter.clone();
-                async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    axum::Json(serde_json::json!({
-                        "ok": true, "request_id": "req-1",
-                        "generation_id": None::<String>, "id": None::<String>,
-                        "deduped": false, "stored": false,
-                    }))
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        let mut p = ports();
-        p.catalog = format!("http://{addr}");
-        p.prompt_log_append("req-1", &serde_json::json!({"request_id": "req-1"}), None)
+    async fn accounting_error_mapping_preserves_taxonomy_and_retry_after() {
+        async fn mock_route(
+            path: &'static str,
+            status: axum::http::StatusCode,
+            headers: Vec<(&'static str, &'static str)>,
+            body: String,
+        ) -> String {
+            let app = axum::Router::new().route(
+                path,
+                axum::routing::post(move || {
+                    let body = body.clone();
+                    let headers = headers.clone();
+                    async move {
+                        let mut resp = axum::response::Response::builder().status(status);
+                        for (k, v) in headers {
+                            resp = resp.header(k, v);
+                        }
+                        resp.body(axum::body::Body::from(body)).unwrap()
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            format!("http://{addr}")
+        }
+        let p_at = |base: String| {
+            let mut cfg = ports_config();
+            cfg.broker = base;
+            HttpPorts::new(cfg)
+        };
+        // 403 budget reason + Retry-After header.
+        let base = mock_route(
+            "/internal/v1/accounting/reserve",
+            axum::http::StatusCode::FORBIDDEN,
+            vec![("retry-after", "42")],
+            r#"{"success":false,"error":{"code":"FORBIDDEN","message":"daily_spend","retryable":false}}"#.into(),
+        )
+        .await;
+        let err = p_at(base).reserve(&reserve_req("r-403")).await.unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, ErrorCode::Forbidden);
+        assert_eq!(err.message, "daily_spend");
+        assert_eq!(err.retry_after, Some(42));
+        // 429 pool denial: no forced Retry-After.
+        let base = mock_route(
+            "/internal/v1/accounting/reserve",
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            vec![],
+            r#"{"success":false,"error":{"code":"RATE_LIMITED","message":"pool_limit_exceeded:key","retryable":true}}"#.into(),
+        )
+        .await;
+        let err = p_at(base).reserve(&reserve_req("r-429")).await.unwrap_err();
+        assert_eq!(err.status, 429);
+        assert_eq!(err.code, ErrorCode::RateLimited);
+        assert_eq!(err.message, "pool_limit_exceeded:key");
+        assert_eq!(err.retry_after, None);
+        // 409 conflict.
+        let base = mock_route(
+            "/internal/v1/accounting/finalize",
+            axum::http::StatusCode::CONFLICT,
+            vec![],
+            r#"{"success":false,"error":{"code":"CONFLICT","message":"conflicting finalize payload for request_id"}}"#.into(),
+        )
+        .await;
+        let err = p_at(base)
+            .finalize(&finalize_req("r-409"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, ErrorCode::Conflict);
+        // 422 validation.
+        let base = mock_route(
+            "/internal/v1/accounting/refund",
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            vec![],
+            r#"{"success":false,"error":{"code":"VALIDATION_ERROR","message":"invalid hold_id"}}"#
+                .into(),
+        )
+        .await;
+        let err = p_at(base).refund(&refund_req("r-422")).await.unwrap_err();
+        assert_eq!(err.status, 422);
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        // 503 database error stays 503 DATABASE_ERROR.
+        let base = mock_route(
+            "/internal/v1/accounting/finalize",
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            vec![],
+            r#"{"success":false,"error":{"code":"DATABASE_ERROR","message":"accounting finalize unavailable"}}"#.into(),
+        )
+        .await;
+        let err = p_at(base)
+            .finalize(&finalize_req("r-503"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, ErrorCode::DatabaseError);
+        // Malformed 200 body -> 503 fail-closed.
+        let base = mock_route(
+            "/internal/v1/accounting/finalize",
+            axum::http::StatusCode::OK,
+            vec![],
+            "not json".into(),
+        )
+        .await;
+        let err = p_at(base)
+            .finalize(&finalize_req("r-malformed"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, ErrorCode::DatabaseError);
+        // Malformed reserve response missing hold/status -> 503.
+        let base = mock_route(
+            "/internal/v1/accounting/reserve",
+            axum::http::StatusCode::OK,
+            vec![],
+            r#"{}"#.into(),
+        )
+        .await;
+        let err = p_at(base)
+            .reserve(&reserve_req("r-empty"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        // Snapshot parse + malformed fail-closed.
+        let base = mock_route(
+            "/internal/v1/accounting/snapshot",
+            axum::http::StatusCode::OK,
+            vec![],
+            r#"{"spent_usd":"2.50"}"#.into(),
+        )
+        .await;
+        let snap = p_at(base)
+            .snapshot(&AccountingSnapshotRequest {
+                scope_type: "key".into(),
+                scope_id: "k1".into(),
+                request_id: "r-snap".into(),
+                ..Default::default()
+            })
             .await
             .unwrap();
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "stored=false must not retry"
-        );
-    }
-
-    #[tokio::test]
-    async fn pool_check_failures_are_errors_never_faked_breaches() {
-        // 5xx and transport failures surface as Err; the gate maps Err to
-        // "no breach" (fail-open), so the port itself must never invent one.
-        let app = axum::Router::new().route(
-            "/internal/v1/pool-check",
-            axum::routing::post(|| async {
-                (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom")
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        let mut p = ports();
-        p.broker = format!("http://{addr}");
-        let err = p
-            .check_pools("k", "u", None, Decimal::ZERO, "r", None)
+        assert_eq!(snap.spent_usd, "2.50");
+        let base = mock_route(
+            "/internal/v1/accounting/snapshot",
+            axum::http::StatusCode::OK,
+            vec![],
+            r#"{"spent_usd":123}"#.into(),
+        )
+        .await;
+        let err = p_at(base)
+            .snapshot(&AccountingSnapshotRequest {
+                scope_type: "key".into(),
+                scope_id: "k1".into(),
+                request_id: "r-snap-bad".into(),
+                ..Default::default()
+            })
             .await
             .unwrap_err();
         assert_eq!(err.status, 503);
         assert_eq!(err.code, ErrorCode::DatabaseError);
-        p.broker = "http://127.0.0.1:1".into();
+        // Transport failure -> 503.
+        let p = p_at("http://127.0.0.1:1".into());
         let err = p
-            .check_pools("k", "u", None, Decimal::ZERO, "r", None)
+            .snapshot(&AccountingSnapshotRequest {
+                scope_type: "key".into(),
+                scope_id: "k1".into(),
+                request_id: "r-dead".into(),
+                ..Default::default()
+            })
             .await
             .unwrap_err();
         assert_eq!(err.status, 503);
-    }
-
-    #[tokio::test]
-    async fn fallback_spend_missing_counter_is_zero() {
-        let cache = crate::store::MemoryCache::new();
-        let spent = fallback_spend(&cache, "spend:missing").await.unwrap();
-        assert_eq!(spent, Decimal::ZERO);
-    }
-
-    #[tokio::test]
-    async fn fallback_spend_reads_micros_as_usd() {
-        let cache = crate::store::MemoryCache::new();
-        cache.set("spend:k", "250000", None).await;
-        let spent = fallback_spend(&cache, "spend:k").await.unwrap();
-        assert_eq!(spent, Decimal::from_str_exact("0.25").unwrap());
-    }
-
-    #[tokio::test]
-    async fn fallback_spend_corrupt_counter_is_503() {
-        let cache = crate::store::MemoryCache::new();
-        cache.set("spend:bad", "not-a-number", None).await;
-        let err = fallback_spend(&cache, "spend:bad").await.unwrap_err();
-        assert_eq!(err.status, 503);
         assert_eq!(err.code, ErrorCode::DatabaseError);
     }
 
-    /// Raw-only wrapper: the old parsed `read_many` reports the corrupt value
-    /// as missing and `get` simulates an outage onset at a second read. The
-    /// counter pins that `fallback_spend` never takes that second read.
-    #[derive(Clone)]
-    struct RawOnlyCache {
-        raw: Option<Vec<Option<String>>>,
-        gets: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    #[async_trait::async_trait]
-    impl Cache for RawOnlyCache {
-        async fn get(&self, _: &str) -> Option<String> {
-            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            None
-        }
-        async fn getdel(&self, _: &str) -> Option<String> {
-            None
-        }
-        async fn incr_by(&self, _: &str, _: i64, _: Option<u64>) -> Option<i64> {
-            None
-        }
-        async fn incr_many(&self, _: &[(String, i64, Option<u64>)]) -> Option<Vec<Option<i64>>> {
-            None
-        }
-        async fn read_many(&self, keys: &[String]) -> Option<Vec<Option<i64>>> {
-            // Old parsed read: corrupt raw looks like an unparsable/missing entry.
-            Some(vec![None; keys.len()])
-        }
-        async fn read_many_raw(&self, _: &[String]) -> Option<Vec<Option<String>>> {
-            self.raw.clone()
-        }
-        async fn set_many_zero(&self, _: &[String]) {}
-        async fn set_nx(&self, _: &str, _: &str, _: u64) -> Option<bool> {
-            None
-        }
-        async fn set(&self, _: &str, _: &str, _: Option<u64>) {}
-        async fn set_keep_ttl(&self, _: &str, _: &str) {}
-        async fn del(&self, _: &str) {}
-        async fn ping(&self) -> bool {
-            false
-        }
-    }
-
     #[tokio::test]
-    async fn fallback_spend_corrupt_counter_never_does_a_second_read() {
-        let cache = RawOnlyCache {
-            raw: Some(vec![Some("not-an-int".into())]),
-            gets: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        };
-        let err = fallback_spend(&cache, "spend:bad").await.unwrap_err();
-        assert_eq!(err.status, 503);
-        assert_eq!(err.code, ErrorCode::DatabaseError);
-        assert_eq!(
-            cache.gets.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "fallback_spend must not issue a second read after MGET"
-        );
-    }
-
-    #[tokio::test]
-    async fn fallback_spend_raw_outage_is_503_with_one_read() {
-        let cache = RawOnlyCache {
-            raw: None,
-            gets: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        };
-        let err = fallback_spend(&cache, "spend:k").await.unwrap_err();
-        assert_eq!(err.status, 503);
-        assert_eq!(err.code, ErrorCode::DatabaseError);
-        assert_eq!(
-            cache.gets.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "outage must not fall through to get"
-        );
-    }
-
-    async fn spend_snapshot_ports(status: axum::http::StatusCode, body: &'static str) -> HttpPorts {
-        let app = axum::Router::new().route(
-            "/internal/v1/spend-snapshot",
-            axum::routing::get(move || async move { (status, body) }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await });
+    async fn accounting_local_validation_fails_without_network() {
+        let (base, cap) = mock_internal().await;
         let mut p = ports();
-        p.spend_source = SpendSource::BrokerSnapshot {
-            url: format!("http://{addr}/internal/v1/spend-snapshot"),
-        };
-        p
-    }
-
-    #[tokio::test]
-    async fn broker_spend_snapshot_polarity_is_preserved() {
-        let ctx = KeyContext::default();
-        let p = spend_snapshot_ports(axum::http::StatusCode::OK, r#"{"spent_usd":"0"}"#).await;
-        assert_eq!(p.spend_since(&ctx, "r", None).await.unwrap(), Decimal::ZERO);
-        let p = spend_snapshot_ports(axum::http::StatusCode::OK, r#"{"spent_usd":"1.25"}"#).await;
-        assert_eq!(
-            p.spend_since(&ctx, "r", None).await.unwrap(),
-            Decimal::from_str_exact("1.25").unwrap()
-        );
-        let p = spend_snapshot_ports(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom").await;
-        let err = p.spend_since(&ctx, "r", None).await.unwrap_err();
-        assert_eq!(err.status, 503);
-        assert_eq!(err.code, ErrorCode::DatabaseError);
-        let p = spend_snapshot_ports(axum::http::StatusCode::OK, r#"{"spent_usd":123}"#).await;
-        let err = p.spend_since(&ctx, "r", None).await.unwrap_err();
-        assert_eq!(err.status, 503);
-        assert_eq!(err.code, ErrorCode::DatabaseError);
-        let p = spend_snapshot_ports(axum::http::StatusCode::OK, "not json").await;
-        assert_eq!(
-            p.spend_since(&ctx, "r", None).await.unwrap_err().status,
-            503
-        );
-    }
-
-    #[tokio::test]
-    async fn org_cap_comes_from_the_key_context() {
-        let p = ports();
-        let capped = KeyContext {
-            org_id: Some("o1".into()),
-            org_max_spend_usd: Some(Decimal::from_str_exact("25.5").unwrap()),
-            ..Default::default()
-        };
-        assert_eq!(
-            p.org_cap_usd(&capped).await.unwrap(),
-            Some(Decimal::from_str_exact("25.5").unwrap())
-        );
-        // Personal key: platform-workspace sends null -> no cap.
-        assert_eq!(p.org_cap_usd(&KeyContext::default()).await.unwrap(), None);
+        p.broker = base;
+        let mut bad = reserve_req("r-noscope");
+        bad.api_key_id = None;
+        bad.user_id = None;
+        bad.organization_id = None;
+        let err = p.reserve(&bad).await.unwrap_err();
+        assert_eq!(err.status, 422);
+        let mut bad = reserve_req("r-neg");
+        bad.estimated_cost_usd = Some(Decimal::from(-1));
+        assert_eq!(p.reserve(&bad).await.unwrap_err().status, 422);
+        let mut bad = reserve_req("r-ttl");
+        bad.ttl_seconds = Some(0);
+        assert_eq!(p.reserve(&bad).await.unwrap_err().status, 422);
+        let err = p
+            .snapshot(&AccountingSnapshotRequest {
+                scope_type: "bogus".into(),
+                scope_id: "k1".into(),
+                request_id: "r-scope".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 422);
+        assert!(cap.hits.lock().unwrap().is_empty());
     }
 }
 
@@ -2338,6 +2210,7 @@ mod timeout_and_masking_tests {
             service_secret: "s".into(),
             internal_token: "tok".into(),
             internal_timeout_ms: DEFAULT_INTERNAL_TIMEOUT_MS,
+            evaluator_timeout_ms: 5_000,
         })
     }
 

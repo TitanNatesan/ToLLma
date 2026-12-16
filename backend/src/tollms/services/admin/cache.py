@@ -20,7 +20,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.models.message import Message
+from tollms.models.accounting import UsageLedger
 from tollms.models.model_repository import RepositoryModel
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
@@ -36,29 +36,29 @@ def model_cache_rows(db: Session, window: AdminWindow) -> list[dict[str, Any]]:
     """Per (provider, model) cache aggregates plus the prices savings needs."""
     rows = db.execute(
         select(
-            Message.provider_id,
+            UsageLedger.provider_id,
             Provider.name,
-            Message.model_id,
+            UsageLedger.model_id,
             AIModel.name,
-            func.count(Message.id),
-            func.coalesce(func.sum(Message.cache_read_tokens), 0),
-            func.coalesce(func.sum(Message.cache_write_tokens), 0),
-            func.coalesce(func.sum(Message.cache_read_cost), 0),
-            func.coalesce(func.sum(Message.cache_write_cost), 0),
+            func.count(UsageLedger.id),
+            func.coalesce(func.sum(UsageLedger.cache_read_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.cache_write_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.cache_read_cost), 0),
+            func.coalesce(func.sum(UsageLedger.cache_write_cost), 0),
             AIModel.input_price,
             AIModel.cache_read_price,
             AIModel.cache_write_price,
             func.coalesce(RepositoryModel.supports_prompt_caching, False),
         )
-        .select_from(Message)
-        .outerjoin(AIModel, AIModel.id == Message.model_id)
-        .outerjoin(Provider, Provider.id == Message.provider_id)
+        .select_from(UsageLedger)
+        .outerjoin(AIModel, AIModel.id == UsageLedger.model_id)
+        .outerjoin(Provider, Provider.id == UsageLedger.provider_id)
         .outerjoin(RepositoryModel, RepositoryModel.model_key == AIModel.repository_model_key)
         .where(*scope_conditions(window))
         .group_by(
-            Message.provider_id,
+            UsageLedger.provider_id,
             Provider.name,
-            Message.model_id,
+            UsageLedger.model_id,
             AIModel.name,
             AIModel.input_price,
             AIModel.cache_read_price,
@@ -175,18 +175,18 @@ def cache(db: Session, window: AdminWindow, *, limit: int = 10) -> dict[str, Any
     requests, cached_tokens, write_tokens, read_cost, write_cost, providers_with_cache = (
         db.execute(
             select(
-                func.count(Message.id),
-                func.coalesce(func.sum(Message.cache_read_tokens), 0),
-                func.coalesce(func.sum(Message.cache_write_tokens), 0),
-                func.coalesce(func.sum(Message.cache_read_cost), 0),
-                func.coalesce(func.sum(Message.cache_write_cost), 0),
-                func.count(func.distinct(Message.provider_id)).filter(
-                    func.coalesce(Message.cache_read_tokens, 0)
-                    + func.coalesce(Message.cache_write_tokens, 0)
+                func.count(UsageLedger.id),
+                func.coalesce(func.sum(UsageLedger.cache_read_tokens), 0),
+                func.coalesce(func.sum(UsageLedger.cache_write_tokens), 0),
+                func.coalesce(func.sum(UsageLedger.cache_read_cost), 0),
+                func.coalesce(func.sum(UsageLedger.cache_write_cost), 0),
+                func.count(func.distinct(UsageLedger.provider_id)).filter(
+                    func.coalesce(UsageLedger.cache_read_tokens, 0)
+                    + func.coalesce(UsageLedger.cache_write_tokens, 0)
                     > 0
                 ),
             )
-            .select_from(Message)
+            .select_from(UsageLedger)
             .where(*scope_conditions(window))
         ).one()
     )

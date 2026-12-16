@@ -1,4 +1,4 @@
-"""platform internal seam: key-context compile for gateway (same-process).
+"""platform internal seam: key-context compile (POST by hash, same-process).
 
 Contract: INTER_SERVICE_CONTRACTS §8 (KeyContext + KeyPolicy + ModelPermission,
 cache `CONTEXT_TTL_SECONDS = 30`, tombstones +60s). Thin wrapper over
@@ -27,7 +27,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from tollms.api.internal_auth import require_internal_auth
+from tollms.api.internal_auth import (
+    GATEWAY_SERVICE,
+    PROVIDER_RUNTIME_SERVICE,
+    identity_allowed,
+    normalize_request_id,
+    require_gateway_service,
+    require_provider_runtime_service,
+)
 from tollms.core.deps import get_db
 from tollms.api.keys.schemas import CredentialRedeemIn, CredentialRedeemOut
 from tollms.core.exceptions import (
@@ -138,23 +145,6 @@ def _serialize(ctx: key_engine.KeyContext, db: Session) -> KeyContextOut:
     )
 
 
-@internal_router.get("/key-context", response_model=KeyContextOut)
-def read_key_context(
-    _: None = Depends(require_internal_auth),
-    db: Session = Depends(get_db),
-    authorization: str | None = Header(default=None),
-    x_api_key: str | None = Header(default=None),
-) -> KeyContextOut:
-    """Compile a key to its KeyContext (§8). 404-oracle when unknown."""
-    raw = key_engine.parse_bearer(authorization, x_api_key)
-    ctx = key_engine.authenticate(db, raw or "")
-    if ctx is None:
-        # 404-oracle: unknown, revoked (tombstoned) and org-lapsed keys are
-        # indistinguishable here, exactly as on the public paths.
-        raise NotFoundError("unknown key")
-    return _serialize(ctx, db)
-
-
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -165,8 +155,9 @@ class KeyHashIn(BaseModel):
 @internal_router.post("/key-context", response_model=KeyContextOut | None)
 def read_key_context_by_hash(
     body: KeyHashIn,
-    _: None = Depends(require_internal_auth),
+    _: None = Depends(require_gateway_service),
     db: Session = Depends(get_db),
+    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> KeyContextOut | None:
     """KeyContext by sha256 hash (HTTP-cut form spoken by `services/clients/platform`).
 
@@ -177,6 +168,8 @@ def read_key_context_by_hash(
     """
     from tollms.services.cache.manager import cache_get_sync, cache_set_sync
 
+    if x_request_id is not None:
+        normalize_request_id(x_request_id, required=True)
     key_hash = (body.key_hash or "").strip().lower()
     if not _HASH_RE.fullmatch(key_hash):
         raise ValidationError("key_hash must be a sha256 hex digest")
@@ -233,16 +226,19 @@ def read_key_context_by_hash(
 # callers may redeem/resolve. Missing or unknown X-Service-Name -> 403
 # (distinct from 401 bad-token / 503 unconfigured, which
 # `require_internal_auth` raises first — it stays the earlier Depends).
-MINT_CALLER_PREFIXES = ("gateway",)
-CREDENTIAL_CALLER_PREFIXES = ("provider-runtime",)
+MINT_CALLERS = frozenset({GATEWAY_SERVICE})
+CREDENTIAL_CALLERS = frozenset({PROVIDER_RUNTIME_SERVICE})
+# Legacy names kept for import compatibility; semantics are exact service names.
+MINT_CALLER_PREFIXES = tuple(sorted(MINT_CALLERS))
+CREDENTIAL_CALLER_PREFIXES = tuple(sorted(CREDENTIAL_CALLERS))
 
 
-def _check_caller(identity: str | None, *, allowed: tuple[str, ...], route: str) -> None:
-    lowered = (identity or "").lower()
-    if not lowered or not lowered.startswith(allowed):
+def _check_caller(identity: str | None, *, allowed: tuple[str, ...] | frozenset[str],
+                  route: str) -> None:
+    if not identity_allowed(identity, allowed):
         raise ForbiddenError(
             f"{route} caller must identify as one of "
-            f"{'/'.join(allowed)} (got {identity!r})"
+            f"{sorted(allowed)} (got {identity!r})"
         )
 
 
@@ -250,7 +246,7 @@ async def require_mint_caller(
     x_service_name: str | None = Header(default=None),
 ) -> None:
     """N-01: `/credential-mint` accepts gateway callers only (403 otherwise)."""
-    _check_caller(x_service_name, allowed=MINT_CALLER_PREFIXES, route="credential-mint")
+    _check_caller(x_service_name, allowed=MINT_CALLERS, route="credential-mint")
 
 
 async def require_credential_caller(
@@ -258,7 +254,7 @@ async def require_credential_caller(
 ) -> None:
     """N-01: redeem/resolve accept provider-runtime callers only (403 otherwise)."""
     _check_caller(
-        x_service_name, allowed=CREDENTIAL_CALLER_PREFIXES,
+        x_service_name, allowed=CREDENTIAL_CALLERS,
         route="credential redeem/resolve",
     )
 
@@ -277,14 +273,19 @@ class CredentialMintOut(BaseModel):
 @internal_router.post("/credential-mint", response_model=CredentialMintOut)
 async def mint_credential(
     body: CredentialMintIn,
-    _: None = Depends(require_internal_auth),
-    __: None = Depends(require_mint_caller),
+    _: None = Depends(require_gateway_service),
+    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> CredentialMintOut:
     """Mint one single-use credential ref (60s TTL). Gateway callers only
     (N-01: `X-Service-Name: gateway*`, else 403). Purpose-only
     audit log: never secret material, never the ref value."""
+    header_rid = (normalize_request_id(x_request_id, required=True)
+                  if x_request_id is not None else None)
+    body_rid = normalize_request_id(body.request_id, required=True)
+    if header_rid is not None and body_rid != header_rid:
+        raise ValidationError("request_id must match X-Request-ID")
     ref, expires_at = await mint_credential_ref(
-        body.provider_id, request_id=body.request_id,
+        body.provider_id, request_id=body_rid,
     )
     logger.info(
         "credential.mint request_id=%s purpose=%s", body.request_id, body.purpose,
@@ -295,9 +296,9 @@ async def mint_credential(
 @internal_router.post("/credential/redeem", response_model=CredentialRedeemOut)
 async def redeem_credential(
     body: CredentialRedeemIn,
-    _: None = Depends(require_internal_auth),
-    __: None = Depends(require_credential_caller),
+    _: None = Depends(require_provider_runtime_service),
     db: Session = Depends(get_db),
+    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> CredentialRedeemOut:
     """Redeem one single-use credential ref (atomic GETDEL, request-bound).
 
@@ -310,11 +311,16 @@ async def redeem_credential(
     gate (`X-Service-Name: provider-runtime*`, else 403; CUTOVER
     remainder is mTLS only).
     """
+    header_rid = (normalize_request_id(x_request_id, required=True)
+                  if x_request_id is not None else None)
+    body_rid = normalize_request_id(body.request_id, required=True)
+    if header_rid is not None and body_rid != header_rid:
+        raise ValidationError("request_id must match X-Request-ID")
     raw = (body.credential_ref or "").strip()
     entry = await consume_credential_ref(raw)
     if entry is None:
         raise NotFoundError("credential ref unknown, expired, or already redeemed")
-    if entry.get("request_id") != body.request_id:
+    if entry.get("request_id") != body_rid:
         raise ForbiddenError("credential ref bound to a different request")
     try:
         provider_id = uuid.UUID(str(entry.get("provider_id")))
@@ -351,9 +357,9 @@ class CredentialResolveOut(BaseModel):
 @internal_router.post("/credential/resolve", response_model=CredentialResolveOut)
 def resolve_credential(
     body: CredentialResolveIn,
-    _: None = Depends(require_internal_auth),
-    __: None = Depends(require_credential_caller),
+    _: None = Depends(require_provider_runtime_service),
     db: Session = Depends(get_db),
+    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> CredentialResolveOut:
     """Resolve one ``provider:<uuid>`` ref to material server-side (BE-09 seam).
 
@@ -364,6 +370,11 @@ def resolve_credential(
     gate (`X-Service-Name: provider-runtime*`, else 403; CUTOVER
     remainder is mTLS only).
     """
+    header_rid = (normalize_request_id(x_request_id, required=True)
+                  if x_request_id is not None else None)
+    body_rid = normalize_request_id(body.request_id, required=True)
+    if header_rid is not None and body_rid != header_rid:
+        raise ValidationError("request_id must match X-Request-ID")
     credentials, provider_type = read_provider_material(db, body.provider_id)
     logger.info(
         "credential.resolve request_id=%s purpose=%s provider_type=%s",

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol
 
@@ -114,11 +115,13 @@ async def index_chunks(
     doc_id: str,
     kb_id: str,
     tenant: dict[str, str],
-    embed: Callable[[list[str]], Awaitable[list[list[float]]]],
+    embed: Callable[[list[str]], Awaitable[list[list[float]]]] | Mapping[str, Any],
     store: QdrantStore,
     mappings: MappingStore,
     kind: str = "kb_chunks",
     target_model: Any | None = None,
+    embed_target: Callable[[list[str]], Awaitable[list[list[float]]]] | None = None,
+    embed_for_model: Callable[[Any], Callable[[list[str]], Awaitable[list[list[float]]]]] | None = None,
 ) -> IndexReport:
     """Embed + upsert one batch; partial failures recorded, never raised.
 
@@ -164,10 +167,13 @@ async def index_chunks(
     outcome_by_chunk: dict[str, int] = {}
     for space_model, space_collection in spaces:
         primary = space_model is model
+        space_embed = _callback_for_space(
+            space_model, primary=primary, embed=embed,
+            embed_target=embed_target, embed_for_model=embed_for_model)
         for start in range(0, len(work), INDEX_BATCH_SIZE):
             batch = work[start:start + INDEX_BATCH_SIZE]
             try:
-                vectors = await embed([text for _, _, text in batch])
+                vectors = await space_embed([text for _, _, text in batch])
             except Exception as exc:  # whole batch failed; each chunk records it
                 _fail_batch(report, mappings, batch, space_model, primary,
                             str(exc)[:500], outcome_by_chunk)
@@ -217,6 +223,34 @@ async def index_chunks(
                         chunk_no=chunk.chunk_no, status="indexed",
                         point_id=point_id))
     return report
+
+
+def _callback_for_space(
+    space_model: Any, *, primary: bool, embed: Any,
+    embed_target: Callable | None, embed_for_model: Callable | None,
+):
+    """Resolve the per-space embedding callback (never cross-space alias)."""
+    key = getattr(space_model, "model_key", None)
+    if isinstance(embed, Mapping):
+        callback = embed.get(key)
+        if callback is None and not primary:
+            callback = embed_target
+        if callback is None:
+            raise ValidationError(
+                f"indexing has no embedding callback for model {key!r}")
+        return callback
+    if primary:
+        return embed
+    if embed_target is not None:
+        return embed_target
+    if embed_for_model is not None:
+        callback = embed_for_model(space_model)
+        if callback is None:
+            raise ValidationError(
+                f"indexing has no embedding callback for model {key!r}")
+        return callback
+    # Backward-compatible single-callback contract (used by pure unit tests).
+    return embed
 
 
 def _fail_batch(report: IndexReport, mappings: MappingStore,

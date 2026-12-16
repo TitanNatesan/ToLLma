@@ -47,6 +47,7 @@ from tollms.services.adapters.bedrock import (
 )
 from tollms.services.adapters.gemini import GeminiAdapter, VertexAdapter
 from tollms.services.adapters.openai import CustomAdapter, OpenAIChatAdapter, OpenAIResponsesAdapter
+from tollms.core.exceptions import ProviderHTTPError
 from tollms.services.adapters.factory import adapter_class
 from tollms.services.adapters import translators
 
@@ -526,8 +527,10 @@ def test_matrix_openai_chat_serialization_tools_reasoning_usage_error() -> None:
         return httpx.Response(400, json={"error": {"message": "bad request"}})
 
     bad = OpenAIChatAdapter(credentials={"api_key": "k"}, model_id="gpt-x", transport=_transport(failing))
-    with pytest.raises(RuntimeError, match="provider error 400"):
+    # Phase 2: typed ProviderHTTPError (status preserved, message sanitized).
+    with pytest.raises(ProviderHTTPError, match="provider error 400") as excinfo:
         _stream_text(bad)
+    assert excinfo.value.provider_status == 400
 
 
 def test_matrix_openai_chat_none_omits_reasoning() -> None:
@@ -750,8 +753,10 @@ def test_matrix_custom_openwebui_compat_path() -> None:
 
     limited = CustomAdapter(
         credentials={"base_url": "http://mock"}, model_id="m", transport=_transport(err))
-    with pytest.raises(RuntimeError, match="provider error 429"):
+    with pytest.raises(ProviderHTTPError, match="provider error 429") as excinfo:
         _stream_text(limited)
+    assert excinfo.value.provider_status == 429
+    assert excinfo.value.retryable is True
 
 
 def test_matrix_translators_tool_pairing_and_system_summary() -> None:

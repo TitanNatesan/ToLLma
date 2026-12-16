@@ -68,7 +68,7 @@ def test_concurrent_settle_single_transition_single_event(db):
         try:
             return settle_budget(BudgetSettlementIn(
                 hold_id=hold_id, tokens=10, actual_cost_usd="0.50",
-                request_id=rid), session)
+                request_id=rid), session, x_request_id=rid)
         finally:
             session.close()
 
@@ -93,7 +93,7 @@ def test_concurrent_settle_vs_refund_single_winner(db):
         try:
             return settle_budget(BudgetSettlementIn(
                 hold_id=hold_id, tokens=1, actual_cost_usd="0.01",
-                request_id="race-s"), session)
+                request_id="race-s"), session, x_request_id="race-s")
         finally:
             session.close()
 
@@ -101,7 +101,8 @@ def test_concurrent_settle_vs_refund_single_winner(db):
         session = maker()
         try:
             return refund_budget(BudgetRefundIn(
-                hold_id=hold_id, request_id="race-r", reason="cancel"), session)
+                hold_id=hold_id, request_id="race-r", reason="cancel"), session,
+                                 x_request_id="race-r")
         finally:
             session.close()
 
@@ -142,9 +143,10 @@ def test_settle_after_expiry_never_moves(db):
     assert hold_service.reconcile_expired(db) == 1
     out = settle_budget(BudgetSettlementIn(
         hold_id=hold.id, tokens=10, actual_cost_usd="0.50",
-        request_id="expired-settle"), db)
+        request_id="expired-settle"), db, x_request_id="expired-settle")
     assert out.status == "expired"
     out2 = refund_budget(BudgetRefundIn(
-        hold_id=hold.id, request_id="expired-refund", reason="timeout"), db)
+        hold_id=hold.id, request_id="expired-refund", reason="timeout"), db,
+                         x_request_id="expired-refund")
     assert out2.status == "expired"
     assert _money_events(db) == 0

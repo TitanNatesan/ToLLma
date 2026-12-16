@@ -1,11 +1,21 @@
-// Scenario 8: full stack restart preserves providers, models, conversations.
+// Scenario 8: staged stack restart preserves providers, models, conversations.
+//
+// Restart is STAGED (test-only stabilization): restarting every service at
+// once also restarts the one-shot `migrate` service, which can exit 1 when
+// started before Postgres accepts connections and leaves the stack settling
+// unpredictably. Infra stores/sidecars restart first and must report
+// healthy; only then does the app tier restart, followed by per-service
+// readiness waits. `migrate` is never restarted here (it keeps its exited-0
+// state from stack bring-up).
 import { execSync } from "node:child_process";
 import path from "node:path";
 import { expect, test } from "@playwright/test";
 import { startMockLLM } from "./mock-server";
 import { API, apiCreateModel, apiCreateProvider, apiLoginAs } from "./helpers";
 
-test.setTimeout(240000);
+// 600s cap (was 300s): under sustained external host load the staged restart
+// + readiness polling can exceed 300s; assertions are unchanged.
+test.setTimeout(600000);
 
 test.beforeAll(async () => {
   await startMockLLM();
@@ -43,12 +53,40 @@ test("restart docker stack, providers + models + conversations persist", async (
   ).json();
   expect(chat.content).toContain("Hello");
 
-  execSync("docker compose restart", {
-    cwd: path.resolve(__dirname, "../.."),
-    timeout: 180000,
-  });
-  await waitFor("http://localhost:8000/health", 120000);
-  await waitFor("http://localhost:3000/", 120000);
+  const composeCwd = path.resolve(__dirname, "../..");
+  const compose = (args: string) =>
+    execSync(`docker compose ${args}`, { cwd: composeCwd, timeout: 180000 });
+  const waitHealthy = async (services: string[], timeoutMs: number) => {
+    const start = Date.now();
+    for (;;) {
+      try {
+        const out = execSync("docker compose ps --format json", {
+          cwd: composeCwd, timeout: 30000,
+        }).toString();
+        const rows = out.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+        const ok = services.every((s) => {
+          const row = rows.find((r: { Service?: string }) => r.Service === s);
+          return row && (row.State === "running") &&
+            (!row.Health || row.Health === "healthy");
+        });
+        if (ok) return;
+      } catch { /* retry */ }
+      if (Date.now() - start > timeoutMs) {
+        throw new Error(`timeout waiting for healthy: ${services.join(", ")}`);
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  };
+  // Stage 1: infrastructure stores/sidecars first; only proceed once healthy.
+  compose("restart postgres valkey qdrant embd tei ocr laya");
+  await waitHealthy(["postgres", "valkey", "qdrant", "embd", "tei", "ocr", "laya"], 120000);
+  // Stage 2: app tier, then per-service readiness (never restart `migrate`).
+  compose("restart platform-workspace provider-runtime gateway frontend");
+  await waitFor("http://localhost:8000/health/ready", 120000);
+  await waitFor("http://localhost:8102/health/ready", 120000);
+  await waitFor("http://localhost:8101/health/ready", 120000);
+  // 240s (was 120s) for the Next.js app to answer under host load.
+  await waitFor("http://localhost:3000/login", 240000);
 
   // Conversation UI + API show the pre-restart data.
   await page.goto("/");

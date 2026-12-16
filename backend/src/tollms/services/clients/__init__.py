@@ -2,10 +2,9 @@
 
 Every function here is contract-shaped (``docs/migration/contracts/*.schema.json``,
 ``docs/migration/architecture/INTER_SERVICE_CONTRACTS.md``) with a same-process
-fallback that runs today's code path byte-identically. The fallback is the live
-path until the owning service deploys its ``/internal/v1/*`` endpoint — each
-fallback is marked ``# SEAM`` with its target endpoint, and every one is
-a CUTOVER item in the S1-02 report.
+fallback that runs today's code path byte-identically. The same-process
+fallback is the default; each function is marked ``# SEAM`` with its target
+``/internal/v1/*`` endpoint and arms HTTP when its service base URL is set.
 
 Rules for this package (it is shared read-only by sibling engineers):
 

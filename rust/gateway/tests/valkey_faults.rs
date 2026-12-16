@@ -16,18 +16,13 @@
 //!   `:230` — `set_nx -> None` fails open (`Ok(None)`, execute without
 //!   dedup). `:176-187` missing/unparsable claim -> `Wait`; `:195-200`
 //!   completed -> `Replay`; `:189-192` fingerprint mismatch -> 422.
-//! - `limits.rs:269-270` unreadable rate window fails open; `:288-306`
-//!   unreadable spend fails open (nothing to enforce); `:653-657` unreadable
-//!   post-call counter skips the overbudget trip; `:666-719` `check_request`
-//!   never raises. Explicit caps deny before any cache touch (`:259-265`,
-//!   `limits.rs:1558-1616` pins the disabled-proxy twin).
-//! - `live.rs` `ValkeyFallback`: transport outage -> 503 `spend ledger
-//!   unreachable`; missing counter -> zero; corrupt counter -> 503.
-//!   `check_pools` maps transport/non-2xx to `Err`
-//!   503 (fail-open lives at the caller, `routes.rs:640-656`, via
-//!   `PoolVerdict::default()` = no breach).
-//! - `routes.rs:626-633` spend-gateway `Err` -> 503; `:686-701` broker
-//!   failure -> 503 before any reservation exists.
+//! - `limits.rs` unreadable operational rate windows fail open; explicit
+//!   zero/negative limits deny before any cache touch. Money authority is
+//!   canonical accounting in PostgreSQL, never Valkey.
+//! - `live.rs` canonical accounting (`/internal/v1/accounting/*`): transport
+//!   outage or non-2xx -> fail-closed 503 DATABASE_ERROR.
+//! - `routes.rs` accounting reserve denial -> 403/429/409/422/503; broker
+//!   failure after reserve releases the hold via canonical refund.
 //! - `upstream.rs:459-474` missing/blank `credential_ref` -> 422 before any
 //!   network I/O.
 //! - `breaker.rs:115-121` breaker is in-process memory (no `Cache` handle);
@@ -39,7 +34,9 @@ use gateway::{
     idempotency::{self, ClaimStatus},
     limits,
     live::{HttpPorts, HttpPortsConfig},
-    providers::{KeyContext, KeyPolicy, PoolChecker, PoolVerdict, SpendProvider},
+    providers::{
+        Accounting, AccountingReserveRequest, AccountingSnapshotRequest, KeyContext, KeyPolicy,
+    },
     store::{Cache, MemoryCache, ValkeyCache},
     upstream::{CredentialRef, InvokeRequest, ReqwestUpstream, StreamUpstream},
 };
@@ -88,6 +85,7 @@ fn ports_with(broker: &str, valkey: ValkeyCache) -> HttpPorts {
         service_secret: "s".into(),
         internal_token: "tok".into(),
         internal_timeout_ms: 500,
+        evaluator_timeout_ms: 5_000,
     })
 }
 
@@ -225,7 +223,6 @@ async fn refused_valkey_limits_allow_but_explicit_zero_cap_denies() {
     // zero caps deny before any cache touch (`:259-265`; `limits.rs:1558-1616`
     // pins the disabled-proxy twin of this test).
     let dead = refused();
-    let est: Decimal = "10".parse().unwrap();
     let now = chrono::Utc::now();
     let ctx = ctx_with(KeyPolicy {
         rpm: Some(1),
@@ -234,7 +231,7 @@ async fn refused_valkey_limits_allow_but_explicit_zero_cap_denies() {
     });
     let d = tokio::time::timeout(
         OUTAGE_BUDGET,
-        limits::check_request(&dead, &ctx, "p", "m", 10, &est, Some("r1"), None, &now),
+        limits::check_rate_limits(&dead, &ctx, "p", "m", 10, &now),
     )
     .await
     .expect("refused Valkey must fail fast");
@@ -245,17 +242,7 @@ async fn refused_valkey_limits_allow_but_explicit_zero_cap_denies() {
     });
     let d = tokio::time::timeout(
         OUTAGE_BUDGET,
-        limits::check_request(
-            &dead,
-            &ctx0,
-            "p",
-            "m",
-            0,
-            &Decimal::ZERO,
-            Some("r9"),
-            None,
-            &now,
-        ),
+        limits::check_rate_limits(&dead, &ctx0, "p", "m", 0, &now),
     )
     .await
     .expect("refused Valkey must fail fast");
@@ -265,42 +252,48 @@ async fn refused_valkey_limits_allow_but_explicit_zero_cap_denies() {
 }
 
 #[tokio::test]
-async fn pool_check_transport_failure_is_err_503_and_default_is_no_breach() {
-    // `live.rs:450-486`: transport/non-2xx -> Err 503 (fail-open lives at the
-    // caller, `routes.rs:640-656`, which substitutes `PoolVerdict::default()`).
-    // Routes are NOT constructed here by design; only the Err mapping is pinned.
-    let p = ports_with("http://127.0.0.1:1", disabled());
-    let err = p
-        .check_pools(
-            "k1",
-            "u1",
-            Some("o1"),
-            Decimal::ZERO,
-            "req-pool-1",
-            Some(500),
-        )
-        .await
-        .unwrap_err();
+async fn accounting_reserve_transport_failure_is_503_and_never_touches_valkey() {
+    // Canonical accounting owns money; an unreachable platform-workspace is
+    // fail-closed 503 DATABASE_ERROR even with an enabled-but-dead Valkey.
+    let p = ports_with("http://127.0.0.1:1", refused());
+    let err = tokio::time::timeout(
+        OUTAGE_BUDGET,
+        p.reserve(&AccountingReserveRequest {
+            request_id: "req-acct-1".into(),
+            source: "public".into(),
+            api_key_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            deadline_ms: Some(500),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("accounting owner must fail fast")
+    .unwrap_err();
     assert_eq!(err.status, 503);
     assert_eq!(err.code, ErrorCode::DatabaseError);
-    // The fail-open substitute carries no breach (mirrors
-    // `live::tests::pool_check_failures_are_errors_never_faked_breaches`).
-    assert!(!PoolVerdict::default().breached);
 }
 
 #[tokio::test]
-async fn spend_valkey_fallback_outage_is_503() {
-    // `live.rs`: refused Valkey (transport unavailable) -> 503, never a
-    // silent zero. A missing counter on a reachable store is zero instead
-    // (pinned by `fallback_spend_missing_counter_is_zero` in `live.rs`).
-    let p = ports_with("http://catalog", refused());
-    let ctx = ctx_with(KeyPolicy::default());
-    let err = tokio::time::timeout(OUTAGE_BUDGET, p.spend_since(&ctx, "req-spend-1", Some(500)))
-        .await
-        .expect("refused Valkey must fail fast")
-        .unwrap_err();
+async fn snapshot_owner_outage_is_503_not_valkey_fallback() {
+    // `/v1/me` and caps read the canonical accounting snapshot; a dead
+    // platform-workspace is 503 DATABASE_ERROR (never a zero spend fallback).
+    let p = ports_with("http://127.0.0.1:1", refused());
+    let err = tokio::time::timeout(
+        OUTAGE_BUDGET,
+        p.snapshot(&AccountingSnapshotRequest {
+            scope_type: "key".into(),
+            scope_id: "k1".into(),
+            request_id: "req-spend-1".into(),
+            deadline_ms: Some(500),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("snapshot owner must fail fast")
+    .unwrap_err();
     assert_eq!(err.status, 503);
     assert_eq!(err.code, ErrorCode::DatabaseError);
+    let _ = ctx_with(KeyPolicy::default());
 }
 
 #[tokio::test]
@@ -483,14 +476,12 @@ async fn concurrent_outage_all_execute_without_panic_or_deadlock() {
     // limit check allows (`limits.rs:666-719` never raises). Refused is still
     // fast, with no panic or deadlock under fan-out.
     let dark = refused();
-    let est: Decimal = "0.05".parse().unwrap();
     let now = chrono::Utc::now();
     let mut handles = Vec::new();
     for i in 0..32 {
         let d = dark.clone();
         handles.push(tokio::spawn(async move {
             let key = format!("idem-conc-{i}");
-            let rid = format!("r{i}");
             let claim =
                 tokio::time::timeout(OUTAGE_BUDGET, idempotency::begin(&d, "k", Some(&key), "fp"))
                     .await
@@ -504,7 +495,7 @@ async fn concurrent_outage_all_execute_without_panic_or_deadlock() {
             });
             let dec = tokio::time::timeout(
                 OUTAGE_BUDGET,
-                limits::check_request(&d, &ctx, "p", "m", 10, &est, Some(&rid), None, &now),
+                limits::check_rate_limits(&d, &ctx, "p", "m", 10, &now),
             )
             .await
             .expect("refused must fail fast");

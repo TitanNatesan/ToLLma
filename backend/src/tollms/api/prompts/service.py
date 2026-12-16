@@ -584,7 +584,8 @@ async def run_prompt_test(
     from tollms.api.models.service import get_model
     from tollms.models.registered_model import CHAT_ENDPOINTS
     from tollms.services.adapters.base import ChatMessage
-    from tollms.services.adapters import dispatch as dispatch_engine
+    from tollms.services.adapters.unified import UnifiedRequest
+    from tollms.services.clients import provider_runtime as provider_runtime_client
     from tollms.services.gateway.costing import UsageTokens, calculate, prices_for_model
     from tollms.services.model_repository.lookup import find_for_model
     from tollms.services.observability.spans import resolve_trace_id
@@ -616,19 +617,45 @@ async def run_prompt_test(
     request_id, ctx, org_cap = gateway_service._estimate_and_gate(
         db, key, provider, model, history, history_text, user_id, None,
     )
+    offline = provider_runtime_client.offline()
     try:
-        adapter = gateway_service._build_chat_adapter(db, provider, model, None, None)
-        result = await dispatch_engine.call_endpoint(
-            adapter, endpoint, messages=history)
+        adapter = (
+            gateway_service._build_chat_adapter(db, provider, model, None, None)
+            if offline else None
+        )
+        prompt_cache = gateway_service.caching_for_model(db, provider, model, None)
+        metadata = provider_runtime_client.model_metadata(model)
+        cache_payload = provider_runtime_client.caching_payload(prompt_cache)
+        if adapter is not None:
+            adapter.prompt_cache = prompt_cache
+        unified = UnifiedRequest(
+            endpoint=endpoint,
+            model_identifier=f"{provider.provider_type.value.lower()}/{model.model_id}",
+            messages=history,
+            reasoning_level=getattr(adapter, "reasoning_level", None) if adapter is not None else None,
+            provider_type=provider.provider_type.value,
+            model_metadata=metadata,
+            prompt_cache=cache_payload,
+        )
+        result = await provider_runtime_client.chat(
+            adapter, history,
+            provider_key=str(provider.id),
+            request_id=request_id,
+            unified=unified,
+            provider_id=provider.id,
+            provider_type=provider.provider_type.value,
+            model_metadata=metadata,
+            prompt_cache=cache_payload,
+        )
     except Exception:
-        gateway_service._release_chat_reservation(ctx, provider, model, request_id, org_cap)
+        gateway_service._release_chat_reservation(ctx, provider, model, request_id, org_cap, db=db)
         raise
     action = gateway_service._guardrail_post(
         db, text=result.text, user_id=user_id, provider=provider, model=model,
         api_key_id=key.id, request_id=request_id, allow_block=True,
     )
     if action == "blocked":
-        gateway_service._release_chat_reservation(ctx, provider, model, request_id, org_cap)
+        gateway_service._release_chat_reservation(ctx, provider, model, request_id, org_cap, db=db)
         raise ForbiddenError("prompt test blocked by guardrail")
     tokens = UsageTokens(
         prompt=result.prompt_tokens or estimate_tokens(history_text),

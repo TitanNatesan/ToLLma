@@ -4,16 +4,16 @@
 //! `credential_ref` (an opaque broker reference, never raw provider
 //! secrets). Streaming responses are relayed as `ProviderStreamChunk`
 //! values parsed from SSE `data:` frames; dropping the stream cancels the
-//! call because the connection closes with it. Timeouts are supplied by
-//! the caller and clamped to the remaining request deadline. This client
-//! performs no retries itself: breaker policy belongs to the caller, and
-//! a caller must not retry once streaming has begun. `StubUpstream`
-//! replays canned chunks for tests; `ReqwestUpstream` is the production
-//! path.
+//! call because the connection closes with it. The caller supplies the
+//! effective timeout and outgoing budget (provider-family timeout, clamped
+//! only by an explicit request deadline). This client performs no retries
+//! itself: provider-runtime owns provider retries/breaker, and a caller must
+//! not retry once streaming has begun. `StubUpstream` replays canned chunks
+//! for tests; `ReqwestUpstream` is the production path.
 
 use crate::{
     costing::UsageTokens,
-    error::{classify_provider_failure, AppError, ErrorCode},
+    error::{classify_provider_failure, sanitize_error_message, AppError, ErrorCode},
     service_auth::ServiceTokenSource,
 };
 use async_trait::async_trait;
@@ -393,7 +393,11 @@ pub trait StreamUpstream: Clone + Send + Sync + 'static {
 pub struct StubUpstream {
     pub chunks: Vec<ProviderStreamChunk>,
     pub error: Option<String>,
+    /// Test seam: emit this many chunks, then a mid-stream error (if set).
+    pub error_after_chunks: Option<usize>,
     pub calls: std::sync::Arc<tokio::sync::Mutex<Vec<InvokeRequest>>>,
+    /// Recorded timeout seconds for each invoke call (test seam).
+    pub timeouts: std::sync::Arc<tokio::sync::Mutex<Vec<f64>>>,
 }
 
 impl StubUpstream {
@@ -407,18 +411,30 @@ impl StubUpstream {
 
 #[async_trait]
 impl StreamUpstream for StubUpstream {
-    async fn invoke_stream(&self, req: &InvokeRequest, _t: f64) -> Result<ChunkStream, AppError> {
+    async fn invoke_stream(&self, req: &InvokeRequest, t: f64) -> Result<ChunkStream, AppError> {
         self.calls.lock().await.push(req.clone());
+        self.timeouts.lock().await.push(t);
         match &self.error {
             Some(e) => Err(classify_provider_failure(e, None)),
             None => {
                 let chunks = self.chunks.clone();
-                Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
+                if let Some(after) = self.error_after_chunks {
+                    let mut items: Vec<Result<ProviderStreamChunk, AppError>> =
+                        chunks.into_iter().take(after).map(Ok).collect();
+                    items.push(Err(classify_provider_failure(
+                        "mid-stream provider failure",
+                        Some(500),
+                    )));
+                    Ok(Box::pin(futures::stream::iter(items)))
+                } else {
+                    Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
+                }
             }
         }
     }
-    async fn invoke_once(&self, req: &InvokeRequest, _t: f64) -> Result<ChatResultData, AppError> {
+    async fn invoke_once(&self, req: &InvokeRequest, t: f64) -> Result<ChatResultData, AppError> {
         self.calls.lock().await.push(req.clone());
+        self.timeouts.lock().await.push(t);
         match &self.error {
             Some(e) => Err(classify_provider_failure(e, None)),
             None => {
@@ -505,9 +521,9 @@ impl ReqwestUpstream {
 
     /// Fail closed (422) when `credential_ref` is missing or blank — before
     /// any network I/O, with the same validation code the server path
-    /// surfaces for a missing ref. Single-use refs are minted by the gate
-    /// and refreshed per retry attempt (`routes.rs`); an invoke without
-    /// one is never sent.
+    /// surfaces for a missing ref. Single-use refs are minted once per
+    /// logical invoke by the gate (`routes.rs`); an invoke without one is
+    /// never sent.
     fn require_credential_ref(req: &InvokeRequest) -> Result<(), AppError> {
         let ok = req
             .credential_ref
@@ -629,11 +645,12 @@ pub fn classify_upstream_error(status: i64, text: &str) -> AppError {
                     | "RATE_LIMITED"
             );
             if provider_taxonomy {
-                let msg = v
-                    .get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("provider failed");
+                let msg = sanitize_error_message(
+                    v.get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("provider failed"),
+                );
                 let retry = v
                     .get("error")
                     .and_then(|e| e.get("retryable"))
@@ -822,6 +839,23 @@ mod tests {
             r#"{"success":false,"error":{"code":"UNAUTHENTICATED","message":"invalid internal service token"}}"#,
         );
         assert_eq!(e4.status, 502);
+    }
+    #[test]
+    fn classify_upstream_error_sanitizes_provider_and_fallback_text() {
+        // 502 provider envelope message carrying secrets is scrubbed.
+        let body = r#"{"success":false,"error":{"code":"PROVIDER_ERROR","message":"api_key=sk-live-ENVELOPE123 Authorization: Bearer envtok999 failed","retryable":true}}"#;
+        let e = classify_upstream_error(502, body);
+        assert!(!e.message.contains("sk-live-ENVELOPE123"), "{}", e.message);
+        assert!(!e.message.contains("envtok999"), "{}", e.message);
+        assert!(e.message.contains("[redacted]"), "{}", e.message);
+        // Non-502 fallback raw body text is scrubbed on the wire too.
+        let e = classify_upstream_error(500, "raw upstream failure sk-proj-RAWTEXT999");
+        assert!(!e.message.contains("sk-proj-RAWTEXT999"), "{}", e.message);
+        assert!(!e.wire().error.message.contains("sk-proj-RAWTEXT999"));
+        // Oversized raw body is truncated before output.
+        let huge = format!("upstream: {}", "z".repeat(2000));
+        let e = classify_upstream_error(500, &huge);
+        assert!(e.message.chars().count() <= crate::error::MAX_ERROR_MESSAGE_CHARS);
     }
     #[test]
     fn absorb_last_seen_wins_and_strips_index() {
@@ -1290,6 +1324,31 @@ mod live_shape_tests {
             headers.get("authorization").map(String::as_str),
             Some("Bearer internal-test-token")
         );
+    }
+
+    #[tokio::test]
+    async fn service_jwt_cache_is_keyed_by_request_identity() {
+        let (base, hits) = mock_upstream().await;
+        let upstream = ReqwestUpstream::new(&base, "")
+            .with_service_tokens(ServiceTokenSource::new("svc-secret"));
+        let first = invoke();
+        let mut second = invoke();
+        second.service_identity = "provider-runtime/0.1.0".into();
+        upstream.invoke_once(&first, 5.0).await.unwrap();
+        upstream.invoke_once(&second, 5.0).await.unwrap();
+        let hits = hits.lock().unwrap();
+        let bearer = |idx: usize| {
+            hits[idx]
+                .0
+                .get("authorization")
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .unwrap()
+        };
+        let c1 = crate::service_auth::verify_service_token(bearer(0), "svc-secret").unwrap();
+        let c2 = crate::service_auth::verify_service_token(bearer(1), "svc-secret").unwrap();
+        assert_eq!(c1.sub, "gateway/0.1.0");
+        assert_eq!(c2.sub, "provider-runtime/0.1.0");
+        assert_ne!(bearer(0), bearer(1));
     }
 
     #[tokio::test]

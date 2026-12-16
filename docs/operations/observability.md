@@ -1,17 +1,17 @@
 # Observability (Operator Guide)
 
-ToLLma exposes application logs, health endpoints, ledger/prompt-log/trace tables, Valkey counters, and the admin health stream. There is **no OTLP collector, metrics scrape endpoint, log aggregation stack, dashboard, or paging** in the repository; only per-service JSON logs (`json-file` driver 10m × 3) and the database/Valkey signals below are available. The compose `x-observability` anchor is inert fail-open config defaults (`OTEL_SDK_DISABLED=true`, empty endpoint/service).
+ToLLma exposes application logs, health endpoints, ledger/prompt-log/trace tables, Valkey counters, and the admin health stream. There is **no OTLP collector, metrics scrape endpoint, log aggregation stack, dashboard, or paging** in the repository; only per-service JSON logs (`json-file` driver 10m × 3) and the database/Valkey signals below are available. The compose `x-observability` anchor was removed.
 
 ## Health and readiness
 
 | Service | Liveness | Readiness / detail |
 |---|---|---|
-| `platform-workspace`, `gateway-python-legacy` | `GET /health` always 200 | `GET /health/ready` 200 only if Postgres reachable and live alembic head matches expected heads; 503 otherwise (503 body includes database/migration info). `GET /health/cache` always 200 with healthy/degraded, hit rate, keys, server info |
-| `gateway` (Rust) | `GET /health`, `/health/live` always 200 | `GET /health/ready` 503 unless Valkey (when cache enabled) + invoke/broker/catalog probes reachable; `GET /health/cache` reports Valkey status (200) |
+| `platform-workspace` | `GET /health` always 200; `GET /health/live` alias | `GET /health/ready` 200 only if Postgres reachable and live alembic head matches expected heads (`p4a_async_runtime`); 503 otherwise (503 body includes database/migration info). `GET /health/cache` always 200 with healthy/degraded, hit rate, keys, server info |
+| `gateway` (Rust) | `GET /health`, `/health/live` always 200 | `GET /health/ready` 503 unless Valkey (when cache enabled) + invoke (provider-runtime)/broker/catalog (platform) probes reachable; `GET /health/cache` reports Valkey status (200) |
 | `provider-runtime` | `GET /health/live` | `GET /health/ready` 200 with Valkey `reachable|bypass` (never 503 on Valkey) |
 | `embd` | `GET /health` | `GET /ready` 503 until model loaded/validated |
 | `ocr` | `GET /health` | `GET /ready` 503 until warmup + `OCR_CAPABILITY_CONFIRMED=true` |
-| `laya` | `GET /health` | `GET /ready` model_loaded after warmup |
+| `laya` | `GET /health` (503 when unloaded) | `GET /ready` 200 loaded+warmed / 503 unloaded or failed (real readiness) |
 | `postgres`/`valkey` | compose probes `pg_isready`/ping | — |
 | `qdrant` | compose probe `/readyz` | no host port; check from app network |
 
@@ -29,8 +29,8 @@ Admin UI `/admin` + `GET /api/admin/health` and SSE `/api/admin/health/stream` s
 - **Prompt logging** is opt-in (default disabled; input/output capture defaults off). Configure in Settings → Logging for personal or org workspace (global vs keys mode, per-key overrides, retention days, effective summary). Capture precedence: workspace setting from key row → zero-retention veto (fail-closed suppress, `promptlog.zero_check_failed` counter) → global/keys match. Bodies encrypted at rest; metadata fields include trace/session/status/level/cost/token/finish/model params; exports metadata-only CSV/JSONL; content views audited.
 - **Scores**: `/api/v1/scores` CRUD with same-day rewrite semantics; quality judgments attach to trace/prompt_log subjects.
 - **Traces/spans**: `/api/v1/traces` and `/traces` inspector; span recorder accepts reference fields only and rejects forbidden content keys; 13 span kinds; traces correlate with prompt logs by trace id.
-- **Request logs**: `/api/v1/request-logs` list/summary; admin/user analytics derive from `messages`, `request_logs`, `api_request_logs`, and rollups.
-- **Valkey counters**: `tollma:metrics:<name>[:labels]` with 90d TTL (e.g. prompt-log dropped/zero-check counters, security/rate metrics). Inspect via `redis-cli`/`valkey-cli` from container: `docker compose exec valkey valkey-cli --scan --pattern 'tollma:metrics:*'`.
+- **Request logs / accounting**: canonical PostgreSQL `usage_ledger` + durable `budget_holds` are the usage/cost authority; `/api/v1/request-logs` list/summary and admin/user analytics/org rollups/daily aggregates derive from `usage_ledger` (legacy `request_logs`/`api_request_logs` projections remain compatibility reads; public-gateway analytics source set is exactly `("public", "public_media", "public_chat")`). `outbox_events` is a durable same-transaction audit/idempotency table only (no consumer; daily 180-day retention hard-purge; no Valkey stream relay/`tollma:events`).
+- **Valkey counters**: `tollma:metrics:<name>[:labels]` with 90d TTL (e.g. prompt-log dropped/zero-check counters, security/rate metrics). Inspect via `valkey-cli` from container: `docker compose exec valkey valkey-cli --scan --pattern 'tollma:metrics:*'`. Valkey is operational only (no money authority; no outbox stream).
 
 ## Admin and audit views
 
@@ -40,8 +40,8 @@ Admin UI `/admin` + `GET /api/admin/health` and SSE `/api/admin/health/stream` s
 
 ## Missing / plan-only observability
 
-- No OTLP exporter/collector, Prometheus endpoint, Grafana dashboards, or alerting rules (see archived `docs/quality/METRICS_TRACING_PLAN.md` plan); OTel defaults are inert and fail-open design requirement applies if added later.
+- No OTLP exporter/collector, Prometheus endpoint, Grafana dashboards, or alerting rules (see archived `docs/quality/METRICS_TRACING_PLAN.md` plan); `x-observability` anchor removed; fail-open telemetry design requirement applies if added later.
 - No centralized log aggregation/rotation beyond Docker's `json-file` 10m × 3.
-- No automated backups/restore drills or alert thresholds wired.
+- No automated backups/restore drills or alert thresholds wired; single durable worker/scheduler state viewed via logs/DB (no worker metrics endpoint).
 - Admin read audit is event log only (no dedicated table); span hierarchy for tool calls may be partial; cross-plane trace stitching absent (public request ids vs internal conversation trace convention).
 - Live health SSE requires browser/HTTP client support and admin rights; not a replacement for external uptime monitoring.

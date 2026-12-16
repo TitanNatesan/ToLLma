@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable
 
@@ -20,11 +19,12 @@ from tollms.core.exceptions import (
     ConflictError,
     ForbiddenError,
     NotFoundError,
-    TooManyRequestsError,
     ValidationError,
 )
 from tollms.services.agents import executor as executor_engine
 from tollms.services.agents import retrieval as retrieval_engine
+from tollms.services.agents import runtime as agent_runtime
+from tollms.services.agents import worker as agent_worker
 from tollms.services.agents.attribution import (
     check_can_run,
     has_runner_grant,
@@ -33,11 +33,11 @@ from tollms.services.agents.attribution import (
 
 logger = logging.getLogger(__name__)
 
-# Deployment wiring seam: when set, invoke paths use these instead of
-# resolving the gateway default. Tests inject fakes here; production leaves
-# them None so every model call goes through the resolved gateway adapter.
+# Deployment wiring seam: tests inject fakes here; production leaves model
+# calls to the resolved gateway adapter and tool calls to the real registry
+# builder (wired by default below — never a production None gap).
 DEFAULT_MODEL_CALL: Callable | None = None
-DEFAULT_TOOL_CALL: Callable | None = None
+DEFAULT_TOOL_CALL: Callable | None = agent_runtime.default_tool_call_builder
 # Test-only escape hatch for the fail-closed unresolvable-model path in
 # ``public_invoke`` (M-fake-gate). Production leaves this False: an agent
 # whose model cannot be resolved never runs, even when a model_call seam is
@@ -135,7 +135,8 @@ def _guardrail_pre(db: Session, input_text: str, run: dict,
             db, text=input_text[:32000],
             user_id=run["owner_user_id"], org_id=run["owner_org_id"],
             api_key_id=run.get("api_key_id"), source="agent",
-            endpoint="agent_run", request_id=request_id)
+            endpoint="agent_run", request_id=request_id,
+            agent_version_id=run.get("agent_version_id"))
     except (ForbiddenError, NotFoundError):
         raise
     except Exception:
@@ -147,171 +148,31 @@ def _resolve_provider_model(db: Session, version: dict,
                               user_id: uuid.UUID | None,
                               org_id: uuid.UUID | None) -> tuple[Any, Any]:
     """Provider/model pair for a version (single gateway resolution path)."""
-    from tollms.services.gateway.model_resolution import resolve_model
-
-    model_config = dict(version.get("model_config") or {})
-    identifier = model_config.get("model_id") or model_config.get("model")
-    if not identifier:
-        raise ValidationError("agent version has no model configured")
-    org_ids = [org_id] if org_id is not None else None
-    resolved = resolve_model(db, str(identifier), user_id, org_ids=org_ids)
-    return resolved.provider, resolved.model
+    return agent_runtime.resolve_provider_model(db, version, user_id, org_id)
 
 
 def _gateway_model_call(db: Session, version: dict,
                         user_id: uuid.UUID | None,
                         org_id: uuid.UUID | None) -> Callable:
     """Model seam bound to the resolved provider/model via the gateway."""
-    from tollms.services.provider_credentials import decrypted_credentials
-
-    provider, model = _resolve_provider_model(db, version, user_id, org_id)
-    credentials = decrypted_credentials(provider)
-    return executor_engine.build_gateway_model_call(provider, model, credentials)
+    return agent_runtime.gateway_model_call(db, version, user_id, org_id)
 
 
-def _public_spend_gate(db: Session, ctx: Any, provider: Any, model: Any,
-                       run: dict, org_cap: Any) -> Callable[[Decimal], None]:
-    """Per-step gate: shared key policy first, then the durable hold mirror."""
-    from tollms.services.budgets import holds as holds_engine
-    from tollms.services.gateway import key_policy as key_policy_engine
-
-    scope_type = "org" if run["owner_org_id"] is not None else "user"
-    scope_id = run["owner_org_id"] or run["owner_user_id"]
-    step_no = {"n": 0}
-
-    def _gate(total: Decimal) -> None:
-        step_no["n"] += 1
-        key_policy_engine.enforce_chat_policy(
-            db, ctx, provider, model, 0, Decimal("0.01"),
-            f"{run['trace_id']}:step{step_no['n']}", None, org_cap,
-        )
-        holds_engine.create_hold(
-            db, scope_type=scope_type, scope_id=scope_id,
-            amount_usd=Decimal("0.01"), api_key_id=getattr(ctx, "key_id", None),
-            run_id=run["id"],
-        )
-
-    return _gate
+def _accounting_context(provider: Any, model: Any) -> dict[str, Any]:
+    """Per-step accounting context (provider/model attribution)."""
+    return agent_runtime.accounting_context(provider, model)
 
 
-def _session_spend_gate(db: Session, run: dict) -> Callable[[Decimal], None]:
-    """Per-step pool-cap gate for session (keyless) runs.
-
-    Mirrors the public gate's pool position without a key context: every
-    billable step denies when a covering user/org pool is breached (the run
-    then fails, same as the public budget path). Usage itself is recorded on
-    the run ledger — the executor rolls tokens/cost into ``agent_runs`` per
-    step — so there is deliberately no Valkey hold mirror here (no key to
-    reserve against; session spend never touches the key ledgers).
-
-    Fail-CLOSED: the pool position comes from ``check_pools_closed`` — a
-    pool lookup that cannot be evaluated denies (503) instead of allowing
-    unseen spend. The pre-existing fail-open in ``services.gateway.limits``
-    (a Valkey outage allows public key-authed traffic) is deliberately
-    untouched: accepted pre-existing risk for the key-authed plane, while
-    these NEW V2 session paths never spend they cannot see.
-    """
-    from tollms.core.exceptions import ServiceUnavailableError
-
-    from tollms.services.budgets import pools as pools_engine
-
-    ids = {"key_id": None, "user_id": run["owner_user_id"],
-           "org_id": run["owner_org_id"]}
-
-    def _gate(total: Decimal) -> None:
-        del total
-        try:
-            hit = pools_engine.check_pools_closed(
-                db, estimated_cost=Decimal("0.01"), **ids)
-        except ServiceUnavailableError:
-            raise
-        except Exception:
-            logger.warning("agent_runs: session pool check failed (fail-closed)",
-                           exc_info=True)
-            raise ServiceUnavailableError("budget pool check unavailable") from None
-        if hit is not None:
-            raise TooManyRequestsError(hit[0])
-
-    return _gate
+def _tool_seam(tool_call: Callable | None) -> Callable | None:
+    if tool_call is not None:
+        return tool_call
+    if DEFAULT_TOOL_CALL is not agent_runtime.default_tool_call_builder:
+        return DEFAULT_TOOL_CALL
+    return None
 
 
-def settle_run_holds(db: Session, run: dict, ctx: Any = None,
-                     provider: Any = None, model: Any = None) -> None:
-    """Close outstanding run holds, recording actuals exactly once.
-
-    Per-step ``$0.01`` holds are enforcement reservations only: they all flip
-    to refunded (durable audit; Valkey heals by TTL — same rule as the
-    cancel/reconciler paths). Each refunded hold emits a ``hold.refunded``
-    outbox event (MONEY-004), consistent with the internal-seam refunds. A
-    succeeded run then reconciles its real totals through ONE
-    ``reconcile_chat_usage`` call, so N steps total exactly 1x actuals
-    instead of settling every hold with the full run totals (Nx).
-
-    Tx ownership: ``holds.refund_hold`` owns its commit boundary (budget cell
-    owns ``holds.py`` — not restructured here), so each outbox event follows
-    in its own commit via ``append_best_effort`` (same two-commit window as
-    the internal seam; crash between commits = terminal hold, lost event —
-    the MONEY-002 accepted limitation). Same-tx join is forbidden without
-    restructuring the holds engine.
-    """
-    if not table_exists(db, "budget_holds"):
-        return
-    try:
-        from tollms.services.budgets import holds as holds_engine
-        from tollms.services.gateway import key_policy as key_policy_engine
-        from tollms.services.outbox import append as _outbox
-
-        trace_id = run.get("trace_id")
-        status = run.get("status")
-        # Internal-seam refund reasons are cancel|fail|timeout|duplicate: map
-        # the run outcome onto that enum (succeeded/parked holds are
-        # superseded by the single actuals reconcile -> duplicate).
-        if status == "cancelled":
-            reason = "cancel"
-        elif status == "failed":
-            reason = "fail"
-        else:
-            reason = "duplicate"
-        hold_ids = [row[0] for row in db.execute(text(
-            "SELECT id FROM budget_holds WHERE run_id = :run AND status = 'held'"),
-            {"run": run["id"]},
-        ).all()]
-        for hold_id in hold_ids:
-            refunded = holds_engine.refund_hold(db, hold_id, ctx=None)
-            if refunded is None or getattr(refunded, "status", None) != "refunded":
-                continue
-            # Deterministic per-hold request_id: distinct across the run's N
-            # holds (the money-event partial UQ is on (request_id, type), so
-            # a shared trace_id would collapse N refunds into one row), and
-            # replay-safe (a re-refund adopts the existing row, never dupes).
-            request_id = f"{trace_id}:hold:{refunded.id}"
-            _outbox.append_best_effort(db, [{
-                "aggregate": "hold",
-                "aggregate_id": str(refunded.id),
-                "type": "hold.refunded",
-                "payload": {
-                    "hold_id": str(refunded.id),
-                    "scope_type": refunded.scope_type,
-                    "scope_id": str(refunded.scope_id),
-                    "amount_micros": refunded.amount_micros,
-                    "status": refunded.status,
-                    "request_id": request_id,
-                    "reason": reason,
-                    "run_id": str(run["id"]),
-                    "trace_id": trace_id,
-                },
-                "request_id": request_id,
-            }])
-        if (run.get("status") == "succeeded" and ctx is not None
-                and provider is not None and model is not None):
-            key_policy_engine.reconcile_chat_usage(
-                ctx, provider_id=provider.id, model_id=model.id,
-                tokens=int(run.get("total_tokens") or 0),
-                cost=Decimal(str(run.get("total_cost_usd") or 0)),
-                request_id=run["trace_id"], org_cap=None,
-            )
-    except Exception:
-        logger.warning("agent_runs: hold settlement failed", exc_info=True)
+def _model_seam(model_call: Callable | None) -> Callable | None:
+    return model_call if model_call is not None else DEFAULT_MODEL_CALL
 
 
 def _start_run(
@@ -322,53 +183,80 @@ def _start_run(
     spend_gate: Callable[[Decimal], None] | None = None,
     spend_gate_factory: Callable[[dict], Callable[[Decimal], None] | None] | None = None,
     grant_check: Callable[[], bool] | None = None,
+    accounting_context: dict | None = None,
+    retrieve: Callable | None = None,
+    memory_hook: Callable | None = None,
 ) -> tuple[dict, bool]:
-    """Invoke contract: callers authorize FIRST (``test_invoke`` runs
-    ``check_can_run``; ``public_invoke`` runs the key-owner/grant checks, both
-    404-oracle before any replay read), then ``create_run`` replays only
-    within this agent's owner scope — a client key from another tenant can
-    never resolve (or leak trace/cost from) a foreign run.
+    """Persist encrypted input + create a queued run; never executes here.
 
-    Failure handling: if the spend gate, guardrail pre-check, or executor
-    raises after the run row exists, the run is marked failed
-    (``invocation_failed``) before the error re-raises; a failed status
-    write is logged and swallowed so the original error still propagates."""
+    Callers authorize first (owner/runner/key scope) and validate the run's
+    model wiring before this point. Guardrails, provider calls and tool
+    execution happen asynchronously in the platform durable worker.
+    """
+    del spend_gate, spend_gate_factory, grant_check, accounting_context
     run, replayed = executor_engine.create_run(
         db, agent_id=agent["id"], agent_version_id=version["id"],
         owner_user_id=agent["owner_user_id"], owner_org_id=agent["owner_org_id"],
         initiated_by_user_id=initiated_by, api_key_id=api_key_id,
         conversation_id=conversation_id, trace_id=trace_id,
-        idempotency_key=idempotency_key,
+        idempotency_key=idempotency_key, input_text=input_text,
     )
     if replayed:
         return run, True
-    try:
-        if spend_gate is None and spend_gate_factory is not None:
-            spend_gate = spend_gate_factory(run)
-        _guardrail_pre(db, input_text, run, trace_id)
-        started = datetime.now(timezone.utc)
-        finished = executor_engine.run_loop(
-            db, run["id"], input_text, model_call=model_call,
-            tool_call=tool_call, spend_gate=spend_gate, grant_check=grant_check,
-        )
-        latency_ms = int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
+    if agent.get("owner_org_id") is not None:
         try:
-            db.execute(text("UPDATE agent_runs SET latency_ms = :ms WHERE id = :id"),
-                       {"ms": latency_ms, "id": run["id"]})
+            from tollms.services.orgs.audit import audit as _audit
+
+            _audit(db, agent["owner_org_id"], initiated_by, "agent.run_started",
+                   run_id=str(run["id"]), agent_id=str(agent["id"]))
             db.commit()
         except Exception:
             db.rollback()
-        return executor_engine.get_run(db, run["id"]) or finished, False
+            logger.warning("agent_runs: org run audit write failed", exc_info=True)
+    seam_model = _model_seam(model_call)
+    seam_tool = _tool_seam(tool_call)
+    if seam_model is not None or seam_tool is not None or retrieve is not None or memory_hook is not None:
+        agent_worker.register_seams(
+            run["id"], model_call=seam_model, tool_call=seam_tool,
+            retrieve=retrieve, memory_hook=memory_hook)
+    return run, False
+
+
+def _active_org_member(db: Session, org_id: uuid.UUID,
+                       user_id: uuid.UUID) -> bool:
+    """Fail-closed ACTIVE org membership probe for run/agent access."""
+    try:
+        from sqlalchemy import select as sa_select
+
+        from tollms.models.organization import Membership, MembershipState
+
+        hit = db.scalar(sa_select(Membership.id).where(
+            Membership.org_id == org_id,
+            Membership.user_id == user_id,
+            Membership.is_deleted.is_(False),
+            Membership.state == MembershipState.ACTIVE.value,
+        ).limit(1))
+        return hit is not None
     except Exception:
-        try:
-            db.rollback()
-            executor_engine.set_run_status(
-                db, run["id"], "failed", error_code="invocation_failed",
-                finished=True)
-        except Exception:
-            logger.warning("agent_runs: failed to mark run failed",
-                           exc_info=True)
-        raise
+        logger.warning("agent_runs: org membership check failed (fail-closed)",
+                       exc_info=True)
+        return False
+
+
+def _require_org_root_or_runner(db: Session, agent: dict, user_id: uuid.UUID,
+                                team_ids: tuple) -> None:
+    """Org test-invoke is high-risk: org-root or runner grant only."""
+    from tollms.services.orgs.membership import require_org_root
+
+    try:
+        require_org_root(db, agent["owner_org_id"], user_id,
+                         not_found="agent not found")
+        return
+    except NotFoundError:
+        pass
+    if has_runner_grant(db, agent["id"], user_id, team_ids):
+        return
+    raise NotFoundError("agent not found")
 
 
 def test_invoke(
@@ -377,22 +265,25 @@ def test_invoke(
     conversation_id: uuid.UUID | None = None,
     idempotency_key: str | None = None, version_no: int | None = None,
     model_call: Callable | None = None, tool_call: Callable | None = None,
+    retrieve: Callable | None = None, memory_hook: Callable | None = None,
 ) -> tuple[dict, bool]:
-    """Session test-invoke: owner scope or runner grant, version caps enforced."""
+    """Session test-invoke: authorize + validate model, then queue (202)."""
     agent = get_agent(db, agent_id)
     if agent is None:
         raise NotFoundError("agent not found")
-    check_can_run(db, agent, user_id, team_ids)
+    if agent.get("owner_org_id") is not None:
+        _require_org_root_or_runner(db, agent, user_id, team_ids)
+    else:
+        check_can_run(db, agent, user_id, team_ids)
     version = resolve_version(db, agent, version_no, public=False)
     if conversation_id is not None:
         _check_conversation(db, conversation_id, user_id)
     key = idempotency_key or f"test-{uuid.uuid4().hex}"
     trace_id = f"tr_{uuid.uuid4().hex[:24]}"
-    gateway_call = model_call or DEFAULT_MODEL_CALL
-    if gateway_call is None:
+    model_override = _model_seam(model_call)
+    if model_override is None:
         try:
-            gateway_call = _gateway_model_call(
-                db, version, user_id, agent.get("owner_org_id"))
+            _gateway_model_call(db, version, user_id, agent.get("owner_org_id"))
         except (NotFoundError, ValidationError):
             raise
         except Exception:
@@ -402,10 +293,8 @@ def test_invoke(
         db, agent=agent, version=version, initiated_by=user_id,
         api_key_id=None, conversation_id=conversation_id,
         idempotency_key=key, trace_id=trace_id, input_text=input_text,
-        model_call=gateway_call,
-        tool_call=tool_call or DEFAULT_TOOL_CALL, spend_gate=None,
-        spend_gate_factory=lambda run: _session_spend_gate(db, run),
-        grant_check=None,
+        model_call=model_override, tool_call=_tool_seam(tool_call),
+        retrieve=retrieve, memory_hook=memory_hook,
     )
 
 
@@ -414,10 +303,9 @@ def public_invoke(
     conversation_id: uuid.UUID | None = None,
     idempotency_key: str | None = None,
     model_call: Callable | None = None, tool_call: Callable | None = None,
+    retrieve: Callable | None = None, memory_hook: Callable | None = None,
 ) -> tuple[dict, bool]:
-    """Key-authed invoke: same enforcement chain as the gateway plane."""
-    from tollms.services.gateway import key_policy as key_policy_engine
-
+    """Key-authed invoke: authorize + validate model, then queue (202)."""
     agent = get_agent(db, agent_id)
     if agent is None:
         raise NotFoundError("agent not found")
@@ -430,6 +318,10 @@ def public_invoke(
     elif agent.get("owner_org_id") is not None:
         if getattr(ctx, "org_id", None) != agent["owner_org_id"]:
             raise NotFoundError("agent not found")
+        if not _active_org_member(db, agent["owner_org_id"], key_user_id):
+            raise NotFoundError("agent not found")
+    else:
+        raise NotFoundError("agent not found")
     if not has_runner_grant(
             db, agent["id"], key_user_id) and not _key_owner_matches(db, agent, ctx):
         raise NotFoundError("agent not found")
@@ -438,40 +330,36 @@ def public_invoke(
         _check_conversation(db, conversation_id, key_user_id)
     key = idempotency_key or f"invoke-{uuid.uuid4().hex}"
     trace_id = f"tr_{uuid.uuid4().hex[:24]}"
-    org_cap = key_policy_engine.org_cap_usd(db, ctx)
-    gateway_call = model_call or DEFAULT_MODEL_CALL
+    model_override = _model_seam(model_call)
     provider = model = None
     try:
         provider, model = _resolve_provider_model(
             db, version, key_user_id, agent.get("owner_org_id"))
     except (NotFoundError, ValidationError):
-        if gateway_call is None or not ALLOW_UNRESOLVED_MODEL_FOR_TESTS:
+        if model_override is None or not ALLOW_UNRESOLVED_MODEL_FOR_TESTS:
             raise
         logger.warning("agent_runs: model unresolvable (test-only path)")
     except Exception as exc:
-        if gateway_call is None or not ALLOW_UNRESOLVED_MODEL_FOR_TESTS:
+        if model_override is None or not ALLOW_UNRESOLVED_MODEL_FOR_TESTS:
             raise ValidationError(f"agent model is not available: {exc}") from exc
         logger.warning("agent_runs: model unresolvable (test-only path)")
-    if gateway_call is None and provider is not None:
-        from tollms.services.provider_credentials import decrypted_credentials
-
-        gateway_call = executor_engine.build_gateway_model_call(
-            provider, model, decrypted_credentials(provider))
-    run, replayed = _start_run(
+    if model_override is None and provider is not None:
+        try:
+            _gateway_model_call(db, version, key_user_id, agent.get("owner_org_id"))
+        except (NotFoundError, ValidationError):
+            raise
+        except Exception:
+            logger.warning("agent_runs: model seam setup failed", exc_info=True)
+            raise ValidationError("agent model is not available") from None
+    return _start_run(
         db, agent=agent, version=version, initiated_by=key_user_id,
         api_key_id=getattr(ctx, "key_id", None),
         conversation_id=conversation_id, idempotency_key=key,
         trace_id=trace_id, input_text=input_text,
-        model_call=gateway_call, tool_call=tool_call,
-        spend_gate_factory=(
-            lambda run: _public_spend_gate(db, ctx, provider, model, run, org_cap)
-            if provider is not None else None),
-        grant_check=None,
+        model_call=model_override, tool_call=_tool_seam(tool_call),
+        retrieve=retrieve, memory_hook=memory_hook,
+        accounting_context=_accounting_context(provider, model),
     )
-    if not replayed:
-        settle_run_holds(db, run, ctx, provider, model)
-        run = executor_engine.get_run(db, run["id"]) or run
-    return run, replayed
 
 
 def _key_owner_matches(db: Session, agent: dict, ctx: Any) -> bool:
@@ -485,20 +373,52 @@ def _key_owner_matches(db: Session, agent: dict, ctx: Any) -> bool:
 
 def get_run_or_404(db: Session, run_id: uuid.UUID, user_id: uuid.UUID,
                    team_ids: tuple = ()) -> dict:
-    """Inspector read: run owner scope or runner grant, else 404-oracle."""
+    """Inspector read: run owner scope or runner grant, else 404-oracle.
+
+    Fail closed unless attribution is complete and agrees with the agent's
+    owner scope: ownerless runs and mismatched agent/run scopes are hidden.
+    """
     run = executor_engine.get_run(db, run_id)
     if run is None:
+        raise NotFoundError("run not found")
+    owner_uid = run.get("owner_user_id")
+    owner_oid = run.get("owner_org_id")
+    if (owner_uid is None) == (owner_oid is None):
         raise NotFoundError("run not found")
     agent = get_agent(db, run["agent_id"])
     if agent is None:
         raise NotFoundError("run not found")
-    if run.get("owner_user_id") is not None:
-        if run["owner_user_id"] != user_id and not has_runner_grant(
+    if owner_uid is not None:
+        if (agent.get("owner_user_id") != owner_uid
+                or agent.get("owner_org_id") is not None):
+            raise NotFoundError("run not found")
+        if owner_uid != user_id and not has_runner_grant(
                 db, run["agent_id"], user_id, team_ids):
             raise NotFoundError("run not found")
-    elif run.get("owner_org_id") is not None:
-        check_can_run(db, agent, user_id, team_ids)
+    else:
+        if (agent.get("owner_org_id") != owner_oid
+                or agent.get("owner_user_id") is not None):
+            raise NotFoundError("run not found")
+        if not _active_org_member(db, owner_oid, user_id) and not has_runner_grant(
+                db, run["agent_id"], user_id, team_ids):
+            raise NotFoundError("run not found")
     return run
+
+
+def authorize_approval_decider(db: Session, run: dict, user_id: uuid.UUID,
+                               team_ids: tuple = ()) -> None:
+    """Approval decisions on org runs require org-root (fail-closed).
+
+    Personal runs were already scoped by get_run_or_404 (owner or runner);
+    org runs additionally require organization-root authority so ordinary
+    members cannot approve high-risk tool calls.
+    """
+    if run.get("owner_org_id") is None:
+        return
+    from tollms.services.orgs.membership import require_org_root
+
+    require_org_root(db, run["owner_org_id"], user_id,
+                     not_found="run not found")
 
 
 def list_steps_or_404(db: Session, run_id: uuid.UUID, user_id: uuid.UUID,
@@ -512,6 +432,8 @@ def cancel_or_404(db: Session, run_id: uuid.UUID, user_id: uuid.UUID,
                   team_ids: tuple = ()) -> dict:
     """Cancel a live run; terminal rows return untouched (idempotent)."""
     run = get_run_or_404(db, run_id, user_id, team_ids)
+    if run.get("owner_org_id") is not None:
+        authorize_approval_decider(db, run, user_id, team_ids)
     updated = executor_engine.cancel_run(db, run["id"], cancelled_by=user_id)
     if updated is None:
         raise NotFoundError("run not found")
@@ -528,7 +450,8 @@ def decide_or_404(db: Session, approval_id: uuid.UUID, user_id: uuid.UUID,
     ).first() if table_exists(db, "agent_approvals") else None
     if row is None:
         raise NotFoundError("approval not found")
-    get_run_or_404(db, row[0], user_id, team_ids)
+    run_scope = get_run_or_404(db, row[0], user_id, team_ids)
+    authorize_approval_decider(db, run_scope, user_id, team_ids)
     from tollms.services.tools import approvals as approvals_engine
 
     run = approvals_engine.decide(

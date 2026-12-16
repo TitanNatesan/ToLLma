@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from tollms.api.evals import service
+from tollms.api import rate_limits
 from tollms.api.evals.schemas import (
     ComparisonRead,
     DatasetCreate,
@@ -48,9 +49,11 @@ def _item(row: dict) -> EvalItemRead:
 def _run(row: dict) -> RunRead:
     return RunRead(id=row["id"], dataset_id=row["dataset_id"],
                    target_type=row["target_type"], target_id=row["target_id"],
+                   model_id=row.get("model_id"),
                    status=row["status"], aggregate=row.get("aggregate"),
                    created_at=row.get("created_at"),
-                   updated_at=row.get("updated_at"))
+                   updated_at=row.get("updated_at"),
+                   finished_at=row.get("finished_at"))
 
 
 @router.post("/datasets", response_model=DatasetRead, status_code=201)
@@ -58,6 +61,7 @@ def create_dataset(
     data: DatasetCreate,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.mutation("evals:dataset-create")),
 ) -> DatasetRead:
     return _dataset(service.create_dataset(db, user.id, data))
 
@@ -93,6 +97,7 @@ def add_items(
     org_id: uuid.UUID | None = None,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.mutation("evals:items-add")),
 ) -> EvalItemList:
     items = data.items if isinstance(data, EvalItemBulkCreate) else [data]
     return EvalItemList(items=[
@@ -120,6 +125,7 @@ def start_run(
     org_id: uuid.UUID | None = None,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("evals:run-start")),
 ) -> RunQueued:
     row = service.start_run(db, user.id, dataset_id, data, org_id=org_id)
     return RunQueued(run_id=row["id"], status=row["status"])

@@ -12,7 +12,7 @@ No. OpenAI is one of six provider families (`OPENAI`, `ANTHROPIC_MESSAGES`, `GEM
 
 ## How is ToLLma structured?
 
-A Rust edge gateway (`gateway :8101`) for chat-first public `/v1/*`, a Python fallback/legacy edge (`gateway-python-legacy :8103`) for full media/in-app streaming, an internal provider runtime (`provider-runtime :8102`), and a platform+workspace deployable (`platform-workspace :8000`) owning PostgreSQL persistence, schedulers, and workers. Sidecars: `embd` + `tei` (embeddings), `ocr` (PaddleOCR), `laya` (guardrail judge). Data: PostgreSQL 17, Valkey 8, Qdrant 1.12.4. Full architecture: [`../architecture/01-system-overview.md`](../architecture/01-system-overview.md).
+Two authoritative public API edges exist today: a Rust edge gateway (`gateway :8101`) serving public LLM chat `/v1/*` (chat/responses/messages/models/me; media routes 422 stubs), and `platform-workspace :8000`, which is the authoritative public media API edge (`/v1/images/*`, `/v1/videos/generations`) with its own API-key policy/guardrail/idempotency/accounting pipeline plus platform/workspace APIs, persistence, in-app streaming/attachments, internal seams, schedulers, and one durable worker. A canonical provider runtime (`provider-runtime :8102`) executes all 10 provider endpoints + probe; both public edges share canonical runtime execution and canonical PostgreSQL accounting (`usage_ledger` + durable `budget_holds`), not a shared cross-edge policy engine (drift risk tracked). There is no Python public LLM chat gateway; the retired Python legacy edge (`gateway-python-legacy :8103`) is removed. Sidecars: `embd` + `tei` (embeddings), `ocr` (PaddleOCR), `laya` (guardrail judge). Data: PostgreSQL 17 (101 tables, head `p4a_async_runtime`), Valkey 8 (operational only), Qdrant 1.12.4. Full architecture: [`../architecture/01-system-overview.md`](../architecture/01-system-overview.md).
 
 ## Can I self-host ToLLma?
 
@@ -24,7 +24,7 @@ No production deployment exists in the repo (no TLS/reverse proxy, dev images, n
 
 ## Why does the Rust edge return 422 for images/video and 404 for agent invoke?
 
-Images/video are intentionally out of Rust cutover scope: Rust returns 422 `not_implemented` while Python handlers remain on `gateway-python-legacy` (`:8103`). `POST /v1/agents/{id}/invoke` is platform-origin-only (`platform-workspace :8000`) because agent execution/approvals remain on the Python platform/workspace plane; no duplicate Rust route exists or is planned (DEF-QA-09).
+Images/video are intentionally out of Rust scope: Rust returns 422 `not_implemented` stubs, while the authoritative public media API edge is `platform-workspace` (`:8000`, `api/public_gateway`, e.g. `http://localhost:8000/v1/images/generations`) with its own API-key policy/guardrail/idempotency/accounting pipeline sharing canonical provider-runtime and PostgreSQL accounting. `POST /v1/agents/{id}/invoke` is platform-origin-only (`platform-workspace :8000`) because agent queueing/approvals/execution stay on the platform plane; no duplicate Rust route exists or is planned (DEF-QA-09). The split means two separately implemented public-edge policy pipelines (Rust LLM chat vs platform media); cross-edge drift risk and parity contract-test ownership are tracked.
 
 ## Where do model prices/capabilities come from?
 
@@ -32,7 +32,7 @@ Models.dev is the sole external catalog source (`provider_catalog`, `canonical_m
 
 ## How do budgets behave when Valkey is down?
 
-Public per-key rate windows and unreadable spend counters fail open (availability), with Postgres cap backstop before Valkey for capped keys and ledger writes fail-closed. The Rust edge uses the platform spend-snapshot endpoint when configured (errors → 503) or Valkey fallback (missing counter = zero, corrupt/outage = 503). Hard caps apply while counters are readable; post-call overage trips an overbudget flag for subsequent denials. See [`../design/usage-and-billing/README.md`](../design/usage-and-billing/README.md).
+Canonical accounting is PostgreSQL-authoritative (`usage_ledger` + durable `budget_holds`): reserve/finalize/refund/snapshot fail closed 503 on DB/accounting outage, so money caps and pools remain enforced. Valkey holds operational rate-limit windows, idempotency claims, credential refs and caches — operational rate windows and idempotency fail open on Valkey outage (accepted availability trade-off), while per-principal high-risk/mutation limits and sessions fail closed. See [`../design/usage-and-billing/README.md`](../design/usage-and-billing/README.md).
 
 ## What happens to my data on account deletion?
 
@@ -48,4 +48,4 @@ Yes. Apache License 2.0 permits commercial use, modification, and distribution; 
 
 ## What is planned but not implemented?
 
-Billing/subscriptions/invoicing, per-message share links, background export job queue, MaxMind GeoIP enrichment (hook exists), multi-replica scheduler leader election, GPU inference configuration, schema-per-service split (plan-only), production deployment hardening, MFA, pre-auth `/v1` limiter, OTel collector/alerting, automated backups, and full Rust edge media/agent routes. See [roadmap.md](roadmap.md) and [`../security/security-limitations.md`](../security/security-limitations.md).
+Billing/subscriptions/invoicing, per-message share links, background export job queue, MaxMind GeoIP enrichment (hook exists), multi-replica scheduler leader election, GPU inference configuration, schema-per-service split (plan-only), dual public-edge policy consolidation/cross-edge parity contract-test ownership, outbox consumer beyond the implemented 180-day retention hard-purge, production deployment hardening (incl. mTLS), MFA, pre-auth `/v1` limiter, OTel collector/alerting, automated backups, full Rust edge media/agent routes, and external MCP live verification (requires public HTTPS server + creds). See [roadmap.md](roadmap.md) and [`../security/security-limitations.md`](../security/security-limitations.md).

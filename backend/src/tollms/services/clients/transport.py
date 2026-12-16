@@ -2,11 +2,13 @@
 
 RequestContext headers (``X-Request-ID`` / ``X-Deadline-Ms`` /
 ``X-Service-Name`` / ``X-Service-Version``) follow INTER_SERVICE_CONTRACTS §3.
-Base URLs come from the environment (``core.config.Settings`` is the deployed
-config surface and lives outside the gateway file set, so env is read here
-directly): PROVIDER_RUNTIME_BASE_URL, PLATFORM_BASE_URL, WORKSPACE_BASE_URL
-— all unset, which selects the same-process fallback in every
-client.
+Base URLs resolve with the same env/.env semantics as
+``core.config.Settings``: PROVIDER_RUNTIME_BASE_URL, PLATFORM_BASE_URL,
+WORKSPACE_BASE_URL (shared alias PLATFORM_WORKSPACE_BASE_URL) — all unset by
+default; the provider-runtime client uses HTTP execution whenever
+PROVIDER_RUNTIME_BASE_URL is set (minting per-call credential refs; no silent
+local adapter pipeline). Embedded in-process provider execution requires the
+explicit PROVIDER_RUNTIME_ALLOW_EMBEDDED=true offline opt-in.
 
 HTTP clients are pooled instead of constructed per call: one
 ``httpx.AsyncClient`` per running event loop (an httpx client is bound to the
@@ -29,11 +31,60 @@ from typing import Any
 
 import httpx
 
+import re
+import uuid as _uuid
+
 from tollms import __version__ as SERVICE_VERSION
 
 logger = logging.getLogger(__name__)
 
 SERVICE_NAME = "gateway"
+
+# Outbound request-id contract matches the Rust ingress normalizer
+# ([A-Za-z0-9._:-]{1,128}); invalid values are replaced with a fresh id.
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def _normalize_outbound_request_id(raw: str | None) -> str:
+    text = raw.strip() if isinstance(raw, str) else ""
+    if text and _REQUEST_ID_RE.fullmatch(text):
+        return text
+    return _uuid.uuid4().hex
+
+
+def _identity_parts() -> tuple[str, str]:
+    """(name, version) from SERVICE_IDENTITY or SERVICE_NAME/SERVICE_VERSION.
+
+    Defaults preserve the canonical ``gateway`` / package version split. A
+    full ``SERVICE_IDENTITY=platform-workspace/0.1.0`` keeps the service name
+    and version exact for callers such as the platform-workspace client.
+    """
+    raw = os.environ.get("SERVICE_IDENTITY", "").strip()
+    if raw:
+        if "/" in raw:
+            name, version = raw.split("/", 1)
+            if name and version and "/" not in version:
+                return name.strip(), version.strip()
+        elif raw:
+            return raw, os.environ.get("SERVICE_VERSION", "").strip() or SERVICE_VERSION
+    name = os.environ.get("SERVICE_NAME", "").strip() or SERVICE_NAME
+    version = os.environ.get("SERVICE_VERSION", "").strip() or SERVICE_VERSION
+    return name, version
+
+
+def service_identity() -> str:
+    """Full caller identity for body fields (default ``gateway``).
+
+    When ``SERVICE_IDENTITY`` names a service/version pair it is returned in
+    full (``platform-workspace/0.1.0``); otherwise the bare default name is
+    used, preserving existing wire bodies/tests.
+    """
+    raw = os.environ.get("SERVICE_IDENTITY", "").strip()
+    if raw:
+        return raw
+    name = os.environ.get("SERVICE_NAME", "").strip() or SERVICE_NAME
+    return name
+
 
 _INTERNAL_TIMEOUT_S = 50.0
 
@@ -75,28 +126,42 @@ def pooled_client() -> httpx.AsyncClient:
     return _async_client()
 
 
-# Canonical service name -> env names in precedence order (canonical first).
+# Canonical service name -> env names in precedence order (canonical first),
+# matching Settings' AliasChoices.
 _BASE_URL_ENV: dict[str, tuple[str, ...]] = {
     "provider_runtime": ("PROVIDER_RUNTIME_BASE_URL",),
     "platform": ("PLATFORM_BASE_URL", "PLATFORM_WORKSPACE_BASE_URL"),
     "workspace": ("WORKSPACE_BASE_URL", "PLATFORM_WORKSPACE_BASE_URL"),
+}
+_BASE_URL_SETTINGS_FIELD: dict[str, str] = {
+    "provider_runtime": "provider_runtime_base_url",
+    "platform": "platform_base_url",
+    "workspace": "workspace_base_url",
 }
 
 
 def base_url(service: str) -> str | None:
     """Internal base URL for ``provider_runtime``/``platform``/``workspace``.
 
-    Returns None when unset (same-process).
-    Effective mode (same-process vs http-cut) is logged once at startup by the
-    lifespan seam-visibility line; a set URL does not guarantee the HTTP path —
-    CUTOVER-only callers (platform ``check_pools``, workspace
-    ``enqueue_promptlog``) ignore it until their contract exists, and
-    provider-runtime additionally needs a broker-minted ``credential_ref``.
+    Returns None when unset (same-process). Precedence mirrors
+    ``core.config.Settings``: the first *present* env alias wins (even when
+    empty, an env var overrides ``.env``), otherwise the Settings field (which
+    merges ``.env``) is consulted so the boot gate and clients cannot disagree.
+    Effective mode is logged once at startup by the lifespan seam-visibility
+    line; a set URL does not guarantee the HTTP path — CUTOVER-only callers
+    (platform ``check_pools``, workspace ``enqueue_promptlog``) ignore it, and
+    provider-runtime authentication additionally resolves credentials via the
+    platform broker (per-call credential_ref minted by the client).
     """
     for env_name in _BASE_URL_ENV.get(service, (f"{service.upper()}_BASE_URL",)):
-        value = os.environ.get(env_name, "").strip()
-        if value:
-            return value
+        if env_name in os.environ:
+            return os.environ[env_name].strip() or None
+    field = _BASE_URL_SETTINGS_FIELD.get(service)
+    if field is not None:
+        from tollms.core.config import get_settings
+
+        value = getattr(get_settings(), field, "") or ""
+        return str(value).strip() or None
     return None
 
 
@@ -115,10 +180,11 @@ def service_headers(
     unset (same-process) sends no token and the platform/workspace
     gates fail closed server-side.
     """
+    name, version = _identity_parts()
     headers = {
-        "X-Request-ID": request_id,
-        "X-Service-Name": SERVICE_NAME,
-        "X-Service-Version": SERVICE_VERSION,
+        "X-Request-ID": _normalize_outbound_request_id(request_id),
+        "X-Service-Name": name,
+        "X-Service-Version": version,
     }
     token = os.environ.get("INTERNAL_SERVICE_TOKEN", "").strip()
     if token:
@@ -140,14 +206,17 @@ async def internal_post(
     payload: dict,
     deadline_ms: int | None = None,
     idempotency_key: str | None = None,
+    timeout: float | None = None,
+    accept_status: tuple[int, ...] = (),
 ) -> dict:
     """POST one contract-shaped body to a sibling internal service.
 
     Only called when the service base URL is set (``PROVIDER_RUNTIME_BASE_URL`` /
     ``PLATFORM_BASE_URL`` / ``WORKSPACE_BASE_URL``).
-    50s SLO (§3 unary reads/appends); any transport or shape error raises,
-    and every caller treats that as fail-per-§3-polarity. Never logs payload
-    bodies.
+    Default 50s SLO (§3 unary reads/appends) unless the caller supplies an
+    explicit per-request ``timeout`` (provider invoke/probe honor deadline_ms).
+    Any transport or shape error raises, and every caller treats that as
+    fail-per-§3-polarity. Never logs payload bodies.
     """
     base = base_url(service)
     assert base is not None, f"{service} base URL is not configured"
@@ -161,10 +230,14 @@ async def internal_post(
                 deadline_ms=deadline_ms,
                 idempotency_key=idempotency_key,
             ),
-            timeout=_INTERNAL_TIMEOUT_S,
+            timeout=timeout if timeout is not None else _INTERNAL_TIMEOUT_S,
         )
-        response.raise_for_status()
-        body = response.json()
+        if response.status_code not in accept_status:
+            response.raise_for_status()
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
         return body if isinstance(body, dict) else {}
     finally:
         logger.debug(

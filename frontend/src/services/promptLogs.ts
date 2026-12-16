@@ -16,8 +16,7 @@
  * `api_key_id`, `expired`). The UI only ever sees the canonical shape.
  */
 
-import { ApiError, apiRequest, apiUrl } from "@/services/api";
-import { getAccessToken, useAuthStore } from "@/store/auth";
+import { ApiError, apiFetch, apiRequest } from "@/services/api";
 
 export const PROMPT_LOGS_BASE = "/api/v1/prompt-logs";
 
@@ -393,24 +392,8 @@ export function getPromptLogRetention(orgId?: string | null): Promise<RetentionI
  * empty page, never a crash.
  */
 export async function listPromptLogs(filters: PromptLogFilters = {}): Promise<PromptLogPage> {
-  const headers = new Headers();
-  const token = getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(apiUrl(`${PROMPT_LOGS_BASE}/logs${qs(filters as Record<string, string | undefined>)}`), {
-    cache: "no-store",
-    credentials: "include",
-    headers,
-  });
+  const res = await apiFetch(`${PROMPT_LOGS_BASE}/logs${qs(filters as Record<string, string | undefined>)}`);
   const headerCursor = res.headers.get("X-Next-Cursor");
-  if (res.status === 401) {
-    useAuthStore.getState().reset();
-  }
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let data: unknown = body;
-    try { data = JSON.parse(body); } catch { /* not JSON */ }
-    throw new ApiError(res.status, res.statusText, data, `GET ${PROMPT_LOGS_BASE}/logs -> ${res.status}`);
-  }
   const body: unknown = await res.json().catch(() => null);
   const envelope = asRecord(body);
   const itemsRaw = Array.isArray(body) ? body : Array.isArray(envelope.items) ? envelope.items : [];
@@ -475,8 +458,8 @@ export interface PromptLogExportResult {
 }
 
 /**
- * Ledger export (CSV/JSONL attachment). Raw fetch like the list: auth rides
- * Bearer + httpOnly cookies (`credentials: include`), the filename comes from
+ * Ledger export (CSV/JSONL attachment). Raw fetch through the shared client:
+ * cookie session + refresh/retry, the filename comes from
  * `Content-Disposition`, and the next-page cursor from `X-Next-Cursor`.
  */
 export async function exportPromptLogs(
@@ -484,22 +467,9 @@ export async function exportPromptLogs(
   format: "csv" | "jsonl" = "csv",
   orgId?: string | null,
 ): Promise<PromptLogExportResult> {
-  const headers = new Headers();
-  const token = getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(
-    apiUrl(`${PROMPT_LOGS_BASE}/logs/export${qs({ org_id: orgId ?? undefined, format, limit: 1000, ...filters })}`),
-    { cache: "no-store", credentials: "include", headers },
+  const res = await apiFetch(
+    `${PROMPT_LOGS_BASE}/logs/export${qs({ org_id: orgId ?? undefined, format, limit: 1000, ...filters })}`,
   );
-  if (res.status === 401) {
-    useAuthStore.getState().reset();
-  }
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let data: unknown = body;
-    try { data = JSON.parse(body); } catch { /* not JSON */ }
-    throw new ApiError(res.status, res.statusText, data, `GET ${PROMPT_LOGS_BASE}/logs/export -> ${res.status}`);
-  }
   const blob = await res.blob();
   const match = /filename="?([^";]+)"?/.exec(res.headers.get("content-disposition") ?? "");
   const filename = match?.[1] ?? `tollma-prompt-logs.${format === "jsonl" ? "jsonl" : "csv"}`;

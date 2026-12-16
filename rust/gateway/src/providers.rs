@@ -7,7 +7,7 @@
 //! Same-process Python fallback is NOT available to Rust — these are traits.
 //! Tests use [`StubProviders`]; cutover wires HTTP implementations against
 //! platform-workspace (`POST /internal/v1/key-context`,
-//! `POST /internal/v1/model-entry`, `POST /internal/v1/ledger-append`).
+//! `POST /internal/v1/model-entry`, canonical `/internal/v1/accounting/*`).
 
 use crate::{costing::PriceSet, error::AppError};
 use async_trait::async_trait;
@@ -285,7 +285,7 @@ impl ModelEntryScope {
         Self {
             user_id: ctx.user_id.clone(),
             // Empty/whitespace org id is "no org scope", never a malformed
-            // UUID on the wire (same filter as pool-check, `live.rs`).
+            // UUID on the wire (same blank filter as accounting scope ids).
             org_ids: ctx
                 .org_id
                 .iter()
@@ -315,55 +315,6 @@ pub trait KeyContextProvider: Clone + Send + Sync + 'static {
     ) -> Result<KeyContext, AppError>;
 }
 
-/// Postgres spend fallback (`key_policy.postgres_deny` parity).
-/// Stubbed: platform-workspace owns the ledger; the gateway fails closed when unreadable.
-#[async_trait]
-pub trait SpendProvider: Clone + Send + Sync + 'static {
-    /// Lifetime spend for one key (RS-08: no window param — the
-    /// platform-workspace snapshot endpoint takes only scope_type/scope_id
-    /// and the Valkey fallback reads a lifetime period counter; callers
-    /// reuse the figure across caps, over-denying windowed caps fail-closed).
-    async fn spend_since(
-        &self,
-        ctx: &KeyContext,
-        request_id: &str,
-        deadline_ms: Option<u64>,
-    ) -> Result<Decimal, AppError>;
-    async fn org_cap_usd(&self, ctx: &KeyContext) -> Result<Option<Decimal>, AppError>;
-}
-
-/// Pool gate verdict (`PoolCheckOut`, `api/budgets/internal.py:78-92`).
-/// `reason` is `pool_limit_exceeded:<scope_type>` on a breach, `pool_id` the
-/// breached pool. FAIL-OPEN at the gate: an unreadable position reports no
-/// breach (`pools.py:228`), because the Valkey limits remain the live gate.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PoolVerdict {
-    #[serde(default)]
-    pub breached: bool,
-    #[serde(default)]
-    pub reason: Option<String>,
-    #[serde(default)]
-    pub pool_id: Option<String>,
-}
-
-/// platform-workspace `POST /internal/v1/pool-check` (`pool_check.schema.json`;
-/// `PoolCheckIn`/`PoolCheckOut`). Errors are transport/dependency failures, NOT
-/// breaches: the gate treats Err as no breach (fail-open polarity above); only
-/// `breached: true` denies. `estimated_cost_usd` goes on the wire as a DECIMAL
-/// STRING (a JSON float round-trip can shift it by 1 micro and over-deny).
-#[async_trait]
-pub trait PoolChecker: Clone + Send + Sync + 'static {
-    async fn check_pools(
-        &self,
-        key_id: &str,
-        user_id: &str,
-        org_id: Option<&str>,
-        estimated_cost_usd: Decimal,
-        request_id: &str,
-        deadline_ms: Option<u64>,
-    ) -> Result<PoolVerdict, AppError>;
-}
-
 /// Catalog `POST /internal/v1/model-entry`: best-effort; a transport miss ⇒
 /// registered-model prices, never blocks. `priced=false` ⇒ money NULL
 /// downstream. A scoped 404 (`model not found`) is a denial, not a miss: the
@@ -379,6 +330,7 @@ pub trait ModelCatalog: Clone + Send + Sync + 'static {
         provider_type: Option<&str>,
         model_identifier: &str,
         scope: &ModelEntryScope,
+        request_id: &str,
         deadline_ms: Option<u64>,
     ) -> Result<ModelEntry, AppError>;
 
@@ -400,6 +352,7 @@ pub trait ModelCatalog: Clone + Send + Sync + 'static {
     async fn list_models(
         &self,
         scope: &ModelEntryScope,
+        request_id: &str,
         deadline_ms: Option<u64>,
     ) -> Result<Vec<CatalogModel>, AppError>;
 }
@@ -418,39 +371,6 @@ pub trait CredentialBroker: Clone + Send + Sync + 'static {
     ) -> Result<crate::upstream::CredentialRef, AppError>;
 }
 
-/// Routing rule for ledger fan-out (RS-10): the broker owns `api_request_logs`,
-/// the catalog owns `request_logs`. The enum (not `&str`) keeps routing
-/// compiler-checked at every call site. The gateway never opens PG to owner
-/// tables.
-///
-/// `messages` is deliberately absent: it needs the generation lifecycle
-/// (INTER_SERVICE_CONTRACTS §18, still a PROPOSAL) before a writer can exist.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LedgerTarget {
-    ApiRequestLogs,
-    RequestLogs,
-}
-
-impl LedgerTarget {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ApiRequestLogs => "api_request_logs",
-            Self::RequestLogs => "request_logs",
-        }
-    }
-}
-
-#[async_trait]
-pub trait LedgerSink: Clone + Send + Sync + 'static {
-    async fn ledger_append(
-        &self,
-        target: LedgerTarget,
-        request_id: &str,
-        row: &serde_json::Value,
-        deadline_ms: Option<u64>,
-    ) -> Result<(), AppError>;
-}
-
 /// platform-workspace `POST /internal/v1/prompt-log-append`
 /// (`prompt_log_append.schema.json`, `api/request_logs/internal.py:418-542`):
 /// the workspace owner persists one capture payload through its own policy
@@ -466,112 +386,457 @@ pub trait PromptLogSink: Clone + Send + Sync + 'static {
     ) -> Result<(), AppError>;
 }
 
-// --- Budget holds (W2-01 reserve / W2-02 settle / W2-03 refund) -----------------
+// --- Canonical accounting (platform-workspace owner) -------------------------
 //
-// Owner: platform-workspace `POST /internal/v1/budget-reserve` (201),
-// `POST /internal/v1/budget-settle` + `POST /internal/v1/budget-refund`
-// (`budget_reservation` / `budget_settlement` / `budget_refund.schema.json`,
-// `api/budgets/internal.py:139/186/228`, state machine `holds.py:35-163`).
-// The server owns the state machine (row-guard `status == "held"` + partial-UQ
-// idempotency on `request_id`); Rust NEVER writes money tables and holds NO
-// authoritative hold logic — this is an HTTP seam only, fail-closed 503 on
-// transport/timeout/malformed, honest 404/422 mapping, exact Decimal money.
+// Owner: platform-workspace `/internal/v1/accounting/{reserve,finalize,refund,
+// snapshot}` (`api/accounting/router.py` + `schemas.py`). PostgreSQL
+// `usage_ledger` + durable `budget_holds` are the single financial authority;
+// finalize commits ledger + hold + legacy projection + outbox atomically, and
+// refund is the zero-usage finalize alias. The gateway is a thin HTTP seam:
+// fail closed on transport/timeout/malformed, preserve the backend error
+// taxonomy, and never invent money authority locally.
 
-/// Default hold TTL seconds (`holds.py:33 DEFAULT_HOLD_TTL_SECONDS`).
-pub const BUDGET_HOLD_TTL_SECONDS: u64 = 300;
+/// Default hold TTL seconds (`services/accounting/service.py`).
+pub const ACCOUNTING_HOLD_TTL_SECONDS: u64 = 300;
 
-/// Allowed hold scopes (`models/budgets.py:34 SCOPES`).
-pub const BUDGET_SCOPES: [&str; 4] = ["user", "org", "key", "agent"];
+/// `POST /internal/v1/accounting/reserve` input (`AccountingReserveIn`).
+#[derive(Debug, Clone, Default)]
+pub struct AccountingReserveRequest {
+    pub request_id: String,
+    pub source: String,
+    pub request_fingerprint: Option<String>,
+    pub user_id: Option<String>,
+    pub organization_id: Option<String>,
+    pub api_key_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub message_id: Option<String>,
+    pub agent_run_id: Option<String>,
+    pub endpoint: Option<String>,
+    pub estimated_tokens: i64,
+    pub estimated_cost_usd: Option<Decimal>,
+    pub estimated_micros: Option<i64>,
+    pub ttl_seconds: Option<u64>,
+    pub run_id: Option<String>,
+    pub provider_label: Option<String>,
+    pub model_label: Option<String>,
+    pub deadline_ms: Option<u64>,
+}
 
-/// `BudgetHoldOut` (`api/budgets/internal.py:95-102`): `hold_id` plus the
-/// nullable scope/amount mirrors, `status`
-/// (`held`/`settled`/`refunded`/`expired`), and `expires_at` ISO-8601.
-/// `scope_id` stays a string here so a malformed UUID surfaces as a 503,
-/// never a parse panic.
+impl AccountingReserveRequest {
+    /// Wire body (`AccountingReserveIn`); optional absent fields are omitted,
+    /// money rides as a Decimal string.
+    pub fn to_wire(&self) -> serde_json::Value {
+        let mut body = serde_json::Map::new();
+        body.insert("request_id".into(), self.request_id.clone().into());
+        body.insert("source".into(), self.source.clone().into());
+        body.insert(
+            "estimated_tokens".into(),
+            self.estimated_tokens.max(0).into(),
+        );
+        let mut put_str = |k: &str, v: &Option<String>| {
+            if let Some(s) = v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                body.insert(k.into(), s.to_string().into());
+            }
+        };
+        put_str("request_fingerprint", &self.request_fingerprint);
+        put_str("user_id", &self.user_id);
+        put_str("organization_id", &self.organization_id);
+        put_str("api_key_id", &self.api_key_id);
+        put_str("provider_id", &self.provider_id);
+        put_str("model_id", &self.model_id);
+        put_str("conversation_id", &self.conversation_id);
+        put_str("message_id", &self.message_id);
+        put_str("agent_run_id", &self.agent_run_id);
+        put_str("endpoint", &self.endpoint);
+        put_str("run_id", &self.run_id);
+        put_str("provider_label", &self.provider_label);
+        put_str("model_label", &self.model_label);
+        if let Some(cost) = self.estimated_cost_usd {
+            body.insert(
+                "estimated_cost_usd".into(),
+                crate::costing::py_money_str(cost).into(),
+            );
+        }
+        if let Some(micros) = self.estimated_micros {
+            body.insert("estimated_micros".into(), micros.max(0).into());
+        }
+        if let Some(ttl) = self.ttl_seconds {
+            body.insert("ttl_seconds".into(), ttl.into());
+        }
+        serde_json::Value::Object(body)
+    }
+}
+
+/// `POST /internal/v1/accounting/reserve` reply (`AccountingReserveOut`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BudgetHold {
-    pub hold_id: String,
+pub struct AccountingHold {
+    #[serde(default)]
+    pub hold_id: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub deduped: bool,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub amount_micros: i64,
+    #[serde(default)]
+    pub request_id: String,
     #[serde(default)]
     pub scope_type: Option<String>,
     #[serde(default)]
     pub scope_id: Option<String>,
+}
+
+/// `POST /internal/v1/accounting/finalize` input (`AccountingFinalizeIn`).
+#[derive(Debug, Clone, Default)]
+pub struct AccountingFinalizeRequest {
+    pub request_id: String,
+    pub hold_id: Option<String>,
+    pub source: Option<String>,
+    pub status: String,
+    pub request_fingerprint: Option<String>,
+    pub user_id: Option<String>,
+    pub organization_id: Option<String>,
+    pub api_key_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub message_id: Option<String>,
+    pub agent_run_id: Option<String>,
+    pub endpoint: Option<String>,
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub total_tokens: Option<i64>,
+    pub input_cost_usd: Option<Decimal>,
+    pub output_cost_usd: Option<Decimal>,
+    pub total_cost_usd: Option<Decimal>,
+    pub cache_read_cost_usd: Option<Decimal>,
+    pub cache_write_cost_usd: Option<Decimal>,
+    pub reasoning_cost_usd: Option<Decimal>,
+    pub currency: String,
+    pub usage_estimated: bool,
+    pub pricing_version: Option<String>,
+    pub latency_ms: Option<f64>,
+    pub request_started_at: Option<String>,
+    pub request_completed_at: Option<String>,
+    pub error_code: Option<String>,
+    pub provider_label: Option<String>,
+    pub model_label: Option<String>,
+    pub is_streaming: bool,
+    pub is_regeneration: bool,
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
+    pub projection: Option<String>,
+    pub event_request_id: Option<String>,
+    pub reason: Option<String>,
+    pub allow_request_id_mismatch: bool,
+    pub deadline_ms: Option<u64>,
+}
+
+impl AccountingFinalizeRequest {
+    pub fn to_wire(&self) -> serde_json::Value {
+        let mut body = serde_json::Map::new();
+        body.insert("request_id".into(), self.request_id.clone().into());
+        body.insert(
+            "status".into(),
+            if self.status.is_empty() {
+                "success".to_string()
+            } else {
+                self.status.clone()
+            }
+            .into(),
+        );
+        body.insert(
+            "currency".into(),
+            if self.currency.is_empty() {
+                "USD".to_string()
+            } else {
+                self.currency.clone()
+            }
+            .into(),
+        );
+        body.insert("usage_estimated".into(), self.usage_estimated.into());
+        body.insert("is_streaming".into(), self.is_streaming.into());
+        body.insert("is_regeneration".into(), self.is_regeneration.into());
+        if self.allow_request_id_mismatch {
+            body.insert("allow_request_id_mismatch".into(), true.into());
+        }
+        let mut put_str = |k: &str, v: &Option<String>| {
+            if let Some(s) = v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                body.insert(k.into(), s.to_string().into());
+            }
+        };
+        put_str("hold_id", &self.hold_id);
+        put_str("source", &self.source);
+        put_str("request_fingerprint", &self.request_fingerprint);
+        put_str("user_id", &self.user_id);
+        put_str("organization_id", &self.organization_id);
+        put_str("api_key_id", &self.api_key_id);
+        put_str("provider_id", &self.provider_id);
+        put_str("model_id", &self.model_id);
+        put_str("conversation_id", &self.conversation_id);
+        put_str("message_id", &self.message_id);
+        put_str("agent_run_id", &self.agent_run_id);
+        put_str("endpoint", &self.endpoint);
+        put_str("pricing_version", &self.pricing_version);
+        put_str("request_started_at", &self.request_started_at);
+        put_str("request_completed_at", &self.request_completed_at);
+        put_str("error_code", &self.error_code);
+        put_str("provider_label", &self.provider_label);
+        put_str("model_label", &self.model_label);
+        put_str("ip_address", &self.ip_address);
+        put_str("user_agent", &self.user_agent);
+        put_str("projection", &self.projection);
+        put_str("event_request_id", &self.event_request_id);
+        put_str("reason", &self.reason);
+        for (k, v) in [
+            ("prompt_tokens", self.prompt_tokens),
+            ("completion_tokens", self.completion_tokens),
+            ("cache_read_tokens", self.cache_read_tokens),
+            ("cache_write_tokens", self.cache_write_tokens),
+            ("reasoning_tokens", self.reasoning_tokens),
+            ("total_tokens", self.total_tokens),
+        ] {
+            if let Some(n) = v {
+                body.insert(k.into(), n.max(0).into());
+            }
+        }
+        for (k, v) in [
+            ("input_cost_usd", self.input_cost_usd),
+            ("output_cost_usd", self.output_cost_usd),
+            ("total_cost_usd", self.total_cost_usd),
+            ("cache_read_cost_usd", self.cache_read_cost_usd),
+            ("cache_write_cost_usd", self.cache_write_cost_usd),
+            ("reasoning_cost_usd", self.reasoning_cost_usd),
+        ] {
+            if let Some(d) = v {
+                body.insert(k.into(), crate::costing::py_money_str(d).into());
+            }
+        }
+        if let Some(ms) = self.latency_ms {
+            if ms.is_finite() {
+                body.insert("latency_ms".into(), ms.into());
+            }
+        }
+        serde_json::Value::Object(body)
+    }
+}
+
+/// `POST /internal/v1/accounting/{finalize,refund}` reply
+/// (`AccountingFinalizeOut`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountingFinalizeResult {
     #[serde(default)]
-    pub amount_micros: Option<i64>,
+    pub id: Option<String>,
     #[serde(default)]
+    pub ledger_id: Option<String>,
+    #[serde(default)]
+    pub request_id: String,
     pub status: String,
     #[serde(default)]
-    pub expires_at: Option<String>,
+    pub deduped: bool,
+    #[serde(default)]
+    pub hold_id: Option<String>,
+    #[serde(default)]
+    pub hold_status: Option<String>,
+    #[serde(default)]
+    pub cost_micros: Option<i64>,
+    #[serde(default)]
+    pub projection_id: Option<String>,
+    #[serde(default)]
+    pub projection_target: Option<String>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
-/// Refund reasons (`BudgetRefundIn.reason`, `internal.py:68`): full release
-/// only — no partial-release shape exists in the frozen schema, so none is
-/// offered here (do not invent partial semantics).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BudgetRefundReason {
-    #[default]
-    Cancel,
-    Fail,
-    Timeout,
-    Duplicate,
+/// `POST /internal/v1/accounting/refund` input (`AccountingRefundIn`).
+#[derive(Debug, Clone, Default)]
+pub struct AccountingRefundRequest {
+    pub request_id: String,
+    pub hold_id: Option<String>,
+    pub reason: String,
+    pub source: Option<String>,
+    pub projection: Option<String>,
+    pub request_fingerprint: Option<String>,
+    pub event_request_id: Option<String>,
+    pub allow_request_id_mismatch: bool,
+    pub user_id: Option<String>,
+    pub organization_id: Option<String>,
+    pub api_key_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub message_id: Option<String>,
+    pub agent_run_id: Option<String>,
+    pub endpoint: Option<String>,
+    pub provider_label: Option<String>,
+    pub model_label: Option<String>,
+    pub latency_ms: Option<f64>,
+    pub error_code: Option<String>,
+    pub deadline_ms: Option<u64>,
 }
 
-impl BudgetRefundReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Cancel => "cancel",
-            Self::Fail => "fail",
-            Self::Timeout => "timeout",
-            Self::Duplicate => "duplicate",
+impl AccountingRefundRequest {
+    pub fn to_wire(&self) -> serde_json::Value {
+        let mut body = serde_json::Map::new();
+        body.insert("request_id".into(), self.request_id.clone().into());
+        body.insert(
+            "reason".into(),
+            if self.reason.is_empty() {
+                "cancel".to_string()
+            } else {
+                self.reason.clone()
+            }
+            .into(),
+        );
+        if self.allow_request_id_mismatch {
+            body.insert("allow_request_id_mismatch".into(), true.into());
+        }
+        let mut put_str = |k: &str, v: &Option<String>| {
+            if let Some(s) = v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                body.insert(k.into(), s.to_string().into());
+            }
+        };
+        put_str("hold_id", &self.hold_id);
+        put_str("source", &self.source);
+        put_str("projection", &self.projection);
+        put_str("request_fingerprint", &self.request_fingerprint);
+        put_str("event_request_id", &self.event_request_id);
+        put_str("user_id", &self.user_id);
+        put_str("organization_id", &self.organization_id);
+        put_str("api_key_id", &self.api_key_id);
+        put_str("provider_id", &self.provider_id);
+        put_str("model_id", &self.model_id);
+        put_str("conversation_id", &self.conversation_id);
+        put_str("message_id", &self.message_id);
+        put_str("agent_run_id", &self.agent_run_id);
+        put_str("endpoint", &self.endpoint);
+        put_str("provider_label", &self.provider_label);
+        put_str("model_label", &self.model_label);
+        put_str("error_code", &self.error_code);
+        if let Some(ms) = self.latency_ms {
+            if ms.is_finite() {
+                body.insert("latency_ms".into(), ms.into());
+            }
+        }
+        serde_json::Value::Object(body)
+    }
+}
+
+/// `POST /internal/v1/accounting/snapshot` input (`AccountingSnapshotIn`).
+#[derive(Debug, Clone)]
+pub struct AccountingSnapshotRequest {
+    pub scope_type: String,
+    pub scope_id: String,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub include_holds: bool,
+    pub request_id: String,
+    pub deadline_ms: Option<u64>,
+}
+
+impl Default for AccountingSnapshotRequest {
+    fn default() -> Self {
+        Self {
+            scope_type: String::new(),
+            scope_id: String::new(),
+            since: None,
+            until: None,
+            include_holds: true,
+            request_id: String::new(),
+            deadline_ms: None,
         }
     }
 }
 
-/// W2-01 reserve (HTTP seam): the caller derives the scope via
-/// [`KeyContext::budget_scope`] (org key → `org`/own org, personal →
-/// `user`) and never widens it; the port validates the allow-list locally
-/// (422) and converts `amount_usd` to micros with the ceiling polarity of
-/// `crate::limits::to_micros` (exact-micro unchanged, sub-micro → 1).
-#[derive(Debug, Clone)]
-pub struct BudgetReserve {
+impl AccountingSnapshotRequest {
+    pub fn to_wire(&self) -> serde_json::Value {
+        let mut body = serde_json::Map::new();
+        body.insert("scope_type".into(), self.scope_type.clone().into());
+        body.insert("scope_id".into(), self.scope_id.clone().into());
+        body.insert("include_holds".into(), self.include_holds.into());
+        if let Some(v) = self
+            .since
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body.insert("since".into(), v.to_string().into());
+        }
+        if let Some(v) = self
+            .until
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body.insert("until".into(), v.to_string().into());
+        }
+        serde_json::Value::Object(body)
+    }
+}
+
+/// `POST /internal/v1/accounting/snapshot` reply (`AccountingSnapshotOut`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountingSnapshotResult {
+    #[serde(default)]
     pub scope_type: String,
+    #[serde(default)]
     pub scope_id: String,
-    pub amount_usd: Decimal,
-    pub request_id: String,
-    pub api_key_id: Option<String>,
-    pub run_id: Option<String>,
-    pub ttl_seconds: Option<u64>,
-    pub deadline_ms: Option<u64>,
+    #[serde(default)]
+    pub spent_micros: i64,
+    #[serde(default)]
+    pub spent_usd: String,
+    #[serde(default)]
+    pub ledger_micros: i64,
+    #[serde(default)]
+    pub open_holds_micros: i64,
+    #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub until: Option<String>,
+    #[serde(default)]
+    pub include_holds: bool,
+    #[serde(default)]
+    pub request_count: i64,
+    #[serde(default)]
+    pub prompt_tokens: i64,
+    #[serde(default)]
+    pub completion_tokens: i64,
+    #[serde(default)]
+    pub total_tokens: i64,
+    #[serde(default)]
+    pub cache_read_tokens: i64,
+    #[serde(default)]
+    pub cache_write_tokens: i64,
+    #[serde(default)]
+    pub reasoning_tokens: i64,
 }
 
-/// W2-02 settle: `hold_id` plus actuals; a replayed terminal hold returns its
-/// current row (no double-move) — the caller maps `status` honestly.
-#[derive(Debug, Clone)]
-pub struct BudgetSettle {
-    pub hold_id: String,
-    pub tokens: u64,
-    pub actual_cost_usd: Decimal,
-    pub request_id: String,
-    pub deadline_ms: Option<u64>,
-}
-
-/// W2-03 refund: full release only (see [`BudgetRefundReason`]).
-#[derive(Debug, Clone)]
-pub struct BudgetRefund {
-    pub hold_id: String,
-    pub request_id: String,
-    pub reason: BudgetRefundReason,
-    pub deadline_ms: Option<u64>,
-}
-
-/// Durable-hold HTTP seam (broker-owned). One attempt per call, never an
-/// internal retry: on timeout/transport ambiguity the port returns 503 and the
-/// caller reconciles (same `request_id` replay adopts, never double-mints).
+/// Canonical accounting seam. One attempt per call (no internal retry):
+/// transport ambiguity fails closed and a same-`request_id` replay resolves it
+/// server-side.
 #[async_trait]
-pub trait BudgetHolds: Clone + Send + Sync + 'static {
-    async fn reserve_hold(&self, req: &BudgetReserve) -> Result<BudgetHold, AppError>;
-    async fn settle_hold(&self, req: &BudgetSettle) -> Result<BudgetHold, AppError>;
-    async fn refund_hold(&self, req: &BudgetRefund) -> Result<BudgetHold, AppError>;
+pub trait Accounting: Clone + Send + Sync + 'static {
+    async fn reserve(&self, req: &AccountingReserveRequest) -> Result<AccountingHold, AppError>;
+    async fn finalize(
+        &self,
+        req: &AccountingFinalizeRequest,
+    ) -> Result<AccountingFinalizeResult, AppError>;
+    async fn refund(
+        &self,
+        req: &AccountingRefundRequest,
+    ) -> Result<AccountingFinalizeResult, AppError>;
+    async fn snapshot(
+        &self,
+        req: &AccountingSnapshotRequest,
+    ) -> Result<AccountingSnapshotResult, AppError>;
 }
 
 // --- stub (tests + local dev without platform-workspace) ----------------------------
@@ -585,11 +850,19 @@ pub struct StubProviders {
     pub entry_error: Option<AppError>,
     /// Recorded catalog calls: `(provider_type, identifier, owner scope)`.
     pub entry_calls: ModelEntryCallLog,
+    /// Recorded request ids forwarded on model-entry calls.
+    pub entry_request_ids: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+    /// Legacy spend hook; the stub snapshot derives from this unless an
+    /// explicit `accounting_snapshot` is configured.
     pub spend: Decimal,
     pub credential_ref: Option<crate::upstream::CredentialRef>,
     /// Test seam: force a key-context error (e.g. 503 outage) through the port.
     pub key_context_error: Option<AppError>,
+    /// Test seam: force a canonical-accounting failure. `fail_ledger` is kept
+    /// as an alias for finalize failure (old ledger-write failure test seam).
     pub fail_ledger: bool,
+    pub fail_finalize: bool,
+    pub fail_refund: bool,
     /// Test seam: force a prompt-log delivery failure (HTTP 500/transport
     /// stand-in). Capture is fail-open, so requests must still succeed.
     pub fail_prompt_log: bool,
@@ -598,28 +871,28 @@ pub struct StubProviders {
     pub policies: Vec<crate::guardrails::PolicyView>,
     /// Remote guardrail evaluator stub (HTTP-cut seam in tests).
     pub remote_eval: StubRemoteEvaluator,
-    /// Test seam: force a pool verdict (default: no breach).
-    pub pool_verdict: Option<PoolVerdict>,
-    /// Test seam: force a pool-check failure (the gate must fail OPEN).
-    pub pool_error: Option<AppError>,
-    pub ledger: std::sync::Arc<tokio::sync::Mutex<Vec<(String, String, serde_json::Value)>>>,
     /// Rows the listing port returns (owner scoping is the caller's job).
     pub models: Vec<CatalogModel>,
     /// Test seam: force a listing error through the port.
     pub models_error: Option<AppError>,
     /// Recorded listing calls (owner scope each one sent).
     pub list_calls: ModelListCallLog,
+    /// Recorded request ids forwarded on model-list calls.
+    pub list_request_ids: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
     /// Recorded key-context lookups (raw credential each one used).
     pub key_calls: KeyCallLog,
-    /// Canned hold reply for the budget seam (None synthesizes an echo row
-    /// with the terminal status of the op).
-    pub budget_hold: Option<BudgetHold>,
-    /// Test seam: force a budget-seam error through the port.
-    pub budget_error: Option<AppError>,
-    /// Recorded budget calls: `reserve/settle/refund:<request_id>:<hold-or-scope>`.
-    pub budget_calls: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+    /// Canned canonical reserve reply (None synthesizes a held row).
+    pub accounting_hold: Option<AccountingHold>,
+    /// Canned canonical snapshot reply (None derives from `spend`).
+    pub accounting_snapshot: Option<AccountingSnapshotResult>,
+    /// Per-operation failure seams.
+    pub reserve_error: Option<AppError>,
+    pub finalize_error: Option<AppError>,
+    pub refund_error: Option<AppError>,
+    pub snapshot_error: Option<AppError>,
+    /// Recorded canonical accounting calls: `(op, wire-request-json)`.
+    pub accounting_calls: std::sync::Arc<tokio::sync::Mutex<Vec<(String, serde_json::Value)>>>,
 }
-
 impl StubProviders {
     pub fn with_ctx(ctx: KeyContext) -> Self {
         Self {
@@ -651,44 +924,13 @@ impl KeyContextProvider for StubProviders {
     }
 }
 #[async_trait]
-impl SpendProvider for StubProviders {
-    async fn spend_since(
-        &self,
-        _ctx: &KeyContext,
-        _request_id: &str,
-        _deadline_ms: Option<u64>,
-    ) -> Result<Decimal, AppError> {
-        Ok(self.spend)
-    }
-    async fn org_cap_usd(&self, ctx: &KeyContext) -> Result<Option<Decimal>, AppError> {
-        // Same source as the live port: the key-context field (None = no cap).
-        Ok(ctx.org_max_spend_usd)
-    }
-}
-#[async_trait]
-impl PoolChecker for StubProviders {
-    async fn check_pools(
-        &self,
-        _key_id: &str,
-        _user_id: &str,
-        _org_id: Option<&str>,
-        _estimated_cost_usd: Decimal,
-        _request_id: &str,
-        _deadline_ms: Option<u64>,
-    ) -> Result<PoolVerdict, AppError> {
-        if let Some(e) = &self.pool_error {
-            return Err(e.clone());
-        }
-        Ok(self.pool_verdict.clone().unwrap_or_default())
-    }
-}
-#[async_trait]
 impl ModelCatalog for StubProviders {
     async fn model_entry(
         &self,
         provider_type: Option<&str>,
         model_identifier: &str,
         scope: &ModelEntryScope,
+        request_id: &str,
         _deadline_ms: Option<u64>,
     ) -> Result<ModelEntry, AppError> {
         self.entry_calls.lock().await.push((
@@ -696,6 +938,10 @@ impl ModelCatalog for StubProviders {
             model_identifier.to_string(),
             scope.clone(),
         ));
+        self.entry_request_ids
+            .lock()
+            .await
+            .push(request_id.to_string());
         if let Some(e) = &self.entry_error {
             return Err(e.clone());
         }
@@ -711,49 +957,20 @@ impl ModelCatalog for StubProviders {
     async fn list_models(
         &self,
         scope: &ModelEntryScope,
+        request_id: &str,
         _deadline_ms: Option<u64>,
     ) -> Result<Vec<CatalogModel>, AppError> {
         self.list_calls.lock().await.push(scope.clone());
+        self.list_request_ids
+            .lock()
+            .await
+            .push(request_id.to_string());
         if let Some(e) = &self.models_error {
             return Err(e.clone());
         }
         Ok(self.models.clone())
     }
 }
-#[async_trait]
-impl LedgerSink for StubProviders {
-    async fn ledger_append(
-        &self,
-        target: LedgerTarget,
-        request_id: &str,
-        row: &serde_json::Value,
-        _deadline_ms: Option<u64>,
-    ) -> Result<(), AppError> {
-        // Live parity (`live.rs`): a blank envelope id can never match the required X-Request-ID header — refuse locally with the same 503.
-        if request_id.trim().is_empty() {
-            return Err(AppError::new(
-                crate::error::ErrorCode::DatabaseError,
-                503,
-                "ledger unreachable",
-            ));
-        }
-        // BUG-3 test seam: fail the append to prove fail-closed settle.
-        if self.fail_ledger {
-            return Err(AppError::new(
-                crate::error::ErrorCode::DatabaseError,
-                503,
-                "ledger unreachable",
-            ));
-        }
-        self.ledger.lock().await.push((
-            target.as_str().to_string(),
-            request_id.into(),
-            row.clone(),
-        ));
-        Ok(())
-    }
-}
-
 #[async_trait]
 impl PromptLogSink for StubProviders {
     async fn prompt_log_append(
@@ -786,106 +1003,195 @@ impl PromptLogSink for StubProviders {
 }
 
 #[async_trait]
-impl BudgetHolds for StubProviders {
-    async fn reserve_hold(&self, req: &BudgetReserve) -> Result<BudgetHold, AppError> {
-        // Live parity: a blank idempotency key can never match X-Request-ID.
+impl Accounting for StubProviders {
+    async fn reserve(&self, req: &AccountingReserveRequest) -> Result<AccountingHold, AppError> {
+        let wire = req.to_wire();
         if req.request_id.trim().is_empty() {
             return Err(AppError::new(
                 crate::error::ErrorCode::DatabaseError,
                 503,
-                "budget broker unavailable",
+                "accounting reserve unavailable",
             ));
         }
-        self.budget_calls.lock().await.push(format!(
-            "reserve:{}:{}:{}",
-            req.request_id, req.scope_type, req.scope_id
-        ));
-        if let Some(e) = &self.budget_error {
+        self.accounting_calls
+            .lock()
+            .await
+            .push(("reserve".into(), wire));
+        if let Some(e) = &self.reserve_error {
             return Err(e.clone());
         }
-        if let Some(hold) = &self.budget_hold {
+        if let Some(hold) = &self.accounting_hold {
             return Ok(hold.clone());
         }
-        if !BUDGET_SCOPES.contains(&req.scope_type.as_str()) || req.scope_id.trim().is_empty() {
-            return Err(AppError::validation("invalid hold scope"));
+        if req.estimated_tokens < 0 {
+            return Err(AppError::validation("estimated_tokens must be >= 0"));
         }
-        let micros = crate::limits::to_micros(Some(&req.amount_usd));
-        if micros <= 0 {
-            return Err(AppError::validation("hold amount must be > 0"));
+        if req.estimated_cost_usd.is_some_and(|c| c < Decimal::ZERO) {
+            return Err(AppError::validation("estimated_cost_usd must be >= 0"));
         }
         if req.ttl_seconds == Some(0) {
             return Err(AppError::validation("ttl_seconds must be >= 1"));
         }
-        Ok(BudgetHold {
-            hold_id: "stub-hold".into(),
-            scope_type: Some(req.scope_type.clone()),
-            scope_id: Some(req.scope_id.clone()),
-            amount_micros: Some(micros),
+        let micros = req
+            .estimated_cost_usd
+            .map(|c| crate::limits::to_micros(Some(&c)))
+            .unwrap_or(0);
+        Ok(AccountingHold {
+            hold_id: Some("00000000-0000-4000-8000-000000000001".into()),
             status: "held".into(),
+            deduped: false,
             expires_at: None,
+            amount_micros: micros,
+            request_id: req.request_id.clone(),
+            scope_type: req
+                .api_key_id
+                .as_ref()
+                .map(|_| "key".to_string())
+                .or_else(|| req.organization_id.as_ref().map(|_| "org".to_string()))
+                .or_else(|| req.user_id.as_ref().map(|_| "user".to_string())),
+            scope_id: req
+                .api_key_id
+                .clone()
+                .or_else(|| req.organization_id.clone())
+                .or_else(|| req.user_id.clone()),
         })
     }
-    async fn settle_hold(&self, req: &BudgetSettle) -> Result<BudgetHold, AppError> {
+
+    async fn finalize(
+        &self,
+        req: &AccountingFinalizeRequest,
+    ) -> Result<AccountingFinalizeResult, AppError> {
+        let wire = req.to_wire();
         if req.request_id.trim().is_empty() {
             return Err(AppError::new(
                 crate::error::ErrorCode::DatabaseError,
                 503,
-                "budget broker unavailable",
+                "accounting finalize unavailable",
             ));
         }
-        self.budget_calls
+        self.accounting_calls
             .lock()
             .await
-            .push(format!("settle:{}:{}", req.request_id, req.hold_id));
-        if let Some(e) = &self.budget_error {
+            .push(("finalize".into(), wire));
+        if self.fail_ledger || self.fail_finalize {
+            return Err(AppError::new(
+                crate::error::ErrorCode::DatabaseError,
+                503,
+                "accounting finalize unavailable",
+            ));
+        }
+        if let Some(e) = &self.finalize_error {
             return Err(e.clone());
         }
-        if let Some(hold) = &self.budget_hold {
-            return Ok(hold.clone());
-        }
-        if req.hold_id.trim().is_empty() {
-            return Err(AppError::validation("invalid hold_id"));
-        }
-        if req.actual_cost_usd < Decimal::ZERO {
-            return Err(AppError::validation("actual_cost_usd must be >= 0"));
-        }
-        Ok(BudgetHold {
+        let billable = matches!(req.status.as_str(), "success" | "partial" | "completed")
+            || req.total_tokens.is_some_and(|t| t > 0)
+            || req.total_cost_usd.is_some_and(|c| c > Decimal::ZERO);
+        let cost_micros = req
+            .total_cost_usd
+            .map(|c| crate::limits::to_micros(Some(&c)));
+        Ok(AccountingFinalizeResult {
+            id: Some("00000000-0000-4000-8000-000000000002".into()),
+            ledger_id: Some("00000000-0000-4000-8000-000000000002".into()),
+            request_id: req.request_id.clone(),
+            status: if req.status.is_empty() {
+                "success".into()
+            } else {
+                req.status.clone()
+            },
+            deduped: false,
             hold_id: req.hold_id.clone(),
-            scope_type: None,
-            scope_id: None,
-            amount_micros: None,
-            status: "settled".into(),
-            expires_at: None,
+            hold_status: Some(if billable { "settled" } else { "refunded" }.into()),
+            cost_micros,
+            projection_id: None,
+            projection_target: req.projection.clone(),
+            source: req.source.clone().unwrap_or_else(|| "unknown".into()),
+            error: req.error_code.clone(),
         })
     }
-    async fn refund_hold(&self, req: &BudgetRefund) -> Result<BudgetHold, AppError> {
+
+    async fn refund(
+        &self,
+        req: &AccountingRefundRequest,
+    ) -> Result<AccountingFinalizeResult, AppError> {
+        let wire = req.to_wire();
         if req.request_id.trim().is_empty() {
             return Err(AppError::new(
                 crate::error::ErrorCode::DatabaseError,
                 503,
-                "budget broker unavailable",
+                "accounting refund unavailable",
             ));
         }
-        self.budget_calls
+        self.accounting_calls
             .lock()
             .await
-            .push(format!("refund:{}:{}", req.request_id, req.hold_id));
-        if let Some(e) = &self.budget_error {
+            .push(("refund".into(), wire));
+        if self.fail_refund {
+            return Err(AppError::new(
+                crate::error::ErrorCode::DatabaseError,
+                503,
+                "accounting refund unavailable",
+            ));
+        }
+        if let Some(e) = &self.refund_error {
             return Err(e.clone());
         }
-        if let Some(hold) = &self.budget_hold {
-            return Ok(hold.clone());
-        }
-        if req.hold_id.trim().is_empty() {
-            return Err(AppError::validation("invalid hold_id"));
-        }
-        Ok(BudgetHold {
+        let status = if matches!(req.reason.as_str(), "" | "cancel" | "duplicate") {
+            "cancelled"
+        } else {
+            "failed"
+        };
+        Ok(AccountingFinalizeResult {
+            id: Some("00000000-0000-4000-8000-000000000003".into()),
+            ledger_id: Some("00000000-0000-4000-8000-000000000003".into()),
+            request_id: req.request_id.clone(),
+            status: status.into(),
+            deduped: false,
             hold_id: req.hold_id.clone(),
-            scope_type: None,
-            scope_id: None,
-            amount_micros: None,
-            status: "refunded".into(),
-            expires_at: None,
+            hold_status: Some("refunded".into()),
+            cost_micros: Some(0),
+            projection_id: None,
+            projection_target: req.projection.clone(),
+            source: req.source.clone().unwrap_or_else(|| "unknown".into()),
+            error: req.error_code.clone(),
+        })
+    }
+
+    async fn snapshot(
+        &self,
+        req: &AccountingSnapshotRequest,
+    ) -> Result<AccountingSnapshotResult, AppError> {
+        if req.request_id.trim().is_empty() {
+            return Err(AppError::new(
+                crate::error::ErrorCode::DatabaseError,
+                503,
+                "accounting snapshot unavailable",
+            ));
+        }
+        self.accounting_calls
+            .lock()
+            .await
+            .push(("snapshot".into(), req.to_wire()));
+        if let Some(e) = &self.snapshot_error {
+            return Err(e.clone());
+        }
+        if let Some(snapshot) = &self.accounting_snapshot {
+            return Ok(snapshot.clone());
+        }
+        let micros = crate::limits::to_micros(Some(&self.spend));
+        let spent_usd = if self.spend.is_zero() {
+            "0".to_string()
+        } else {
+            Decimal::new(micros, 6).to_string()
+        };
+        Ok(AccountingSnapshotResult {
+            scope_type: req.scope_type.clone(),
+            scope_id: req.scope_id.clone(),
+            spent_micros: micros,
+            spent_usd,
+            ledger_micros: micros,
+            open_holds_micros: 0,
+            include_holds: req.include_holds,
+            ..Default::default()
         })
     }
 }
@@ -972,73 +1278,50 @@ impl crate::providers::KeyContextProvider for TestPorts {
     }
 }
 #[async_trait]
-impl SpendProvider for TestPorts {
-    async fn spend_since(
-        &self,
-        ctx: &KeyContext,
-        request_id: &str,
-        deadline_ms: Option<u64>,
-    ) -> Result<Decimal, AppError> {
-        self.base.spend_since(ctx, request_id, deadline_ms).await
-    }
-    async fn org_cap_usd(&self, ctx: &KeyContext) -> Result<Option<Decimal>, AppError> {
-        self.base.org_cap_usd(ctx).await
-    }
-}
-#[async_trait]
-impl PoolChecker for TestPorts {
-    async fn check_pools(
-        &self,
-        key_id: &str,
-        user_id: &str,
-        org_id: Option<&str>,
-        estimated_cost_usd: Decimal,
-        request_id: &str,
-        deadline_ms: Option<u64>,
-    ) -> Result<PoolVerdict, AppError> {
-        self.base
-            .check_pools(
-                key_id,
-                user_id,
-                org_id,
-                estimated_cost_usd,
-                request_id,
-                deadline_ms,
-            )
-            .await
-    }
-}
-#[async_trait]
 impl ModelCatalog for TestPorts {
     async fn model_entry(
         &self,
         provider_type: Option<&str>,
         id: &str,
         scope: &ModelEntryScope,
+        request_id: &str,
         deadline_ms: Option<u64>,
     ) -> Result<ModelEntry, AppError> {
         self.base
-            .model_entry(provider_type, id, scope, deadline_ms)
+            .model_entry(provider_type, id, scope, request_id, deadline_ms)
             .await
     }
     async fn list_models(
         &self,
         scope: &ModelEntryScope,
+        request_id: &str,
         deadline_ms: Option<u64>,
     ) -> Result<Vec<CatalogModel>, AppError> {
-        self.base.list_models(scope, deadline_ms).await
+        self.base.list_models(scope, request_id, deadline_ms).await
     }
 }
 #[async_trait]
-impl BudgetHolds for TestPorts {
-    async fn reserve_hold(&self, req: &BudgetReserve) -> Result<BudgetHold, AppError> {
-        self.base.reserve_hold(req).await
+impl Accounting for TestPorts {
+    async fn reserve(&self, req: &AccountingReserveRequest) -> Result<AccountingHold, AppError> {
+        self.base.reserve(req).await
     }
-    async fn settle_hold(&self, req: &BudgetSettle) -> Result<BudgetHold, AppError> {
-        self.base.settle_hold(req).await
+    async fn finalize(
+        &self,
+        req: &AccountingFinalizeRequest,
+    ) -> Result<AccountingFinalizeResult, AppError> {
+        self.base.finalize(req).await
     }
-    async fn refund_hold(&self, req: &BudgetRefund) -> Result<BudgetHold, AppError> {
-        self.base.refund_hold(req).await
+    async fn refund(
+        &self,
+        req: &AccountingRefundRequest,
+    ) -> Result<AccountingFinalizeResult, AppError> {
+        self.base.refund(req).await
+    }
+    async fn snapshot(
+        &self,
+        req: &AccountingSnapshotRequest,
+    ) -> Result<AccountingSnapshotResult, AppError> {
+        self.base.snapshot(req).await
     }
 }
 #[async_trait]
@@ -1052,18 +1335,6 @@ impl CredentialBroker for TestPorts {
         self.base
             .mint_credential_ref(provider_id, request_id, deadline_ms)
             .await
-    }
-}
-#[async_trait]
-impl LedgerSink for TestPorts {
-    async fn ledger_append(
-        &self,
-        t: LedgerTarget,
-        r: &str,
-        row: &serde_json::Value,
-        deadline_ms: Option<u64>,
-    ) -> Result<(), AppError> {
-        self.base.ledger_append(t, r, row, deadline_ms).await
     }
 }
 #[async_trait]

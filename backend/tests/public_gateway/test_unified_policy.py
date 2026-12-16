@@ -31,7 +31,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from tollms.api.gateway import chat_service  # canonical: run_chat reads chat_service.build_adapter
@@ -39,13 +39,13 @@ from tollms.api.gateway import stream_service as _stream_service  # canonical: s
 from tollms.api.gateway.schemas import ChatRequest
 from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: factory.build_adapter)
 from tollms.core.exceptions import ForbiddenError, NotFoundError
+from tollms.models.accounting import UsageLedger
 from tollms.models.api_key import ApiKey, ApiRequestLog
 from tollms.models.request_log import RequestLog, RequestStatus
 from tollms.services import gateway as _gateway_pkg  # noqa: F401 (ensures engines import)
 from tollms.services.api_keys import keys as key_engine
 from tollms.services.api_keys.keys import KeyContext, KeyPolicy
 from tollms.services.cache import client as cache_client
-from tollms.services.cache.manager import cache_get_sync
 from tollms.services.gateway import key_policy, limits
 from tollms.services.adapters.base import ChatResult, StreamChunk
 
@@ -322,14 +322,17 @@ def test_postgres_fallback_denies_exhausted_key(
     assert before == Decimal(0)
 
     # Stored spend over the cap across BOTH ledgers (Valkey still empty).
-    db.add(ApiRequestLog(
-        request_id=f"pg-{uuid.uuid4().hex[:8]}", api_key_id=uuid.UUID(kid),
-        user_id=uid, provider="custom", model="mock-model",
+    db.add(UsageLedger(
+        request_id=f"pg-{uuid.uuid4().hex[:8]}", source="public",
+        api_key_id=uuid.UUID(kid),
+        user_id=uid, provider_label="custom", model_label="mock-model",
         endpoint="/v1/chat/completions", status="success",
-        cost=Decimal("0.04"), total_tokens=100))
-    db.add(RequestLog(
+        total_cost=Decimal("0.04"), total_tokens=100))
+    db.add(UsageLedger(
+        request_id=f"pgchat-{uuid.uuid4().hex[:8]}", source="internal_chat",
+        endpoint="chat",
         user_id=uid, api_key_id=uuid.UUID(kid), total_tokens=50,
-        total_cost=Decimal("0.02"), status=RequestStatus.SUCCESS.value))
+        total_cost=Decimal("0.02"), status="success"))
     db.commit()
     assert key_policy.postgres_spend(db, uuid.UUID(kid)) == Decimal("0.06")
 
@@ -350,19 +353,23 @@ def test_postgres_fallback_sums_both_ledgers_with_window(db: Session, user_facto
     key = db.scalar(select(ApiKey).where(ApiKey.user_id == uuid.UUID(user["id"])).limit(1))
     assert key is not None
     now = datetime.now(timezone.utc)
-    db.add(ApiRequestLog(
-        request_id=f"w-{uuid.uuid4().hex[:8]}", api_key_id=key.id, user_id=uid,
-        provider="openai", model="gpt-4o", endpoint="/v1/chat/completions",
-        status="success", cost=Decimal("0.02"), total_tokens=10,
+    db.add(UsageLedger(
+        request_id=f"w-{uuid.uuid4().hex[:8]}", source="public",
+        api_key_id=key.id, user_id=uid,
+        provider_label="openai", model_label="gpt-4o", endpoint="/v1/chat/completions",
+        status="success", total_cost=Decimal("0.02"), total_tokens=10,
         created_at=now - timedelta(hours=1)))
-    db.add(RequestLog(
+    db.add(UsageLedger(
+        request_id=f"wchat-{uuid.uuid4().hex[:8]}", source="internal_chat",
+        endpoint="chat",
         user_id=uid, api_key_id=key.id, total_tokens=20,
-        total_cost=Decimal("0.03"), status=RequestStatus.SUCCESS.value,
+        total_cost=Decimal("0.03"), status="success",
         created_at=now - timedelta(hours=1)))
-    db.add(ApiRequestLog(
-        request_id=f"old-{uuid.uuid4().hex[:8]}", api_key_id=key.id, user_id=uid,
-        provider="openai", model="gpt-4o", endpoint="/v1/chat/completions",
-        status="success", cost=Decimal("9.99"), total_tokens=10,
+    db.add(UsageLedger(
+        request_id=f"old-{uuid.uuid4().hex[:8]}", source="public",
+        api_key_id=key.id, user_id=uid,
+        provider_label="openai", model_label="gpt-4o", endpoint="/v1/chat/completions",
+        status="success", total_cost=Decimal("9.99"), total_tokens=10,
         created_at=now - timedelta(days=60)))
     db.commit()
     assert key_policy.postgres_spend(db, key.id) == Decimal("10.04")
@@ -578,9 +585,16 @@ def test_reservation_cleanup_on_fail_and_cancel(
     db.expire_all()
     clog = db.scalar(select(RequestLog).where(RequestLog.message_id == started.message_id))
     assert clog is not None and clog.status == RequestStatus.CANCELLED.value
-    slot = cache_get_sync(
-        limits._reservation_key(ctx, uuid.UUID(p["id"]), uuid.UUID(m["id"]), ckey))  # noqa: SLF001
-    assert slot is None  # reconciled on cancel, not leaked
+    # Phase 3+: the Valkey reservation slot is a derived cache only (money
+    # authority is the canonical hold). Cancel reconciles the DB hold to a
+    # terminal state — no held reservation leaks for this client_key.
+    from tollms.models.budgets import BudgetHold
+
+    hold = db.scalar(select(BudgetHold).where(BudgetHold.request_id == ckey))
+    assert hold is not None and hold.status in ("settled", "refunded")
+    open_holds = db.scalar(select(func.count()).select_from(BudgetHold).where(
+        BudgetHold.api_key_id == uuid.UUID(kid), BudgetHold.status == "held"))
+    assert open_holds == 0
 
 
 # --- endpoint compat (mock transports): shape/termination/usage/cancel/errors
@@ -780,16 +794,19 @@ def test_per_key_analytics_reconciles_both_ledgers(
     raw, kid = _make_key(client, name="Recon")
     model_row = db.scalar(select(AIModel).where(AIModel.id == uuid.UUID(m["id"])))
     now = datetime.now(timezone.utc)
-    db.add(ApiRequestLog(
-        request_id=f"rc-{uuid.uuid4().hex[:8]}", api_key_id=uuid.UUID(kid), user_id=uid,
-        provider="custom", model="mock-model", endpoint="/v1/chat/completions",
-        status="success", latency_ms=100.0, cost=Decimal("0.02"),
-        input_tokens=50, output_tokens=50, total_tokens=100,
+    db.add(UsageLedger(
+        request_id=f"rc-{uuid.uuid4().hex[:8]}", source="public",
+        api_key_id=uuid.UUID(kid), user_id=uid,
+        provider_label="custom", model_label="mock-model", endpoint="/v1/chat/completions",
+        status="success", latency_ms=100.0, total_cost=Decimal("0.02"),
+        prompt_tokens=50, completion_tokens=50, total_tokens=100,
         created_at=now - timedelta(hours=1)))
-    db.add(RequestLog(
+    db.add(UsageLedger(
+        request_id=f"rcchat-{uuid.uuid4().hex[:8]}", source="internal_chat",
+        endpoint="chat", provider_label="custom", model_label="mock-model",
         user_id=uid, api_key_id=uuid.UUID(kid), provider_id=uuid.UUID(p["id"]),
         model_id=model_row.id, total_tokens=300, total_cost=Decimal("0.05"),
-        latency_ms=200.0, status=RequestStatus.SUCCESS.value, is_streaming=True,
+        latency_ms=200.0, status="success", is_streaming=True,
         created_at=now - timedelta(hours=2)))
     db.commit()
 

@@ -43,9 +43,9 @@ def _counting_provider(monkeypatch):
 
 @pytest.fixture()
 def _sync_promptlog(monkeypatch):
-    from tollms.services.prompt_logging import queue as promptlog_queue
-
-    monkeypatch.setattr(promptlog_queue, "running", lambda: False)
+    # Phase 4/5: prompt-log enqueue is synchronous in-process (queue deleted);
+    # no worker to stand down. Fixture kept so call sites stay explicit.
+    return None
 
 
 def _template(client, name="summarize", **kw):

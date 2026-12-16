@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from typing import Protocol
 
 from tollms import __version__ as SERVICE_VERSION
+from tollms.core.sanitize import sanitize_validation_message
 from tollms.core.exceptions import (
     ForbiddenError,
     NotFoundError,
@@ -135,10 +136,13 @@ class LocalCredentialProvider:
                         "Authorization": f"Bearer {self._service_token}",
                         "X-Service-Name": SERVICE_NAME,
                         "X-Service-Version": SERVICE_VERSION,
+                        "X-Request-ID": request_id,
+                        "X-Deadline-Ms": str(int(RESOLVE_TIMEOUT_SECONDS * 1000)),
                     },
                 )
             except Exception as exc:
-                raise ServiceUnavailableError(f"credential resolve unreachable: {exc}") from None
+                detail = sanitize_validation_message(str(exc)) or type(exc).__name__
+                raise ServiceUnavailableError(f"credential resolve unreachable: {detail}") from None
             if response.status_code in (404, 410):
                 raise NotFoundError(f"provider {provider_id} not found")
             if response.status_code == 403:
@@ -246,10 +250,13 @@ class BrokerCredentialProvider:
                         "Authorization": f"Bearer {self._service_token}",
                         "X-Service-Name": SERVICE_NAME,
                         "X-Service-Version": SERVICE_VERSION,
+                        "X-Request-ID": request_id,
+                        "X-Deadline-Ms": str(int(REDEEM_TIMEOUT_SECONDS * 1000)),
                     },
                 )
             except Exception as exc:
-                raise ServiceUnavailableError(f"credential redeem unreachable: {exc}") from None
+                detail = sanitize_validation_message(str(exc)) or type(exc).__name__
+                raise ServiceUnavailableError(f"credential redeem unreachable: {detail}") from None
             if response.status_code in (404, 410):
                 raise NotFoundError("credential ref unknown, expired, or already redeemed")
             if response.status_code == 403:

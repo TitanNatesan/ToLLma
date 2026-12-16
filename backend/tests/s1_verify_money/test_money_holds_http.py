@@ -48,6 +48,8 @@ TEST_TOKEN = "w204b-holds-http-token"
 def _auth(headers: dict | None = None) -> dict:
     base = dict(headers or {})
     base.setdefault("Authorization", f"Bearer {TEST_TOKEN}")
+    # Phase 4/5: exact service-identity allowlist (header-bound).
+    base.setdefault("X-Service-Name", "gateway")
     return base
 
 
@@ -314,46 +316,28 @@ def test_http_invalid_inputs(hclient: TestClient, db: Session) -> None:
 # (7) Fallback branches: primary skipped -> HTTP seam still emits exactly one -
 
 
-def test_http_settle_fallback_emits_when_primary_skipped(
+def test_http_settle_emits_exactly_one_event(
     hclient: TestClient, db: Session
 ) -> None:
-    """Pin ``internal.py:216-224`` fallback (synthetic fault-injection).
-
-    Prod primary always stages its event; no actuals-branch exists. Here the
-    primary is forced to skip its event, proving the fallback emits the single
-    row (not that prod takes this branch).
-    """
-    from tollms.models.budgets import BudgetHold as _Hold
-    from tollms.services.budgets import holds as hold_service
-
+    """Phase 3: the shim delegates to canonical finalize, which stages the
+    ``hold.settled`` outbox event in the same transaction (the pre-Phase-3
+    HTTP fallback branch is gone). Exactly one event, actuals carried."""
     scope_id = str(uuid.uuid4())
     hold = _reserve(hclient, scope_id, f"w204b-res-{uuid.uuid4().hex[:8]}")
     rid_settle = f"w204b-fb-{uuid.uuid4().hex[:8]}"
 
-    def _skip_primary_event(db_sess, hold_id, **kw):
-        row = db_sess.get(_Hold, hold_id)
-        assert row is not None and row.status == "held"
-        row.status = "settled"
-        db_sess.commit()
-        db_sess.refresh(row)
-        return row
-
-    with mock.patch.object(hold_service, "settle_hold", _skip_primary_event):
-        r = hclient.post(
-            "/internal/v1/budget-settle",
-            json={
-                "hold_id": hold["hold_id"],
-                # 1.00 reservation vs 0.33 actuals: proves the fallback carries
-                # differing actuals (shape only — prod never branches on actuals).
-                "tokens": 42,
-                "actual_cost_usd": "0.33",
-                "request_id": rid_settle,
-            },
-            headers=_auth(),
-        )
+    r = hclient.post(
+        "/internal/v1/budget-settle",
+        json={
+            "hold_id": hold["hold_id"],
+            "tokens": 42,
+            "actual_cost_usd": "0.33",
+            "request_id": rid_settle,
+        },
+        headers=_auth(),
+    )
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "settled"
-    # The single event must have come from the fallback append.
     assert _event_count(db, "hold.settled", rid_settle) == 1
     assert _event_count(db, "hold.settled") == 1
     evt = db.scalar(
@@ -365,46 +349,27 @@ def test_http_settle_fallback_emits_when_primary_skipped(
     assert evt.payload["actual_cost_usd"] == "0.33"
 
 
-def test_http_refund_fallback_emits_when_primary_skipped(
+def test_http_refund_emits_exactly_one_event(
     hclient: TestClient, db: Session
 ) -> None:
-    """Pin ``internal.py:255-261`` refund fallback (synthetic fault-injection).
-
-    Mirror of the settle variant: prod ``refund_hold`` always stages its
-    event; here the primary is forced to skip it, proving the fallback emits
-    the single ``hold.refunded`` row (not that prod takes this branch).
-    """
-    from tollms.models.budgets import BudgetHold as _Hold
-    from tollms.services.budgets import holds as hold_service
-
+    """Phase 3 mirror: canonical refund stages ``hold.refunded`` in-tx."""
     scope_id = str(uuid.uuid4())
     hold = _reserve(hclient, scope_id, f"w204b-res-{uuid.uuid4().hex[:8]}")
     rid_refund = f"w204b-fbr-{uuid.uuid4().hex[:8]}"
 
-    def _skip_primary_event(db_sess, hold_id, **kw):
-        row = db_sess.get(_Hold, hold_id)
-        assert row is not None and row.status == "held"
-        row.status = "refunded"
-        db_sess.commit()
-        db_sess.refresh(row)
-        return row
-
-    with mock.patch.object(hold_service, "refund_hold", _skip_primary_event):
-        r = hclient.post(
-            "/internal/v1/budget-refund",
-            json={
-                "hold_id": hold["hold_id"],
-                "request_id": rid_refund,
-                "reason": "cancel",
-            },
-            headers=_auth(),
-        )
+    r = hclient.post(
+        "/internal/v1/budget-refund",
+        json={
+            "hold_id": hold["hold_id"],
+            "request_id": rid_refund,
+            "reason": "cancel",
+        },
+        headers=_auth(),
+    )
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "refunded"
-    # The single event must have come from the fallback append.
     assert _event_count(db, "hold.refunded", rid_refund) == 1
     assert _event_count(db, "hold.refunded") == 1
-    assert _event_count(db, "hold.settled") == 0
 
 
 # (8) Engine-unavailable on the hold seam -> 503 DATABASE_ERROR, no partial --
@@ -415,11 +380,13 @@ def test_http_engine_unavailable_maps_to_503_without_partial_state(
 ) -> None:
     """Failover polarity: engine-unavailable denies with 503, never half-written.
 
-    Mocked ``ServiceUnavailableError`` only; a real ``OperationalError``
-    socket-kill still 500s via ``_unhandled`` — no wrapper in
-    ``internal.py``/``holds.py``.
+    Mocked ``ServiceUnavailableError`` only, at the canonical accounting
+    seam. Canonical reserve/finalize wrap SQLAlchemyError into the same
+    503 DATABASE_ERROR (covered in phase3 regressions).
     """
-    from tollms.services.budgets import holds as hold_service
+    # Phase 3: the shim delegates to services.accounting (canonical ledger);
+    # outage injection targets that seam now.
+    from tollms.services import accounting as accounting_service
 
     def _down(*a, **k):
         raise ServiceUnavailableError(
@@ -430,7 +397,7 @@ def test_http_engine_unavailable_maps_to_503_without_partial_state(
     events_before = int(db.scalar(select(func.count()).select_from(OutboxEvent)) or 0)
 
     # Reserve during outage -> 503, no row.
-    with mock.patch.object(hold_service, "create_hold", _down):
+    with mock.patch.object(accounting_service, "reserve", _down):
         r = hclient.post(
             "/internal/v1/budget-reserve",
             json={
@@ -448,7 +415,7 @@ def test_http_engine_unavailable_maps_to_503_without_partial_state(
     # Settle during outage -> 503, row stays held, no event.
     scope_id = str(uuid.uuid4())
     hold = _reserve(hclient, scope_id, f"w204b-res-{uuid.uuid4().hex[:8]}")
-    with mock.patch.object(hold_service, "settle_hold", _down):
+    with mock.patch.object(accounting_service, "finalize", _down):
         r = hclient.post(
             "/internal/v1/budget-settle",
             json={
@@ -465,7 +432,7 @@ def test_http_engine_unavailable_maps_to_503_without_partial_state(
     assert db.get(BudgetHold, uuid.UUID(hold["hold_id"])).status == "held"
 
     # Refund during outage -> 503, row stays held, no event.
-    with mock.patch.object(hold_service, "refund_hold", _down):
+    with mock.patch.object(accounting_service, "refund", _down):
         r = hclient.post(
             "/internal/v1/budget-refund",
             json={

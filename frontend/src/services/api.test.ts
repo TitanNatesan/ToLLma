@@ -1,16 +1,20 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  attachmentContentUrl,
   classifyChatKeyProblem,
+  listChatKeyModels,
+  listChatKeys,
+  listModels,
   listProviders,
   lookupRepositoryModel,
   policyDenialCopy,
   streamChat,
+  streamGeneration,
   uploadChatAttachment,
 } from "@/services/api";
 
 const originalBackendUrl = process.env.BACKEND_URL;
 const originalApiUrl = process.env.NEXT_PUBLIC_API_URL;
-const originalGatewayUrl = process.env.NEXT_PUBLIC_GATEWAY_URL;
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -23,11 +27,6 @@ afterEach(() => {
     process.env.NEXT_PUBLIC_API_URL = originalApiUrl;
   } else {
     delete process.env.NEXT_PUBLIC_API_URL;
-  }
-  if (originalGatewayUrl !== undefined) {
-    process.env.NEXT_PUBLIC_GATEWAY_URL = originalGatewayUrl;
-  } else {
-    delete process.env.NEXT_PUBLIC_GATEWAY_URL;
   }
 });
 
@@ -231,6 +230,9 @@ describe("uploadChatAttachment (XHR progress)", () => {
   });
 
   it("reports real upload progress and resolves the upload", async () => {
+    // Phase 1: uploads ride apiBase (:8000); the legacy gateway env is ignored.
+    delete process.env.BACKEND_URL;
+    process.env.NEXT_PUBLIC_API_URL = "http://localhost:8000";
     process.env.NEXT_PUBLIC_GATEWAY_URL = "http://localhost:8103";
     vi.stubGlobal("XMLHttpRequest", FakeXHR);
     const fractions: number[] = [];
@@ -243,7 +245,8 @@ describe("uploadChatAttachment (XHR progress)", () => {
     expect(fractions).toEqual([0.5, 1]);
     const xhr = FakeXHR.instances[0];
     expect(xhr.method).toBe("POST");
-    expect(xhr.url).toBe("http://localhost:8103/api/v1/chat/attachments");
+    expect(xhr.url).toBe("http://localhost:8000/api/v1/chat/attachments");
+    delete process.env.NEXT_PUBLIC_GATEWAY_URL;
     expect(xhr.withCredentials).toBe(true);
   });
 
@@ -303,6 +306,98 @@ describe("lookupRepositoryModel provider_hint", () => {
     expect(entry.model_key).toBe("azure/gpt-4o");
     const [url] = fetchMock.mock.calls[0] as [string];
     expect(url).not.toContain("provider_hint");
+  });
+});
+
+describe("Phase 1: apiBase-only clients (no :8103 gateway)", () => {
+  it("upload/content/keys/models all resolve to :8000, ignoring NEXT_PUBLIC_GATEWAY_URL", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify([])));
+    vi.stubGlobal("fetch", fetchMock);
+    delete process.env.BACKEND_URL;
+    process.env.NEXT_PUBLIC_API_URL = "http://localhost:8000";
+    process.env.NEXT_PUBLIC_GATEWAY_URL = "http://localhost:8103";
+    try {
+      expect(attachmentContentUrl("att-9")).toBe(
+        "http://localhost:8000/api/v1/chat/attachments/att-9/content",
+      );
+      await listChatKeys();
+      await listChatKeyModels("key-1");
+      await listModels();
+      const urls = fetchMock.mock.calls.map((c) => String(c[0]));
+      expect(urls).toEqual([
+        "http://localhost:8000/api/v1/chat/keys",
+        "http://localhost:8000/api/v1/chat/models?key_id=key-1",
+        "http://localhost:8000/api/v1/models",
+      ]);
+      for (const u of urls) expect(u).not.toContain("8103");
+    } finally {
+      delete process.env.NEXT_PUBLIC_GATEWAY_URL;
+    }
+  });
+
+  it("streamGeneration refreshes once on 401 then reattaches (reattach path)", async () => {
+    let streamCalls = 0;
+    const sse = 'data: {"done": true, "generation_id": "g1", "status": "completed"}\n\n';
+    const fetchMock = vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.endsWith("/api/v1/gateway/stream/g1")) {
+        streamCalls += 1;
+        if (streamCalls === 1) return new Response("unauthorized", { status: 401 });
+        return new Response(
+          new ReadableStream({
+            start: (c) => {
+              c.enqueue(new TextEncoder().encode(sse));
+              c.close();
+            },
+          }),
+        );
+      }
+      if (u.endsWith("/auth/refresh")) return new Response(JSON.stringify({}));
+      if (u.endsWith("/auth/me")) return new Response(JSON.stringify({ id: "u-9", email: "n@tollma.ai" }));
+      throw new Error(`unexpected fetch ${u}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    delete process.env.BACKEND_URL;
+    process.env.NEXT_PUBLIC_API_URL = "http://localhost:8000";
+    let done: unknown = null;
+    let err = "";
+    await streamGeneration("g1", {
+      signal: new AbortController().signal,
+      onDelta: () => {},
+      onDone: (d) => (done = d),
+      onError: (m) => (err = m),
+    });
+    expect(streamCalls).toBe(2);
+    expect(done).toMatchObject({ done: true, generation_id: "g1" });
+    expect(err).toBe("");
+    const refreshCalls = fetchMock.mock.calls.filter(([u]) => String(u).endsWith("/auth/refresh"));
+    expect(refreshCalls).toHaveLength(1);
+  });
+
+  it("clean EOF without a terminal frame settles via onError (never stuck streaming)", async () => {
+    const sse = 'data: {"conversation_id": "c1"}\n\n' + 'data: {"delta": "Hi"}\n\n';
+    const stream = new ReadableStream({
+      start: (c) => {
+        c.enqueue(new TextEncoder().encode(sse));
+        c.close();
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(stream)));
+    delete process.env.BACKEND_URL;
+    process.env.NEXT_PUBLIC_API_URL = "http://localhost:8000";
+    let err = "";
+    let done: unknown = null;
+    await streamChat(
+      { provider_id: "p", model_id: "m", message: "hi" },
+      {
+        signal: new AbortController().signal,
+        onDelta: () => {},
+        onDone: (d) => (done = d),
+        onError: (m) => (err = m),
+      },
+    );
+    expect(done).toBeNull();
+    expect(err).toBe("Stream ended unexpectedly before completion.");
   });
 });
 

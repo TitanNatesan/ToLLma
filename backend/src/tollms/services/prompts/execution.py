@@ -10,6 +10,7 @@ models/*, core/*, sibling services leaves and stdlib. Never ``tollms.api``.
 
 from __future__ import annotations
 
+import re
 import uuid
 
 from sqlalchemy import select
@@ -141,3 +142,90 @@ def validate_agent_slot_bindings(db: Session, agent_version_id: uuid.UUID) -> No
             raise ValidationError(
                 f"agent slot '{row.slot}' references an unknown or "
                 "unpublished prompt template")
+
+
+_VAR_RE = re.compile(r"\{\{\s*([A-Za-z0-9_.]+)\s*\}\}")
+
+
+def _render_prompt_version(
+    version: PromptVersion, variables: dict[str, str] | None,
+) -> dict:
+    variables = dict(variables or {})
+
+    def _fill(text: str | None) -> str:
+        if not text:
+            return ""
+        return _VAR_RE.sub(lambda m: variables.get(m.group(1), m.group(0)), text)
+
+    names: list[str] = []
+    for text in (version.system_text, version.user_template):
+        for match in _VAR_RE.finditer(text or ""):
+            name = match.group(1)
+            if name not in names:
+                names.append(name)
+    missing = [n for n in names if not (variables.get(n) or "").strip()]
+    return {
+        "system_text": _fill(version.system_text),
+        "user_text": _fill(version.user_template),
+        "missing": missing,
+    }
+
+
+def render_live_agent_prompts(
+    db: Session, agent_version_id: uuid.UUID,
+    variables: dict[str, str] | None = None,
+) -> list[dict]:
+    """Render every live bound prompt slot for an agent version.
+
+    Latest association per slot wins; superseded history is ignored. A slot
+    whose bound version is no longer published or whose template is deleted
+    is skipped (never widens execution with stale prompt content).
+    """
+    try:
+        rows = list(db.scalars(
+            select(PromptAssociation).where(
+                PromptAssociation.agent_version_id == agent_version_id
+            ).order_by(
+                PromptAssociation.slot,
+                PromptAssociation.created_at.desc(),
+                PromptAssociation.id.desc(),
+            )))
+    except Exception:
+        return []
+    seen_slots: set[str] = set()
+    rendered: list[dict] = []
+    for row in rows:
+        if row.slot in seen_slots:
+            continue
+        seen_slots.add(row.slot)
+        try:
+            version = db.get(PromptVersion, row.prompt_version_id)
+            template = (db.get(PromptTemplate, version.template_id)
+                        if version is not None else None)
+        except Exception:
+            continue
+        if (version is None or template is None or template.is_deleted
+                or version.status != PUBLISHED):
+            continue
+        out = _render_prompt_version(version, variables)
+        rendered.append({
+            "slot": row.slot,
+            "prompt_version_id": version.id,
+            "template_id": template.id,
+            **out,
+        })
+    return rendered
+
+
+def render_prompt_version(
+    db: Session, prompt_version_id: uuid.UUID,
+    variables: dict[str, str] | None = None,
+) -> dict:
+    """Render one immutable prompt version (used by eval/execution paths)."""
+    version = db.get(PromptVersion, prompt_version_id)
+    if version is None:
+        raise NotFoundError("prompt version not found")
+    template = db.get(PromptTemplate, version.template_id)
+    if template is None or template.is_deleted:
+        raise NotFoundError("prompt template not found")
+    return _render_prompt_version(version, variables)

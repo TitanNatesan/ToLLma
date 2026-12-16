@@ -1,7 +1,8 @@
-"""Attachment engine: validation, disk storage, text extraction, transcription.
+"""Attachment engine: validation, disk storage, text extraction, ffmpeg helpers.
 
 Pure infrastructure — no API or ORM imports. The `api/attachments` feature
-service owns rows; the gateway owns prompt assembly. Text extraction is
+service owns rows; the platform-workspace in-app gateway owns prompt assembly.
+Text extraction is
 stdlib-only except PDF (pypdf); video helpers shell out to ffmpeg when
 present and degrade to None otherwise (never raise).
 """
@@ -22,10 +23,8 @@ try:  # defusedxml ships transitively via fpdf2 (uv.lock); stdlib fallback below
 except ImportError:  # pragma: no cover
     _dxml_fromstring = None
 
-import httpx
-
 from tollms.core.config import get_settings
-from tollms.core.exceptions import ProviderError, ValidationError
+from tollms.core.exceptions import ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -319,51 +318,6 @@ def extract_text(data: bytes, filename: str) -> str:
         logger.warning("text extraction failed for %s: %s", filename, e)
         raise ValidationError(f"could not extract text from {filename}") from e
     return _truncate(text)
-
-
-async def transcribe_audio(
-    data: bytes,
-    filename: str,
-    content_type: str | None,
-    *,
-    base_url: str,
-    api_key: str,
-    transport: httpx.AsyncBaseTransport | None = None,
-) -> str:
-    """Whisper transcription through an OpenAI-compatible endpoint (same creds)."""
-    from tollms.core.egress import safe_join
-
-    url = safe_join(base_url, "/audio/transcriptions")
-    files = {"file": (filename, data, content_type or "audio/mpeg")}
-    from tollms.services.provider_health import sanitize_validation_message
-
-    try:
-        async with httpx.AsyncClient(transport=transport, timeout=180.0) as client:
-            r = await client.post(
-                url,
-                files=files,
-                data={"model": "whisper-1"},
-                headers={"Authorization": f"Bearer {api_key}"},
-            )
-    except Exception as e:
-        logger.exception("transcription request failed")
-        raise ProviderError(
-            sanitize_validation_message(f"transcription request failed: {e}")
-            or "transcription request failed"
-        ) from e
-    if r.status_code >= 400:
-        logger.warning("transcription rejected (%s): %s", r.status_code, sanitize_validation_message(r.text[:200]))
-        raise ProviderError(
-            sanitize_validation_message(f"transcription failed ({r.status_code}): {r.text[:200]}")
-            or f"transcription failed ({r.status_code})"
-        )
-    try:
-        text = (r.json().get("text") or "").strip()
-    except Exception as e:
-        raise ProviderError("transcription returned invalid JSON") from e
-    if not text:
-        raise ProviderError("transcription returned empty text")
-    return text
 
 
 def ffmpeg_available() -> bool:

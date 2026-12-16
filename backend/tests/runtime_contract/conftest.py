@@ -46,7 +46,10 @@ def _token(monkeypatch):
 
 @pytest.fixture()
 def auth_headers(_token):
-    return {"Authorization": f"Bearer {_token}"}
+    # Phase 4/5: runtime app routes also require the exact X-Service-Name
+    # identity header (gateway/platform-workspace allowlist), bound to any
+    # service JWT subject.
+    return {"Authorization": f"Bearer {_token}", "X-Service-Name": "gateway"}
 
 
 def future_ref(ref="provider:" + PROVIDER_ID) -> dict:
@@ -105,6 +108,10 @@ class FakeAdapter(BaseProviderAdapter):
 
     async def chat_stream(self, messages, tools=None, tool_choice=None):
         self.seen_messages = list(messages)
+        self.seen_tools = tools
+        self.seen_tool_choice = tool_choice
+        if getattr(self, "raise_error", None) is not None:
+            raise self.raise_error
         for index, chunk in enumerate(self.chunks):
             if self.fail_after is not None and index >= self.fail_after:
                 raise RuntimeError("provider boom")
@@ -119,7 +126,26 @@ class FakeAdapter(BaseProviderAdapter):
         return [DM(model_id="mock-model", name="Mock")]
 
     async def embed(self, inputs):
+        self.seen_embed_inputs = list(inputs)
         return [[0.1, 0.2, 0.3] for _ in inputs]
+
+    # Phase 2 canonical media endpoints (recorded for contract assertions).
+    async def generate_image(self, prompt, image_bytes=None, **options):
+        self.seen_image = {"prompt": prompt, "image_bytes": image_bytes, "options": options}
+        self.last_media_usage = {"input_tokens": 60, "output_tokens": 4160}
+        return b"\x89PNG-fake-image"
+
+    async def transcribe(self, audio, filename, mime_type):
+        self.seen_transcribe = {"audio": audio, "filename": filename, "mime_type": mime_type}
+        return "fake transcript"
+
+    async def speak(self, text, **options):
+        self.seen_speak = {"text": text, "options": options}
+        return b"fake-speech-bytes"
+
+    async def generate_video(self, prompt, **options):
+        self.seen_video = {"prompt": prompt, "options": options}
+        return b"fake-video-bytes"
 
 
 def make_adapter_factory(seen: list, **adapter_kw):

@@ -20,7 +20,7 @@ from tollms.core.exceptions import ValidationError
 from tollms.models.embedding_models import EmbeddingModel
 from tollms.models.kb import DOC_READY, KbChunk, KbDocument
 from tollms.services.embedding_mappings.mapping import collection_name_for
-from tollms.services.embeddings.errors import EmbeddingModelUnavailableError
+from tollms.services.embeddings import executor as embedding_executor
 from tollms.services.kb import retrieval as retrieval_engine
 from tollms.services.kb.qdrant_store import HttpQdrantStore, QdrantStore
 
@@ -64,60 +64,38 @@ def _embd_model_id(model: Any) -> str:
     The registry ``model_key`` is the sanitized collection/identity key;
     embd only serves raw deployment ids (404 MODEL_NOT_FOUND otherwise).
     """
-    return getattr(model, "deployment_ref", None) or model.model_key
+    return embedding_executor.local_wire_model_id(model)
 
 
 def _check_dims(model: Any, vectors: Any) -> None:
-    """Dims guard on the embed response. Malformed shapes and mismatches map
-    to generic MODEL_UNAVAILABLE (503): upstream/config detail stays in
-    server logs, never in client errors."""
-    dims = getattr(model, "dimensions", None)
-    if not isinstance(dims, int) or isinstance(dims, bool):
-        logger.warning("kb embed: registry dims missing for %r",
-                       getattr(model, "model_key", "?"))
-        raise EmbeddingModelUnavailableError("embedding service unavailable")
-    if not isinstance(vectors, list) or not vectors:
-        logger.warning("kb embed: malformed embeddings shape from %r",
-                       getattr(model, "model_key", "?"))
-        raise EmbeddingModelUnavailableError("embedding service unavailable")
-    for v in vectors:
-        if not isinstance(v, list) or len(v) != dims:
-            got = len(v) if isinstance(v, list) else type(v).__name__
-            logger.warning("kb embed: dims %s != registry dims %s (%r)", got,
-                           dims, getattr(model, "model_key", "?"))
-            raise EmbeddingModelUnavailableError("embedding service unavailable")
+    embedding_executor.check_dims(model, vectors)
 
 
 def _default_embed_query(
-    model: Any,
+    model: Any, *, db: Session | None = None,
 ) -> Callable[[str], Awaitable[list[float]]]:
-    """Production query embedder (pinned model, fail-closed without embd)."""
+    """Shared executor query embedder with the facade's patched client seam."""
     from tollms.api.kb import service as _svc
 
-    client = _svc._embd_client()
-
-    async def _embed(query: str) -> list[float]:
-        res = await client.embed_texts(_embd_model_id(model), [query], kind="query")
-        _check_dims(model, res.get("embeddings"))
-        return res["embeddings"][0]
-
-    return _embed
+    try:
+        client = _svc._embd_client()
+    except Exception:
+        client = None
+    return embedding_executor.embed_query_factory(db, model, client=client)
 
 
 def _default_embed_batch(
-    model: Any,
+    model: Any, *, db: Session | None = None,
 ) -> Callable[[list[str]], Awaitable[list[list[float]]]]:
-    """Production document embedder (pinned model, fail-closed without embd)."""
+    """Shared executor document embedder with the facade's patched client seam."""
     from tollms.api.kb import service as _svc
 
-    client = _svc._embd_client()
-
-    async def _embed(texts: list[str]) -> list[list[float]]:
-        res = await client.embed_texts(_embd_model_id(model), texts, kind="document")
-        _check_dims(model, res.get("embeddings"))
-        return res["embeddings"]
-
-    return _embed
+    try:
+        client = _svc._embd_client()
+    except Exception:
+        client = None
+    return embedding_executor.embed_batch_factory(
+        db, model, kind="document", client=client)
 
 
 def retrieve_test(
@@ -176,10 +154,15 @@ def retrieve_test(
     req = retrieval_engine.RetrievalRequest(
         query=query, kb_id=str(kb.id), top_k=top_k,
         score_threshold=score_threshold, filters=dict(filters or {}))
+    if embed_query is None:
+        try:
+            embed_query = _svc._default_embed_query(model, db=db)
+        except TypeError:
+            embed_query = _svc._default_embed_query(model)
     res = _kbs._run_capped(retrieval_engine.retrieve_test(
         req, model=model, collection=collection, tenant=tenant, kb_ids=kb_ids,
         authorized_chunks=authorized_chunks, load_texts=load_texts,
-        embed_query=embed_query or _svc._default_embed_query(model),
+        embed_query=embed_query,
         store=store or _svc._default_qdrant_store(),
         can_view_content=can_view_content),
         _svc.RETRIEVE_PROBE_TIMEOUT_S, "retrieve-test probe")

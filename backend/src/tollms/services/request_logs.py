@@ -14,6 +14,7 @@ from decimal import Decimal
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from tollms.models.accounting import UsageLedger
 from tollms.models.api_key import ApiKey
 from tollms.models.request_log import ExportEvent, RequestLog, RequestStatus
 
@@ -124,18 +125,18 @@ def record_export(
 
 
 def totals(db: Session, user_id: uuid.UUID | None, start: datetime, end: datetime) -> dict:
-    """Aggregate spend/tokens/latency from request logs for one window."""
+    """Aggregate spend/tokens/latency from the canonical usage_ledger."""
     stmt = (
         select(
-            func.count(RequestLog.id),
-            func.coalesce(func.sum(RequestLog.total_cost), 0),
-            func.coalesce(func.sum(RequestLog.total_tokens), 0),
-            func.coalesce(func.avg(RequestLog.latency_ms), 0),
-            func.count(RequestLog.id).filter(RequestLog.status == RequestStatus.FAILED.value),
-            func.count(RequestLog.id).filter(RequestLog.status == RequestStatus.CANCELLED.value),
+            func.count(UsageLedger.id),
+            func.coalesce(func.sum(UsageLedger.total_cost), 0),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.coalesce(func.avg(UsageLedger.latency_ms), 0),
+            func.count(UsageLedger.id).filter(UsageLedger.status == "failed"),
+            func.count(UsageLedger.id).filter(UsageLedger.status == "cancelled"),
         )
-        .where(RequestLog.created_at >= start, RequestLog.created_at < end)
-        .where(RequestLog.user_id == user_id if user_id is not None else RequestLog.user_id.is_(None))
+        .where(UsageLedger.created_at >= start, UsageLedger.created_at < end)
+        .where(UsageLedger.user_id == user_id if user_id is not None else UsageLedger.user_id.is_(None))
     )
     requests, cost, tokens, avg_latency, failed, cancelled = db.execute(stmt).one()
     return {
@@ -149,24 +150,26 @@ def totals(db: Session, user_id: uuid.UUID | None, start: datetime, end: datetim
 
 
 def by_provider(db: Session, user_id: uuid.UUID | None, start: datetime, end: datetime) -> list[dict]:
-    """Provider comparison from request logs (requests, tokens, cost, errors)."""
+    """Provider comparison from canonical usage_ledger (requests/tokens/cost/errors)."""
     from tollms.models.provider import Provider
 
+    provider_name = func.coalesce(Provider.name, UsageLedger.provider_label, "Unknown")
     stmt = (
         select(
-            RequestLog.provider_id,
-            Provider.name,
-            func.count(RequestLog.id),
-            func.coalesce(func.sum(RequestLog.total_tokens), 0),
-            func.coalesce(func.sum(RequestLog.total_cost), 0),
-            func.coalesce(func.avg(RequestLog.latency_ms), 0),
-            func.count(RequestLog.id).filter(RequestLog.status == RequestStatus.FAILED.value),
+            UsageLedger.provider_id,
+            provider_name,
+            func.count(UsageLedger.id),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.total_cost), 0),
+            func.coalesce(func.avg(UsageLedger.latency_ms), 0),
+            func.count(UsageLedger.id).filter(UsageLedger.status == "failed"),
         )
-        .join(Provider, Provider.id == RequestLog.provider_id, isouter=True)
-        .where(RequestLog.created_at >= start, RequestLog.created_at < end)
-        .where(RequestLog.user_id == user_id if user_id is not None else RequestLog.user_id.is_(None))
-        .group_by(RequestLog.provider_id, Provider.name)
-        .order_by(func.coalesce(func.sum(RequestLog.total_cost), 0).desc())
+        .select_from(UsageLedger)
+        .join(Provider, Provider.id == UsageLedger.provider_id, isouter=True)
+        .where(UsageLedger.created_at >= start, UsageLedger.created_at < end)
+        .where(UsageLedger.user_id == user_id if user_id is not None else UsageLedger.user_id.is_(None))
+        .group_by(UsageLedger.provider_id, provider_name)
+        .order_by(func.coalesce(func.sum(UsageLedger.total_cost), 0).desc())
     )
     return [
         {

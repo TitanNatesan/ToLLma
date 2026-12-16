@@ -8,8 +8,9 @@ keyword-list, or heuristic content classifier in this service.
 
 - `GET /health` → `{status, model_loaded, model_version, checkpoint, device,
   uptime_s, ...}` (backend caches 30s; never runs inference)
-- `GET /ready` → `{ready, model_loaded, model_version}` (true only after the
-  checkpoint loads AND warmup inference succeeds)
+- `GET /ready` → `{ready, model_loaded, model_version}` (200 when ready, 503
+  while unloaded/failed; true only after the checkpoint loads AND warmup
+  inference succeeds)
 - `POST /evaluate {text, categories[]}` → `{verdict, confidence,
   matched_categories, reason, latency_ms, model_version}`
   - `413` on oversize input (> `LAYA_MAX_TEXT_CHARS`, default 64k)

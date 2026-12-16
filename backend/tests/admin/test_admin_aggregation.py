@@ -14,6 +14,7 @@ from decimal import Decimal
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from tollms.models.accounting import UsageLedger
 from tollms.models.attachment import Attachment
 from tollms.models.conversation import Conversation
 from tollms.models.message import Message, MessageStatus, Role
@@ -106,6 +107,36 @@ def _assistant(
         latency_ms=latency,
     )
     db.add(message)
+    db.flush()
+    # Phase 3: admin aggregations read the canonical ledger; mirror the
+    # message fact into usage_ledger (same tx, truthful post-finalize shape).
+    db.add(UsageLedger(
+        request_id=f"agg-{message.id}",
+        source="internal_chat",
+        status="success" if status == MessageStatus.COMPLETED else status.value.lower(),
+        user_id=user_id,
+        conversation_id=conversation_id,
+        message_id=message.id,
+        provider_id=provider_id,
+        model_id=model_id,
+        endpoint="chat",
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=prompt + completion,
+        cache_read_tokens=cache_read_tokens,
+        cache_write_tokens=0,
+        reasoning_tokens=0,
+        input_cost=input_d,
+        output_cost=output_d,
+        cache_read_cost=cache_read_d,
+        cache_write_cost=Decimal("0"),
+        reasoning_cost=Decimal("0"),
+        total_cost=input_d + output_d + cache_read_d,
+        latency_ms=latency,
+        error_code=error_code,
+        created_at=created_at,
+        request_completed_at=created_at,
+    ))
     db.flush()
     return message
 
@@ -346,6 +377,14 @@ def test_errors_counts_failures_and_reports_error_rate(
         error_code=FAILED_CODE,
     )
     for status, code in ((RequestStatus.SUCCESS, None), (RequestStatus.FAILED, FAILED_CODE)):
+        db.add(UsageLedger(
+            request_id=f"agg-err-{status.value}-{uuid.uuid4().hex[:8]}",
+            source="internal_chat", endpoint="chat",
+            user_id=user_id, conversation_id=conversation.id,
+            provider_id=provider_id, model_id=model_id,
+            status=status.value.lower(), error_code=code,
+            latency_ms=100.0, created_at=at, request_completed_at=at,
+        ))
         db.add(
             RequestLog(
                 user_id=user_id,

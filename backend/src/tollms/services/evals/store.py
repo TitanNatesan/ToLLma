@@ -39,7 +39,7 @@ class PgEvalStore:
                      aggregate: dict[str, Any]) -> None:
         self._db.execute(text(
             "UPDATE eval_runs SET status = :st, aggregate = CAST(:agg AS JSONB),"
-            " updated_at = now() WHERE id = :id"),
+            " finished_at = now(), updated_at = now() WHERE id = :id"),
             {"st": status, "agg": json.dumps(aggregate, default=str),
              "id": run_id})
         self._db.commit()

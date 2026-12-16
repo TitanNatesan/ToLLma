@@ -1,17 +1,10 @@
-"""Durable spend holds: restart-aware mirror of Valkey reservations (V2 P1).
+"""Durable hold compatibility helpers delegating to canonical accounting.
 
-Lifecycle: held -> settled (actuals known) | refunded (cancel/fail) |
-expired (reconciler closed a stale held row). Settle/refund reconcile the
-Valkey delta through the EXISTING `record_usage` path — holds never account
-on their own. The reconciler needs no request context: it only expires stale
-rows, and Valkey counters self-heal by TTL.
-
-Valkey release rules (L1/L2): settle/refund release the reservation through
-`reconcile_chat_usage` (0/0 on refund, actuals on settle) whenever a key
-context exists. When `ctx` is None (no request context — e.g. the periodic
-`reconcile_expired` sweep) nothing touches Valkey: the outstanding
-reservation simply heals when its Valkey key expires (same TTL as the hold),
-so the sweep only flips stale `held` rows to `expired` and never refunds.
+Legacy callers/tests use ``create_hold`` / ``acquire`` / ``settle_hold`` /
+``refund_hold`` / ``reconcile_expired``. All lifecycle mutations now route
+through ``services.accounting`` (single ledger + durable hold transaction):
+no Valkey dual reconciliation, no separate best-effort money-event commit, no
+side-effect commits outside the canonical transaction.
 """
 
 from __future__ import annotations
@@ -21,16 +14,19 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
 from tollms.models.budgets import BudgetHold
-from tollms.services.budgets.pools import usd_to_micros
+from tollms.services.accounting.money import usd_to_micros
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_HOLD_TTL_SECONDS = 300
+
+
+def _get_hold(db: Session, hold_id: uuid.UUID) -> BudgetHold | None:
+    return db.get(BudgetHold, hold_id)
 
 
 def create_hold(
@@ -44,56 +40,34 @@ def create_hold(
     ttl_seconds: int = DEFAULT_HOLD_TTL_SECONDS,
     request_id: str | None = None,
 ) -> BudgetHold:
-    """Insert a `held` reservation mirror. Raises 422 on bad amount/scope.
+    """Compatibility hold reservation through canonical ``accounting.reserve``.
 
-    Idempotent on `request_id`: a retried reserve with the same key adopts
-    the existing row (pre-check + partial-UQ savepoint fallback for races),
-    never a duplicate held row.
+    Validates scope/amount (legacy 422 semantics) and enforces caps/pools.
     """
     from tollms.core.exceptions import ValidationError
     from tollms.models.budgets import SCOPES
+    from tollms.services import accounting
 
     if scope_type not in SCOPES:
         raise ValidationError(f"unknown scope_type: {scope_type!r}")
     micros = usd_to_micros(amount_usd)
     if micros <= 0:
         raise ValidationError("hold amount must be > 0")
-    if request_id is not None:
-        existing = db.scalar(
-            select(BudgetHold).where(BudgetHold.request_id == request_id)
-        )
-        if existing is not None:
-            return existing
-    hold = BudgetHold(
-        scope_type=scope_type,
-        scope_id=scope_id,
+    rid = request_id or f"legacy-hold:{uuid.uuid4().hex}"
+    result = accounting.reserve(
+        db,
+        request_id=rid,
+        source="legacy_hold",
+        legacy_scope_type=scope_type,
+        legacy_scope_id=scope_id,
         api_key_id=api_key_id,
         run_id=run_id,
-        amount_micros=micros,
-        request_id=request_id,
-        status="held",
-        expires_at=datetime.now(timezone.utc) + timedelta(seconds=max(1, ttl_seconds)),
+        estimated_micros=micros,
+        ttl_seconds=ttl_seconds,
     )
-    if request_id is not None:
-        try:
-            with db.begin_nested():
-                db.add(hold)
-                db.flush()
-        except IntegrityError:
-            # Drop the failed pending row so the later commit cannot retry it.
-            db.expunge(hold)
-            existing = db.scalar(
-                select(BudgetHold).where(BudgetHold.request_id == request_id)
-            )
-            if existing is None:
-                raise
-            logger.info("holds: adopted raced reserve request_id=%s", request_id)
-            return existing
-        db.commit()
-        db.refresh(hold)
-        return hold
-    db.add(hold)
-    db.commit()
+    hold = _get_hold(db, result.hold_id) if result.hold_id is not None else None
+    if hold is None:
+        raise ValidationError("hold could not be reserved")
     db.refresh(hold)
     return hold
 
@@ -114,22 +88,36 @@ def acquire(
     ttl_seconds: int = DEFAULT_HOLD_TTL_SECONDS,
     run_id: uuid.UUID | None = None,
 ) -> BudgetHold:
-    """Agent/tool spend entry: gate through `enforce_chat_policy`, then mirror.
+    """Agent/tool spend entry through canonical reserve (caps enforced there)."""
+    from tollms.services import accounting
 
-    The enforcement order (owner -> enabled/expired -> IP -> allow-list ->
-    spend -> pool caps -> limits) is the shared gate's, not a parallel one.
-    """
-    from tollms.services.gateway import key_policy
+    del client_ip, org_cap
+    rid = request_id or f"legacy-acquire:{uuid.uuid4().hex}"
+    result = accounting.reserve(
+        db,
+        request_id=rid,
+        source="agent_step",
+        user_id=getattr(ctx, "user_id", None),
+        organization_id=getattr(ctx, "org_id", None),
+        api_key_id=getattr(ctx, "key_id", None),
+        provider_id=getattr(provider, "id", None),
+        model_id=getattr(model, "id", None),
+        legacy_scope_type=scope_type if not getattr(ctx, "key_id", None) else None,
+        legacy_scope_id=scope_id if not getattr(ctx, "key_id", None) else None,
+        run_id=run_id,
+        estimated_tokens=estimated_tokens,
+        estimated_cost=estimated_cost,
+        ttl_seconds=ttl_seconds,
+        provider_label=getattr(getattr(provider, "provider_type", None), "value", None),
+        model_label=getattr(model, "model_id", None),
+    )
+    hold = _get_hold(db, result.hold_id) if result.hold_id is not None else None
+    if hold is None:
+        from tollms.core.exceptions import ValidationError
 
-    key_policy.enforce_chat_policy(
-        db, ctx, provider, model, estimated_tokens, estimated_cost,
-        request_id, client_ip, org_cap,
-    )
-    return create_hold(
-        db, scope_type=scope_type, scope_id=scope_id, amount_usd=estimated_cost,
-        api_key_id=ctx.key_id, run_id=run_id, ttl_seconds=ttl_seconds,
-        request_id=request_id,
-    )
+        raise ValidationError("hold could not be reserved")
+    db.refresh(hold)
+    return hold
 
 
 def settle_hold(
@@ -144,46 +132,29 @@ def settle_hold(
     request_id: str | None = None,
     org_cap: Decimal | None = None,
 ) -> BudgetHold | None:
-    """Flip held -> settled, reconciling the Valkey delta (existing path).
+    """Legacy settled transition via canonical ``finalize`` (no Valkey reconcile)."""
+    from tollms.services import accounting
 
-    With `ctx` the reservation swaps to actuals via `reconcile_chat_usage`;
-    with `ctx=None` Valkey is untouched (TTL-heal) and only the row flips.
-    The `hold.settled` outbox row stages in this same transaction (single
-    commit) whenever `request_id` is set; callers without one keep their
-    own best-effort append.
-    """
-    hold = db.get(BudgetHold, hold_id)
-    if hold is None or hold.status != "held":
+    del ctx, org_cap
+    hold = _get_hold(db, hold_id)
+    if hold is None:
+        return None
+    if hold.status != "held":
         return hold
-    if ctx is not None:
-        from tollms.services.gateway import key_policy
-
-        key_policy.reconcile_chat_usage(
-            ctx, provider_id=provider_id, model_id=model_id, tokens=tokens,
-            cost=actual_cost, request_id=request_id, org_cap=org_cap,
-        )
-    hold.status = "settled"
-    if request_id is not None:
-        from tollms.services.outbox.append import append_event
-
-        append_event(
-            db,
-            aggregate="hold",
-            aggregate_id=str(hold.id),
-            type="hold.settled",
-            payload={
-                "hold_id": str(hold.id),
-                "scope_type": hold.scope_type,
-                "scope_id": str(hold.scope_id),
-                "amount_micros": hold.amount_micros,
-                "status": "settled",
-                "request_id": request_id,
-                "tokens": tokens,
-                "actual_cost_usd": str(actual_cost),
-            },
-            request_id=request_id,
-        )
-    db.commit()
+    rid = request_id or hold.request_id or f"legacy-settle:{hold.id}"
+    accounting.finalize(
+        db,
+        request_id=rid,
+        hold_id=hold.id,
+        source=hold.source,
+        status="success",
+        provider_id=provider_id if provider_id is not None else hold.provider_id,
+        model_id=model_id if model_id is not None else hold.model_id,
+        total_tokens=tokens,
+        total_cost=actual_cost,
+        allow_request_id_mismatch=True,
+        event_request_id=request_id,
+    )
     db.refresh(hold)
     return hold
 
@@ -199,67 +170,35 @@ def refund_hold(
     org_cap: Decimal | None = None,
     reason: str | None = None,
 ) -> BudgetHold | None:
-    """Flip held -> refunded, releasing the Valkey reservation (existing path).
+    """Legacy refunded transition via canonical ``refund`` (no Valkey reconcile)."""
+    from tollms.services import accounting
 
-    With `ctx` the reservation releases (0/0) via `reconcile_chat_usage`;
-    with `ctx=None` Valkey is untouched (TTL-heal) and only the row flips.
-    The `hold.refunded` outbox row stages in this same transaction (single
-    commit) whenever `request_id` is set; callers without one keep their
-    own best-effort append.
-    """
-    hold = db.get(BudgetHold, hold_id)
-    if hold is None or hold.status != "held":
+    del ctx, provider_id, model_id, org_cap
+    hold = _get_hold(db, hold_id)
+    if hold is None:
+        return None
+    if hold.status != "held":
         return hold
-    if ctx is not None:
-        from tollms.services.gateway import key_policy
-
-        key_policy.reconcile_chat_usage(
-            ctx, provider_id=provider_id, model_id=model_id, tokens=0,
-            cost=Decimal("0"), request_id=request_id, org_cap=org_cap,
-        )
-    hold.status = "refunded"
-    if request_id is not None:
-        from tollms.services.outbox.append import append_event
-
-        payload: dict = {
-            "hold_id": str(hold.id),
-            "scope_type": hold.scope_type,
-            "scope_id": str(hold.scope_id),
-            "amount_micros": hold.amount_micros,
-            "status": "refunded",
-            "request_id": request_id,
-        }
-        if reason is not None:
-            payload["reason"] = reason
-        append_event(
-            db,
-            aggregate="hold",
-            aggregate_id=str(hold.id),
-            type="hold.refunded",
-            payload=payload,
-            request_id=request_id,
-        )
-    db.commit()
+    rid = request_id or hold.request_id or f"legacy-refund:{hold.id}"
+    accounting.refund(
+        db,
+        request_id=rid,
+        hold_id=hold.id,
+        reason=reason or "cancel",
+        source=hold.source,
+        allow_request_id_mismatch=True,
+        event_request_id=request_id,
+    )
     db.refresh(hold)
     return hold
 
 
-#: Terminal hold rows older than this are hard-purged by the retention
-#: sweep (audit ledgers — usage aggregates, prompt logs — carry the history).
 HOLD_TERMINAL_RETENTION_DAYS = 90
 
 
 def purge_terminal(db: Session, *, older_than_days: int = HOLD_TERMINAL_RETENTION_DAYS,
                    now: datetime | None = None) -> int:
-    """Hard-purge terminal holds (settled/refunded/expired) past retention.
-
-    Open (held) rows are never touched; the reconciler owns those. Idempotent
-    (deleted rows stay deleted), fail-open 0 on error.
-    """
-    from datetime import timedelta
-
-    from sqlalchemy import delete
-
+    """Hard-purge terminal holds past retention (open rows untouched)."""
     moment = now or datetime.now(timezone.utc)
     cutoff = moment - timedelta(days=max(1, older_than_days))
     try:
@@ -281,23 +220,7 @@ def purge_terminal(db: Session, *, older_than_days: int = HOLD_TERMINAL_RETENTIO
 
 
 def reconcile_expired(db: Session, *, now: datetime | None = None) -> int:
-    """Close orphan holds: stale `held` -> `expired`. Returns rows closed.
+    """Row-locked held -> expired sweep through canonical accounting.expire."""
+    from tollms.services import accounting
 
-    No Valkey touch by design (no request context here): outstanding
-    reservations heal when their Valkey keys expire, so this sweep only
-    retires the durable mirror rows.
-    """
-    moment = now or datetime.now(timezone.utc)
-    stale = list(
-        db.scalars(
-            select(BudgetHold).where(
-                BudgetHold.status == "held", BudgetHold.expires_at < moment
-            )
-        )
-    )
-    for hold in stale:
-        hold.status = "expired"
-    if stale:
-        db.commit()
-        logger.info("budgets: reconciler expired %d stale holds", len(stale))
-    return len(stale)
+    return accounting.expire(db, now=now).expired

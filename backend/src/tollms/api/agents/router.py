@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.orm import Session
 
 from tollms.api.agents import service
+from tollms.api import rate_limits
 from tollms.api.agents.schemas import (
     AccessEventRead,
     AgentIn,
@@ -38,6 +39,7 @@ secrets_router = APIRouter(prefix="/api/v1/secrets", tags=["secrets"])
 def create_agent(
     data: AgentIn, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.mutation("agents:create")),
 ) -> AgentRead:
     return AgentRead(**service.create_agent(db, data, user.id))
 
@@ -70,6 +72,7 @@ def patch_agent(
     agent_id: uuid.UUID, data: AgentPatch,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.mutation("agents:update")),
 ) -> AgentRead:
     return AgentRead(**service.patch_agent(db, agent_id, data, user.id))
 
@@ -78,6 +81,7 @@ def patch_agent(
 def delete_agent(
     agent_id: uuid.UUID, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("agents:delete")),
 ) -> None:
     service.delete_agent(db, agent_id, user.id)
 
@@ -90,6 +94,7 @@ def create_version(
     agent_id: uuid.UUID, data: VersionIn,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.mutation("agents:version-create")),
 ) -> VersionRead:
     return VersionRead(**service.create_version(db, agent_id, data, user.id))
 
@@ -124,6 +129,7 @@ def publish_version(
     agent_id: uuid.UUID, data: PublishIn,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("agents:publish")),
 ) -> AgentRead:
     return AgentRead(**service.publish_version(
         db, agent_id, data.version_no, user.id))
@@ -134,6 +140,7 @@ def rollback_version(
     agent_id: uuid.UUID, data: PublishIn,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("agents:publish")),
 ) -> AgentRead:
     return AgentRead(**service.rollback_version(
         db, agent_id, data.version_no, user.id))
@@ -144,6 +151,7 @@ def archive_version(
     agent_id: uuid.UUID, data: ArchiveIn,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("agents:publish")),
 ) -> VersionRead:
     return VersionRead(**service.archive_version(
         db, agent_id, data.version_no, user.id))
@@ -156,6 +164,7 @@ def create_grant(
     agent_id: uuid.UUID, data: GrantIn,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("agents:grant")),
 ) -> GrantRead:
     return GrantRead(**service.create_grant(db, agent_id, data, user.id))
 
@@ -174,6 +183,7 @@ def delete_grant(
     agent_id: uuid.UUID, grant_id: uuid.UUID,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("agents:grant")),
 ) -> None:
     service.delete_grant(db, agent_id, grant_id, user.id)
 
@@ -224,6 +234,7 @@ def list_steps(
 def create_secret(
     data: SecretIn, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("secrets:create")),
 ) -> SecretRead:
     return SecretRead(**service.create_secret(db, data, user.id))
 
@@ -256,6 +267,7 @@ def patch_secret(
     secret_id: uuid.UUID, data: SecretPatch,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.mutation("secrets:update")),
 ) -> SecretRead:
     return SecretRead(**service.patch_secret(db, secret_id, data, user.id))
 
@@ -264,6 +276,7 @@ def patch_secret(
 def delete_secret(
     secret_id: uuid.UUID, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("secrets:delete")),
 ) -> None:
     service.delete_secret(db, secret_id, user.id)
 
@@ -273,6 +286,7 @@ def rotate_secret(
     secret_id: uuid.UUID, data: RotateIn,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("secrets:rotate")),
 ) -> SecretRead:
     return SecretRead(**service.rotate_secret(db, secret_id, data, user.id))
 

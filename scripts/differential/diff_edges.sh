@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# RW-17 local differential harness: Python edge vs Rust shadow edge.
+# RW-17 local differential harness: Python platform-workspace vs Rust edge.
 #
 # Read-only by construction: GET only, localhost only, no auth, no traffic
 # switching. Compares HTTP codes + `status` words per endpoint, except
@@ -7,11 +7,11 @@
 # differ by design): py is migration-gated, rs is probe-based.
 #
 # Usage: ./scripts/differential/diff_edges.sh [--py URL] [--rs URL]
-#   defaults: --py http://127.0.0.1:8103 --rs http://127.0.0.1:8101
+#   defaults: --py http://127.0.0.1:8000 --rs http://127.0.0.1:8101
 # Exit: 0 iff every endpoint PASSes, 1 otherwise.
 set -u
 
-PY="http://127.0.0.1:8103"
+PY="http://127.0.0.1:8000"
 RS="http://127.0.0.1:8101"
 ENDPOINTS="/health /health/ready /health/cache"
 

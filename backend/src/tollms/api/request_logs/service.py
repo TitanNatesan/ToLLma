@@ -11,9 +11,9 @@ from tollms.api.request_logs.schemas import (
     RequestLogRead,
     RequestLogSummary,
 )
+from tollms.models.accounting import UsageLedger
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
-from tollms.models.request_log import RequestLog
 from tollms.services import request_logs as engine
 
 
@@ -36,23 +36,23 @@ def list_logs(
     offset = min(max(offset, 0), 5000)
     limit = min(max(limit, 1), 200)
     filters = [
-        RequestLog.user_id == user_id if user_id is not None else RequestLog.user_id.is_(None)
+        UsageLedger.user_id == user_id if user_id is not None else UsageLedger.user_id.is_(None)
     ]
     if conversation_id is not None:
-        filters.append(RequestLog.conversation_id == conversation_id)
+        filters.append(UsageLedger.conversation_id == conversation_id)
     if status is not None:
-        filters.append(RequestLog.status == status)
+        filters.append(UsageLedger.status == status)
     if error_code is not None:
-        filters.append(RequestLog.error_code == error_code)
+        filters.append(UsageLedger.error_code == error_code)
     if regenerations_only:
-        filters.append(RequestLog.is_regeneration.is_(True))
+        filters.append(UsageLedger.is_regeneration.is_(True))
 
-    total = db.execute(select(func.count(RequestLog.id)).where(*filters)).scalar_one()
+    total = db.execute(select(func.count(UsageLedger.id)).where(*filters)).scalar_one()
     rows = list(
         db.execute(
-            select(RequestLog)
+            select(UsageLedger)
             .where(*filters)
-            .order_by(RequestLog.created_at.desc())
+            .order_by(UsageLedger.created_at.desc())
             .limit(limit)
             .offset(offset)
         ).scalars()
@@ -81,9 +81,9 @@ def list_logs(
                 conversation_id=row.conversation_id,
                 message_id=row.message_id,
                 provider_id=row.provider_id,
-                provider_name=provider_names.get(row.provider_id),
+                provider_name=provider_names.get(row.provider_id) or row.provider_label,
                 model_id=row.model_id,
-                model_name=model_names.get(row.model_id),
+                model_name=model_names.get(row.model_id) or row.model_label,
                 request_started_at=row.request_started_at,
                 request_completed_at=row.request_completed_at,
                 latency_ms=row.latency_ms,
@@ -108,11 +108,11 @@ def summary(db: Session, user_id: uuid.UUID | None, start, end) -> RequestLogSum
     totals = engine.totals(db, user_id, start, end)
     by_provider = engine.by_provider(db, user_id, start, end)
     regenerations = db.execute(
-        select(func.count(RequestLog.id)).where(
-            RequestLog.created_at >= start,
-            RequestLog.created_at < end,
-            RequestLog.is_regeneration.is_(True),
-            RequestLog.user_id == user_id if user_id is not None else RequestLog.user_id.is_(None),
+        select(func.count(UsageLedger.id)).where(
+            UsageLedger.created_at >= start,
+            UsageLedger.created_at < end,
+            UsageLedger.is_regeneration.is_(True),
+            UsageLedger.user_id == user_id if user_id is not None else UsageLedger.user_id.is_(None),
         )
     ).scalar_one()
     return RequestLogSummary(

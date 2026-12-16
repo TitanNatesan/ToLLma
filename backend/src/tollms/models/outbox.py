@@ -1,15 +1,14 @@
-"""Transactional outbox (S1-06): exactly-once ledger-append + Valkey Streams relay.
+"""Transactional outbox (S1-06): durable same-tx event append table.
 
-Every ledger append stages an event row in the OWNER's transaction; a relay
-worker publishes unpublished rows to the ``tollma:events`` Valkey Stream and
-marks them published. Consumers are at-least-once + idempotent on
-``(request_id, event_id)`` (``event_id`` == row id).
-
-Money events (``usage.recorded``, ``hold.settled``, ``hold.refunded``) carry a
+Every canonical accounting mutation stages its event row in the owner's
+transaction; ``outbox_events`` in PostgreSQL is the durable audit/idempotency
+record (the Valkey stream relay is retired and there is no consumer). Money
+events (``usage.recorded``, ``hold.settled``, ``hold.refunded``) carry a
 partial unique key on ``(request_id, type)`` — a double-append with the same
 ``request_id`` adopts the existing row instead of inserting a second one.
-``ledger.persisted`` rows are informational (one per owner commit) and are not
-unique-constrained; the ledger rows themselves dedupe via their adopt rules.
+``ledger.persisted`` rows are informational (one per owner commit) and are
+not unique-constrained. The daily retention sweep hard-purges rows older than
+``services.outbox.append.OUTBOX_RETENTION_DAYS`` (180 days).
 """
 
 from __future__ import annotations
@@ -38,7 +37,7 @@ EVENT_TYPES = (
 
 
 class OutboxEvent(TimestampedModel):
-    """One staged domain event. Published exactly once by the relay."""
+    """One staged durable domain event (append-only PG outbox)."""
 
     __tablename__ = "outbox_events"
     __table_args__ = (
@@ -53,7 +52,7 @@ class OutboxEvent(TimestampedModel):
                 "('usage.recorded', 'hold.settled', 'hold.refunded')"
             ),
         ),
-        # Relay poll: unpublished rows in causal order.
+        # Causal-order lookup index retained for reader/audit consumers.
         Index("ix_outbox_events_unpublished", "published_at", "occurred_at"),
         Index("ix_outbox_events_aggregate", "aggregate", "aggregate_id"),
     )

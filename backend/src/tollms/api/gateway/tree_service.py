@@ -1,4 +1,7 @@
-"""Gateway tree/regeneration: sibling insert + spawn + adopt.
+"""In-app tree/regeneration: sibling insert + spawn + adopt (platform-workspace).
+
+Ownership: platform-workspace owns session/app chat, in-app streaming,
+media/attachments, and pickers; the Rust gateway owns public LLM ingress.
 
 Split out of tollms.api.gateway.service (PY-02 split 5: GW-TREE).
 _nearest_user_ancestor, _build_chat_adapter, _estimate_and_gate,
@@ -48,7 +51,9 @@ from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
 from tollms.services import generation as generation_engine
 from tollms.services.adapters.base import BaseProviderAdapter, ChatMessage
-from tollms.services.adapters.factory import build_adapter
+from tollms.services.adapters.factory import adapter_context, build_adapter
+from tollms.services.adapters.unified import UnifiedRequest
+from tollms.services.clients import provider_runtime as provider_runtime_client
 from tollms.services.generation import GenerationSpec
 from tollms.services.generation.runs import make_generation_run
 from tollms.services.provider_credentials import decrypted_credentials
@@ -92,14 +97,17 @@ def _build_chat_adapter(
 ) -> BaseProviderAdapter:
     """Provider adapter for a chat turn; media generations wrap it later.
 
-    SEAM: adapter construction stays in-process here. When provider-runtime
-    HTTP-cut is armed, execution goes through services/clients/provider_runtime
-    (POST /internal/v1/invoke with a broker-minted credential_ref) instead of
-    this locally built adapter; see that client's same-process fallback.
+    Offline/test hook builds the local adapter (module-level ``build_adapter``
+    patch seam); production returns a credential-free descriptor and execution
+    rides the canonical provider-runtime client.
     """
-    credentials = decrypted_credentials(provider)
-    adapter = build_adapter(provider, model, credentials, transport)
-    adapter.reasoning_level = _adapter_reasoning_level(provider, model, reasoning_level)
+    level = _adapter_reasoning_level(provider, model, reasoning_level)
+    if provider_runtime_client.offline():
+        credentials = decrypted_credentials(provider)
+        adapter = build_adapter(provider, model, credentials, transport)
+    else:
+        adapter = adapter_context(provider, model, model.primary_endpoint or "chat_completions")
+    adapter.reasoning_level = level
     adapter.max_output_tokens = model.max_output_tokens
     adapter.image_output = bool(model.supports_image_generation)
     return adapter
@@ -170,7 +178,20 @@ async def _spawn_sibling_assistant(
     double-regenerate settles on exactly one new sibling. The loser's
     reservation is refunded (nothing was created under it).
     """
-    adapter.prompt_cache = caching_for_model(db, provider, model, conv_id)
+    prompt_cache = caching_for_model(db, provider, model, conv_id)
+    adapter.prompt_cache = prompt_cache
+    metadata = provider_runtime_client.model_metadata(model)
+    cache_payload = provider_runtime_client.caching_payload(prompt_cache)
+    unified = UnifiedRequest(
+        endpoint=model.primary_endpoint or "chat_completions",
+        model_identifier=f"{provider.provider_type.value.lower()}/{model.model_id}",
+        messages=list(history),
+        stream=True,
+        reasoning_level=getattr(adapter, "reasoning_level", None),
+        provider_type=provider.provider_type.value,
+        model_metadata=metadata,
+        prompt_cache=cache_payload,
+    )
     started_at = datetime.now(timezone.utc)
     try:
         # Threading guard first (cross-thread/cross-loop single-flight; the
@@ -180,7 +201,7 @@ async def _spawn_sibling_assistant(
             async with generation_engine.manager.conv_lock(conv_id):
                 live = _live_generation_row(db, conv_id, user_id)
                 if live is not None:
-                    _release_chat_reservation(ctx, provider, model, request_id, org_cap)
+                    _release_chat_reservation(ctx, provider, model, request_id, org_cap, db=db)
                     logger.info(
                         "regeneration adopted in-flight run: %s conv=%s", live.id, conv_id,
                     )
@@ -209,14 +230,14 @@ async def _spawn_sibling_assistant(
     except ConflictError:
         # Gate already reserved but no generation proceeds — refund so the
         # 409 leaves no phantom spend (fail-closed direction, not a bypass).
-        _release_chat_reservation(ctx, provider, model, request_id, org_cap)
+        _release_chat_reservation(ctx, provider, model, request_id, org_cap, db=db)
         raise
     except IntegrityError:
         # Lost an in-flight race (cross-process, or a sibling-version clash
         # under the same parent): a live generation now exists — adopt it
         # rather than duplicating or 409ing (sibling versions stay gapless).
         db.rollback()
-        _release_chat_reservation(ctx, provider, model, request_id, org_cap)
+        _release_chat_reservation(ctx, provider, model, request_id, org_cap, db=db)
         live = _live_generation_row(db, conv_id, user_id)
         if live is not None:
             logger.info(
@@ -228,7 +249,7 @@ async def _spawn_sibling_assistant(
     except Exception:
         # Any other post-gate failure before spawn: refund the reservation.
         db.rollback()
-        _release_chat_reservation(ctx, provider, model, request_id, org_cap)
+        _release_chat_reservation(ctx, provider, model, request_id, org_cap, db=db)
         raise
 
     spec = GenerationSpec(
@@ -238,6 +259,7 @@ async def _spawn_sibling_assistant(
         adapter=adapter,
         history=history,
         history_text=history_text,
+        unified=unified,
         provider_type=provider.provider_type.value,
         model_label=model.model_id,
         provider_name=provider.name,
@@ -282,6 +304,7 @@ async def _spawn_sibling_assistant(
             options=regen_options,
             cost_estimate=regen_cost,
             session_factory=session_factory or generation_engine.manager.session_factory(),
+            provider=provider,
         )
         spec.media_cost = regen_cost.estimated_cost
         spec.media_cost_source = regen_cost.source

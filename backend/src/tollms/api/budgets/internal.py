@@ -1,15 +1,8 @@
-"""platform internal seam: spend snapshot + budget holds for gateway (same-process).
+"""platform internal seam: legacy budget/spend endpoints as compatibility shims.
 
-Contracts: INTER_SERVICE_CONTRACTS §11 (BudgetReservation / Settlement /
-Refund via `services.budgets.holds`; spend = ledger actuals in-window + OPEN
-holds only; settled rows audit-only). No new logic: every endpoint delegates
-to the existing holds/pools functions with `ctx=None` (Valkey untouched,
-TTL-heal), which is the documented seam for context-free callers.
-
-# SEAM: same-process callers only. Policy gating (`enforce_chat_policy`
-ordering owner->enabled/expired->IP->allow-list->spend->pools->Valkey) stays
-gateway-side before POSTing reserve; the HTTP cut (S1-06+) adds
-X-Service-Name/Version caller checks per §3.
+All routes delegate to the canonical accounting service
+(``services.accounting``): reserve/finalize/refund/snapshot. Legacy wire
+shapes are preserved for existing callers until the Rust gateway cutover.
 """
 
 from __future__ import annotations
@@ -18,18 +11,17 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tollms.api.internal_auth import require_internal_auth
+from tollms.api.internal_auth import normalize_request_id, require_gateway_service
 from tollms.core.deps import get_db
 from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.models.budgets import SCOPES, BudgetHold
-from tollms.services.budgets import holds as hold_service
+from tollms.services import accounting as accounting_service
 from tollms.services.budgets import pools as pool_service
-from tollms.services.outbox import append as _outbox
 
 internal_router = APIRouter(prefix="/internal/v1", tags=["internal"])
 
@@ -76,17 +68,6 @@ class PoolCheckIn(BaseModel):
 
 
 class PoolCheckOut(BaseModel):
-    """Pool gate verdict for one request.
-
-    Polarity: FAIL-OPEN, matching the live gateway gate
-    (``key_policy.enforce_chat_policy`` -> ``_deny_over_pools`` -> ``check_pools``):
-    an unreadable pool position reports ``breached=False`` because the Valkey
-    rate/spend limits remain the live gate downstream. ``check_pools_closed``
-    (fail-closed) is reserved for NEW session-billed paths, not this one.
-    ``reason`` is ``pool_limit_exceeded:<scope_type>`` on a breach and
-    ``pool_id`` is the breached pool.
-    """
-
     breached: bool
     reason: str | None = None
     pool_id: uuid.UUID | None = None
@@ -112,27 +93,47 @@ def _hold_out(hold: BudgetHold) -> BudgetHoldOut:
     )
 
 
+def _fetch_hold(db: Session, hold_id: uuid.UUID | None) -> BudgetHold:
+    if hold_id is None:
+        raise NotFoundError("hold not found")
+    hold = db.get(BudgetHold, hold_id)
+    if hold is None:
+        raise NotFoundError(f"hold {hold_id} not found")
+    db.refresh(hold)
+    return hold
+
+
 @internal_router.get("/spend-snapshot", response_model=SpendSnapshotOut)
 def read_spend_snapshot(
-    _: None = Depends(require_internal_auth),
+    _: None = Depends(require_gateway_service),
     scope_type: str = Query(),
     scope_id: uuid.UUID = Query(),
+    since: datetime | None = Query(default=None),
+    until: datetime | None = Query(default=None),
+    include_holds: bool = Query(default=True),
     db: Session = Depends(get_db),
+    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> SpendSnapshotOut:
-    """Dual-ledger SUM + OPEN holds for one scope, fail-open 0 (§11)."""
+    """Canonical usage_ledger (+ open holds) snapshot; fail-closed (no 0 fallback)."""
+    if x_request_id is not None:
+        normalize_request_id(x_request_id, required=True)
     if scope_type not in SCOPES:
         raise ValidationError(f"unknown scope_type: {scope_type!r}")
-    ledger_micros, holds_micros = pool_service.spend_snapshot_micros(
-        db, scope_type=scope_type, scope_id=scope_id
+    result = accounting_service.snapshot(
+        db,
+        scope_type=scope_type,
+        scope_id=scope_id,
+        since=since,
+        until=until,
+        include_holds=include_holds,
     )
-    total = ledger_micros + holds_micros
     return SpendSnapshotOut(
         scope_type=scope_type,
         scope_id=scope_id,
-        spent_micros=total,
-        spent_usd=str(Decimal(total) / _MICROS_PER_USD),
-        ledger_micros=ledger_micros,
-        open_holds_micros=holds_micros,
+        spent_micros=result.spent_micros,
+        spent_usd=result.spent_usd,
+        ledger_micros=result.ledger_micros,
+        open_holds_micros=result.open_holds_micros,
     )
 
 
@@ -140,88 +141,77 @@ def read_spend_snapshot(
 def reserve_budget(
     body: BudgetReservationIn,
     db: Session = Depends(get_db),
-    _: None = Depends(require_internal_auth),
+    _: None = Depends(require_gateway_service),
+    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> BudgetHoldOut:
-    """Insert a `held` reservation mirror (`create_hold`: 422 on bad scope/amount).
+    """Compatibility shim over canonical ``reserve`` (caps enforced).
 
-    Idempotent on `request_id`: a retried reserve adopts the existing hold
-    row (same `request_id` never mints a second held row).
+    Legacy reserve adopted an existing hold with the same request_id even if
+    the retry payload differed; preserve that adopt semantics here while the
+    canonical endpoint keeps strict payload-conflict semantics.
     """
-    hold = hold_service.create_hold(
+    header_rid = (normalize_request_id(x_request_id, required=True)
+                  if x_request_id is not None else None)
+    body_rid = normalize_request_id(body.request_id, required=True)
+    if header_rid is not None and body_rid != header_rid:
+        raise ValidationError("request_id must match X-Request-ID")
+    existing = db.scalar(select(BudgetHold).where(BudgetHold.request_id == body_rid))
+    if existing is not None:
+        return _hold_out(existing)
+    result = accounting_service.reserve(
         db,
-        scope_type=body.scope_type,
-        scope_id=body.scope_id,
-        amount_usd=Decimal(body.amount_micros) / _MICROS_PER_USD,
+        request_id=body.request_id,
+        source="legacy_budget_reserve",
+        legacy_scope_type=body.scope_type,
+        legacy_scope_id=body.scope_id,
         api_key_id=body.api_key_id,
         run_id=body.run_id,
+        estimated_micros=body.amount_micros,
         ttl_seconds=body.ttl_seconds,
-        request_id=body.request_id,
     )
-    return _hold_out(hold)
-
-
-def _locked_hold(db: Session, hold_id: uuid.UUID) -> BudgetHold | None:
-    """Row-lock the hold: concurrent duplicates serialize here, then the
-    state-machine guard below (only held -> settled/refunded) makes the
-    replay return the current row instead of double-moving."""
-    return db.scalar(
-        select(BudgetHold).where(BudgetHold.id == hold_id).with_for_update()
-    )
-
-
-def _hold_payload(hold: BudgetHold, request_id: str, extra: dict | None = None) -> dict:
-    payload: dict = {
-        "hold_id": str(hold.id),
-        "scope_type": hold.scope_type,
-        "scope_id": str(hold.scope_id),
-        "amount_micros": hold.amount_micros,
-        "status": hold.status,
-        "request_id": request_id,
-    }
-    if extra:
-        payload.update(extra)
-    return payload
+    return _hold_out(_fetch_hold(db, result.hold_id))
 
 
 @internal_router.post("/budget-settle", response_model=BudgetHoldOut)
 def settle_budget(
     body: BudgetSettlementIn,
     db: Session = Depends(get_db),
-    _: None = Depends(require_internal_auth),
+    _: None = Depends(require_gateway_service),
+    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> BudgetHoldOut:
-    """held -> settled (row guard `status == 'held'`; replay returns current row)."""
+    """Compatibility shim over canonical ``finalize`` (ledger + hold)."""
+    header_rid = (normalize_request_id(x_request_id, required=True)
+                  if x_request_id is not None else None)
+    body_rid = normalize_request_id(body.request_id, required=True)
+    if header_rid is not None and body_rid != header_rid:
+        raise ValidationError("request_id must match X-Request-ID")
     try:
         actual_cost = Decimal(body.actual_cost_usd)
     except Exception:
         raise ValidationError("actual_cost_usd must be a decimal string") from None
     if actual_cost < 0:
         raise ValidationError("actual_cost_usd must be >= 0")
-    hold = _locked_hold(db, body.hold_id)
-    if hold is None:
+    existing_hold = db.get(BudgetHold, body.hold_id)
+    if existing_hold is None:
         raise NotFoundError(f"hold {body.hold_id} not found")
-    if hold.status != "held":
-        # Replay or cross-transition (e.g. refund-after-settle): return the
-        # current row, never double-move, never emit a second event.
-        return _hold_out(hold)
-    hold = hold_service.settle_hold(
-        db, body.hold_id, tokens=body.tokens,
-        actual_cost=actual_cost, request_id=body.request_id,
+    if existing_hold.status != "held":
+        return _hold_out(existing_hold)
+    result = accounting_service.finalize(
+        db,
+        request_id=body_rid,
+        hold_id=body.hold_id,
+        status="success",
+        total_tokens=body.tokens,
+        total_cost=actual_cost,
+        allow_request_id_mismatch=True,
+        event_request_id=body_rid,
     )
-    if hold is None:  # pragma: no cover - locked above, cannot vanish
+    hold = db.get(BudgetHold, body.hold_id)
+    if hold is None:
+        # Hold existed for finalize but vanished; use ledger-only result.
         raise NotFoundError(f"hold {body.hold_id} not found")
-    # Fallback only: the `hold.settled` row already staged in the settle_hold
-    # commit above (single transaction). This adopts that row (same
-    # (request_id, type)) and emits only when the primary was skipped.
-    # Emitted only on transition.
-    _outbox.append_best_effort(db, [{
-        "aggregate": "hold",
-        "aggregate_id": str(hold.id),
-        "type": "hold.settled",
-        "payload": _hold_payload(hold, body.request_id, {
-            "tokens": body.tokens, "actual_cost_usd": str(actual_cost),
-        }),
-        "request_id": body.request_id,
-    }])
+    db.refresh(hold)
+    del result
     return _hold_out(hold)
 
 
@@ -229,49 +219,41 @@ def settle_budget(
 def refund_budget(
     body: BudgetRefundIn,
     db: Session = Depends(get_db),
-    _: None = Depends(require_internal_auth),
+    _: None = Depends(require_gateway_service),
+    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> BudgetHoldOut:
-    """held -> refunded, 0/0 reservation release (row guard; replay is idempotent).
-
-    `reason` rides the `hold.refunded` outbox payload for gateway-side audit (the
-    hold row itself carries no reason column).
-    """
-    hold = _locked_hold(db, body.hold_id)
-    if hold is None:
+    """Compatibility shim over canonical zero-usage finalize/refund."""
+    header_rid = (normalize_request_id(x_request_id, required=True)
+                  if x_request_id is not None else None)
+    body_rid = normalize_request_id(body.request_id, required=True)
+    if header_rid is not None and body_rid != header_rid:
+        raise ValidationError("request_id must match X-Request-ID")
+    existing_hold = db.get(BudgetHold, body.hold_id)
+    if existing_hold is None:
         raise NotFoundError(f"hold {body.hold_id} not found")
-    if hold.status != "held":
-        # Replay or cross-transition (e.g. settle-after-refund): return the
-        # current row, never double-move, never emit a second event.
-        return _hold_out(hold)
-    hold = hold_service.refund_hold(
-        db, body.hold_id, request_id=body.request_id, reason=body.reason,
+    if existing_hold.status != "held":
+        return _hold_out(existing_hold)
+    accounting_service.refund(
+        db,
+        request_id=body_rid,
+        hold_id=body.hold_id,
+        reason=body.reason,
+        allow_request_id_mismatch=True,
+        event_request_id=body_rid,
     )
-    if hold is None:  # pragma: no cover - locked above, cannot vanish
-        raise NotFoundError(f"hold {body.hold_id} not found")
-    # Fallback only: the `hold.refunded` row already staged in the refund_hold
-    # commit above (single transaction). This adopts that row (same
-    # (request_id, type)) and emits only when the primary was skipped.
-    # Emitted only on transition.
-    _outbox.append_best_effort(db, [{
-        "aggregate": "hold",
-        "aggregate_id": str(hold.id),
-        "type": "hold.refunded",
-        "payload": _hold_payload(hold, body.request_id, {"reason": body.reason}),
-        "request_id": body.request_id,
-    }])
-    return _hold_out(hold)
+    return _hold_out(_fetch_hold(db, body.hold_id))
 
 
 @internal_router.post("/pool-check", response_model=PoolCheckOut)
 def check_pool(
     body: PoolCheckIn,
     db: Session = Depends(get_db),
-    _: None = Depends(require_internal_auth),
+    _: None = Depends(require_gateway_service),
+    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> PoolCheckOut:
-    """Pool gate verdict for one request (delegates to the pools engine).
-
-    Breach appends one ``threshold_exceeded`` event (existing engine behavior).
-    """
+    """Pool verdict delegating to canonical pool sums (fail-closed read)."""
+    if x_request_id is not None:
+        normalize_request_id(x_request_id, required=True)
     hit = pool_service.check_pools_for_request(
         db,
         key_id=body.key_id,

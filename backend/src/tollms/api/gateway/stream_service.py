@@ -1,4 +1,7 @@
-"""Gateway stream lifecycle: setup, spawn, SSE drain, reattach, cancel, status.
+"""In-app stream lifecycle: setup, spawn, SSE drain, reattach, cancel, status.
+
+Ownership: platform-workspace owns session/app chat, in-app streaming,
+media/attachments, and pickers; the Rust gateway owns public LLM ingress.
 
 Split out of tollms.api.gateway.service (PY-02 split 2: GW-SETUP +
 GW-STREAM-LIFECYCLE). The single-commit/double-spawn guards and the
@@ -78,7 +81,9 @@ from tollms.services import generation as generation_engine
 from tollms.services.api_keys import keys as key_engine
 from tollms.services.gateway import attachments as attachment_engine
 from tollms.services.adapters.base import BaseProviderAdapter, ChatMessage
-from tollms.services.adapters.factory import build_adapter
+from tollms.services.adapters.factory import adapter_context, build_adapter
+from tollms.services.adapters.unified import UnifiedRequest
+from tollms.services.clients import provider_runtime as provider_runtime_client
 from tollms.services.generation import GenerationSpec
 from tollms.services.generation.runs import make_generation_run
 from tollms.services.cost_estimator import CostEstimate
@@ -120,6 +125,7 @@ class _Setup:
     request_id: str | None = None
     key_ctx: key_engine.KeyContext | None = None
     key_org_cap: Decimal | None = None
+    unified: UnifiedRequest | None = None
 
 
 async def _setup_generation(
@@ -142,16 +148,25 @@ async def _setup_generation(
     # Ownership check for a pre-existing conversation (no rows touched).
     if data.conversation_id is not None:
         get_conversation(db, data.conversation_id, user_id)
-    # SEAM: adapter construction stays in-process here. When provider-runtime
-    # HTTP-cut is armed, execution goes through services/clients/provider_runtime
-    # (POST /internal/v1/invoke with a broker-minted credential_ref) instead of
-    # this locally built adapter; see that client's same-process fallback.
-    credentials = decrypted_credentials(provider)
-    adapter = build_adapter(provider, model, credentials, transport)
-    adapter.reasoning_level = _adapter_reasoning_level(provider, model, data.reasoning_level)
-    adapter.max_output_tokens = model.max_output_tokens
-    adapter.image_output = bool(model.supports_image_generation)
-    transcriber = _transcriber(provider, credentials)
+    # Offline/test hook builds the local adapter; production rides the
+    # canonical provider-runtime client (HTTP with a broker credential_ref).
+    offline = provider_runtime_client.offline()
+    credentials = decrypted_credentials(provider) if offline else None
+    if offline:
+        adapter = build_adapter(provider, model, credentials, transport)
+        adapter.reasoning_level = _adapter_reasoning_level(provider, model, data.reasoning_level)
+        adapter.max_output_tokens = model.max_output_tokens
+        adapter.image_output = bool(model.supports_image_generation)
+        call_context = adapter
+    else:
+        adapter = None
+        call_context = adapter_context(provider, model, model.primary_endpoint or "chat_completions")
+        call_context.reasoning_level = _adapter_reasoning_level(provider, model, data.reasoning_level)
+        call_context.max_output_tokens = model.max_output_tokens
+        call_context.image_output = bool(model.supports_image_generation)
+    transcriber = _transcriber(
+        provider, credentials, adapter_factory=build_adapter, transport=transport,
+    )
     rows = attachment_service.get_many(db, data.attachment_ids, user_id)
     # History/reference lookups use the existing conversation only; a new
     # conversation has no history by construction. Stored history is assembled
@@ -257,14 +272,14 @@ async def _setup_generation(
         texts, media = [], []
     else:
         texts, media = await _assemble_attachments(
-            db, rows=rows, model=model, adapter=adapter,
+            db, rows=rows, model=model, adapter=call_context,
             transcriber=transcriber, transport=transport, strict=True,
         )
         content = "\n\n".join([data.message, *texts]) if (data.message or texts) else ""
         # Summary-aware context with inline auto-compact (see run_chat).
         ensured = await compaction_service.ensure_budget(
             db, conv_id=lookup_conv_id, user_id=user_id,
-            provider=provider, model=model, adapter=adapter,
+            provider=provider, model=model, adapter=call_context,
             system=data.system,
             pending=ChatMessage(role="user", content=content, media=media),
         )
@@ -289,9 +304,9 @@ async def _setup_generation(
     # Policy gate BEFORE row creation (raises 404-oracle/403/429 on deny).
     # Attachment content prep above is not provider I/O for the generation
     # itself; the expensive call and every row happen strictly after this.
-    request_id = data.client_key or (
-        str(data.conversation_id) if data.conversation_id is not None else uuid.uuid4().hex
-    )
+    # client_key retries keep their idempotent reservation id; unkeyed sends
+    # need a unique id per request/generation (never the conversation id).
+    request_id = data.client_key or uuid.uuid4().hex
     _audit_live_route(
         db, api_key_id=api_key.id if api_key is not None else None, user_id=user_id,
         provider_id=provider.id, model_id=model.id, request_id=request_id,
@@ -314,11 +329,27 @@ async def _setup_generation(
         conv_id = data.conversation_id
     # Prompt caching is planned once the conversation id is known (OpenAI uses
     # it as the cache key). Disabled plans leave the request body untouched.
-    adapter.prompt_cache = caching_for_model(db, provider, model, conv_id)
+    prompt_cache = caching_for_model(db, provider, model, conv_id)
+    call_context.prompt_cache = prompt_cache
+    metadata = provider_runtime_client.model_metadata(model)
+    cache_payload = provider_runtime_client.caching_payload(prompt_cache)
+    unified = None
+    if not media_endpoint:
+        unified = UnifiedRequest(
+            endpoint=model.primary_endpoint or "chat_completions",
+            model_identifier=f"{provider.provider_type.value.lower()}/{model.model_id}",
+            messages=list(history),
+            stream=True,
+            reasoning_level=getattr(call_context, "reasoning_level", None),
+            provider_type=provider.provider_type.value,
+            model_metadata=metadata,
+            prompt_cache=cache_payload,
+        )
     return _Setup(
-        conv_id=conv_id, provider=provider, model=model, adapter=adapter,
+        conv_id=conv_id, provider=provider, model=model, adapter=call_context,
         api_key_id=api_key.id if api_key is not None else None,
         rows=rows, history=history, history_text=history_text,
+        unified=unified,
         media_endpoint=media_endpoint, media_options=media_opts, media_cost=media_cost,
         media_operation=operation, media_prompt=final_prompt, media_count=count,
         media_ref_id=ref_id, media_ref_message_id=ref_message_id,
@@ -419,7 +450,7 @@ async def start_generation(
         # Gate already reserved but no generation proceeds — refund so the
         # 409 leaves no phantom spend (fail-closed direction, not a bypass).
         db.rollback()
-        _release_chat_reservation(setup.key_ctx, provider, model, setup.request_id, setup.key_org_cap)
+        _release_chat_reservation(setup.key_ctx, provider, model, setup.request_id, setup.key_org_cap, db=db)
         raise
     except IntegrityError:
         # Lost a same-key/in-flight race: adopt the winner, never duplicate.
@@ -430,7 +461,7 @@ async def start_generation(
             )
             if winner is None and find_assistant_by_client_key(db, user_id, data.client_key) is not None:
                 # Same (user, client_key) under another key: never adopt across keys.
-                _release_chat_reservation(setup.key_ctx, provider, model, setup.request_id, setup.key_org_cap)
+                _release_chat_reservation(setup.key_ctx, provider, model, setup.request_id, setup.key_org_cap, db=db)
                 raise ConflictError("client_key already used under a different API key")
             if winner is not None:
                 _require_same_fingerprint(winner, _client_fingerprint(data), data.client_key)
@@ -446,14 +477,14 @@ async def start_generation(
                     status=winner.status.value,
                 )
         if active_assistant_message(db, conv_id, user_id) is not None:
-            _release_chat_reservation(setup.key_ctx, provider, model, setup.request_id, setup.key_org_cap)
+            _release_chat_reservation(setup.key_ctx, provider, model, setup.request_id, setup.key_org_cap, db=db)
             raise ConflictError(f"conversation {conv_id} already has an active generation")
-        _release_chat_reservation(setup.key_ctx, provider, model, setup.request_id, setup.key_org_cap)
+        _release_chat_reservation(setup.key_ctx, provider, model, setup.request_id, setup.key_org_cap, db=db)
         raise
     except Exception:
         # Any other post-gate failure before spawn: refund the reservation.
         db.rollback()
-        _release_chat_reservation(setup.key_ctx, provider, model, setup.request_id, setup.key_org_cap)
+        _release_chat_reservation(setup.key_ctx, provider, model, setup.request_id, setup.key_org_cap, db=db)
         raise
     spec = GenerationSpec(
         generation_id=assistant.id,
@@ -462,6 +493,7 @@ async def start_generation(
         adapter=setup.adapter,
         history=setup.history,
         history_text=setup.history_text,
+        unified=setup.unified,
         provider_type=provider.provider_type.value,
         model_label=model.model_id,
         provider_name=provider.name,
@@ -501,6 +533,7 @@ async def start_generation(
             options=setup.media_options,
             cost_estimate=setup.media_cost,
             session_factory=session_factory or generation_engine.manager.session_factory(),
+            provider=provider,
         )
         # Rate-card estimate is the runner's fallback; the adapter upgrades it
         # to actual provider usage when the endpoint reports usage.

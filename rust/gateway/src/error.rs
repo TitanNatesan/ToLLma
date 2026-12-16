@@ -12,7 +12,13 @@ use axum::{
     Json,
 };
 use chrono::Utc;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
+
+/// Maximum length (Unicode scalar values) of a sanitized error message before
+/// truncation.
+pub const MAX_ERROR_MESSAGE_CHARS: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -57,6 +63,48 @@ impl ErrorCode {
                 | ErrorCode::UnknownError
         )
     }
+}
+
+fn auth_value_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)("?)\b(x-api-key|api[ _-]?key|authorization|access[_-]?token|refresh[_-]?token)\b("?)(\s*[:=]\s*)(?:[A-Za-z]+\s+)?(?:"[^"]*"|'[^']*'|[^\s,;"'}]+)"#,
+        )
+        .expect("literal auth-value sanitizer regex")
+    })
+}
+
+fn bearer_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+").expect("literal bearer sanitizer regex")
+    })
+}
+
+fn sk_key_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bsk-[A-Za-z0-9_-]+").expect("literal sk-key sanitizer regex"))
+}
+
+/// Shared provider-error/raw-body sanitizer: redacts common secret shapes
+/// (Bearer tokens, `sk-*` keys, API-key/authorization assignments) and
+/// truncates overlong text before it reaches wire output or logs. Idempotent
+/// enough for already-redacted strings and deterministic for tests.
+pub fn sanitize_error_message(raw: &str) -> String {
+    let mut out = auth_value_re()
+        .replace_all(raw, "${1}${2}${3}${4}[redacted]")
+        .into_owned();
+    out = bearer_re()
+        .replace_all(&out, "${1} [redacted]")
+        .into_owned();
+    out = sk_key_re().replace_all(&out, "[redacted]").into_owned();
+    if out.chars().count() > MAX_ERROR_MESSAGE_CHARS {
+        let mut clipped: String = out.chars().take(MAX_ERROR_MESSAGE_CHARS - 3).collect();
+        clipped.push_str("...");
+        return clipped;
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -153,7 +201,7 @@ impl AppError {
             success: false,
             error: WireDetail {
                 code: self.code_str(),
-                message: self.message.clone(),
+                message: sanitize_error_message(&self.message),
                 retryable: self.retryable,
                 timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
             },
@@ -246,35 +294,36 @@ fn classify_provider_failure_inner(
 ) -> AppError {
     let lower = message.to_lowercase();
     let has = |s: &str| lower.contains(s);
+    let safe = sanitize_error_message(message);
     if status == Some(401)
         || status == Some(403)
         || has("invalid api key")
         || has("unauthorized")
         || has("authentication")
     {
-        return AppError::invalid_credentials(message).with_provider(status, None);
+        return AppError::invalid_credentials(safe).with_provider(status, None);
     }
     if status == Some(404) || has("model not found") || has("does not exist") {
-        return AppError::model_not_found(message).with_provider(status, None);
+        return AppError::model_not_found(safe).with_provider(status, None);
     }
     if status == Some(429) || has("rate limit") || has("too many requests") {
-        return AppError::rate_limited(message).with_provider(status, None);
+        return AppError::rate_limited(safe).with_provider(status, None);
     }
     if has("timeout") || has("timed out") || timed_out || status == Some(408) || status == Some(504)
     {
         return AppError::timeout(if message.is_empty() {
             "provider timed out".to_string()
         } else {
-            message.to_string()
+            safe
         })
         .with_provider(status, None);
     }
     if let Some(s) = status {
         if (500..600).contains(&s) {
-            return AppError::unavailable(message).with_provider(status, None);
+            return AppError::unavailable(safe).with_provider(status, None);
         }
     }
-    AppError::provider(message).with_provider(status, None)
+    AppError::provider(safe).with_provider(status, None)
 }
 
 #[cfg(test)]
@@ -342,5 +391,41 @@ mod tests {
         assert_eq!(e.provider_status, Some(500));
         let e = classify_provider_failure("boom", None);
         assert_eq!(e.code, ErrorCode::ProviderError);
+    }
+    #[test]
+    fn sanitizer_redacts_secret_shapes_and_truncates() {
+        let raw = "upstream denied: Authorization: Bearer super-secret-bearer-token \
+                   x-api-key: sk-live-abcdef1234567890 api_key=my-api-value";
+        let scrubbed = sanitize_error_message(raw);
+        for secret in [
+            "super-secret-bearer-token",
+            "sk-live-abcdef1234567890",
+            "my-api-value",
+        ] {
+            assert!(!scrubbed.contains(secret), "secret leaked: {scrubbed}");
+        }
+        assert!(scrubbed.contains("[redacted]"), "{scrubbed}");
+        // Standalone bearer and sk-* are redacted too.
+        let scrubbed = sanitize_error_message("failed with bearer abc123 and sk-proj-xyz987");
+        assert!(!scrubbed.contains("abc123"), "{scrubbed}");
+        assert!(!scrubbed.contains("sk-proj-xyz987"), "{scrubbed}");
+        // Overlong messages truncate to the cap.
+        let long = "x".repeat(MAX_ERROR_MESSAGE_CHARS + 50);
+        let clipped = sanitize_error_message(&long);
+        assert!(clipped.chars().count() <= MAX_ERROR_MESSAGE_CHARS);
+        assert!(clipped.ends_with("..."));
+    }
+    #[test]
+    fn classified_provider_message_and_wire_are_sanitized() {
+        let e = classify_provider_failure(
+            "rate limit key sk-live-secretkey123 Authorization: Bearer tok999",
+            Some(429),
+        );
+        assert!(!e.message.contains("sk-live-secretkey123"), "{}", e.message);
+        assert!(!e.message.contains("tok999"), "{}", e.message);
+        let wire = e.wire();
+        assert!(!wire.error.message.contains("sk-live-secretkey123"));
+        assert!(!wire.error.message.contains("tok999"));
+        assert!(wire.error.message.contains("[redacted]"));
     }
 }

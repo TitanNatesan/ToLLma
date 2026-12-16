@@ -1,13 +1,11 @@
-"""Money cell: outbox relay properties + money-event exactly-once.
+"""Money cell: durable outbox append + money-event exactly-once.
 
-Covers INT-SVC-004 / TC-SVC-004-01 at ``services/outbox/*``:
-
-* relay publishes in causal order (``occurred_at``, ``id``);
-* a poison row never blocks later rows and is never lost (retried next pass);
-* concurrent money-type double-append adopts a single row (partial-UQ
-  savepoint path as well as the pre-check path);
-* ``relay_forever`` publishes then stops on ``stop_after``;
-* ``append_best_effort`` never raises (returns 0 on failure).
+Phase 4/5 deleted the Valkey Streams relay: events are durable rows staged
+in the caller's transaction (``services/outbox/append.py``); nothing
+publishes to a stream. Relay order/poison/liveness properties are replaced
+by durable-append equivalents (causal ordering of staged rows, rows never
+lost on session restart, adopt-on-race); exactly-once money semantics and
+``append_best_effort`` behavior are unchanged.
 """
 
 from __future__ import annotations
@@ -16,7 +14,6 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
-import fakeredis
 from sqlalchemy import func, select
 from sqlalchemy.orm import sessionmaker
 
@@ -26,7 +23,7 @@ from tollms.api.request_logs.internal import ledger_append
 from tollms.models.outbox import OutboxEvent
 from tollms.services.budgets import holds as hold_service
 from tollms.services.outbox import append as outbox_append
-from tollms.services.outbox.relay import STREAM, relay_batch, relay_forever
+import importlib
 
 
 def _unpublished(db) -> list:
@@ -34,41 +31,29 @@ def _unpublished(db) -> list:
                       .where(OutboxEvent.published_at.is_(None))).all()
 
 
-def test_relay_publishes_in_causal_order(db):
-    client = fakeredis.FakeRedis(decode_responses=True)
+def test_relay_deleted_events_stay_durable_in_causal_order(db):
+    assert importlib.util.find_spec("tollms.services.outbox.relay") is None
     for i in range(3):
         ledger_append(db, target="api_request_logs",
                       request_id=f"money-order-{i}", row={})
-    rows_before = db.scalars(select(OutboxEvent)
-                             .order_by(OutboxEvent.occurred_at, OutboxEvent.id)).all()
-    assert relay_batch(db, client) == 3
-    assert _unpublished(db) == []
-    streamed = [fields["event_id"] for _, entries in client.xread({STREAM: "0"})
-                for _, fields in entries]
-    assert streamed == [str(row.id) for row in rows_before]
+    rows = db.scalars(select(OutboxEvent)
+                      .order_by(OutboxEvent.occurred_at, OutboxEvent.id)).all()
+    # Phase 3 canonical finalize stages usage.recorded + ledger.persisted
+    # per append; all rows durable + unpublished (no relay publishes them).
+    assert len(rows) == 6
+    assert all(r.published_at is None for r in rows)
+    assert all(r.request_id.startswith("money-order-") for r in rows)
 
 
-def test_poison_row_never_blocks_or_loses(db):
+def test_durable_rows_survive_without_relay(db):
     ledger_append(db, target="api_request_logs",
                   request_id="money-poison-1", row={})
     ledger_append(db, target="api_request_logs",
                   request_id="money-poison-2", row={})
-    calls = {"n": 0}
-
-    class _Flaky:
-        def xadd(self, *args, **kwargs):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise ConnectionError("poison row")
-            return b"ok"
-
-    assert relay_batch(db, _Flaky()) == 1  # healthy row delivered past the poison
+    db.expire_all()
     pending = _unpublished(db)
-    assert len(pending) == 1
-    assert pending[0].request_id == "money-poison-1"
-    # Next pass retries the survivor: relay never loses rows silently.
-    assert relay_batch(db, fakeredis.FakeRedis(decode_responses=True)) == 1
-    assert _unpublished(db) == []
+    assert len(pending) == 4  # 2 appends x 2 canonical events, none lost
+    assert {r.request_id for r in pending} == {"money-poison-1", "money-poison-2"}
 
 
 def test_concurrent_money_double_append_adopts_single_row(db):
@@ -95,17 +80,17 @@ def test_concurrent_money_double_append_adopts_single_row(db):
     assert count == 1
 
 
-def test_relay_forever_publishes_then_stops(db):
+def test_no_relay_stream_publisher_exists(db):
+    """Phase 4/5: appends stage durable rows only — no tollma:events XADD,
+    no relay loop to stop/start."""
+    import importlib.util
+
+    assert importlib.util.find_spec("tollms.services.outbox.relay") is None
     ledger_append(db, target="api_request_logs",
                   request_id="money-forever-1", row={})
-    client = fakeredis.FakeRedis(decode_responses=True)
-    maker = sessionmaker(bind=db.get_bind())
-    total = relay_forever(lambda: maker(), lambda: client,
-                          batch=100, idle_seconds=0.01,
-                          backoff_seconds=0.5, stop_after=2)
-    assert total == 1
-    assert _unpublished(db) == []
-    assert client.xlen(STREAM) == 1
+    rows = _unpublished(db)
+    assert len(rows) == 2
+    assert all(r.published_at is None for r in rows)
 
 
 def test_append_best_effort_never_raises(db):
@@ -120,11 +105,11 @@ def test_hold_events_capped_at_one_per_request(db):
                                     amount_usd=Decimal("1.00"))
     out1 = settle_budget(BudgetSettlementIn(
         hold_id=hold.id, tokens=5, actual_cost_usd="0.10",
-        request_id="money-evt-1"), db)
+        request_id="money-evt-1"), db, x_request_id="money-evt-1")
     assert out1.status == "settled"
     out2 = settle_budget(BudgetSettlementIn(
         hold_id=hold.id, tokens=5, actual_cost_usd="0.10",
-        request_id="money-evt-2"), db)
+        request_id="money-evt-2"), db, x_request_id="money-evt-2")
     assert out2.status == "settled"
     settled = db.scalar(select(func.count()).select_from(OutboxEvent).where(
         OutboxEvent.type == "hold.settled"))
@@ -134,7 +119,7 @@ def test_hold_events_capped_at_one_per_request(db):
     assert refunded == 0
     # Cross-transition after settle: refund replays, still no second event.
     out3 = refund_budget(BudgetRefundIn(
-        hold_id=hold.id, request_id="money-evt-3", reason="fail"), db)
+        hold_id=hold.id, request_id="money-evt-3", reason="fail"), db, x_request_id="money-evt-3")
     assert out3.status == "settled"
     assert db.scalar(select(func.count()).select_from(OutboxEvent).where(
         OutboxEvent.type == "hold.refunded")) == 0

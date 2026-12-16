@@ -25,7 +25,7 @@ _EXPECTED_OPS_JOB_IDS = frozenset(
         "promptlog-cleanup",
         "memory-sweep",
         "retention-purge",
-        "eval-worker",
+        "approval-expiry",
     }
 )
 
@@ -65,7 +65,9 @@ def test_job_defs_all_have_explicit_dedup_policy():
 
 
 def test_job_defs_expected_ids():
-    """The 9 ops jobs named by the startup ownership line are all registered."""
+    """The 9 ops jobs named by the startup ownership line are all registered.
+    (Phase 4/5: eval-worker scheduler job removed — eval runs belong to the
+    durable platform worker; approval-expiry sweep replaced it.)"""
     assert {j["id"] for j in jobs_scheduler.JOB_DEFS} == _EXPECTED_OPS_JOB_IDS
 
 

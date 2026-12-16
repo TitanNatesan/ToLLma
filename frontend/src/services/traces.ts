@@ -13,8 +13,7 @@
  * Authz is server-owned (404-oracle); this client never gates on roles.
  */
 
-import { ApiError, apiRequest, apiUrl } from "@/services/api";
-import { getAccessToken, useAuthStore } from "@/store/auth";
+import { ApiError, apiFetch, apiRequest } from "@/services/api";
 
 export const TRACES_BASE = "/api/v1/traces";
 
@@ -237,31 +236,14 @@ function pageQuery(params: Record<string, string | number | undefined>): string 
  * Raw fetch like the sibling ledger clients for auth-parity.
  */
 export async function listTraces(params: TraceListParams): Promise<TracePage> {
-  const headers = new Headers();
-  const token = getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(
-    apiUrl(
-      `${TRACES_BASE}${pageQuery({
-        scope_type: params.scope_type,
-        scope_id: params.scope_id ?? undefined,
-        status: params.status,
-        limit: params.limit ?? 50,
-      })}`,
-    ),
-    { cache: "no-store", credentials: "include", headers },
+  const res = await apiFetch(
+    `${TRACES_BASE}${pageQuery({
+      scope_type: params.scope_type,
+      scope_id: params.scope_id ?? undefined,
+      status: params.status,
+      limit: params.limit ?? 50,
+    })}`,
   );
-  if (res.status === 401) useAuthStore.getState().reset();
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let data: unknown = body;
-    try {
-      data = JSON.parse(body);
-    } catch {
-      /* not JSON */
-    }
-    throw new ApiError(res.status, res.statusText, data, `GET ${TRACES_BASE} -> ${res.status}`);
-  }
   const payload: unknown = await res.json().catch(() => []);
   const envelope = asRecord(payload);
   const raw = Array.isArray(payload) ? payload : Array.isArray(envelope.items) ? envelope.items : [];

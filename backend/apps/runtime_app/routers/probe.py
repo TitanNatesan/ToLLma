@@ -1,6 +1,6 @@
 """POST /internal/v1/probe — credential validation + model discovery.
 
-Canonical path: ``api.providers.service.draft_validate`` (validate via the
+Canonical path: ``services.adapters.execution.run_probe`` (validate via the
 adapter, discover on success, zero persistence) + canonical
 ``sanitize_validation_message`` (probe errors never carry secret material).
 Results are cached in Valkey (probe caching is provider-runtime's only cache use);
@@ -20,10 +20,11 @@ import logging
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
+from tollms.api.internal_auth import normalize_request_id
 from tollms.core.exceptions import ValidationError
 from tollms.services.cache import constants as cache_ttl
 from tollms.services.cache.manager import get_manager
-from tollms.services.provider_health import sanitize_validation_message
+from tollms.core.sanitize import sanitize_validation_message
 
 from apps.runtime_app import auth as _auth
 from apps.runtime_app.schemas import ProbeRequest, ProbeResponse
@@ -36,13 +37,18 @@ router = APIRouter(tags=["internal-s2"])
 
 @router.post("/internal/v1/probe", dependencies=[Depends(_auth.require_internal_auth)])
 async def probe(body: ProbeRequest, request: Request):
-    if body.service_identity is not None:
-        _auth.require_service_identity(body.service_identity)
+    _auth.require_service_identity(
+        body.service_identity, request=request,
+        allowed=_auth.PROBE_ALLOWED_IDENTITIES, route="provider-runtime probe",
+    )
     provider_type = parse_provider_type(body.provider_type)
+    raw_rid = request.headers.get("x-request-id")
+    request_id = (normalize_request_id(raw_rid, required=True)
+                  if raw_rid is not None else normalize_request_id(None))
 
     if body.credential_ref is not None:
         resolved = await request.app.state.credential_provider.resolve(
-            body.credential_ref, request_id="probe", purpose="probe",
+            body.credential_ref, request_id=request_id, purpose="probe",
         )
         if resolved.provider_type != provider_type.value:
             raise ValidationError(

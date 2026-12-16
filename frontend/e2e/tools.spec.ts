@@ -86,12 +86,14 @@ test("tools page renders registry, mcp discovery, and secrets without material",
   // Masked display only: no secret value anywhere on the page.
   await expect(page.getByTestId("tools-page")).not.toContainText("super-secret-value");
 
-  // Registry: test-invoke parks for approval, approve resolves it.
+  // Registry: test-invoke parks for approval. Phase 4/5 UX: approval is
+  // decided in Agent Runs (approval-required tools are rejected 422 on
+  // test-invoke when invoked from an agent); this dialog has no approve
+  // button — it surfaces the parked status and closes.
   await page.getByTestId("tool-invoke-t-1").click();
   await page.getByTestId("tool-invoke-submit").click();
   await expect(page.getByTestId("tool-invoke-result")).toContainText("awaiting_approval");
-  await page.getByTestId("tool-invoke-approve").click();
-  await expect(page.getByTestId("tool-invoke-result")).toContainText("approved");
+  await expect(page.getByTestId("tool-invoke-approve")).toHaveCount(0);
   await page.getByTestId("tool-invoke-close").click();
   await expect(page.getByTestId("tool-invoke-dialog")).toHaveCount(0);
 

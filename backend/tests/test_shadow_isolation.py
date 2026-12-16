@@ -28,13 +28,10 @@ INVESTIGATION BASELINE (2026-12-13, read-only):
   flush (``cache_invalidate_sync("tollma:*")``) is SCAN+DEL scoped to the
   suite's own DB (manager.py:242-257). Every gateway key is
   ``tollma:<section>:<identifier>`` (services/cache/keys.py:9).
-- Live edge :8101 (compose ``gateway``, Rust) + fallback :8103 (compose
-  ``gateway-python-legacy``): same .env with NO per-service DB override
-  (compose ``gateway`` pins only upstream URLs + VALKEY_HOST/PORT), so both
-  share the DEV pg database AND dev Valkey DB 0 with live dev traffic;
-  loopback-only ports. Historical ``gateway-rs`` / Rust-prefixed port var /
-  ``rust-gateway`` profile names are retired (see
-  docs/development/RUST_CUTOVER.md:16-24).
+- Live edge :8101 (compose ``gateway``, Rust) is the sole public ingress
+  since Phase 1 deleted the Python ``gateway-python-legacy`` (:8103)
+  fallback sharing dev state. Platform (:8000) likewise shares the DEV pg
+  database AND dev Valkey DB 0 with live dev traffic; loopback-only ports.
 - No test asserted infra isolation before this file: test_audit_isolation,
   test_scope_isolation and test_idempotency_scoped_p1 are tenant-level
   checks WITHIN one TEST DB, not cross-DB/infra checks.
@@ -168,7 +165,7 @@ def test_valkey_gateway_keys_namespaced_and_test_key_absent_on_dev() -> None:
         cache_keys.section_pattern("provider"),
         cache_keys.analytics_pattern(pid),
         cache_keys.search_pattern(pid),
-        cache_keys.LOCK_OUTBOX_RELAY,
+        # LOCK_OUTBOX_RELAY deleted with the outbox relay (Phase 4/5).
     ]
     assert samples, "key registry has no builders to pin"
     assert all(k.startswith("tollma:") for k in samples), samples

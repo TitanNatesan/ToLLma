@@ -65,7 +65,8 @@ def _post(
     token: str | None = TEST_TOKEN,
     request_id: str | None = "ml-pytest",
 ):
-    headers: dict[str, str] = {}
+    # Phase 4/5: gateway-allowed internal routes require exact identity.
+    headers: dict[str, str] = {"X-Service-Name": "gateway"}
     if request_id is not None:
         headers["X-Request-ID"] = request_id
     if token is not None:

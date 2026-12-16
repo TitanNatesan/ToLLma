@@ -98,9 +98,9 @@ compact's NEW tail ids only — prev_summary_id chains the rest, so growth is
 O(tail) not O(history)), prev_summary_id, trigger, model/provider ids,
 context_window, tokens_before / tokens_after, status.
 
-Recursion guard: summarization calls the provider adapter directly (never
-``run_chat``/``start_generation``), and a ContextVar tripwire rejects nested
-compaction entries outright.
+Recursion guard: summarization calls the canonical provider-runtime client
+directly (never ``run_chat``/``start_generation``), and a ContextVar tripwire
+rejects nested compaction entries outright.
 """
 
 import base64
@@ -126,6 +126,8 @@ from tollms.models.registered_model import AIModel
 from tollms.services import generation as generation_engine
 from tollms.services.gateway import attachments as attachment_engine
 from tollms.services.adapters.base import ChatMessage, MediaPart
+from tollms.services.adapters.unified import UnifiedRequest
+from tollms.services.clients import provider_runtime as provider_runtime_client
 from tollms.services.model_repository.lookup import find_for_model
 from tollms.services.tokens import estimate_tokens
 
@@ -156,8 +158,8 @@ _TREE_WALK_LIMIT = 10_000
 _IN_COMPACTION: ContextVar[bool] = ContextVar("tollms_compaction", default=False)
 
 # Injectable summarizer: (adapter, instruction, transcript) -> summary text.
-# Tests inject a deterministic fake; production uses the selected model's
-# adapter directly (no gateway round-trip, so no recursion by construction).
+# Tests inject a deterministic fake; production calls provider-runtime with
+# the selected model (no gateway round-trip, so no recursion by construction).
 SummarizeFn = Callable[[object, str, str], Awaitable[str]]
 _summarizer_override: SummarizeFn | None = None
 
@@ -526,26 +528,49 @@ def build_transcript(prev_summary: Message | None, uncovered: list[Message]) -> 
 
 
 async def _default_summarizer(adapter, instruction: str, transcript: str) -> str:
-    # Summaries never buy thinking: the auto path reuses the caller's
-    # adapter, whose level (e.g. high) would otherwise ride the summary
-    # request — wasted reasoning tokens, and a 400 on models that reject
-    # thinking alongside images. Forced off for this call only; the
-    # caller's level is restored, so normal generations are unaffected.
-    # getattr-guarded: the seam also accepts duck-typed test adapters.
+    # Summaries never buy thinking: forced off for this call only (the
+    # caller's configured level is restored, normal generations unaffected).
+    messages = [
+        ChatMessage(role="system", content=instruction),
+        ChatMessage(role="user", content=transcript),
+    ]
+    provider = getattr(adapter, "provider", None)
+    model = getattr(adapter, "model", None)
+    unified = None
+    metadata = None
+    cache_payload = None
+    if provider is not None and model is not None:
+        metadata = provider_runtime_client.model_metadata(model)
+        cache_payload = provider_runtime_client.caching_payload(
+            getattr(adapter, "prompt_cache", None)
+        )
+        unified = UnifiedRequest(
+            endpoint=getattr(model, "primary_endpoint", None) or "chat_completions",
+            model_identifier=f"{provider.provider_type.value.lower()}/{model.model_id}",
+            messages=list(messages),
+            reasoning_level=None,
+            provider_type=provider.provider_type.value,
+            model_metadata=metadata,
+            prompt_cache=cache_payload,
+        )
     previous = getattr(adapter, "reasoning_level", None)
     if previous is not None:
         adapter.reasoning_level = None
     try:
-        result = await adapter.chat(
-            [
-                ChatMessage(role="system", content=instruction),
-                ChatMessage(role="user", content=transcript),
-            ]
+        result = await provider_runtime_client.chat(
+            adapter, messages,
+            provider_key=str(getattr(provider, "id", "")) if provider is not None else None,
+            request_id=uuid.uuid4().hex,
+            unified=unified,
+            provider_id=getattr(provider, "id", None),
+            provider_type=(provider.provider_type.value if provider is not None else None),
+            model_metadata=metadata,
+            prompt_cache=cache_payload,
         )
     finally:
         if previous is not None:
             adapter.reasoning_level = previous
-    text = (result.text or "").strip()
+    text = (getattr(result, "text", "") or "").strip()
     if not text:
         raise ValidationError("summarization produced no content")
     return text
@@ -585,15 +610,28 @@ def _resolve_pair(
 
 
 def _build_adapter(provider: Provider, model: AIModel):
-    """Provider adapter for summarization (no transport: direct call)."""
-    from tollms.api.providers.service import decrypted_credentials
-    from tollms.services.adapters.factory import build_adapter
+    """Execution context for summarization (canonical runtime client).
 
-    adapter = build_adapter(provider, model, decrypted_credentials(provider), None)
+    Offline/test hook builds a local adapter; production returns a
+    credential-free descriptor that rides provider-runtime /invoke.
+    """
+    if provider_runtime_client.offline():
+        from tollms.services.adapters.factory import build_adapter
+        from tollms.services.provider_credentials import decrypted_credentials
+
+        adapter = build_adapter(provider, model, decrypted_credentials(provider), None)
+        adapter.provider = provider
+        adapter.model = model
+    else:
+        from tollms.services.adapters.factory import adapter_context
+
+        adapter = adapter_context(
+            provider, model, model.primary_endpoint or "chat_completions"
+        )
     adapter.max_output_tokens = model.max_output_tokens
     # Manual summaries never carry thinking (matches the forced-off auto
-    # path in _default_summarizer): None is the factory default today;
-    # stated explicitly so a future factory-level default can't leak in.
+    # path in _default_summarizer): stated explicitly so factory defaults
+    # can never leak in.
     adapter.reasoning_level = None
     return adapter
 

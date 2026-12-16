@@ -38,6 +38,28 @@ from tollms.services.kb import ingestion as ingestion_engine
 
 logger = logging.getLogger(__name__)
 
+
+def _require_kb_mutator(db: Session, kb: KnowledgeBase,
+                        user_id: uuid.UUID) -> None:
+    """Personal KB: owner only. Org KB mutations: org-root only (404-oracle)."""
+    if kb.owner_user_id is not None:
+        if kb.owner_user_id != user_id:
+            raise NotFoundError("kb not found")
+        return
+    from tollms.services.orgs.membership import require_org_root
+
+    require_org_root(db, kb.owner_org_id, user_id, not_found="kb not found")
+
+
+def _audit_kb(db: Session, kb: KnowledgeBase, actor_user_id: uuid.UUID,
+              action: str, **target) -> None:
+    if kb.owner_org_id is None:
+        return
+    from tollms.services.orgs.audit import audit as _audit
+
+    _audit(db, kb.owner_org_id, actor_user_id, action,
+           kb_id=str(kb.id), **target)
+
 # Outer deadlines: per-chunk sequential embeds can hold a worker 10+ min.
 # Generous caps fail closed (503) instead of hanging the worker forever.
 INGEST_STEP_TIMEOUT_S = 600.0
@@ -185,6 +207,7 @@ def _read_job(job) -> dict:
         "id": job.id, "doc_id": job.doc_id, "stage": job.stage,
         "state": job.stage, "attempt": job.attempt,
         "error": job.error, "last_error": job.error,
+        "next_attempt_at": getattr(job, "next_attempt_at", None),
         "updated_at": job.updated_at,
     }
 
@@ -215,9 +238,10 @@ def _require_pinnable_model(
 def create_kb(db: Session, data: KBIn, user_id: uuid.UUID) -> dict:
     owner_user_id, owner_org_id = user_id, None
     if data.owner_org_id is not None:
-        import tollms.api.orgs.common.guards as _org_guards
+        from tollms.services.orgs.membership import require_org_root
 
-        _org_guards._member_org(db, data.owner_org_id, user_id)
+        require_org_root(db, data.owner_org_id, user_id,
+                         not_found="organization not found")
         owner_user_id, owner_org_id = None, data.owner_org_id
     _require_pinnable_model(db, data.embedding_model_id, user_id)
     _validate_kb_configs(data.chunking_config, data.retrieval_config)
@@ -231,6 +255,8 @@ def create_kb(db: Session, data: KBIn, user_id: uuid.UUID) -> dict:
     )
     db.add(kb)
     try:
+        db.flush()
+        _audit_kb(db, kb, user_id, "kb.created", name=kb.name)
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -261,6 +287,7 @@ def patch_kb(
     db: Session, kb_id: uuid.UUID, data: KBPatch, user_id: uuid.UUID,
 ) -> dict:
     kb = get_kb(db, kb_id, user_id)
+    _require_kb_mutator(db, kb, user_id)
     if data.name is not None and data.name.strip() != kb.name:
         kb.name = data.name.strip()
     _validate_kb_configs(data.chunking_config, data.retrieval_config)
@@ -271,6 +298,7 @@ def patch_kb(
     if data.retention_days is not None:
         kb.retention_days = data.retention_days
     try:
+        _audit_kb(db, kb, user_id, "kb.updated", name=kb.name)
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -280,9 +308,11 @@ def patch_kb(
 
 def delete_kb(db: Session, kb_id: uuid.UUID, user_id: uuid.UUID) -> None:
     kb = get_kb(db, kb_id, user_id)
+    _require_kb_mutator(db, kb, user_id)
     kb.is_deleted = True
     kb.deleted_at = datetime.now(timezone.utc)
     kb.deleted_by = user_id
+    _audit_kb(db, kb, user_id, "kb.deleted", name=kb.name)
     db.commit()
 
 
@@ -298,7 +328,9 @@ def patch_retrieval_config(
     user_id: uuid.UUID,
 ) -> dict:
     kb = get_kb(db, kb_id, user_id)
+    _require_kb_mutator(db, kb, user_id)
     _validate_kb_configs(None, data.retrieval_config)
     kb.retrieval_config = dict(data.retrieval_config)
+    _audit_kb(db, kb, user_id, "kb.retrieval_config_updated")
     db.commit()
     return {"kb_id": kb.id, "retrieval_config": kb.retrieval_config or {}}

@@ -8,6 +8,7 @@ import {
   isToolUnavailable,
   listMcpServers,
   listTools,
+  patchTool,
   testInvokeTool,
 } from "@/services/tools";
 import { ApiError } from "@/services/api";
@@ -76,6 +77,46 @@ describe("tools service", () => {
     await approveToolApproval("ap-1");
     expect(calls[2].url).toContain("/api/v1/tools/approvals/ap-1/approve");
     expect(calls[2].body).toEqual({ comment: null });
+  });
+
+  it("sends the endpoint field on create/update/test-invoke (Phase 4/5)", async () => {
+    const calls: Array<{ url: string; body: unknown; init?: RequestInit }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+        calls.push({ url, body: JSON.parse(String(init?.body)), init });
+        if (url.includes("/test-invoke")) {
+          return jsonResponse({ tool_id: "t-1", status: "ok", approval_id: null });
+        }
+        return new Response(JSON.stringify({ id: "t-1" }), { status: 201 });
+      }),
+    );
+    await createTool({ name: "hook", kind: "http", endpoint: "https://hooks.example.com/x" });
+    expect(calls[0].body).toMatchObject({ endpoint: "https://hooks.example.com/x" });
+    // env clear: null endpoint clears the stored HTTP endpoint on update.
+    await patchTool("t-1", { endpoint: null });
+    expect(calls[1].url).toContain("/api/v1/tools/t-1");
+    expect(calls[1].body).toEqual({ endpoint: null });
+    // test-invoke: explicit endpoint override rides along; default is null.
+    await testInvokeTool("t-1", { args: {}, endpoint: "https://other.example.com/y" });
+    expect(calls[2].body).toEqual({ args: {}, endpoint: "https://other.example.com/y" });
+    await testInvokeTool("t-1", {});
+    expect(calls[3].body).toEqual({ args: {}, endpoint: null });
+  });
+
+  it("listPaged rides cookie credentials via apiFetch (no Authorization header)", async () => {
+    const inits: Array<RequestInit | undefined> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+        inits.push(init);
+        return jsonResponse([{ id: "t-1" }], { "X-Next-Cursor": "c2" });
+      }),
+    );
+    await listTools({});
+    expect(inits).toHaveLength(1);
+    expect(inits[0]?.credentials).toBe("include");
+    expect(new Headers(inits[0]?.headers).get("authorization")).toBeNull();
   });
 
   it("discovers mcp servers and treats 404 as unavailable", async () => {

@@ -54,7 +54,8 @@ def request_for_tool(db: Session, *, run_id: uuid.UUID, step_id: uuid.UUID,
     from tollms.services.agents import executor as executor_engine
 
     parked = executor_engine.park_for_approval(
-        db, run_id, step_id, requested_by, tool_name=tool_name)
+        db, run_id, step_id, requested_by, tool_name=tool_name,
+        ttl_s=ttl_s)
     approval = db.get(AgentApproval, parked["id"])
     assert approval is not None
     if approval.expires_at is None:
@@ -131,7 +132,8 @@ def sweep_expired_approvals(db: Session, *, now: datetime | None = None,
     return len(rows)
 
 
-def resume(db: Session, run_id: uuid.UUID, input_text: str,
+def resume(db: Session, run_id: uuid.UUID,
+           input_text: str | None = None,
            **loop_kwargs: Any) -> dict | None:
     """Safe resume: re-enter from the persisted ledger after approval."""
     from tollms.services.agents import executor as executor_engine

@@ -30,12 +30,44 @@ MAX_BULK_ITEMS = 500
 
 
 def check_target(target_type: str, target_id: str) -> None:
-    from tollms.services.evals.metrics import TARGET_TYPES
+    from tollms.services.evals import executor as eval_executor
 
-    if target_type not in TARGET_TYPES:
-        raise ValidationError(f"unknown target_type {target_type!r}")
+    if target_type not in eval_executor.SUPPORTED_TARGET_TYPES:
+        raise ValidationError(
+            f"unsupported target_type {target_type!r}: no real executor")
     if not target_id.strip():
         raise ValidationError("target_id is required")
+
+
+def _parse_model_id(
+    db: Session | None, raw: str | None, owner_user_id: uuid.UUID | None,
+    owner_org_id: uuid.UUID | None,
+) -> uuid.UUID | None:
+    if raw is None or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    try:
+        model_uuid = uuid.UUID(text)
+    except (ValueError, TypeError):
+        model_uuid = None
+    if db is None:
+        if model_uuid is None:
+            raise ValidationError("model_id must be a model UUID") from None
+        return model_uuid
+    from tollms.services.agents import runtime as agent_runtime
+
+    if model_uuid is not None:
+        found = agent_runtime.resolve_model_row(
+            db, model_uuid, owner_user_id=owner_user_id,
+            owner_org_id=owner_org_id)
+        if found is None:
+            raise ValidationError("model_id is not available in this scope")
+        return model_uuid
+    found = agent_runtime.resolve_model_identifier(
+        db, text, owner_user_id=owner_user_id, owner_org_id=owner_org_id)
+    if found is None:
+        raise ValidationError("model_id must resolve to a registered model in scope")
+    return found[1].id
 
 
 def check_membership_default(db: Session, caller_id: uuid.UUID,
@@ -127,15 +159,16 @@ class PgEvalStore(_SharedPgEvalStore):
     # -- runs (append-only log; update path is status completion only) --
 
     def create_run(self, dataset_id: uuid.UUID, target_type: str,
-                   target_id: str) -> dict:
+                   target_id: str, model_id: uuid.UUID | None = None) -> dict:
         row = self._db.execute(text(
             "INSERT INTO eval_runs (id, dataset_id, target_type, target_id, "
-            " status, attempts, last_error, created_at, updated_at) "
-            "VALUES (:id, :ds, :tt, :tid, 'queued', 0, NULL, now(), now()) "
-            "RETURNING id, dataset_id, target_type, target_id, status, "
-            "          aggregate, attempts, last_error, created_at, updated_at"),
+            " model_id, status, attempts, last_error, created_at, updated_at) "
+            "VALUES (:id, :ds, :tt, :tid, :mid, 'queued', 0, NULL, now(), now()) "
+            "RETURNING id, dataset_id, target_type, target_id, model_id, status, "
+            "          aggregate, attempts, last_error, finished_at, "
+            "          created_at, updated_at"),
             {"id": uuid.uuid4(), "ds": dataset_id, "tt": target_type,
-             "tid": target_id}).mappings().one()
+             "tid": target_id, "mid": model_id}).mappings().one()
         self._db.commit()
         return dict(row)
 
@@ -152,8 +185,9 @@ class PgEvalStore(_SharedPgEvalStore):
                  if owner_user_id is not None or owner_org_id is not None
                  else "")
         row = self._db.execute(text(
-            "SELECT r.id, r.dataset_id, r.target_type, r.target_id, r.status,"
-            "       r.aggregate, r.created_at, r.updated_at "
+            "SELECT r.id, r.dataset_id, r.target_type, r.target_id, "
+            "       r.model_id, r.status, r.aggregate, r.finished_at, "
+            "       r.created_at, r.updated_at "
             "FROM eval_runs r JOIN eval_datasets d ON d.id = r.dataset_id "
             f"WHERE r.id = :id {filt} {scope}"),
             {"id": run_id, "ds": dataset_id, "uid": owner_user_id,
@@ -162,8 +196,8 @@ class PgEvalStore(_SharedPgEvalStore):
 
     def list_runs(self, dataset_id: uuid.UUID, limit: int) -> list[dict]:
         rows = self._db.execute(text(
-            "SELECT id, dataset_id, target_type, target_id, status, "
-            "       aggregate, created_at, updated_at "
+            "SELECT id, dataset_id, target_type, target_id, model_id, status, "
+            "       aggregate, finished_at, created_at, updated_at "
             "FROM eval_runs WHERE dataset_id = :ds "
             "ORDER BY created_at DESC LIMIT :limit"),
             {"ds": dataset_id, "limit": limit}).mappings().all()
@@ -176,14 +210,30 @@ def _json(value: Any) -> str:
 
 
 def _scope(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID | None,
-           membership=None) -> tuple[uuid.UUID | None, uuid.UUID | None]:
+           membership=None, *, write: bool = False
+           ) -> tuple[uuid.UUID | None, uuid.UUID | None]:
     if org_id is None:
         return caller_id, None
     if membership is not None:
         membership(caller_id, org_id)
     else:
         check_membership_default(db, caller_id, org_id)
+    if write and db is not None:
+        from tollms.services.orgs.membership import require_org_root
+
+        require_org_root(db, org_id, caller_id,
+                         not_found="organization not found")
     return None, org_id
+
+
+def _audit_org(db: Session | None, org_id: uuid.UUID | None,
+               actor_user_id: uuid.UUID, action: str, **target) -> None:
+    if db is None or org_id is None:
+        return
+    from tollms.services.orgs.audit import audit as _audit
+
+    _audit(db, org_id, actor_user_id, action, **target)
+    db.commit()
 
 
 def _not_found() -> NotFoundError:
@@ -193,8 +243,11 @@ def _not_found() -> NotFoundError:
 def create_dataset(db: Session, caller_id: uuid.UUID, data: DatasetCreate,
                    *, store: PgEvalStore | None = None,
                    membership=None) -> dict:
-    uid, oid = _scope(db, caller_id, data.owner_org_id, membership)
-    return (store or PgEvalStore(db)).create_dataset(uid, oid, data.name.strip())
+    uid, oid = _scope(db, caller_id, data.owner_org_id, membership, write=True)
+    row = (store or PgEvalStore(db)).create_dataset(uid, oid, data.name.strip())
+    _audit_org(db, oid, caller_id, "eval.dataset_created",
+               dataset_id=str(row["id"]), name=data.name.strip())
+    return row
 
 
 def get_dataset(db: Session, caller_id: uuid.UUID, dataset_id: uuid.UUID,
@@ -220,11 +273,14 @@ def add_items(db: Session, caller_id: uuid.UUID, dataset_id: uuid.UUID,
               store: PgEvalStore | None = None, membership=None) -> list[dict]:
     if len(items) > MAX_BULK_ITEMS:
         raise ValidationError(f"at most {MAX_BULK_ITEMS} items per request")
-    uid, oid = _scope(db, caller_id, org_id, membership)
+    uid, oid = _scope(db, caller_id, org_id, membership, write=True)
     st = store or PgEvalStore(db)
     if st.get_dataset(dataset_id, uid, oid) is None:
         raise _not_found()
-    return st.create_items(dataset_id, [i.model_dump() for i in items])
+    rows = st.create_items(dataset_id, [i.model_dump() for i in items])
+    _audit_org(db, oid, caller_id, "eval.items_added",
+               dataset_id=str(dataset_id), count=len(rows))
+    return rows
 
 
 def list_items(db: Session, caller_id: uuid.UUID, dataset_id: uuid.UUID,
@@ -245,12 +301,23 @@ def start_run(db: Session, caller_id: uuid.UUID, dataset_id: uuid.UUID,
     is supplied (tests / future worker); without one the row stays queued
     for the async worker — 202 either way, status tells the truth."""
     check_target(data.target_type, data.target_id)
-    uid, oid = _scope(db, caller_id, org_id, membership)
+    uid, oid = _scope(db, caller_id, org_id, membership, write=True)
+    model_uuid = _parse_model_id(db, data.model_id, uid, oid)
     st = store or PgEvalStore(db)
     if st.get_dataset(dataset_id, uid, oid) is None:
         raise _not_found()
     try:
-        run = st.create_run(dataset_id, data.target_type, data.target_id)
+        try:
+            run = st.create_run(
+                dataset_id, data.target_type, data.target_id,
+                model_id=model_uuid)
+        except TypeError:
+            try:
+                run = st.create_run(
+                    dataset_id, data.target_type, data.target_id, model_uuid)
+            except TypeError:
+                run = st.create_run(
+                    dataset_id, data.target_type, data.target_id)
     except Exception as exc:  # CHECK-level guard: unknown target_type or
         # status fails here — 422 with an actionable message, never a 500.
         from sqlalchemy.exc import IntegrityError
@@ -262,6 +329,9 @@ def start_run(db: Session, caller_id: uuid.UUID, dataset_id: uuid.UUID,
                 "(database CHECK rejected the value)") from exc
         raise
     if execute_case is None:
+        _audit_org(db, oid, caller_id, "eval.run_started",
+                   run_id=str(run["id"]), dataset_id=str(dataset_id),
+                   target_type=data.target_type)
         return run  # worker path: stays queued
     from tollms.services.evals.runner import embed_summary, run_eval
 
@@ -273,6 +343,9 @@ def start_run(db: Session, caller_id: uuid.UUID, dataset_id: uuid.UUID,
     # ck_eval_runs_status carries all three plus queued/running.
     persisted, aggregate = embed_summary(summary)
     st.complete_run(str(run["id"]), persisted, aggregate)
+    _audit_org(db, oid, caller_id, "eval.run_started",
+               run_id=str(run["id"]), dataset_id=str(dataset_id),
+               target_type=data.target_type)
     return st.get_run(run["id"], allow_unscoped=True) or run
 
 

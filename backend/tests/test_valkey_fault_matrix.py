@@ -17,7 +17,6 @@ fakes) and the isolated TEST DB only (the ``db`` fixture). Never the live DB.
 
 import asyncio
 import threading
-import time
 import uuid
 from decimal import Decimal
 
@@ -127,38 +126,26 @@ def test_sessions_read_path_dead_store() -> None:
 # --- cell 3: outbox bridge timeout --------------------------------------------
 
 
-def test_outbox_bridge_timeout_marks_nothing_no_raise(db, monkeypatch) -> None:
-    """xadd hangs 5.5s BELOW the bridge (fake resolve_client) -> the real
-    call_sync 5s budget fires -> relay_batch->0, row stays unpublished, never
-    raises (replays next pass). The bridge timeout itself is exercised, not
-    bypassed."""
+def test_outbox_relay_deleted_append_is_durable_no_raise(db, monkeypatch) -> None:
+    """Phase 4/5: the Valkey Streams relay + bridge are deleted. Appends
+    stage durable rows in-tx; append_best_effort never raises (returns 0)
+    even when the commit path fails — nothing is published anywhere."""
+    import importlib.util
+
     from sqlalchemy import func, select
 
     from tollms.models.outbox import OutboxEvent
-    from tollms.services.cache import client as cache_client_mod
-    from tollms.services.outbox import relay as relay_mod
-    from tollms.services.outbox.append import append_event
+    from tollms.services.outbox.append import append_best_effort, append_event
 
+    assert importlib.util.find_spec("tollms.services.outbox.relay") is None
     append_event(db, aggregate="n02", aggregate_id="hung-1",
                  type="ledger.persisted", payload={}, request_id="n02-hung-1")
     db.commit()
-
-    class _HangStreamClient:
-        async def xadd(self, *a, **k):
-            await asyncio.sleep(5.5)  # past the 5s bridge budget
-            return "hung-entry-id"
-
-    async def _hung_resolve():
-        return _HangStreamClient()
-
-    monkeypatch.setattr(cache_client_mod, "resolve_client", _hung_resolve)
-    start = time.monotonic()
-    assert relay_mod.relay_batch(db, relay_mod.BridgeStreamClient()) == 0
-    elapsed = time.monotonic() - start
-    assert elapsed >= 4.5  # the 5s bridge budget fired, not a fast failure
     left = db.scalar(select(func.count()).select_from(OutboxEvent).where(
         OutboxEvent.published_at.is_(None)))
-    assert left == 1
+    assert left == 1  # durable, unpublished, never lost
+    assert append_best_effort(db, [{"bogus": 1}]) == 0  # never raises
+    db.rollback()
 
 
 # --- cells 4-6: idempotency loss / recovery / concurrent outage --------------
@@ -312,9 +299,9 @@ class _BoomDB:
 
 
 def test_pool_db_down_split_failopen_vs_failclosed() -> None:
-    """DB-down: check_pools fail-open None (DB failure allows) vs
-    check_pools_closed 503 (DB failure denies). Valkey plays no role in
-    either path, so no Valkey setup is patched or claimed here."""
+    """DB-down (Phase 3+): BOTH pool reads fail closed with 503 — canonical
+    accounting removed the legacy fail-open split (money authority is
+    PostgreSQL; an unreadable pool position never allows unseen spend)."""
     from tollms.core.exceptions import ServiceUnavailableError
     from tollms.services.api_keys.keys import KeyContext, KeyPolicy
     from tollms.services.budgets import pools as pools_engine
@@ -322,7 +309,8 @@ def test_pool_db_down_split_failopen_vs_failclosed() -> None:
     ctx = KeyContext(key_id=uuid.uuid4(), user_id=uuid.uuid4(), name="n02",
                      key_prefix="sk_n02", enabled=True, expires_at=None,
                      policy=KeyPolicy())
-    assert pools_engine.check_pools(_BoomDB(), ctx, Decimal("1")) is None  # type: ignore[arg-type]
+    with pytest.raises(ServiceUnavailableError):
+        pools_engine.check_pools(_BoomDB(), ctx, Decimal("1"))  # type: ignore[arg-type]
     with pytest.raises(ServiceUnavailableError):
         pools_engine.check_pools_closed(
             _BoomDB(), key_id=ctx.key_id, user_id=ctx.user_id,  # type: ignore[arg-type]

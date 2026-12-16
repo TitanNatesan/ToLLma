@@ -29,6 +29,7 @@ from tollms.core.exceptions import (
 )
 from tollms.services.embeddings.errors import (
     EmbeddingCapabilityError,
+    EmbeddingDimensionError,
     EmbeddingModelUnavailableError,
 )
 from tollms.models.embedding_mappings import (
@@ -471,14 +472,20 @@ async def test_embedding(
     if not supports_text:
         raise EmbeddingCapabilityError(
             f"embedding model {model_key!r} does not support text embeddings")
-    client = embd_client_factory() if embd_client_factory else EmbdClient()
+    from tollms.services.embeddings import executor as embedding_executor
+
+    _ = EmbdClient  # local import seam kept for compatibility/monkeypatching
+    client = embd_client_factory() if embd_client_factory else None
     start = time.perf_counter()
-    embd_model_id = row.deployment_ref or row.model_key
-    result = await client.embed_texts(embd_model_id, [cleaned], kind="query")
+    try:
+        vectors = await embedding_executor.embed_texts(
+            db, row, [cleaned], kind="query", client=client)
+    except EmbeddingDimensionError:
+        logger.warning("embedding probe: dims mismatch for %r", model_key)
+        raise EmbeddingModelUnavailableError("embedding service unavailable") from None
     latency_ms = (time.perf_counter() - start) * 1000
-    # Malformed shapes and dims mismatches map to generic MODEL_UNAVAILABLE:
-    # upstream/config detail stays in server logs, never in client errors.
-    dims = result.get("dimensions") if isinstance(result, dict) else None
+    # Shared executor already validated exact shape/registry dims.
+    dims = len(vectors[0]) if vectors else None
     if not isinstance(dims, int) or isinstance(dims, bool):
         logger.warning("embedding probe: malformed shape from %r", model_key)
         raise EmbeddingModelUnavailableError("embedding service unavailable")

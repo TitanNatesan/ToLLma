@@ -17,14 +17,13 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import String, cast, func, select, union_all
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.selectable import Subquery
 
-from tollms.models.message import Message, MessageStatus, Role
+from tollms.models.accounting import UsageLedger
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
-from tollms.models.request_log import RequestLog
 from tollms.services.admin import AdminWindow
 from tollms.services.admin.usage import bucket_expr, scope_conditions, window_range
 
@@ -34,32 +33,15 @@ _ERROR_STATUSES = ("failed", "cancelled")
 
 
 def _request_events(window: AdminWindow) -> Subquery:
-    """Union of request-log rows and generation failures it did not log."""
-    logged = select(
-        func.lower(RequestLog.status).label("status"),
-        RequestLog.error_code.label("error_code"),
-        RequestLog.provider_id.label("provider_id"),
-        RequestLog.model_id.label("model_id"),
-        RequestLog.request_completed_at.label("seen_at"),
-    ).where(
-        RequestLog.request_completed_at >= window.start,
-        RequestLog.request_completed_at < window.end,
-    )
-    unlogged = select(
-        func.lower(cast(Message.status, String)).label("status"),
-        Message.error_code.label("error_code"),
-        Message.provider_id.label("provider_id"),
-        Message.model_id.label("model_id"),
-        Message.created_at.label("seen_at"),
-    ).where(
-        Message.role == Role.ASSISTANT,
-        Message.is_deleted.is_(False),
-        Message.status.in_((MessageStatus.FAILED, MessageStatus.CANCELLED)),
-        Message.created_at >= window.start,
-        Message.created_at < window.end,
-        ~select(RequestLog.id).where(RequestLog.message_id == Message.id).exists(),
-    )
-    return union_all(logged, unlogged).subquery("request_events")
+    """Error/usage event stream from the canonical usage_ledger."""
+    seen_at = func.coalesce(UsageLedger.request_completed_at, UsageLedger.created_at)
+    return select(
+        func.lower(UsageLedger.status).label("status"),
+        UsageLedger.error_code.label("error_code"),
+        UsageLedger.provider_id.label("provider_id"),
+        UsageLedger.model_id.label("model_id"),
+        seen_at.label("seen_at"),
+    ).where(seen_at >= window.start, seen_at < window.end).subquery("request_events")
 
 
 def _totals(db: Session, events: Subquery) -> tuple[int, int, int]:
@@ -131,11 +113,7 @@ def _by_route(
 
 
 def _series(db: Session, window: AdminWindow, events: Subquery) -> list[dict[str, Any]]:
-    """Bucketed trend: errors from the ledger, usage from assistant messages.
-
-    Buckets follow the window granularity/timezone via the shared helper (day
-    by default), so this series lines up with the other admin engines.
-    """
+    """Bucketed trend: errors from the ledger, usage from the same ledger."""
     error_bucket = bucket_expr(db, window, events.c.seen_at).label("bucket")
     error_rows = db.execute(
         select(error_bucket, func.count().label("errors"))
@@ -148,11 +126,12 @@ def _series(db: Session, window: AdminWindow, events: Subquery) -> list[dict[str
     usage_rows = db.execute(
         select(
             usage_bucket,
-            func.count(Message.id),
-            func.coalesce(func.sum(Message.total_tokens), 0),
-            func.coalesce(func.sum(Message.total_cost), 0),
-            func.coalesce(func.sum(Message.cache_read_tokens), 0),
+            func.count(UsageLedger.id),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.total_cost), 0),
+            func.coalesce(func.sum(UsageLedger.cache_read_tokens), 0),
         )
+        .select_from(UsageLedger)
         .where(*scope_conditions(window))
         .group_by(usage_bucket)
         .order_by(usage_bucket)

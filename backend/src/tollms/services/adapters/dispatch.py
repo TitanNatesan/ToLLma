@@ -25,7 +25,8 @@ async def call_endpoint(
     """Invoke `endpoint` on `adapter`.
 
     Keyword args per endpoint:
-      chat*:               messages: list[ChatMessage]
+      chat*:               messages, tools, tool_choice, max_tokens,
+                           temperature, top_p, stop
       embeddings:          inputs: list[str]
       images/generations:  prompt: str, options: dict (size/quality)
       images/edits:        prompt: str, options: dict (size/quality/image_bytes)
@@ -34,7 +35,11 @@ async def call_endpoint(
     """
     async def _do() -> Any:
         if endpoint in CHAT_ENDPOINTS:
-            return await adapter.chat(kwargs["messages"])
+            chat_kwargs: dict[str, Any] = {}
+            for key in ("tools", "tool_choice", "max_tokens", "temperature", "top_p", "stop"):
+                if kwargs.get(key) is not None:
+                    chat_kwargs[key] = kwargs[key]
+            return await adapter.chat(kwargs["messages"], **chat_kwargs)
         if endpoint == "embeddings":
             return await adapter.embed(kwargs["inputs"])
         if endpoint in ("images/generations", "images/edits"):

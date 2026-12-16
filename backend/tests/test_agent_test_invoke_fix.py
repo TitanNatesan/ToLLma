@@ -150,8 +150,14 @@ def test_test_invoke_resolves_gateway_seam_and_succeeds(
         db, agent_id=agent["id"], user_id=owner, input_text="hello",
         idempotency_key="k-gateway-ok")
     assert replayed is False
+    # Truthful async (Phase 4/5): enqueue persists + returns queued after
+    # gateway-seam validation; the durable worker executes to succeeded.
+    assert run["status"] == "queued"
+    from tollms.services.agents import worker as agent_worker
+
+    agent_worker.run_pass(db)
+    run = executor.get_run(db, run["id"])
     assert run["status"] == "succeeded"
-    assert run["status"] != "queued"
     assert seen["provider_id"] == uuid.UUID(provider["id"])
     assert seen["model_id"] == uuid.UUID(model["id"])
     assert isinstance(seen["credentials"], dict)
@@ -201,24 +207,29 @@ def test_test_invoke_seam_setup_failure_sanitized_and_no_run(
 
 def test_start_run_failure_marks_run_failed_not_queued(agent_tables,
                                                        monkeypatch):
+    """Phase 4/5: enqueue never executes, so a model failure lands in the
+    worker — the run still ends failed (never stranded queued) with the
+    secret scrubbed from every surface."""
     db = agent_tables
     owner = _user_id(db)
     agent, _ = _agent(db, owner)
 
-    def _boom(*args, **kwargs):
+    async def _boom(messages, tools=None):
         raise RuntimeError("boom sk-leak-456")
 
-    monkeypatch.setattr(executor, "run_loop", _boom)
-    with pytest.raises(RuntimeError):
-        runs_service.test_invoke(
-            db, agent_id=agent["id"], user_id=owner, input_text="hi",
-            model_call=_final(), idempotency_key="k-start-fail")
+    run, replayed = runs_service.test_invoke(
+        db, agent_id=agent["id"], user_id=owner, input_text="hi",
+        model_call=_boom, idempotency_key="k-start-fail")
+    assert replayed is False and run["status"] == "queued"
+    from tollms.services.agents import worker as agent_worker
+
+    agent_worker.run_pass(db)
     run = executor.get_run_by_key(
         db, "k-start-fail", agent_id=agent["id"], owner_user_id=owner)
     assert run is not None
     assert run["status"] == "failed"
     assert run["status"] != "queued"
-    assert run["error_code"] == "invocation_failed"
+    assert run["error_code"] == "provider_error"
     assert "sk-leak-456" not in str(run)
 
 
@@ -251,7 +262,11 @@ def test_test_invoke_same_idempotency_key_replays(
         json={"agent_id": str(agent["id"]), "input": "hello"},
         headers={"Idempotency-Key": "k-gateway-idem"})
     assert first.status_code == 202, first.text
-    assert first.json()["status"] == "succeeded"
+    assert first.json()["status"] == "queued"  # truthful async enqueue
+    from tollms.services.agents import worker as agent_worker
+
+    agent_worker.run_pass(db)
+    assert executor.get_run(db, first.json()["id"])["status"] == "succeeded"
     second = client.post(
         "/api/v1/agent-runs/test",
         json={"agent_id": str(agent["id"]), "input": "hello"},

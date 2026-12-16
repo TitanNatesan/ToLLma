@@ -101,6 +101,9 @@ EXPECTED_ROUTER_SERVICE_IMPORTS: set[tuple[str, str, str]] = {
     # item 8 sanctioned: session cookies moved to services (router->services shared session)
     ("tollms/api/orgs/invitations/router.py", "tollms.services.auth.sessions", "set_session_cookies"),
     ("tollms/api/repository/router.py", "tollms.services.model_repository.mapping", "map_models"),
+    # Phase 3 sanctioned: canonical accounting endpoints are a thin delegate
+    # over services.accounting (same pattern as budgets/internal shim).
+    ("tollms/api/accounting/router.py", "tollms.services", "accounting"),
 }
 
 # ---------------------------------------------------------------------------

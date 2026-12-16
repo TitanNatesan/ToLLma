@@ -613,15 +613,25 @@ def test_cancelled_streaming_records_estimated_usage(
     assert logs[0].total_tokens == row.total_tokens
 
 
-def test_failed_partial_output_bills_estimated_budget() -> None:
-    """Valkey reconciliation bills estimated actuals when partial text exists;
-    zero-output failures release the reservation (bill nothing)."""
+def test_failed_partial_output_bills_estimated_budget(db, monkeypatch) -> None:
+    """Phase 3: reconciliation delegates to canonical accounting finalize.
+    Partial-output failures bill estimated actuals into usage_ledger;
+    zero-output failures write a zero cancelled row (bill nothing). The
+    Valkey spend counter is now a derived cache, not the authority, so
+    assertions read the canonical snapshot instead of current_spend."""
     import uuid as _uuid
     from decimal import Decimal
 
+    from sqlalchemy.orm import sessionmaker
+
+    from tollms.services import accounting as acct
     from tollms.services import generation as gen_engine
     from tollms.services.api_keys.keys import KeyContext, KeyPolicy
-    from tollms.services.gateway import limits
+
+    # reconcile_chat_usage opens SessionLocal when no db is passed; bind it
+    # to the isolated TEST DB engine so nothing touches the dev database.
+    _maker = sessionmaker(bind=db.get_bind())
+    monkeypatch.setattr("tollms.db.session.SessionLocal", lambda: _maker())
     from tollms.services.adapters.base import ChatResult
     from tollms.services.gateway.costing import CostBreakdown, UsageTokens
 
@@ -650,8 +660,8 @@ def test_failed_partial_output_bills_estimated_budget() -> None:
             adapter=None,
         )
 
-    # Partial output failure: estimate is booked against the budget.
-    before = limits.current_spend(ctx)
+    # Partial output failure: estimate is booked in the canonical ledger.
+    before = acct.snapshot(db, scope_type="key", scope_id=ctx.key_id).ledger_micros
     gen_engine._reconcile_key_policy(
         _spec(),
         completed=False,
@@ -663,10 +673,13 @@ def test_failed_partial_output_bills_estimated_budget() -> None:
             total_cost=Decimal("0.00011"),
         ),
     )
-    assert limits.current_spend(ctx) > before
+    db.expire_all()
+    after = acct.snapshot(db, scope_type="key", scope_id=ctx.key_id).ledger_micros
+    assert after > before
+    assert after - before == 110  # usd_to_micros(0.00011)
 
-    # Zero-output failure: reservation released, budget untouched.
-    before2 = limits.current_spend(ctx)
+    # Zero-output failure: zero row only, spend untouched.
+    before2 = after
     gen_engine._reconcile_key_policy(
         _spec(),
         completed=False,
@@ -674,4 +687,5 @@ def test_failed_partial_output_bills_estimated_budget() -> None:
         tokens=UsageTokens(prompt=0, completion=0),
         breakdown=CostBreakdown(),
     )
-    assert limits.current_spend(ctx) == before2
+    db.expire_all()
+    assert acct.snapshot(db, scope_type="key", scope_id=ctx.key_id).ledger_micros == before2

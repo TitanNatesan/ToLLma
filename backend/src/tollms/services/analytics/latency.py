@@ -11,7 +11,7 @@ from typing import Any
 
 from sqlalchemy import func
 
-from tollms.models.api_key import ApiRequestLog
+from tollms.models.accounting import UsageLedger
 
 LATENCY_COLUMNS = 7
 
@@ -19,13 +19,13 @@ LATENCY_COLUMNS = 7
 def latency_columns() -> tuple[Any, ...]:
     """avg + p50/p90/p95/p99 + slowest/fastest (order matches ``performance_from_row``)."""
     return (
-        func.avg(ApiRequestLog.latency_ms),
-        func.percentile_cont(0.5).within_group(ApiRequestLog.latency_ms),
-        func.percentile_cont(0.9).within_group(ApiRequestLog.latency_ms),
-        func.percentile_cont(0.95).within_group(ApiRequestLog.latency_ms),
-        func.percentile_cont(0.99).within_group(ApiRequestLog.latency_ms),
-        func.max(ApiRequestLog.latency_ms),
-        func.min(ApiRequestLog.latency_ms),
+        func.avg(UsageLedger.latency_ms),
+        func.percentile_cont(0.5).within_group(UsageLedger.latency_ms),
+        func.percentile_cont(0.9).within_group(UsageLedger.latency_ms),
+        func.percentile_cont(0.95).within_group(UsageLedger.latency_ms),
+        func.percentile_cont(0.99).within_group(UsageLedger.latency_ms),
+        func.max(UsageLedger.latency_ms),
+        func.min(UsageLedger.latency_ms),
     )
 
 

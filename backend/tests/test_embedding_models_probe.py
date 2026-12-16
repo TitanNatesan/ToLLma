@@ -83,7 +83,6 @@ def test_probe_pool_breach_403(client, db, user_factory, monkeypatch):
     from decimal import Decimal as _Decimal
 
     from tollms.models.budgets import BudgetPool
-    from tollms.services.budgets import holds as holds_engine
 
     user = user_factory()
     import uuid as _uuid
@@ -94,8 +93,17 @@ def test_probe_pool_breach_403(client, db, user_factory, monkeypatch):
     db.add(BudgetPool(scope_type="user", scope_id=uid, window="rolling",
                       limit_usd=_Decimal("0.01"), notify_at_pct=80))
     db.commit()
-    holds_engine.create_hold(
-        db, scope_type="user", scope_id=uid, amount_usd=_Decimal("1.00"))
+    # Direct open-hold seed: canonical reserve would itself reject this
+    # over-limit hold at creation (pool checked inside reserve).
+    from datetime import datetime, timedelta, timezone
+
+    from tollms.models.budgets import BudgetHold
+
+    db.add(BudgetHold(
+        scope_type="user", scope_id=uid, user_id=uid, amount_micros=1_000_000,
+        request_id="e5-pool-seed", status="held",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1)))
+    db.commit()
     r = client.post("/api/v1/embedding-models/e5-test/test", json={"text": "hi"})
     assert r.status_code == 403, r.text
 

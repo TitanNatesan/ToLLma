@@ -119,6 +119,8 @@ class RunRead(BaseModel):
     started_at: datetime | None
     finished_at: datetime | None
     error_code: str | None
+    attempts: int = 0
+    last_error: str | None = None
     created_at: datetime
 
     model_config = {"from_attributes": True}

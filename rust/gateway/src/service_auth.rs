@@ -7,6 +7,7 @@
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -67,7 +68,9 @@ struct CachedToken {
 #[derive(Clone, Default)]
 pub struct ServiceTokenSource {
     secret: Option<String>,
-    cached: Arc<Mutex<Option<CachedToken>>>,
+    /// Cached short-lived tokens keyed by service identity (`sub`), so two
+    /// identities sharing one source never present each other's JWT.
+    cached: Arc<Mutex<HashMap<String, CachedToken>>>,
 }
 
 impl std::fmt::Debug for ServiceTokenSource {
@@ -84,7 +87,7 @@ impl ServiceTokenSource {
         let secret = secret.trim();
         Self {
             secret: (!secret.is_empty()).then(|| secret.to_string()),
-            cached: Arc::new(Mutex::new(None)),
+            cached: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -94,9 +97,8 @@ impl ServiceTokenSource {
 
     /// Bearer for one internal call: a cached (≤30s old) or freshly minted
     /// service JWT when configured, else `None` so the caller falls back to
-    /// the shared internal token. The cache is shared per source, not keyed
-    /// by service name, so one source must only mint for a single service
-    /// identity.
+    /// the shared internal token. Cache entries are keyed by service identity
+    /// (`sub`) so one source can safely present multiple identities.
     pub fn bearer(&self, service: &str) -> Result<Option<String>, AppError> {
         self.bearer_at(service, Instant::now())
     }
@@ -105,25 +107,30 @@ impl ServiceTokenSource {
         let Some(secret) = self.secret.as_deref() else {
             return Ok(None);
         };
-        // Recover from a poisoned lock rather than failing every later
-        // call: the cache holds one token plus its mint time, with no
-        // cross-field invariant to restore.
+        let reuse = std::time::Duration::from_secs(SERVICE_TOKEN_REUSE_SECONDS);
+        // Recover from a poisoned lock rather than failing every later call:
+        // the cache holds token entries plus mint times, with no cross-field
+        // invariant to restore.
         let mut cached = self
             .cached
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(entry) = cached.as_ref() {
-            if now.saturating_duration_since(entry.minted_at)
-                < std::time::Duration::from_secs(SERVICE_TOKEN_REUSE_SECONDS)
-            {
+        if let Some(entry) = cached.get(service) {
+            if now.saturating_duration_since(entry.minted_at) < reuse {
                 return Ok(Some(entry.token.clone()));
             }
         }
         let token = mint_service_token(service, secret)?;
-        *cached = Some(CachedToken {
-            token: token.clone(),
-            minted_at: now,
-        });
+        // Drop expired entries so the map stays bounded to recently used
+        // service identities.
+        cached.retain(|_, entry| now.saturating_duration_since(entry.minted_at) < reuse);
+        cached.insert(
+            service.to_string(),
+            CachedToken {
+                token: token.clone(),
+                minted_at: now,
+            },
+        );
         Ok(Some(token))
     }
 }
@@ -181,10 +188,53 @@ mod tests {
         let remint_at = t0 + Duration::from_secs(SERVICE_TOKEN_REUSE_SECONDS);
         let second = src.bearer_at("gateway/0.1.0", remint_at).unwrap().unwrap();
         assert_eq!(
-            src.cached.lock().unwrap().as_ref().unwrap().minted_at,
+            src.cached
+                .lock()
+                .unwrap()
+                .get("gateway/0.1.0")
+                .unwrap()
+                .minted_at,
             remint_at
         );
         assert_eq!(claims_of(&second, "secret").sub, "gateway/0.1.0");
+    }
+
+    #[test]
+    fn cache_is_keyed_by_service_identity() {
+        let src = ServiceTokenSource::new("secret");
+        let t0 = Instant::now();
+        let gateway = src.bearer_at("gateway/0.1.0", t0).unwrap().unwrap();
+        let runtime = src
+            .bearer_at("provider-runtime/0.1.0", t0)
+            .unwrap()
+            .unwrap();
+        assert_ne!(gateway, runtime, "distinct identities need distinct JWTs");
+        assert_eq!(claims_of(&gateway, "secret").sub, "gateway/0.1.0");
+        assert_eq!(claims_of(&runtime, "secret").sub, "provider-runtime/0.1.0");
+        // Each identity reuses its own cached token within the margin.
+        assert_eq!(
+            src.bearer_at("gateway/0.1.0", t0 + Duration::from_secs(29))
+                .unwrap()
+                .unwrap(),
+            gateway
+        );
+        assert_eq!(
+            src.bearer_at("provider-runtime/0.1.0", t0 + Duration::from_secs(29))
+                .unwrap()
+                .unwrap(),
+            runtime
+        );
+        // At the margin both re-mint independently.
+        let gateway2 = src
+            .bearer_at("gateway/0.1.0", t0 + Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        let runtime2 = src
+            .bearer_at("provider-runtime/0.1.0", t0 + Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        assert_eq!(claims_of(&gateway2, "secret").sub, "gateway/0.1.0");
+        assert_eq!(claims_of(&runtime2, "secret").sub, "provider-runtime/0.1.0");
     }
 
     #[test]
@@ -193,7 +243,7 @@ mod tests {
             let src = ServiceTokenSource::new(blank);
             assert!(!src.is_configured());
             assert!(src.bearer("gateway/0.1.0").unwrap().is_none());
-            assert!(src.cached.lock().unwrap().is_none());
+            assert!(src.cached.lock().unwrap().is_empty());
         }
     }
 

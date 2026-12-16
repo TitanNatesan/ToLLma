@@ -73,12 +73,9 @@ def _target_indexed_count(
 
 
 def _read_migration(db: Session, row: KbEmbeddingMigration, kb) -> dict:
-    # indexed_chunks is derived from kb_chunk_embeddings (never trusted
-    # blind); the row cache is refreshed so cutover gates on real counts.
+    # indexed_chunks is derived live from kb_chunk_embeddings (never trusted
+    # blind). Reads are pure: GET/migration_status must not mutate or commit.
     live = _target_indexed_count(db, kb.id, row.to_model_id)
-    if live != row.indexed_chunks:
-        row.indexed_chunks = live
-        db.flush()
     return {
         "id": row.id, "kb_id": row.kb_id,
         "from_model_id": row.from_model_id, "to_model_id": row.to_model_id,
@@ -94,6 +91,7 @@ def start_migration(
     user_id: uuid.UUID,
 ) -> dict:
     kb = _kbs.get_kb(db, kb_id, user_id)
+    _kbs._require_kb_mutator(db, kb, user_id)
     _kbs._require_pinnable_model(
         db, data.to_model_id, user_id, what="to_model_id")
     if data.to_model_id == kb.embedding_model_id:
@@ -117,6 +115,10 @@ def start_migration(
     kb.dual_write_model_id = data.to_model_id
     db.add(row)
     try:
+        db.flush()
+        _kbs._audit_kb(db, kb, user_id, "kb.migration_started",
+                       migration_id=str(row.id),
+                       to_model_id=str(data.to_model_id))
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -128,15 +130,15 @@ def migration_status(
     db: Session, kb_id: uuid.UUID, user_id: uuid.UUID,
 ) -> dict:
     kb = _kbs.get_kb(db, kb_id, user_id)
-    out = _read_migration(db, _latest_migration(db, kb), kb)
-    db.commit()
-    return out
+    # Read-only GET: do not mutate row caches or commit the session.
+    return _read_migration(db, _latest_migration(db, kb), kb)
 
 
 def cutover_migration(
     db: Session, kb_id: uuid.UUID, user_id: uuid.UUID,
 ) -> dict:
     kb = _kbs.get_kb(db, kb_id, user_id)
+    _kbs._require_kb_mutator(db, kb, user_id)
     row = _latest_migration(db, kb)
     if row.state not in ("in_progress", "validated"):
         raise ValidationError(f"cannot cut over from state {row.state}")
@@ -160,6 +162,8 @@ def cutover_migration(
     kb.dual_write_model_id = None
     row.state = "cut_over"
     row.cut_over_at = datetime.now(timezone.utc)
+    _kbs._audit_kb(db, kb, user_id, "kb.migration_cutover",
+                   migration_id=str(row.id))
     db.commit()
     return _read_migration(db, row, kb)
 
@@ -168,6 +172,7 @@ def rollback_migration(
     db: Session, kb_id: uuid.UUID, user_id: uuid.UUID,
 ) -> dict:
     kb = _kbs.get_kb(db, kb_id, user_id)
+    _kbs._require_kb_mutator(db, kb, user_id)
     row = _latest_migration(db, kb)
     if row.state != "cut_over":
         raise ValidationError(f"cannot roll back from state {row.state}")
@@ -184,6 +189,8 @@ def rollback_migration(
     kb.embedding_model_id = row.from_model_id
     kb.dual_write_model_id = None
     row.state = "rolled_back"
+    _kbs._audit_kb(db, kb, user_id, "kb.migration_rolled_back",
+                   migration_id=str(row.id))
     db.commit()
     return _read_migration(db, row, kb)
 
@@ -192,6 +199,7 @@ def retire_migration(
     db: Session, kb_id: uuid.UUID, user_id: uuid.UUID,
 ) -> dict:
     kb = _kbs.get_kb(db, kb_id, user_id)
+    _kbs._require_kb_mutator(db, kb, user_id)
     row = _latest_migration(db, kb)
     if row.state not in ("cut_over", "rolled_back"):
         raise ValidationError(f"cannot retire from state {row.state}")
@@ -209,5 +217,7 @@ def retire_migration(
         purge.drop_collection(collection_name_for(old_model.model_key))
     kb.dual_write_model_id = None
     row.state = "retired"
+    _kbs._audit_kb(db, kb, user_id, "kb.migration_retired",
+                   migration_id=str(row.id))
     db.commit()
     return _read_migration(db, row, kb)

@@ -14,7 +14,7 @@ export default function DocsAuthenticationPage() {
           <li>Scope it down: model allowlist, IP rules, budget and rate limits.</li>
         </ol>
         <DocCode testId="docs-auth-curl">
-          {`curl http://localhost:8000/v1/models \\
+          {`curl http://localhost:8101/v1/models \\
   -H "Authorization: Bearer tma_sk_live_..."`}
         </DocCode>
       </DocSection>
@@ -22,12 +22,12 @@ export default function DocsAuthenticationPage() {
         <p>
           Send the key as <code>Authorization: Bearer &lt;key&gt;</code> or as{" "}
           <code>x-api-key: &lt;key&gt;</code> — both authenticate the same way. All API
-          routes live under <code>http://localhost:8000/v1</code>; every response is JSON.
+          routes live under <code>http://localhost:8101/v1</code>; every response is JSON.
         </p>
         <DocCode testId="docs-auth-headers-code">
           {`# Both headers work; Bearer is preferred.
-curl http://localhost:8000/v1/me -H "Authorization: Bearer tma_sk_live_..."
-curl http://localhost:8000/v1/me -H "x-api-key: tma_sk_live_..."`}
+curl http://localhost:8101/v1/me -H "Authorization: Bearer tma_sk_live_..."
+curl http://localhost:8101/v1/me -H "x-api-key: tma_sk_live_..."`}
         </DocCode>
       </DocSection>
       <DocSection title="Model identifiers" testId="docs-auth-models">
@@ -47,7 +47,7 @@ curl http://localhost:8000/v1/me -H "x-api-key: tma_sk_live_..."`}
         </p>
         <DocCode testId="docs-auth-budgets-code">
           {`# Key identity includes current spend versus budget.
-curl http://localhost:8000/v1/me -H "Authorization: Bearer tma_sk_live_..."
+curl http://localhost:8101/v1/me -H "Authorization: Bearer tma_sk_live_..."
 # → {"key": "research", "spend_usd": 1.42, "max_budget_usd": 10.0, ...}`}
         </DocCode>
       </DocSection>

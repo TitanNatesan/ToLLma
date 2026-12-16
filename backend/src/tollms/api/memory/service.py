@@ -24,7 +24,7 @@ from __future__ import annotations
 import base64
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
@@ -38,9 +38,11 @@ from tollms.api.memory.schemas import (
 from tollms.core.crypto import decrypt, encrypt
 from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.models.agents import Agent, AgentGrant
+from tollms.models.organization import Membership, MembershipState, TeamMembership
 from tollms.models.embedding_mappings import MemoryFactEmbedding
 from tollms.models.embedding_models import EmbeddingModel
 from tollms.models.memory import ACTIVE, AGENT, CORRECTED, DELETED, ORG, USER, MemoryFact
+from tollms.services import memory_runtime
 from tollms.services.embedding_mappings.mapping import (
     collection_name_for,
     queue_mapping,
@@ -56,45 +58,99 @@ _NOT_FOUND = "memory fact not found"
 
 
 def _require_scope_access(
-    db: Session, scope_type: str, scope_id: uuid.UUID, user_id: uuid.UUID
+    db: Session, scope_type: str, scope_id: uuid.UUID, user_id: uuid.UUID,
+    *, write: bool = False,
 ) -> None:
-    """Read/write gate: the caller must own the scope. Strangers get 404."""
+    """Read/write gate: the caller must own the scope. Strangers get 404.
+
+    Writes to org scopes require organization-root authority; agent-scope
+    writes require an owner/editor relationship (viewer/runner grants are
+    read-only).
+    """
     if scope_type == USER:
         if scope_id != user_id:
             raise NotFoundError(_NOT_FOUND)
         return
     if scope_type == ORG:
-        from tollms.api.orgs.common.guards import _member_org
+        if write:
+            from tollms.services.orgs.membership import require_org_root
 
-        _member_org(db, scope_id, user_id)
+            require_org_root(db, scope_id, user_id, not_found=_NOT_FOUND)
+        else:
+            from tollms.api.orgs.common.guards import _member_org
+
+            _member_org(db, scope_id, user_id)
         return
     agent = db.get(Agent, scope_id)
     if agent is None or agent.is_deleted:
         raise NotFoundError(_NOT_FOUND)
-    _require_agent_visible(db, agent, user_id)
+    _require_agent_visible(db, agent, user_id, write=write)
 
 
-def _require_agent_visible(db: Session, agent: Agent, user_id: uuid.UUID) -> None:
-    """Agent-scope visibility mirrors the agent reader: personal owner,
-    same-org member, or direct/team grantee. Everyone else gets 404."""
+_GRANT_WRITE_ROLES = frozenset({"editor"})
+
+
+def _user_team_ids(db: Session, user_id: uuid.UUID) -> list[uuid.UUID]:
+    return list(
+        db.scalars(
+            select(TeamMembership.team_id)
+            .join(Membership, Membership.id == TeamMembership.membership_id)
+            .where(
+                Membership.user_id == user_id,
+                Membership.is_deleted.is_(False),
+                Membership.state == MembershipState.ACTIVE.value,
+            )
+        )
+    )
+
+
+def _agent_grants_for(db: Session, agent_id: uuid.UUID,
+                      user_id: uuid.UUID) -> list[AgentGrant]:
+    """Direct + team grants for caller on one agent (team leg active only)."""
+    clauses = [AgentGrant.grantee_user_id == user_id]
+    team_ids = _user_team_ids(db, user_id)
+    if team_ids:
+        clauses.append(AgentGrant.grantee_team_id.in_(team_ids))
+    return list(db.scalars(
+        select(AgentGrant).where(
+            AgentGrant.agent_id == agent_id,
+            or_(*clauses),
+        )
+    ).all())
+
+
+def _require_agent_visible(
+    db: Session, agent: Agent, user_id: uuid.UUID, *, write: bool = False
+) -> None:
+    """Agent-scope visibility: personal owner, same-org member, or
+    direct/team grantee. Writes require owner/org-root/editor (viewer and
+    runner grants are read-only). Everyone else gets 404."""
     if agent.owner_user_id is not None:
         if agent.owner_user_id == user_id:
             return
     elif agent.owner_org_id is not None:
         from tollms.api.orgs.common.guards import _member_org
 
-        try:
-            _member_org(db, agent.owner_org_id, user_id)
+        if not write:
+            try:
+                _member_org(db, agent.owner_org_id, user_id)
+                return
+            except NotFoundError:
+                pass
+        else:
+            from tollms.services.orgs.membership import require_org_root
+
+            try:
+                require_org_root(
+                    db, agent.owner_org_id, user_id, not_found=_NOT_FOUND)
+                return
+            except NotFoundError:
+                pass
+    grants = _agent_grants_for(db, agent.id, user_id)
+    if write:
+        if any(g.role in _GRANT_WRITE_ROLES for g in grants):
             return
-        except NotFoundError:
-            pass
-    grant = db.scalar(
-        select(AgentGrant).where(
-            AgentGrant.agent_id == agent.id,
-            (AgentGrant.grantee_user_id == user_id),
-        )
-    )
-    if grant is not None:
+    elif grants:
         return
     raise NotFoundError(_NOT_FOUND)
 
@@ -136,27 +192,16 @@ def resolve_memory_model(
 ) -> EmbeddingModel:
     """Pin for one memory scope: agent version ``memory_config`` wins,
     else the platform default. Fails closed on unknown/inactive pins."""
-    from tollms.core.config import get_settings
+    return memory_runtime.resolve_scope_model(db, scope_type, scope_id)
 
-    if scope_type == AGENT:
-        agent = db.get(Agent, scope_id)
-        if agent is not None and agent.active_version_id is not None:
-            from tollms.models.agents import AgentVersion
 
-            version = db.get(AgentVersion, agent.active_version_id)
-            mem = (version.memory_config or {}) if version else {}
-            model_id = mem.get("embedding_model_id")
-            if model_id is not None:
-                try:
-                    model_row = db.get(EmbeddingModel, uuid.UUID(str(model_id)))
-                except ValueError:
-                    model_row = None
-                return _require_servable(
-                    model_row, context="memory embedding model pin")
-    default_key = get_settings().embedding_platform_default
-    row = db.scalar(
-        select(EmbeddingModel).where(EmbeddingModel.model_key == default_key))
-    return _require_servable(row, context="platform default embedding model")
+def _default_qdrant_store():
+    return memory_runtime.default_qdrant_store()
+
+
+def _default_embed_query(model, *, db: Session | None = None,
+                         client=None):
+    return memory_runtime.embed_query_for_model(db, model, client=client)
 
 
 def _queue_initial_embed(db: Session, fact: MemoryFact) -> None:
@@ -202,6 +247,21 @@ def _read(fact: MemoryFact) -> dict:
     }
 
 
+def _is_sensitive(fact: MemoryFact) -> bool:
+    return bool((fact.provenance or {}).get("sensitive"))
+
+
+def _audit_memory_mutation(db: Session, fact: MemoryFact, actor_user_id: uuid.UUID,
+                           action: str, **target) -> None:
+    """Stage org audit event for org-scoped memory mutations (same commit)."""
+    if fact.scope_type != ORG:
+        return
+    from tollms.services.orgs.audit import audit as _audit
+
+    _audit(db, fact.scope_id, actor_user_id, action,
+           fact_id=str(fact.id), **target)
+
+
 def _require_zero_retention_expiry(
     db: Session, scope_type: str, scope_id: uuid.UUID,
     user_id: uuid.UUID, expires_at: datetime | None,
@@ -217,11 +277,13 @@ def _require_zero_retention_expiry(
                 "zero-retention scope requires expires_at on memory facts")
 
 
-def _get_live(db: Session, fact_id: uuid.UUID, user_id: uuid.UUID) -> MemoryFact:
+def _get_live(db: Session, fact_id: uuid.UUID, user_id: uuid.UUID,
+              *, write: bool = False) -> MemoryFact:
     fact = db.get(MemoryFact, fact_id)
     if fact is None or fact.status == DELETED:
         raise NotFoundError(_NOT_FOUND)
-    _require_scope_access(db, fact.scope_type, fact.scope_id, user_id)
+    _require_scope_access(
+        db, fact.scope_type, fact.scope_id, user_id, write=write)
     return fact
 
 
@@ -231,13 +293,23 @@ def _get_live(db: Session, fact_id: uuid.UUID, user_id: uuid.UUID) -> MemoryFact
 def create_memory(db: Session, data: MemoryCreate, user_id: uuid.UUID) -> dict:
     if data.scope_type not in (USER, ORG, AGENT):
         raise ValidationError("unknown scope_type")
-    _require_scope_access(db, data.scope_type, data.scope_id, user_id)
+    _require_scope_access(
+        db, data.scope_type, data.scope_id, user_id, write=True)
     if data.sensitive and not data.consent:
         raise ValidationError("sensitive facts require explicit consent")
     if data.agent_id is not None:
         agent = db.get(Agent, data.agent_id)
         if agent is None or agent.is_deleted:
             raise ValidationError("unknown agent_id")
+        if data.scope_type == AGENT:
+            in_scope = agent.id == data.scope_id
+        elif data.scope_type == ORG:
+            in_scope = agent.owner_org_id == data.scope_id
+        else:
+            in_scope = agent.owner_user_id == user_id
+        if not in_scope:
+            raise ValidationError("agent_id is outside the memory scope")
+        _require_agent_visible(db, agent, user_id, write=False)
     _require_zero_retention_expiry(
         db, data.scope_type, data.scope_id, user_id, data.expires_at)
     provenance = dict(data.provenance or {})
@@ -255,6 +327,9 @@ def create_memory(db: Session, data: MemoryCreate, user_id: uuid.UUID) -> dict:
         )
         db.add(fact)
         db.flush()
+        _audit_memory_mutation(
+            db, fact, user_id, "memory.created",
+            scope_type=data.scope_type, sensitive=bool(data.sensitive))
         _queue_initial_embed(db, fact)
         db.commit()
         db.refresh(fact)
@@ -272,6 +347,7 @@ def list_memories(
     db: Session, user_id: uuid.UUID, *, scope_type: str, scope_id: uuid.UUID,
     status: str | None = None, limit: int = 50,
     cursor: str | None = None,
+    include_sensitive: bool = False, consent: bool = False,
 ) -> tuple[list[dict], str | None]:
     if scope_type not in (USER, ORG, AGENT):
         raise ValidationError("unknown scope_type")
@@ -281,6 +357,9 @@ def list_memories(
         MemoryFact.scope_id == scope_id,
         MemoryFact.status != DELETED,
     )
+    if not (include_sensitive and consent):
+        sensitive = MemoryFact.provenance.op("->>")("sensitive")
+        stmt = stmt.where(or_(sensitive.is_(None), sensitive != "true"))
     if status is not None:
         if status == DELETED:
             raise ValidationError(
@@ -306,8 +385,12 @@ def list_memories(
     return [_read(r) for r in rows], next_cursor
 
 
-def get_memory(db: Session, fact_id: uuid.UUID, user_id: uuid.UUID) -> dict:
-    return _read(_get_live(db, fact_id, user_id))
+def get_memory(db: Session, fact_id: uuid.UUID, user_id: uuid.UUID, *,
+               include_sensitive: bool = False, consent: bool = False) -> dict:
+    fact = _get_live(db, fact_id, user_id)
+    if _is_sensitive(fact) and not (include_sensitive and consent):
+        raise NotFoundError(_NOT_FOUND)
+    return _read(fact)
 
 
 def correct_memory(
@@ -316,7 +399,7 @@ def correct_memory(
 ) -> dict:
     """Append the correction head; the old head flips to ``corrected``.
     Correcting anything but the active head is 422 (stale corrector loses)."""
-    old = _get_live(db, fact_id, user_id)
+    old = _get_live(db, fact_id, user_id, write=True)
     if old.status != ACTIVE:
         raise ValidationError("only the active fact can be corrected")
     if (old.provenance or {}).get("sensitive") and not data.consent:
@@ -342,6 +425,10 @@ def correct_memory(
         db.add(new)
         old.status = CORRECTED
         db.flush()
+        _audit_memory_mutation(
+            db, new, user_id, "memory.corrected",
+            supersedes_id=str(old.id),
+            sensitive=bool((new.provenance or {}).get("sensitive")))
         _queue_initial_embed(db, new)
         db.commit()
         db.refresh(new)
@@ -358,9 +445,10 @@ def correct_memory(
 def delete_memory(db: Session, fact_id: uuid.UUID, user_id: uuid.UUID) -> dict:
     """Tombstone (``active|corrected -> deleted``); the row stays for
     audit and the Qdrant sweeper drops points by ``point_id`` read-back."""
-    fact = _get_live(db, fact_id, user_id)
+    fact = _get_live(db, fact_id, user_id, write=True)
     try:
         fact.status = DELETED
+        _audit_memory_mutation(db, fact, user_id, "memory.deleted")
         db.commit()
         db.refresh(fact)
     except Exception:
@@ -381,13 +469,17 @@ def _score(query: str, text: str) -> float:
 
 
 def recall_preview(
-    db: Session, data: RecallPreviewIn, user_id: uuid.UUID
+    db: Session, data: RecallPreviewIn, user_id: uuid.UUID, *,
+    store=None, embed_query=None,
 ) -> dict:
-    """Read-only preview for the agent builder: same tenant-first filter
-    as runtime recall, token-overlap ranking, PG text only (no vectors on
-    the wire). Sensitive facts stay hidden unless the request re-affirms
-    consent; zero-retention org scopes without content-view perm are
-    refused outright."""
+    """Read-only preview for the agent builder / runtime recall helper.
+
+    PG scope/auth + active/expiry/sensitive-consent gates run first; indexed
+    mappings use vector recall via the generalized Qdrant store, while newly
+    created facts without indexed mappings keep the lexical fallback.
+    Zero-retention scopes return refs only (content=None); zero-retention org
+    scopes without content-view permission remain refused outright.
+    """
     _require_scope_access(db, data.scope_type, data.scope_id, user_id)
     from tollms.api.privacy.service import is_zero_retention
 
@@ -402,41 +494,31 @@ def recall_preview(
                 raise ValidationError(
                     "zero-retention scope: recall-preview refused "
                     "without content-view permission")
-    now = datetime.now(timezone.utc)
-    stmt = select(MemoryFact).where(
-        MemoryFact.scope_type == data.scope_type,
-        MemoryFact.scope_id == data.scope_id,
-        MemoryFact.status == ACTIVE,
-        (MemoryFact.expires_at.is_(None))
-        | (MemoryFact.expires_at > now),
-    )
-    if not (data.include_sensitive and data.consent):
-        # Sensitive rows never leave PG without re-affirmed consent: filter
-        # in SQL before decrypt (the per-row Python check below stays as a
-        # backstop; behavior identical either way).
-        sensitive = MemoryFact.provenance["sensitive"].astext
-        stmt = stmt.where(or_(sensitive.is_(None), sensitive != "true"))
-    rows = list(db.scalars(
-        stmt.order_by(MemoryFact.importance.desc())
-    ).all())
-    hits: list[RecallHit] = []
-    # ponytail: linear decrypt scan; vector recall via Qdrant when facts scale.
-    for fact in rows:
-        prov = fact.provenance or {}
-        if prov.get("sensitive") and not (
-                data.include_sensitive and data.consent):
-            continue
+    def _embed_factory(model):
         try:
-            content = decrypt(fact.content_cipher)
-        except Exception:
-            continue
-        score = _score(data.query, content)
-        if score <= 0:
-            continue
-        hits.append(RecallHit(fact_id=fact.id, score=round(score, 4),
-                              content=content, importance=fact.importance))
-    hits.sort(key=lambda h: (h.score, h.importance), reverse=True)
-    return {"hits": [h for h in hits[: data.top_k]], "refs_only": False}
+            return _default_embed_query(model, db=db)
+        except TypeError:
+            return _default_embed_query(model)
+
+    out = memory_runtime.recall_memories(
+        db, scope_type=data.scope_type, scope_id=data.scope_id,
+        query=data.query, top_k=data.top_k,
+        include_sensitive=data.include_sensitive, consent=data.consent,
+        user_id=user_id,
+        store=store if store is not None else _default_qdrant_store(),
+        embed_query=embed_query,
+        embed_query_factory=_embed_factory if embed_query is None else None,
+        model_resolver=lambda scope_type, scope_id: resolve_memory_model(
+            db, scope_type, scope_id),
+    )
+    hits = [
+        RecallHit(
+            fact_id=h["fact_id"], score=float(h["score"]),
+            content=h.get("content"),
+            importance=float(h.get("importance", 0.5)))
+        for h in out.get("hits") or []
+    ]
+    return {"hits": hits, "refs_only": bool(out.get("refs_only"))}
 
 
 # --- expiry sweeper (scheduler hook) ---------------------------------------------
@@ -460,7 +542,7 @@ def reembed_fact(
 ) -> dict:
     """Queue the fact's point in a second space (dual-write start). The old
     space stays live until cutover; rollback flips the new rows ``stale``."""
-    fact = _get_live(db, fact_id, user_id)
+    fact = _get_live(db, fact_id, user_id, write=True)
     if fact.status != ACTIVE:
         raise ValidationError("only the active fact can be re-embedded")
     target = db.get(EmbeddingModel, to_model_id)
@@ -482,6 +564,9 @@ def reembed_fact(
             collection_name=collection_name_for(
                 target.model_key, "memory_facts"),
         )
+        _audit_memory_mutation(
+            db, fact, user_id, "memory.reembedded",
+            embedding_model_id=str(target.id))
         db.commit()
         db.refresh(row)
     except (NotFoundError, ValidationError):
@@ -502,7 +587,7 @@ def rollback_fact(
 ) -> dict:
     """Supersede the re-embedded space (rows go ``stale``, still queryable
     for rollback evidence until the retention window passes)."""
-    fact = _get_live(db, fact_id, user_id)
+    fact = _get_live(db, fact_id, user_id, write=True)
     try:
         rows = list(db.scalars(
             select(MemoryFactEmbedding).where(
@@ -516,6 +601,9 @@ def rollback_fact(
         for row in rows:
             row.indexing_status = "stale"
         marked = len(rows)
+        _audit_memory_mutation(
+            db, fact, user_id, "memory.rolled_back",
+            embedding_model_id=str(to_model_id))
         db.commit()
     except (NotFoundError, ValidationError):
         db.rollback()

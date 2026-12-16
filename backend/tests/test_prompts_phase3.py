@@ -189,10 +189,8 @@ def test_prompt_test_and_compare_billed(
     client, db, user_factory, provider_factory, model_factory,
     _fake_provider, monkeypatch,
 ) -> None:
-    from tollms.services.prompt_logging import queue as promptlog_queue
-
-    # Synchronous capture: the lifespan worker persists via the dev DB.
-    monkeypatch.setattr(promptlog_queue, "running", lambda: False)
+    # Phase 4/5: prompt-log capture is synchronous in-process (queue deleted);
+    # nothing to stand down.
     user_factory()
     provider = provider_factory()
     model = model_factory(provider["id"])

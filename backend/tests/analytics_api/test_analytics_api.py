@@ -16,7 +16,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from tollms.api.analytics_api import service
-from tollms.models.api_key import ApiKey, ApiKeyIpRule, ApiRequestLog, IpRuleType
+from tollms.models.accounting import UsageLedger
+from tollms.models.api_key import ApiKey, ApiKeyIpRule, IpRuleType
 from tollms.models.provider import Provider, ProviderType
 from tollms.models.registered_model import AIModel, EndpointType
 from tollms.models.user import PlatformRole, User
@@ -156,19 +157,23 @@ def _seed_log(
     city: str | None = None,
     region: str | None = None,
     request_id: str | None = None,
-) -> ApiRequestLog:
-    row = ApiRequestLog(
+) -> UsageLedger:
+    # Phase 3: analytics reads the canonical usage_ledger (legacy-synonym
+    # columns provider/model/cost/input_tokens/output_tokens preserved).
+    row = UsageLedger(
         request_id=request_id or f"req-{uuid.uuid4().hex[:12]}",
+        source="public",
         api_key_id=key.id,
         user_id=key.user_id,
-        provider=provider,
-        model=model,
+        organization_id=getattr(key, "org_id", None),
+        provider_label=provider,
+        model_label=model,
         endpoint=endpoint,
         status=status,
         latency_ms=latency,
-        cost=Decimal(cost),
-        input_tokens=tokens // 2,
-        output_tokens=tokens - tokens // 2,
+        total_cost=Decimal(cost),
+        prompt_tokens=tokens // 2,
+        completion_tokens=tokens - tokens // 2,
         cache_read_tokens=cache_read,
         total_tokens=tokens,
         ip_address=ip,

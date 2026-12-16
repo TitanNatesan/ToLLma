@@ -58,6 +58,7 @@ def upload_document(
     provenance: dict | None = None,
 ) -> dict:
     kb = _kbs.get_kb(db, kb_id, user_id)
+    _kbs._require_kb_mutator(db, kb, user_id)
     mime = (mime or "application/octet-stream").split(";")[0].strip().lower()
     if mime not in _kbs.ALLOWED_MIMES:
         raise FileNotSupportedError(f"mime not supported: {mime}")
@@ -126,6 +127,9 @@ def upload_document(
         purge.store_object(doc.storage_uri, data, mime)
         job = KbIngestJob(doc_id=doc.id, kb_id=kb.id, idempotency_key=key)
         db.add(job)
+        _kbs._audit_kb(db, kb, user_id, "kb.document_uploaded",
+                       document_id=str(doc.id), filename=filename,
+                       version_no=doc.version_no)
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -153,6 +157,7 @@ def list_documents(
     status: str | None = None, limit: int = 50, cursor: str | None = None,
 ):
     kb = _kbs.get_kb(db, kb_id, user_id)
+    _kbs._require_kb_mutator(db, kb, user_id)
     stmt = select(KbDocument).where(KbDocument.kb_id == kb.id)
     if status is not None:
         if status not in DOC_STATUSES:
@@ -166,6 +171,7 @@ def reindex_document(
     db: Session, kb_id: uuid.UUID, doc_id: uuid.UUID, user_id: uuid.UUID,
 ) -> dict:
     kb = _kbs.get_kb(db, kb_id, user_id)
+    _kbs._require_kb_mutator(db, kb, user_id)
     doc = _doc_or_404(db, kb, doc_id)
     if doc.status == DOC_PURGED:
         raise ValidationError("purged documents cannot be reindexed")
@@ -174,6 +180,8 @@ def reindex_document(
     job = KbIngestJob(doc_id=doc.id, kb_id=kb.id,
                        idempotency_key=f"reindex-{uuid.uuid4().hex}")
     db.add(job)
+    _kbs._audit_kb(db, kb, user_id, "kb.document_reindexed",
+                   document_id=str(doc.id))
     db.commit()
     out: ReindexOut = ReindexOut(
         document_id=doc.id, job_id=job.id, status=doc.status)
@@ -209,6 +217,10 @@ def delete_document(
     docs = [d for d in db.scalars(stmt) if d.status != DOC_PURGED]
     if not docs:
         return  # idempotent: already purged (or nothing matched)
+    _kbs._audit_kb(
+        db, kb, user_id, "kb.document_deleted",
+        document_ids=[str(d.id) for d in docs],
+    )
     now = datetime.now(timezone.utc)
     chunk_ids: list[uuid.UUID] = []
     for doc in docs:

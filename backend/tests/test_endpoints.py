@@ -319,6 +319,12 @@ def test_discovery_repository_endpoint_wins_over_adapter_hint(
             DiscoveredModel(model_id="text-embedding-3-large", name="text-embedding-3-large"),
         ]
 
+    # Phase 2: probe validates before discovering (offline core) — mock
+    # both; repository-endpoint-wins assertions below unchanged.
+    async def fake_validate(self):
+        return True, "credentials valid", 1.0
+
+    monkeypatch.setattr(OpenAIChatAdapter, "validate_credentials", fake_validate)
     monkeypatch.setattr(OpenAIChatAdapter, "discover_models", fake_discover)
     res = asyncio.run(discover_provider_models(db, uuid.UUID(p["id"])))
     by_id = {item.model_id: item for item in res.discovered}

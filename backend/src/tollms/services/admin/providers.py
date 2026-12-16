@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.models.message import Message, MessageStatus, Role
+from tollms.models.accounting import UsageLedger
 from tollms.models.provider import Provider
 from tollms.services.admin import AdminWindow
 
@@ -36,12 +36,10 @@ def _window_range(window: AdminWindow) -> dict[str, Any]:
 
 
 def _scope(window: AdminWindow) -> list[Any]:
-    """Fact-table filters: live assistant generations in the window."""
+    """Canonical usage_ledger window filters."""
     return [
-        Message.is_deleted.is_(False),
-        Message.role == Role.ASSISTANT,
-        Message.created_at >= window.start,
-        Message.created_at < window.end,
+        UsageLedger.created_at >= window.start,
+        UsageLedger.created_at < window.end,
     ]
 
 
@@ -92,22 +90,23 @@ def _credential_health(db: Session) -> tuple[dict[str, int], dict]:
 def providers(db: Session, window: AdminWindow, *, limit: int = 10) -> dict[str, Any]:
     """Provider usage rows, spend-descending (matches ``AdminProviders``)."""
     summary, by_id = _credential_health(db)
+    provider_name = func.coalesce(Provider.name, UsageLedger.provider_label, "Unknown")
     rows = db.execute(
         select(
-            Message.provider_id,
-            Provider.name,
+            UsageLedger.provider_id,
+            provider_name,
             Provider.provider_type,
-            func.count(Message.id),
-            func.coalesce(func.sum(Message.total_tokens), 0),
-            func.coalesce(func.sum(Message.total_cost), 0),
-            func.count(Message.id).filter(Message.status == MessageStatus.FAILED),
-            func.avg(Message.latency_ms),
+            func.count(UsageLedger.id),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.total_cost), 0),
+            func.count(UsageLedger.id).filter(UsageLedger.status == "failed"),
+            func.avg(UsageLedger.latency_ms),
         )
-        .select_from(Message)
-        .outerjoin(Provider, Provider.id == Message.provider_id)
+        .select_from(UsageLedger)
+        .outerjoin(Provider, Provider.id == UsageLedger.provider_id)
         .where(*_scope(window))
-        .group_by(Message.provider_id, Provider.name, Provider.provider_type)
-        .order_by(func.coalesce(func.sum(Message.total_cost), 0).desc())
+        .group_by(UsageLedger.provider_id, provider_name, Provider.provider_type)
+        .order_by(func.coalesce(func.sum(UsageLedger.total_cost), 0).desc())
         .limit(limit)
     ).all()
     return {

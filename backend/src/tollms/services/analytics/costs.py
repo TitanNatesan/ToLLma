@@ -28,13 +28,10 @@ from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, literal, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.models.api_key import ApiRequestLog
-from tollms.models.provider import Provider
-from tollms.models.registered_model import AIModel
-from tollms.models.request_log import RequestLog
+from tollms.models.accounting import UsageLedger
 
 logger = logging.getLogger(__name__)
 
@@ -62,8 +59,8 @@ def _f(value: Any) -> float | None:
 def cost_columns() -> tuple[Any, ...]:
     """(sum, max) cost columns (order matches ``cost_from_row``)."""
     return (
-        func.coalesce(func.sum(ApiRequestLog.cost), 0),
-        func.max(ApiRequestLog.cost),
+        func.coalesce(func.sum(UsageLedger.cost), 0),
+        func.max(UsageLedger.cost),
     )
 
 
@@ -73,7 +70,7 @@ def cost_from_row(row: Any, start: int) -> tuple[Decimal, Decimal]:
 
 
 def _key_filter(key_id: Any) -> list[Any]:
-    return [ApiRequestLog.api_key_id == key_id] if key_id is not None else []
+    return [UsageLedger.api_key_id == key_id] if key_id is not None else []
 
 
 def trailing_costs(db: Session, window: Any, *, key_id: Any = None) -> dict[str, Decimal]:
@@ -85,54 +82,25 @@ def trailing_costs(db: Session, window: Any, *, key_id: Any = None) -> dict[str,
     row = db.execute(
         select(
             func.coalesce(
-                func.sum(ApiRequestLog.cost).filter(ApiRequestLog.created_at >= today_start), 0
+                func.sum(UsageLedger.cost).filter(UsageLedger.created_at >= today_start), 0
             ),
             func.coalesce(
-                func.sum(ApiRequestLog.cost).filter(
-                    ApiRequestLog.created_at >= now - timedelta(days=7)
+                func.sum(UsageLedger.cost).filter(
+                    UsageLedger.created_at >= now - timedelta(days=7)
                 ),
                 0,
             ),
             func.coalesce(
-                func.sum(ApiRequestLog.cost).filter(
-                    ApiRequestLog.created_at >= now - timedelta(days=30)
+                func.sum(UsageLedger.cost).filter(
+                    UsageLedger.created_at >= now - timedelta(days=30)
                 ),
                 0,
             ),
         )
-        .where(ApiRequestLog.created_at >= earliest, ApiRequestLog.created_at < now, *_key_filter(key_id))
+        .where(UsageLedger.created_at >= earliest, UsageLedger.created_at < now, *_key_filter(key_id))
     ).one()
-    totals = {"today": _t(row[0]), "last_7d": _t(row[1]), "last_30d": _t(row[2])}
-    if key_id is not None:
-        chat = db.execute(
-            select(
-                func.coalesce(
-                    func.sum(RequestLog.total_cost).filter(RequestLog.created_at >= today_start), 0
-                ),
-                func.coalesce(
-                    func.sum(RequestLog.total_cost).filter(
-                        RequestLog.created_at >= now - timedelta(days=7)
-                    ),
-                    0,
-                ),
-                func.coalesce(
-                    func.sum(RequestLog.total_cost).filter(
-                        RequestLog.created_at >= now - timedelta(days=30)
-                    ),
-                    0,
-                ),
-            ).where(
-                RequestLog.api_key_id == key_id,
-                RequestLog.created_at >= earliest,
-                RequestLog.created_at < now,
-            )
-        ).one()
-        totals = {
-            "today": totals["today"] + _t(chat[0]),
-            "last_7d": totals["last_7d"] + _t(chat[1]),
-            "last_30d": totals["last_30d"] + _t(chat[2]),
-        }
-    return totals
+    return {"today": _t(row[0]), "last_7d": _t(row[1]), "last_30d": _t(row[2])}
+
 
 
 def projected_run_rate(
@@ -198,19 +166,19 @@ def most_expensive(db: Session, window: Any, *, key_id: Any = None) -> dict[str,
     """
     row = db.execute(
         select(
-            ApiRequestLog.cost,
-            ApiRequestLog.model,
-            ApiRequestLog.provider,
-            ApiRequestLog.endpoint,
-            ApiRequestLog.latency_ms,
-            ApiRequestLog.created_at,
+            UsageLedger.cost,
+            UsageLedger.model,
+            UsageLedger.provider,
+            UsageLedger.endpoint,
+            UsageLedger.latency_ms,
+            UsageLedger.created_at,
         )
         .where(
-            ApiRequestLog.created_at >= window.start,
-            ApiRequestLog.created_at < window.end,
+            UsageLedger.created_at >= window.start,
+            UsageLedger.created_at < window.end,
             *_key_filter(key_id),
         )
-        .order_by(ApiRequestLog.cost.desc().nullslast(), ApiRequestLog.created_at.desc())
+        .order_by(UsageLedger.cost.desc().nullslast(), UsageLedger.created_at.desc())
         .limit(1)
     ).first()
     best = (
@@ -232,40 +200,6 @@ def most_expensive(db: Session, window: Any, *, key_id: Any = None) -> dict[str,
             "at": row[5],
         })
     )
-    if key_id is None:
-        return best
-    chat = db.execute(
-        select(
-            RequestLog.total_cost,
-            AIModel.model_id,
-            Provider.name,
-            literal("chat"),
-            RequestLog.latency_ms,
-            RequestLog.created_at,
-        )
-        .select_from(RequestLog)
-        .outerjoin(AIModel, AIModel.id == RequestLog.model_id)
-        .outerjoin(Provider, Provider.id == RequestLog.provider_id)
-        .where(
-            RequestLog.api_key_id == key_id,
-            RequestLog.created_at >= window.start,
-            RequestLog.created_at < window.end,
-        )
-        .order_by(RequestLog.total_cost.desc().nullslast(), RequestLog.created_at.desc())
-        .limit(1)
-    ).first()
-    if chat is None or chat[0] is None:
-        return best
-    chat_best = {
-        "cost": _t(chat[0]),
-        "model": chat[1],
-        "provider": chat[2],
-        "endpoint": chat[3],
-        "latency_ms": _f(chat[4]),
-        "at": chat[5],
-    }
-    if best is None or chat_best["cost"] > best["cost"]:
-        return chat_best
     return best
 
 

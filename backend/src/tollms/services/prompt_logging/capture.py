@@ -71,9 +71,9 @@ def build_row_kwargs(
 
     Returns immutable, fully-encrypted ``PromptLog`` kwargs, or None when
     skipped (disabled, out-of-scope, allow_store False). Never touches the
-    DB beyond policy reads and never raises (fail-closed to None). Shared by
-    the sync writer and the async queue (which encrypts at enqueue so the
-    worker only persists — raw credentials/content never cross threads)."""
+    DB beyond policy reads and never raises (fail-closed to None). The
+    synchronous capture path encrypts before the row is persisted — no
+    in-memory queue or background worker holds plaintext."""
     try:
         if not allow_store:
             return None

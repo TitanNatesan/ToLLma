@@ -1,12 +1,7 @@
-"""Transactional outbox: same-tx append + Valkey Streams relay (S1-06)."""
+"""Transactional outbox: same-tx durable event append (no Valkey stream relay)."""
 
-from tollms.services.outbox.append import append_best_effort, append_event
-from tollms.services.outbox.relay import STREAM, relay_batch, relay_forever
-
-__all__ = [
-    "STREAM",
-    "append_best_effort",
-    "append_event",
-    "relay_batch",
-    "relay_forever",
-]
+from tollms.services.outbox.append import (
+    append_best_effort as append_best_effort,
+    append_event as append_event,
+    purge_old_events as purge_old_events,
+)

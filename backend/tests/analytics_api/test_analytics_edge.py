@@ -45,7 +45,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from tollms.models.api_key import ApiKey, ApiRequestLog
+from tollms.models.accounting import UsageLedger
+from tollms.models.api_key import ApiKey
 from tollms.models.organization import (
     Membership,
     MembershipPermissionSet,
@@ -58,7 +59,7 @@ from tollms.models.organization import (
     TeamMembership,
     TeamPermissionSet,
 )
-from tollms.models.request_log import RequestLog
+
 from tollms.models.user import User
 from tollms.services.analytics.aggregations import resolve_keys_window
 
@@ -110,19 +111,22 @@ def _seed_gw(
     tokens: int = 100,
     request_id: str | None = None,
     latency: float = 100.0,
-) -> ApiRequestLog:
-    row = ApiRequestLog(
+) -> UsageLedger:
+    # Phase 3: canonical ledger is the read surface (synonyms keep names).
+    row = UsageLedger(
         request_id=request_id or f"req-{uuid.uuid4().hex[:12]}",
+        source="public",
         api_key_id=key.id,
         user_id=key.user_id,
-        provider=provider,
-        model=model,
+        organization_id=getattr(key, "org_id", None),
+        provider_label=provider,
+        model_label=model,
         endpoint=endpoint,
         status=status,
         latency_ms=latency,
-        cost=Decimal(cost),
-        input_tokens=tokens // 2,
-        output_tokens=tokens - tokens // 2,
+        total_cost=Decimal(cost),
+        prompt_tokens=tokens // 2,
+        completion_tokens=tokens - tokens // 2,
         total_tokens=tokens,
         country=country,
         city=city,
@@ -142,10 +146,18 @@ def _seed_chat(
     cost: str = "0.01",
     tokens: int = 100,
     latency: float = 100.0,
-) -> RequestLog:
-    row = RequestLog(
+) -> UsageLedger:
+    row = UsageLedger(
+        request_id=f"chat-{uuid.uuid4().hex[:16]}",
+        source="internal_chat",
+        endpoint="chat",
+        # Real chat finalize carries registry labels (executor/accounting
+        # context); dimension grouping separates endpoint rows by them.
+        provider_label="openai",
+        model_label="gpt-test",
         user_id=key.user_id,
         api_key_id=key.id,
+        organization_id=getattr(key, "org_id", None),
         status=status,
         latency_ms=latency,
         prompt_tokens=tokens // 2,
@@ -197,44 +209,40 @@ def _grant(
 
 
 def _ledger(db: Session, key_id: uuid.UUID, start: datetime, end: datetime) -> dict:
-    """Authoritative sums straight off both ledgers (no second source)."""
-    gw = db.execute(
-        select(
-            func.count(ApiRequestLog.id),
-            func.coalesce(func.sum(ApiRequestLog.cost), 0),
-            func.coalesce(func.sum(ApiRequestLog.total_tokens), 0),
-        ).where(
-            ApiRequestLog.api_key_id == key_id,
-            ApiRequestLog.created_at >= start,
-            ApiRequestLog.created_at < end,
-        )
-    ).one()
-    ch = db.execute(
-        select(
-            func.count(RequestLog.id),
-            func.coalesce(func.sum(RequestLog.total_cost), 0),
-            func.coalesce(func.sum(RequestLog.total_tokens), 0),
-        ).where(
-            RequestLog.api_key_id == key_id,
-            RequestLog.created_at >= start,
-            RequestLog.created_at < end,
-        )
-    ).one()
+    """Authoritative sums straight off the canonical ledger (Phase 3:
+    gateway rows carry source="public", chat rows source="internal_chat")."""
 
-    def _status_count(model, status):  # noqa: ANN202 - tiny SQL helper
+    def _agg(source: str):
+        return db.execute(
+            select(
+                func.count(UsageLedger.id),
+                func.coalesce(func.sum(UsageLedger.total_cost), 0),
+                func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            ).where(
+                UsageLedger.api_key_id == key_id,
+                UsageLedger.source == source,
+                UsageLedger.created_at >= start,
+                UsageLedger.created_at < end,
+            )
+        ).one()
+
+    def _status_count(source: str, status):  # noqa: ANN202 - tiny SQL helper
         matches = status if isinstance(status, tuple) else (status,)
         return int(
             db.scalar(
-                select(func.count(model.id)).where(
-                    model.api_key_id == key_id,
-                    model.status.in_(matches),
-                    model.created_at >= start,
-                    model.created_at < end,
+                select(func.count(UsageLedger.id)).where(
+                    UsageLedger.api_key_id == key_id,
+                    UsageLedger.source == source,
+                    UsageLedger.status.in_(matches),
+                    UsageLedger.created_at >= start,
+                    UsageLedger.created_at < end,
                 )
             )
             or 0
         )
 
+    gw = _agg("public")
+    ch = _agg("internal_chat")
     return {
         "gw_requests": int(gw[0] or 0),
         "gw_cost": Decimal(str(gw[1] or 0)),
@@ -245,12 +253,12 @@ def _ledger(db: Session, key_id: uuid.UUID, start: datetime, end: datetime) -> d
         "requests": int(gw[0] or 0) + int(ch[0] or 0),
         "cost": Decimal(str(gw[1] or 0)) + Decimal(str(ch[1] or 0)),
         "tokens": int(gw[2] or 0) + int(ch[2] or 0),
-        "success": _status_count(ApiRequestLog, "success")
-        + _status_count(RequestLog, "success"),
-        "failed": _status_count(ApiRequestLog, "failed")
-        + _status_count(RequestLog, "failed"),
-        "cancelled": _status_count(ApiRequestLog, "cancelled")
-        + _status_count(RequestLog, ("cancelled", "regenerated")),
+        "success": _status_count("public", "success")
+        + _status_count("internal_chat", "success"),
+        "failed": _status_count("public", "failed")
+        + _status_count("internal_chat", "failed"),
+        "cancelled": _status_count("public", "cancelled")
+        + _status_count("internal_chat", ("cancelled", "regenerated")),
     }
 
 
@@ -528,15 +536,16 @@ def test_top_countries_limit_five_exact_and_sql_consistent(
 
     start, end, _ = resolve_keys_window("last_7d")
     sql_top = db.execute(
-        select(ApiRequestLog.country, func.count(ApiRequestLog.id))
+        select(UsageLedger.country, func.count(UsageLedger.id))
         .where(
-            ApiRequestLog.api_key_id == key.id,
-            ApiRequestLog.created_at >= start,
-            ApiRequestLog.created_at < end,
-            ApiRequestLog.country.is_not(None),
+            UsageLedger.api_key_id == key.id,
+            UsageLedger.source == "public",
+            UsageLedger.created_at >= start,
+            UsageLedger.created_at < end,
+            UsageLedger.country.is_not(None),
         )
-        .group_by(ApiRequestLog.country)
-        .order_by(func.count(ApiRequestLog.id).desc())
+        .group_by(UsageLedger.country)
+        .order_by(func.count(UsageLedger.id).desc())
         .limit(5)
     ).all()
 
@@ -678,19 +687,35 @@ def test_keys_preset_start_boundary(client: TestClient, db: Session, user_factor
 # --- duplicates / ledger consistency / interleaved writers ----------------------
 
 
-def test_duplicate_request_id_retry_no_dedup(client: TestClient, db: Session, user_factory) -> None:
+def test_duplicate_request_id_canonical_dedupe(client: TestClient, db: Session, user_factory) -> None:
+    """Phase 3: request_id is the canonical idempotency key (UNIQUE). The
+    legacy spec counted duplicate legacy rows (total=3, retry=1); under the
+    canonical ledger a retry with the same request_id + payload dedupes to
+    ONE row (finalize replay), so totals count distinct requests."""
+    from tollms.services import accounting as accounting_service
+
     user = user_factory("r6e-dup@tollma.ai")
     key = _make_key(db, uuid.UUID(user["id"]), "Dup key")
     now = datetime.now(timezone.utc)
     _seed_gw(db, key, now - timedelta(hours=1), request_id="dup-1")
-    _seed_gw(db, key, now - timedelta(hours=1), request_id="dup-1")  # retry reuses id
     _seed_gw(db, key, now - timedelta(hours=2), request_id="dup-2")
 
-    detail = client.get(_detail_url(key.id), params=WINDOW).json()
-    assert detail["requests"]["total"] == 3  # rows counted, never deduped
-    assert detail["requests"]["retry"] == 1  # rows - distinct request_ids
+    replay = accounting_service.finalize(
+        db, request_id="dup-1", source="public", status="success",
+        user_id=key.user_id, api_key_id=key.id,
+        organization_id=getattr(key, "org_id", None),
+        provider_label="openai", model_label="gpt-test",
+        endpoint="/v1/chat/completions",
+        prompt_tokens=50, completion_tokens=50, total_tokens=100,
+        total_cost=Decimal("0.01"),
+    )
+    assert replay.deduped is True
 
-    assert client.get(_compact_url(key.id)).json()["requests"] == 3
+    detail = client.get(_detail_url(key.id), params=WINDOW).json()
+    assert detail["requests"]["total"] == 2  # distinct canonical requests
+    assert detail["requests"]["retry"] == 0  # rows - distinct request_ids
+
+    assert client.get(_compact_url(key.id)).json()["requests"] == 2
 
 
 def test_both_ledger_consistency_compact_detail_and_list(

@@ -22,6 +22,7 @@ class CaseOutcome:
     latency_ms: float | None = None
     trace_id: str | None = None
     prompt_log_id: str | None = None
+    detail: dict[str, Any] | None = None
 
 
 @dataclass
@@ -78,22 +79,30 @@ def run_eval(
     failures: list[dict[str, Any]] = []
     cases: list[dict[str, Any]] = []
     for item in items:
-        try:
-            outcome = execute_case(target_type, target_id, item)
-        except Exception as exc:  # executor blew up: item-level failure
-            logger.warning("eval case failed: %s", exc)
-            outcome = CaseOutcome(error_code="EXECUTOR_ERROR",
-                                  error=str(exc)[:500])
+        expected = item.get("expected") or {}
+        if expected.get("match") == "judge":
+            # Caller-supplied judge verdict: never synthesize or require an
+            # execution actual; the judge score/passed fields are the input.
+            outcome = CaseOutcome(actual=None)
+        else:
+            try:
+                outcome = execute_case(target_type, target_id, item)
+            except Exception as exc:  # executor blew up: item-level failure
+                logger.warning("eval case failed: %s", exc)
+                outcome = CaseOutcome(error_code="EXECUTOR_ERROR",
+                                      error=str(exc)[:500])
         if outcome.error_code or outcome.error:
             scores.append(CaseScore(False, 0.0, {"error": outcome.error or ""}))
             failures.append({"item_id": item.get("id"),
                              "error_code": outcome.error_code or "ERROR",
                              "error": (outcome.error or "")[:500]})
+            case_detail = dict(outcome.detail or {})
             cases.append({"item_id": item.get("id"), "passed": False,
                           "score": 0.0,
                           "error_code": outcome.error_code or "ERROR",
                           "latency_ms": outcome.latency_ms,
-                          "trace_id": outcome.trace_id})
+                          "trace_id": outcome.trace_id,
+                          **({"detail": case_detail} if case_detail else {})})
             store.record_score({
                 "run_id": run_id, "item_id": item.get("id"), "passed": False,
                 "score": 0.0, "error_code": outcome.error_code or "ERROR",
@@ -102,14 +111,15 @@ def run_eval(
             continue
         case = score_case(item.get("expected") or {}, outcome.actual)
         scores.append(case)
+        merged_detail = {**(outcome.detail or {}), **case.detail}
         store.record_score({
             "run_id": run_id, "item_id": item.get("id"),
             "passed": case.passed, "score": case.score,
-            "detail": case.detail, "latency_ms": outcome.latency_ms,
+            "detail": merged_detail, "latency_ms": outcome.latency_ms,
             "trace_id": outcome.trace_id,
             "prompt_log_id": outcome.prompt_log_id})
         cases.append({"item_id": item.get("id"), "passed": case.passed,
-                      "score": case.score, "detail": case.detail,
+                      "score": case.score, "detail": merged_detail,
                       "latency_ms": outcome.latency_ms,
                       "trace_id": outcome.trace_id})
         if not case.passed:

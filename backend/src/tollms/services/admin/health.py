@@ -20,8 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from tollms.core.config import get_settings
-from tollms.models.message import Message, Role
-from tollms.models.request_log import RequestLog, RequestStatus
+from tollms.models.accounting import UsageLedger
 from tollms.services.cache.manager import cache_delete_sync, cache_get_sync, cache_set_sync
 from tollms.services.generation import manager as generation_manager
 
@@ -109,12 +108,13 @@ def _active_generations() -> int:
 
 
 def _error_rate_1h(db: Session, now: datetime) -> float:
-    failed = func.count().filter(RequestLog.status == RequestStatus.FAILED.value).label("failed")
-    cancelled = func.count().filter(RequestLog.status == RequestStatus.CANCELLED.value).label("cancelled")
+    failed = func.count().filter(UsageLedger.status == "failed").label("failed")
+    cancelled = func.count().filter(UsageLedger.status == "cancelled").label("cancelled")
+    seen_at = func.coalesce(UsageLedger.request_completed_at, UsageLedger.created_at)
     total, failed_count, cancelled_count = db.execute(
         select(func.count(), failed, cancelled).where(
-            RequestLog.request_completed_at >= now - ERROR_WINDOW,
-            RequestLog.request_completed_at <= now,
+            seen_at >= now - ERROR_WINDOW,
+            seen_at <= now,
         )
     ).one()
     if not total:
@@ -123,17 +123,15 @@ def _error_rate_1h(db: Session, now: datetime) -> float:
 
 
 def _latency_stats(db: Session, now: datetime) -> tuple[float | None, float | None]:
-    """(avg, p95) latency over the last 24h from assistant messages."""
+    """(avg, p95) latency over the last 24h from the canonical usage ledger."""
     avg, p95 = db.execute(
         select(
-            func.avg(Message.latency_ms),
-            func.percentile_cont(0.95).within_group(Message.latency_ms.asc()),
+            func.avg(UsageLedger.latency_ms),
+            func.percentile_cont(0.95).within_group(UsageLedger.latency_ms.asc()),
         ).where(
-            Message.role == Role.ASSISTANT,
-            Message.is_deleted.is_(False),
-            Message.latency_ms.is_not(None),
-            Message.created_at >= now - LATENCY_WINDOW,
-            Message.created_at <= now,
+            UsageLedger.latency_ms.is_not(None),
+            UsageLedger.created_at >= now - LATENCY_WINDOW,
+            UsageLedger.created_at <= now,
         )
     ).one()
     return (float(avg) if avg is not None else None, float(p95) if p95 is not None else None)

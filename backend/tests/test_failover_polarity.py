@@ -54,7 +54,8 @@ def _provider_model():
 
 
 def test_snapshot_outage_denies_and_reserves_nothing(monkeypatch):
-    """PG spend raise -> postgres_deny denies; enforce denies before Valkey."""
+    """PG spend raise -> postgres_deny denies; enforce (canonical reserve)
+    fails closed 503 on an unreadable ledger before any Valkey window."""
     ctx = _ctx(policy=KeyPolicy(max_budget_usd=Decimal("10"), budget_reset_days=30))
     provider, model = _provider_model()
 
@@ -71,10 +72,23 @@ def test_snapshot_outage_denies_and_reserves_nothing(monkeypatch):
     denial = key_policy.postgres_deny(None, ctx, Decimal("1"))
     assert denial is not None and denial[0] == "budget"  # never None-allow
 
-    with pytest.raises(ForbiddenError):
-        key_policy.enforce_chat_policy(
-            None, ctx, provider, model, 0, Decimal("1"), "r1", None, None,
-        )
+    # Canonical reserve against a dead DB engine: SQLAlchemyError wrapped
+    # as fail-closed 503 DATABASE_ERROR (never a free pass, never Valkey).
+    from sqlalchemy import create_engine as _create_engine
+    from sqlalchemy.orm import sessionmaker as _sm
+
+    from tollms.core.exceptions import ServiceUnavailableError
+
+    _bad_engine = _create_engine("postgresql+psycopg://postgres:x@127.0.0.1:5999/nope")
+    _bad = _sm(bind=_bad_engine)()
+    try:
+        with pytest.raises(ServiceUnavailableError):
+            key_policy.enforce_chat_policy(
+                _bad, ctx, provider, model, 0, Decimal("1"), "r1", None, None,
+            )
+    finally:
+        _bad.close()
+        _bad_engine.dispose()
 
 
 # --- scenario 2: ledger down on success -> 503 + 0/0 refund + idem-fail ------

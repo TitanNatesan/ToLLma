@@ -17,6 +17,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 
+from tollms.core.exceptions import ProviderError, ProviderHTTPError, ProviderTimeoutError
 from tollms.services.adapters.base import (
     THINK_CLOSE,
     THINK_OPEN,
@@ -24,6 +25,7 @@ from tollms.services.adapters.base import (
     ChatMessage,
     DiscoveredModel,
     StreamChunk,
+    provider_http_error,
     thinking_budget,
     usage_extras,
     validated_join,
@@ -42,6 +44,116 @@ def _scrub_log(value: str) -> str:
     return sanitize_validation_message(value) or ""
 
 
+def _http_error(status: int, detail: str) -> ProviderHTTPError:
+    return provider_http_error(status, detail[:500])
+
+
+def _transport_error(exc: BaseException, context: str) -> Exception:
+    if isinstance(exc, ProviderHTTPError):
+        return exc
+    if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
+        return ProviderTimeoutError(_scrub_log(f"{context} timed out") or f"{context} timed out")
+    detail = _scrub_log(str(exc)) or type(exc).__name__
+    return ProviderError(f"{context} failed: {detail}")
+
+
+def _gemini_tool_payload(tools: list[dict] | None, tool_choice) -> dict:
+    """Gateway tool definitions -> Gemini functionDeclarations + toolConfig."""
+    specs: list[dict] = []
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        function = tool.get("function")
+        if isinstance(function, dict) and function.get("name"):
+            name, description, schema = (
+                function.get("name"), function.get("description"), function.get("parameters")
+            )
+        elif tool.get("name"):
+            name, description, schema = (
+                tool.get("name"), tool.get("description"), tool.get("input_schema")
+            )
+        elif tool.get("type") == "function" and isinstance(tool.get("parameters"), dict):
+            name, description, schema = (
+                tool.get("name"), tool.get("description"), tool.get("parameters")
+            )
+        else:
+            continue
+        spec: dict = {"name": name}
+        if description:
+            spec["description"] = description
+        if isinstance(schema, dict):
+            spec["parameters"] = schema
+        specs.append(spec)
+    payload: dict = {}
+    if specs:
+        payload["tools"] = [{"functionDeclarations": specs}]
+    if tool_choice is None:
+        return payload
+    mode = "AUTO"
+    allowed: list[str] | None = None
+    if isinstance(tool_choice, str):
+        low = tool_choice.strip().lower()
+        if low == "none":
+            mode = "NONE"
+        elif low in ("required", "any"):
+            mode = "ANY"
+        elif low == "auto":
+            mode = "AUTO"
+        elif tool_choice.strip():
+            mode, allowed = "ANY", [tool_choice.strip()]
+    elif isinstance(tool_choice, dict):
+        kind = tool_choice.get("type")
+        if kind == "none":
+            mode = "NONE"
+        elif kind in ("any", "required"):
+            mode = "ANY"
+        elif kind == "auto":
+            mode = "AUTO"
+        elif kind in ("tool", "function"):
+            function = tool_choice.get("function") or {}
+            name = tool_choice.get("name") or function.get("name")
+            if name:
+                mode, allowed = "ANY", [str(name)]
+        elif isinstance(tool_choice.get("name"), str):
+            mode, allowed = "ANY", [tool_choice["name"]]
+    config: dict = {"mode": mode}
+    if allowed:
+        config["allowedFunctionNames"] = allowed
+    payload["toolConfig"] = {"functionCallingConfig": config}
+    return payload
+
+
+def _gemini_tool_deltas(item: dict, state: dict) -> list[dict]:
+    """functionCall parts -> normalized tool_call_delta fragments."""
+    try:
+        parts = item["candidates"][0]["content"]["parts"]
+    except (KeyError, IndexError, TypeError):
+        return []
+    if not isinstance(parts, list):
+        return []
+    out: list[dict] = []
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        call = part.get("functionCall") or part.get("function_call")
+        if not isinstance(call, dict) or not call.get("name"):
+            continue
+        index = state.get("next", 0)
+        state["next"] = index + 1
+        arguments = call.get("args")
+        try:
+            args_json = json.dumps(arguments if arguments is not None else {})
+        except (TypeError, ValueError):
+            args_json = "{}"
+        out.append({
+            "index": index,
+            "id": call.get("id") or f"call_{index}",
+            "name": call.get("name") or "",
+            "arguments_delta": args_json,
+        })
+    return out
+
+
 def _gemini_parts(m: ChatMessage) -> list[dict]:
     parts: list[dict] = []
     if m.content:
@@ -53,7 +165,16 @@ def _gemini_parts(m: ChatMessage) -> list[dict]:
 
 
 def _gemini_body(
-    messages: list[ChatMessage], *, image_output: bool = False, reasoning_level: str | None = None
+    messages: list[ChatMessage],
+    *,
+    image_output: bool = False,
+    reasoning_level: str | None = None,
+    tools: list[dict] | None = None,
+    tool_choice=None,
+    max_tokens: int | None = None,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    stop: list[str] | None = None,
 ) -> dict:
     contents = []
     for m in messages:
@@ -61,6 +182,14 @@ def _gemini_body(
         contents.append({"role": role, "parts": _gemini_parts(m)})
     body: dict = {"contents": contents}
     generation_config: dict = {}
+    if max_tokens is not None:
+        generation_config["maxOutputTokens"] = max_tokens
+    if temperature is not None:
+        generation_config["temperature"] = temperature
+    if top_p is not None:
+        generation_config["topP"] = top_p
+    if stop:
+        generation_config["stopSequences"] = stop
     if image_output:
         # Image-capable models (nano-banana / gemini-*-image*) default to
         # text-only responses; ask for both so inlineData parts flow back
@@ -74,6 +203,7 @@ def _gemini_body(
         generation_config["thinkingConfig"] = {"thinkingBudget": budget}
     if generation_config:
         body["generationConfig"] = generation_config
+    body.update(_gemini_tool_payload(tools, tool_choice))
     return body
 
 
@@ -180,7 +310,8 @@ class GeminiAdapter(BaseProviderAdapter):
             return True, "credentials valid", ms
         except Exception as e:
             logger.exception("gemini models request failed")
-            return False, f"validation request failed: {e}", (time.monotonic() - start) * 1000
+            detail = _scrub_log(str(e)) or type(e).__name__
+            return False, f"validation request failed: {detail}", (time.monotonic() - start) * 1000
 
     async def discover_models(self) -> list[DiscoveredModel]:
         if not self.credentials.get("api_key"):
@@ -202,9 +333,20 @@ class GeminiAdapter(BaseProviderAdapter):
         except Exception:
             logger.exception("gemini discovery failed")
             return []
-    async def chat_stream(self, messages: list[ChatMessage]) -> AsyncIterator[StreamChunk]:
-        # Text-only by design: Gemini function calling (tools/functionCall
-        # parts) is not mapped yet, so the gateway never forwards tools here.
+    async def chat_stream(
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict] | None = None,
+        tool_choice=None,
+        *,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        stop: list[str] | None = None,
+    ) -> AsyncIterator[StreamChunk]:
+        max_tokens, temperature, top_p, stop = self.sampling_params(
+            max_tokens, temperature, top_p, stop
+        )
         url = validated_join(
             f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_id}"
             f":streamGenerateContent?alt=sse&key={self.credentials['api_key']}"
@@ -212,15 +354,24 @@ class GeminiAdapter(BaseProviderAdapter):
         try:
             async with self._client() as client, client.stream(
                 "POST", url, json=_gemini_body(
-                    messages, image_output=self.image_output, reasoning_level=self.reasoning_level
+                    messages,
+                    image_output=self.image_output,
+                    reasoning_level=self.reasoning_level,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
                 )
             ) as resp:
                 if resp.status_code >= 400:
                     detail = (await resp.aread()).decode()[:500]
                     logger.warning("gemini error %s: %s", resp.status_code, _scrub_log(detail))
-                    raise RuntimeError(f"provider error {resp.status_code}: {detail}")
+                    raise _http_error(resp.status_code, detail)
                 in_reasoning = False
                 _img_state = {"total": 0, "capped": False}
+                _tool_state: dict = {}
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -228,6 +379,8 @@ class GeminiAdapter(BaseProviderAdapter):
                         item = json.loads(line[5:].strip())
                     except json.JSONDecodeError:
                         continue
+                    for tool_delta in _gemini_tool_deltas(item, _tool_state):
+                        yield StreamChunk(tool_call_delta=tool_delta)
                     thought, text = _gemini_thought_and_text(item)
                     if thought:
                         if not in_reasoning:
@@ -254,11 +407,11 @@ class GeminiAdapter(BaseProviderAdapter):
                         )
                 if in_reasoning:
                     yield StreamChunk(delta=THINK_CLOSE)
-        except RuntimeError:
+        except ProviderHTTPError:
             raise
         except Exception as e:
-            logger.exception("gemini stream failed")
-            raise RuntimeError(f"streaming failed: {e}") from e
+            logger.warning("gemini stream failed: %s", _scrub_log(str(e)))
+            raise _transport_error(e, "streaming") from e
 
 
 class VertexAdapter(BaseProviderAdapter):
@@ -306,7 +459,8 @@ class VertexAdapter(BaseProviderAdapter):
             return True, "credentials valid", ms
         except Exception as e:
             logger.exception("vertex validation failed")
-            return False, f"validation request failed: {e}", (time.monotonic() - start) * 1000
+            detail = _scrub_log(str(e)) or type(e).__name__
+            return False, f"validation request failed: {detail}", (time.monotonic() - start) * 1000
 
     async def discover_models(self) -> list[DiscoveredModel]:
         if self._check_config() is not None:
@@ -343,8 +497,20 @@ class VertexAdapter(BaseProviderAdapter):
             raise RuntimeError("vertex: failed to obtain access token")
         return creds.token
 
-    async def chat_stream(self, messages: list[ChatMessage]) -> AsyncIterator[StreamChunk]:
-        # Text-only by design, same as GeminiAdapter above: tools are not forwarded.
+    async def chat_stream(
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict] | None = None,
+        tool_choice=None,
+        *,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        stop: list[str] | None = None,
+    ) -> AsyncIterator[StreamChunk]:
+        max_tokens, temperature, top_p, stop = self.sampling_params(
+            max_tokens, temperature, top_p, stop
+        )
         project = self.credentials["project_id"]
         location = self.credentials.get("location", "us-central1")
         url = validated_join(
@@ -355,22 +521,32 @@ class VertexAdapter(BaseProviderAdapter):
             token = await asyncio.to_thread(self._access_token)
         except Exception as e:
             logger.exception("vertex auth failed")
-            raise RuntimeError(f"vertex auth failed: {e}") from e
+            detail = _scrub_log(str(e)) or type(e).__name__
+            raise ProviderError(f"vertex auth failed: {detail}") from e
         try:
             async with self._client() as client, client.stream(
                 "POST",
                 url,
                 json=_gemini_body(
-                    messages, image_output=self.image_output, reasoning_level=self.reasoning_level
+                    messages,
+                    image_output=self.image_output,
+                    reasoning_level=self.reasoning_level,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
                 ),
                 headers={"Authorization": f"Bearer {token}"},
             ) as resp:
                 if resp.status_code >= 400:
                     detail = (await resp.aread()).decode()[:500]
                     logger.warning("vertex error %s: %s", resp.status_code, _scrub_log(detail))
-                    raise RuntimeError(f"provider error {resp.status_code}: {detail}")
+                    raise _http_error(resp.status_code, detail)
                 in_reasoning = False
                 _img_state = {"total": 0, "capped": False}
+                _tool_state: dict = {}
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -378,6 +554,8 @@ class VertexAdapter(BaseProviderAdapter):
                         item = json.loads(line[5:].strip())
                     except json.JSONDecodeError:
                         continue
+                    for tool_delta in _gemini_tool_deltas(item, _tool_state):
+                        yield StreamChunk(tool_call_delta=tool_delta)
                     thought, text = _gemini_thought_and_text(item)
                     if thought:
                         if not in_reasoning:
@@ -404,8 +582,8 @@ class VertexAdapter(BaseProviderAdapter):
                         )
                 if in_reasoning:
                     yield StreamChunk(delta=THINK_CLOSE)
-        except RuntimeError:
+        except ProviderHTTPError:
             raise
         except Exception as e:
-            logger.exception("vertex stream failed")
-            raise RuntimeError(f"streaming failed: {e}") from e
+            logger.warning("vertex stream failed: %s", _scrub_log(str(e)))
+            raise _transport_error(e, "streaming") from e

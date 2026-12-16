@@ -73,6 +73,9 @@ class Tool(SoftDeleteMixin, TimestampedModel):
     )
     kind: Mapped[str] = mapped_column(Text, nullable=False)
     name: Mapped[str] = mapped_column(Text, nullable=False)
+    # HTTP tool target URL; validated by the SSRF egress guard on write and
+    # every invocation. MCP tools resolve their URL from McpServer.
+    endpoint: Mapped[str | None] = mapped_column(Text, nullable=True)
     mcp_server_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("mcp_servers.id", ondelete="RESTRICT"),
         nullable=True,

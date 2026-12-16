@@ -10,8 +10,7 @@
  * Authz is server-owned (404-oracle); this client never gates on roles.
  */
 
-import { ApiError, apiRequest, apiUrl } from "@/services/api";
-import { getAccessToken } from "@/store/auth";
+import { ApiError, apiFetch, apiRequest } from "@/services/api";
 import { newIdempotencyKey } from "@/services/agents";
 
 export const AGENT_RUNS_BASE = "/api/v1/agent-runs";
@@ -151,25 +150,19 @@ export async function subscribeRunEvents(
   runId: string,
   signal: AbortSignal,
   onEvent: (event: RunStreamEvent) => void,
-  opts?: { token?: string | null },
+  _opts?: { token?: string | null },
 ): Promise<void> {
-  const headers = new Headers({ Accept: "text/event-stream" });
-  const token = opts?.token ?? getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(apiUrl(`${AGENT_RUNS_BASE}/${encodeURIComponent(runId)}/events`), {
-    headers,
-    credentials: "include",
+  const res = await apiFetch(`${AGENT_RUNS_BASE}/${encodeURIComponent(runId)}/events`, {
+    headers: { Accept: "text/event-stream" },
     signal,
   });
-  if (!res.ok || !res.body) {
-    const body = await res.text().catch(() => "");
-    let data: unknown = body;
-    try {
-      data = JSON.parse(body);
-    } catch {
-      /* not JSON */
-    }
-    throw new ApiError(res.status, res.statusText, data, `GET ${AGENT_RUNS_BASE}/${runId}/events -> ${res.status}`);
+  if (!res.body) {
+    throw new ApiError(
+      res.status,
+      res.statusText,
+      null,
+      `GET ${AGENT_RUNS_BASE}/${runId}/events -> ${res.status}`,
+    );
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();

@@ -9,8 +9,9 @@ Contract (unchanged for the ToLLma backend):
 - GET  /health   -> {status, model_loaded, model_version, checkpoint,
                      device, uptime_s, ...}              (never runs inference;
                      503 "unavailable" while the model failed/not loaded)
-- GET  /ready    -> {ready, model_loaded, model_version} (true only after a
-                     successful warmup inference)
+- GET  /ready    -> {ready, model_loaded, model_version} (200 when ready;
+                     503 while unloaded/failed; true only after a successful
+                     warmup inference)
 - POST /evaluate {text, categories[]} -> {verdict, confidence,
   matched_categories, reason, latency_ms, model_version}
   413 on oversize input; 503 when the model is not ready or inference fails
@@ -96,13 +97,17 @@ def health(request: Request) -> JSONResponse:
 
 
 @app.get("/ready")
-def ready(request: Request) -> dict:
-    """True only after the checkpoint loaded AND warmup inference succeeded."""
+def ready(request: Request) -> JSONResponse:
+    """True only after the checkpoint loaded AND warmup inference succeeded.
+
+    200 when ready, 503 while unloaded/failed (same body shape).
+    """
     settings = getattr(request.app.state, "settings", None) or get_settings()
     engine = getattr(request.app.state, "engine", None)
     ok = bool(engine and engine.loaded)
-    return {"ready": ok, "model_loaded": ok,
+    body = {"ready": ok, "model_loaded": ok,
             "model_version": settings.model_version}
+    return JSONResponse(status_code=200 if ok else 503, content=body)
 
 
 @app.post("/evaluate")

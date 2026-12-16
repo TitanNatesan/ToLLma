@@ -180,7 +180,10 @@ def test_scheduler_retention_and_worker_wiring() -> None:
         assert expected in by_id, f"missing job {expected}"
     purge = by_id["retention-purge"]
     assert purge["trigger"] == "interval" and purge["days"] == 1
-    worker = by_id["eval-worker"]
+    # Phase 4/5: eval-worker clock job removed (durable worker owns eval
+    # runs); approval-expiry sweep took its slot at the same cadence.
+    assert "eval-worker" not in by_id
+    worker = by_id["approval-expiry"]
     assert worker["trigger"] == "interval" and worker["minutes"] == 5
     for job in JOB_DEFS:
         assert callable(job["func"])

@@ -1,21 +1,21 @@
-"""SEC-01 negative-auth suite: all 16 /internal/v1 routes require the service token.
+"""SEC-01 negative-auth suite: all 11 surviving /internal/v1 routes require the service token.
 
 Baseline (backend bundle, never test without a baseline — test.md):
 - ``backend/src/tollms/api/internal_auth.py:28-36``: empty
   ``INTERNAL_SERVICE_TOKEN`` -> 503 fail-closed (``ServiceUnavailableError``,
   ``core/exceptions.py:179-183``); mismatch -> 401 (``AuthenticationError``,
   ``core/exceptions.py:104-106``); valid Bearer or X-Internal-Token passes.
-- 16 gated routes: keys 5 (``api/keys/internal.py`` key-context GET/POST,
--   credential-mint, credential/redeem, credential/resolve), budgets 4
-  (``api/budgets/internal.py:91,115,157,197``), providers 1
-  (``api/providers/internal.py:34``), repository 3
-  (``api/repository/internal.py:226,248,278``), request_logs 1
-  (``api/request_logs/internal.py:361``), evals 1
-  (``api/evals/internal.py:155``), conversations 1
-  (``api/conversations/internal.py:84``).
+- 11 gated routes (Phase 1 removed GET key-context / provider-entry /
+  GET model-entry / pricing-snapshot / POST summarize): keys 4
+  (``api/keys/internal.py`` key-context POST, credential-mint,
+  credential/redeem, credential/resolve), budgets 4
+  (``api/budgets/internal.py``), repository 1 (POST model-entry,
+  ``api/repository/internal.py``), request_logs 1
+  (``api/request_logs/internal.py``), evals 1
+  (``api/evals/internal.py``).
 - Transport sends ``Authorization: Bearer`` when set
-  (``services/clients/transport.py:42-52``); summarize requires X-User-ID,
-  missing -> 422 (``api/conversations/internal.py:98-99``).
+  (``services/clients/transport.py``). Removed routes pin 404 in
+  ``test_removed_internal_routes_404`` below.
 
 Patterns follow ``tests/s1_verify_authz/test_authz_service_tokens.py:32-35``
 (matrix shape) and ``tests/s1_verify_contracts/test_contract_internal_routes.py
@@ -36,10 +36,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from tollms.api.budgets.internal import internal_router as budgets_router
-from tollms.api.conversations.internal import internal_router as summarize_router
 from tollms.api.evals.internal import internal_router as guardrail_router
 from tollms.api.keys.internal import internal_router as keys_router
-from tollms.api.providers.internal import internal_router as providers_router
 from tollms.api.repository.internal import internal_router as repository_router
 from tollms.api.request_logs.internal import internal_router as ledger_router
 from tollms.core.deps import get_db
@@ -56,8 +54,8 @@ def gates_client(db: Session) -> TestClient:
     ``tests/s1_verify_contracts/conftest.py:28-40``)."""
     app = FastAPI()
     register_handlers(app)
-    for r in (keys_router, budgets_router, providers_router, repository_router,
-              ledger_router, guardrail_router, summarize_router):
+    for r in (keys_router, budgets_router, repository_router,
+              ledger_router, guardrail_router):
         app.include_router(r)
 
     def _override():
@@ -69,14 +67,13 @@ def gates_client(db: Session) -> TestClient:
 
 
 def _matrix(uid: str) -> list:
-    """All 16 routes with valid-shaped payloads; the 3rd item is the exact
+    """All 11 surviving routes with valid-shaped payloads; the 3rd item is the exact
     status a correctly-authed call must return (200 / 201 / 404-oracle /
     422-validation-oracle for unknown-model lookups)."""
     hold = str(uuid.uuid4())
     conv = str(uuid.uuid4())
     prov = str(uuid.uuid4())
     return [
-        ("GET", "/internal/v1/key-context", {}, 404),
         ("POST", "/internal/v1/key-context",
          {"json": {"key_hash": "0" * 64}}, 200),
         ("POST", "/internal/v1/credential-mint",
@@ -102,16 +99,8 @@ def _matrix(uid: str) -> list:
         ("POST", "/internal/v1/budget-refund",
          {"json": {"hold_id": hold, "request_id": RID,
                    "reason": "cancel"}}, 404),
-        ("GET", "/internal/v1/provider-entry",
-         {"params": {"provider_id": prov}}, 404),
-        ("GET", "/internal/v1/model-entry",
-         {"params": {"model_id": UNKNOWN_MODEL},
-          "headers": {"X-Request-ID": RID}}, 422),
         ("POST", "/internal/v1/model-entry",
          {"json": {"provider_type": "OPENAI", "model": UNKNOWN_MODEL},
-          "headers": {"X-Request-ID": RID}}, 422),
-        ("GET", "/internal/v1/pricing-snapshot",
-         {"params": {"model_id": UNKNOWN_MODEL},
           "headers": {"X-Request-ID": RID}}, 422),
         ("POST", "/internal/v1/ledger-append",
          {"json": {"target": "api_request_logs", "request_id": RID,
@@ -123,17 +112,16 @@ def _matrix(uid: str) -> list:
         ("POST", "/internal/v1/guardrail-eval",
          {"json": {"stage": "pre", "text": "hello", "request_id": RID},
           "headers": {"X-Request-ID": RID}}, 200),
-        ("POST", "/internal/v1/summarize",
-         {"json": {"conversation_id": conv, "trigger": "manual"},
-          "headers": {"X-Request-ID": RID, "X-User-ID": uid}}, 404),
     ]
 
 
 def _call(client: TestClient, method: str, path: str, kwargs: dict,
           headers: dict | None = None):
     kw = dict(kwargs)
-    merged = dict(kwargs.get("headers", {}))
-    merged.update(headers or {})
+    # Caller headers first; per-route headers win (credential redeem/resolve
+    # carry provider-runtime identity overriding the gateway default).
+    merged = dict(headers or {})
+    merged.update(kwargs.get("headers", {}))
     if merged:
         kw["headers"] = merged
     return client.request(method, path, **kw)
@@ -145,7 +133,7 @@ def test_no_token_401_all_routes(
     """Server configured, no credentials -> 401 on every route."""
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TOKEN)
     uid = user_factory()["id"]
-    assert len(_matrix(uid)) == 16
+    assert len(_matrix(uid)) == 11
     for method, path, kwargs, _ in _matrix(uid):
         r = _call(gates_client, method, path, kwargs)
         assert r.status_code == 401, (method, path, r.status_code, r.text)
@@ -183,7 +171,10 @@ def test_valid_bearer_passthrough_oracles(
     401/503 — the 404-oracle behavior is preserved behind auth."""
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TOKEN)
     uid = user_factory()["id"]
-    good = {"Authorization": f"Bearer {TOKEN}"}
+    # Phase 4/5: gateway-allowed routes additionally require the exact
+    # X-Service-Name identity header (credential redeem/resolve entries in
+    # the matrix carry their provider-runtime identity per-route).
+    good = {"Authorization": f"Bearer {TOKEN}", "X-Service-Name": "gateway"}
     for method, path, kwargs, expected in _matrix(uid):
         r = _call(gates_client, method, path, kwargs, headers=good)
         assert r.status_code not in (401, 503), (method, path, r.text)
@@ -206,19 +197,33 @@ def test_x_internal_token_header_equivalence(
     assert r.json()["credential_ref"].startswith("vault:s3-cred:")
 
 
-def test_summarize_missing_user_id_422(
+def test_removed_internal_routes_404(
     gates_client: TestClient, user_factory, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Valid token but no X-User-ID -> 422 fail-closed (never IDOR as None)."""
+    """Phase 1 removed route forms are gone even authed (404/405):
+    GET key-context, GET provider-entry, GET model-entry,
+    GET pricing-snapshot, POST summarize. POST key-context/model-entry
+    survive (covered by the matrix above)."""
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TOKEN)
-    user_factory()
-    r = gates_client.post(
-        "/internal/v1/summarize",
-        json={"conversation_id": str(uuid.uuid4()), "trigger": "manual"},
-        headers={"Authorization": f"Bearer {TOKEN}",
-                 "X-Request-ID": RID},
-    )
-    assert r.status_code == 422, (r.status_code, r.text)
+    uid = user_factory()["id"]
+    good = {"Authorization": f"Bearer {TOKEN}", "X-Request-ID": RID,
+            "X-User-ID": uid}
+    # Fully removed paths 404; key-context/model-entry keep a POST form, so
+    # GET there is 405 (path mounted, GET form removed) — never the old 200.
+    removed = [
+        ("GET", "/internal/v1/key-context", {}, 405),
+        ("GET", "/internal/v1/provider-entry",
+         {"params": {"provider_id": str(uuid.uuid4())}}, 404),
+        ("GET", "/internal/v1/model-entry",
+         {"params": {"model_id": UNKNOWN_MODEL}}, 405),
+        ("GET", "/internal/v1/pricing-snapshot",
+         {"params": {"model_id": UNKNOWN_MODEL}}, 404),
+        ("POST", "/internal/v1/summarize",
+         {"json": {"conversation_id": str(uuid.uuid4()), "trigger": "manual"}}, 404),
+    ]
+    for method, path, kwargs, expected in removed:
+        r = _call(gates_client, method, path, kwargs, headers=good)
+        assert r.status_code == expected, (method, path, r.status_code, r.text)
 
 
 # ---------------------------------------------------------------------------

@@ -11,7 +11,7 @@ from typing import Any
 
 from sqlalchemy import func
 
-from tollms.models.api_key import ApiRequestLog
+from tollms.models.accounting import UsageLedger
 
 TOKEN_COLUMNS = 6
 
@@ -19,12 +19,12 @@ TOKEN_COLUMNS = 6
 def token_columns() -> tuple[Any, ...]:
     """Per-token-kind sums for one ``select`` (order matches ``tokens_from_row``)."""
     return (
-        func.coalesce(func.sum(ApiRequestLog.input_tokens), 0),
-        func.coalesce(func.sum(ApiRequestLog.output_tokens), 0),
-        func.coalesce(func.sum(ApiRequestLog.reasoning_tokens), 0),
-        func.coalesce(func.sum(ApiRequestLog.cache_read_tokens), 0),
-        func.coalesce(func.sum(ApiRequestLog.cache_write_tokens), 0),
-        func.coalesce(func.sum(ApiRequestLog.total_tokens), 0),
+        func.coalesce(func.sum(UsageLedger.input_tokens), 0),
+        func.coalesce(func.sum(UsageLedger.output_tokens), 0),
+        func.coalesce(func.sum(UsageLedger.reasoning_tokens), 0),
+        func.coalesce(func.sum(UsageLedger.cache_read_tokens), 0),
+        func.coalesce(func.sum(UsageLedger.cache_write_tokens), 0),
+        func.coalesce(func.sum(UsageLedger.total_tokens), 0),
     )
 
 

@@ -136,6 +136,13 @@ class Settings(BaseSettings):
         default="",
         validation_alias=AliasChoices("PROVIDER_RUNTIME_BASE_URL"),
     )
+    # Explicit offline opt-in: embedded in-process provider execution is allowed
+    # only when PROVIDER_RUNTIME_BASE_URL is unset AND this flag is true (tests/
+    # offline dev); otherwise platform boot refuses to start (fail-closed).
+    provider_runtime_allow_embedded: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("PROVIDER_RUNTIME_ALLOW_EMBEDDED"),
+    )
     platform_base_url: str = Field(
         default="",
         validation_alias=AliasChoices(
@@ -232,6 +239,11 @@ class Settings(BaseSettings):
 
     # RAG wiring (internal services; fail closed when unreachable, never a
     # silent switch to a third-party adapter — those stay explicit configs).
+    # Only the internal embd/ocr services are supported: any other value is a
+    # boot-time validation error. External BYOK embeddings are per-registry
+    # ``embedding_models`` rows (provider_id/credential_secret_id) routed
+    # through the canonical provider-runtime; these global fields are not an
+    # external routing switch and are ignored for BYOK rows.
     embedding_provider: str = "internal"
     embedding_base_url: str = Field(
         default="http://embd:8002",
@@ -242,6 +254,17 @@ class Settings(BaseSettings):
         default="http://ocr:8003",
         validation_alias=AliasChoices("OCR_BASE_URL", "OCR_URL"),
     )
+
+    @field_validator("embedding_provider", "ocr_provider")
+    @classmethod
+    def _internal_provider_only(cls, v: str, info) -> str:
+        text = v.strip() if isinstance(v, str) else ""
+        if text != "internal":
+            raise ValueError(
+                f"{info.field_name} must be 'internal' (got {v!r}); only the "
+                "internal embd/ocr services are supported"
+            )
+        return text
 
     @field_validator("embedding_base_url", "ocr_base_url", mode="before")
     @classmethod
@@ -459,6 +482,31 @@ def ensure_prod_secrets(settings: Settings) -> None:
         )
 
 
+def ensure_provider_runtime_configured(settings: Settings) -> None:
+    """Fail closed at boot when provider-runtime HTTP wiring is missing.
+
+    Production must use ``PROVIDER_RUNTIME_BASE_URL`` to reach provider-runtime;
+    the embedded in-process transport exists only for tests/offline use and is
+    permitted solely with the explicit ``PROVIDER_RUNTIME_ALLOW_EMBEDDED=true``
+    opt-in. A missing URL without the opt-in refuses to boot instead of silently
+    executing providers in-process.
+    """
+    if (settings.provider_runtime_base_url or "").strip():
+        return
+    if settings.provider_runtime_allow_embedded:
+        logger.warning(
+            "PROVIDER_RUNTIME_BASE_URL is unset and PROVIDER_RUNTIME_ALLOW_EMBEDDED=true; "
+            "embedded offline provider transport enabled (tests/offline only)"
+        )
+        return
+    raise ConfigurationError(
+        "PROVIDER_RUNTIME_BASE_URL is required but not set. Set it to the "
+        "provider-runtime service URL, or explicitly opt into embedded offline "
+        "execution with PROVIDER_RUNTIME_ALLOW_EMBEDDED=true (tests/offline "
+        "only). Refusing to boot (fail-closed)."
+    )
+
+
 def ensure_prod_debug_off(settings: Settings) -> None:
     """
     Fail closed at boot when prod runs with debug mode on (L1).
@@ -470,7 +518,7 @@ def ensure_prod_debug_off(settings: Settings) -> None:
     (``ensure_prod_secrets``, ``ensure_internal_service_token``).
 
     Wired explicitly in every create_app (apps/platform_app,
-    apps/gateway_app, apps/runtime_app lifespan) next to
+    apps/runtime_app lifespan) next to
     ``ensure_prod_secrets`` / ``ensure_internal_service_token``;
     ``get_settings()`` below also enforces it so every entry point —
     lifespan, scheduler jobs, tests — refuses prod+debug even if the

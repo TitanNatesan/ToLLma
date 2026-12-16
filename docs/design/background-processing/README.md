@@ -2,81 +2,98 @@
 
 ## Worker ownership (single-active rule)
 
-| Worker | Owner deployable | Lock | Never starts in |
+| Worker | Owner deployable | Claiming / lock | Never starts in |
 |---|---|---|---|
-| Operations scheduler (9 jobs) | `platform-workspace` (`api/lifespan.py::start_schedulers`) | `tollma:lock:model_repo_scheduler` | gateway, runtime |
+| Single durable worker (`services/jobs/worker.py`) — passes: `agent-runs`, `eval-runs`, `kb-ingest`, `kb-embedding-migrations`, `memory-embeddings` | `platform-workspace` (`api/lifespan.py::start_platform_worker`) | Row claims `FOR UPDATE SKIP LOCKED`; per-pass exception isolation; startup recovery hooks; poll 1 s; no per-pass Valkey lock | gateway, runtime |
+| Operations scheduler (9 jobs) | `platform-workspace` (`api/lifespan.py::start_schedulers`) | Per-job lock `tollma:lock:scheduler:<job-id>` | gateway, runtime |
 | Model-repository scheduler | `platform-workspace` | `tollma:lock:model_repo_sync` | gateway, runtime |
-| Outbox relay | `platform-workspace` (`start_background_pipelines`) | `tollma:lock:outbox_relay` + row `FOR UPDATE SKIP LOCKED` | gateway, runtime |
-| KB ingest worker + sweeper | `platform-workspace` (same pipeline; `api/kb/ingest_worker.py`) | `tollma:lock:kb_ingest` + job claim locks | gateway, runtime |
 | KB purge backends registration | `platform-workspace` lifespan | — | gateway, runtime |
-| Prompt-log queue | One in-process queue per deployable that creates captures: `platform-workspace` and `gateway-python-legacy` | in-process `queue.Queue` | runtime (Valkey-only lifespan) |
-| Generation driver tasks + stale-generation sweep | In-process generation manager; stale sweep **only** `gateway-python-legacy` (`backend/apps/gateway_app/main.py` startup/shutdown) | in-process + DB guard; gateway app owns sweep | platform must not call `sweep_stale_running`; Rust gateway holds no generation state; runtime none |
-| Provider-runtime | None (Valkey-only lifespan; no schedulers/DB) | — | — |
-| Agent run background tasks | Spawned by request handlers in `platform-workspace` (FastAPI background/async tasks), state persisted in `agent_runs`/`agent_steps` | row status/guards; no global lock | gateway, runtime |
+| Prompt-log capture | Synchronous fail-open append in `services/prompt_logging/capture.py` (in request/ledger path); **in-memory queue/thread removed** | — | — |
+| Generation driver tasks + stale-generation sweep | In-process generation manager in `platform-workspace`; startup/shutdown sweep `QUEUED/RUNNING→FAILED` **only** `platform-workspace` (`apps/platform_app/main.py`) | in-process + DB guard | Rust gateway holds no generation state; runtime none |
+| Provider-runtime | None (Valkey-only lifespan; no schedulers/DB/workers) | — | — |
+| Outbox relay/consumer | **Removed**; durable `outbox_events` audit/idempotency table remains (same-transaction append; daily 180-day retention sweep; no consumer) | — | — |
 
-Replica policy: deploy one active replica per owner. Valkey locks are TTL crash-recovery dedup, not leader election; a second scheduler/worker contends and logs skips rather than double-running.
+Replica policy: deploy one active replica per owner. Row claims and per-job Valkey locks are crash-recovery dedup, not leader election; a second scheduler/worker may contend/log skips (durable row claims prevent duplicate pass work).
+
+## Single durable worker (`services/jobs/worker.py`)
+
+Starts after cache and KB purge backends are ready; runs `recover_on_startup()` once, then sequential passes each cycle. No dedicated container/DNS identity.
+
+| Pass | Module | Behavior |
+|---|---|---|
+| `agent-runs` | `services/agents/worker.py` | Startup/periodic recovery: stale running runs requeued up to bounded attempts then failed; claims queued runs (`FOR UPDATE SKIP LOCKED`, attempts+1, heartbeat), decrypts Fernet input, executes `services/agents/executor.py::run_loop/recover_run` with production defaults (canonical provider-runtime model call, real tool registry/MCP/approvals builder with stored HTTP endpoint, KB retrieval via `services/kb/rag.py`, memory recall hook, guardrail bindings), persists steps/status, handles approval parking/resume/cancel, canonical accounting per run |
+| `eval-runs` | `services/evals/worker.py` | Reclaims stalled runs/exhausted attempts; claims queued `eval_runs`; authorizes target owner scope; executes all 9 targets via `services/evals/executor.py` (`model_behavior`, `prompt_version`, `agent_version`, `retrieval_quality`, `retrieval_config`, `embedding_quality`, `ocr_quality`, `guardrail`, `tool_execution`) with documented `input_ref` contract; unsupported/unresolvable per-case errors; deterministic failures → terminal `partial`; whole-run infra retries then `failed`; persists `model_id`/`finished_at` |
+| `kb-ingest` | `services/kb/ingest_worker.py` | Startup recovery; claims queued/retryable `kb_ingest_jobs` with `next_attempt_at` backoff; reads stored blob; extracts via native/OCR routing; chunks; embeds via shared executor (local embd or external BYOK via runtime canonical embeddings); dual-writes per-model `kb_chunk_embeddings` + Qdrant upsert; updates job/document status; failures bounded retries/attempt tracking |
+| `kb-embedding-migrations` | `services/kb/migration_worker.py` | Claims active `kb_embedding_migrations`, backfills a bounded batch of chunks into target model collection using target model's embedding callback, tracks indexed/total counts for count-gated cutover |
+| `memory-embeddings` | `services/embeddings/worker.py` | Claims queued/failed `memory_fact_embeddings`; validates fact active/non-expired; decrypts content in memory; embeds document-side via shared executor; upserts id-only Qdrant memory point; marks indexed/failed with bounded attempts (max 3); cleans deleted/expired/orphan mappings (best-effort point drop + row delete); plaintext never logged |
 
 ## Operations scheduler (`services/jobs/scheduler.py`)
 
-APScheduler `BackgroundScheduler`; skipped under pytest; every job lock-guarded (`LOCK_SCHEDULER`), per-item exception-isolated, coalesced `max_instances=1`:
+APScheduler `BackgroundScheduler`; skipped under pytest; **each job guards its own lock** `tollma:lock:scheduler:<job-id>` (different jobs never starve each other; same-job overlap skips), per-item exception-isolated, coalesced, `max_instances=1`:
 
 | Job | Cadence | Behavior |
 |---|---|---|
-| Provider health validation | Daily (24h) | Re-validates active providers; updates health/reliability state; emits events |
-| Usage rollup | Hourly | Rebuilds `usage_daily_aggregates` for yesterday + today via idempotent upsert (`services/admin/rollup.py`) |
-| Budget holds reconciliation | Every 5m | `holds.reconcile_expired` flips stale `held` rows to `expired`; does not touch Valkey (TTL self-heals) |
-| Password-reset token cleanup | Daily | Deletes used or expired `password_reset_tokens` |
-| Account deletion notices/purge | Daily | Sends 7-day/1-day reminders (stages 1→3), purges due accounts per-user; any active legal hold defers all purges globally (fail-closed); per-user rollback + failed `PurgeAuditLog` row on error, continues other users |
+| `budget-holds` | Every 5m | Expire stale `held` budget holds (`services/accounting.expire` / holds reconcile semantics); canonical unless late finalize arrives |
+| `approval-expiry` | Every 5m | Expire pending agent/tool approvals (`services/tools/approvals.py::sweep_expired_approvals`) |
+| `provider-health` | Daily (24h) | Re-validates active providers via canonical `provider_runtime` client probe → runtime `/internal/v1/probe`; updates health/reliability state; emits events |
+| `usage-rollup` | Hourly | Rebuilds `usage_daily_aggregates` for yesterday + today from `usage_ledger` via idempotent upsert (`services/admin/rollup.py`) |
+| `ops-cleanup` | Daily | Deletes used/expired reset/verification tokens |
+| `account-deletion` | Daily | Sends 7-day/1-day reminders (stages 1→3), purges due accounts per-user; any active legal hold defers all purges globally (fail-closed); per-user rollback + failed `PurgeAuditLog` row on error, continues other users. Purge covers ~40 tables with explicit deletes + cascades, Qdrant point drops, KB/attachment blob deletion, session/key revocation; root-of-org protection transfers or blocks (`_ensure_org_transfer`) |
+| `promptlog-cleanup` | Daily | NULLs expired prompt-log encrypted bodies/tokens keeping metadata rows |
+| `memory-sweep` | Daily | Expires memory facts and drops mapped Qdrant points (best-effort) |
+| `retention-purge` | Daily | Hard-purge terminal retention rows: settled/refunded/expired budget holds, old budget events, durable `outbox_events` older than `OUTBOX_RETENTION_DAYS` (180 days), terminal KB ingest jobs; lock-guarded, fail-open, idempotent |
 
-Purge covers ~40 tables with explicit deletes + cascades, Qdrant point drops via `services/memory_expiry._drop_grouped`, KB/attachment blob deletion, session revocation; root-of-org protection transfers or blocks (`_ensure_org_transfer`).
+The prior `eval-worker` scheduler job was removed; eval execution belongs to the durable worker `eval-runs` pass.
 
 ## Model-repository sync scheduler
 
-`services/model_repository/scheduler.py`: startup run + every 6h under `LOCK_REPO_SYNC`; fetch Models.dev api.json/models.json/catalog consistency check, canonicalize provider-model associations, upsert provider catalog, per-record fault isolation, preserve raw payloads, record `model_repository_sync_runs`; failed/empty merge changes only bookkeeping; manual trigger via API lock-guarded (concurrent → 422). See `docs/design/providers-and-models/README.md`.
+`services/model_repository/scheduler.py`: startup run + every 6h under `LOCK_REPO_SYNC`; fetch models.dev api.json/models.json/catalog consistency check, canonicalize provider-model associations, upsert provider catalog, per-record fault isolation, preserve raw payloads, record `model_repository_sync_runs`; failed/empty merge changes only bookkeeping; manual trigger via API lock-guarded (concurrent → 422). See `docs/design/providers-and-models/README.md`.
 
-## Outbox relay and `tollma:events` stream contract
+## Durable outbox (audit/idempotency table; retention cleanup; no consumer)
 
-Implemented in `services/outbox/append.py` and `services/outbox/relay.py`; ratified behavior:
+Implemented in `services/outbox/append.py`; the relay/stream (`services/outbox/relay.py`, `tollma:events`) and consumer are deleted:
 
-- **Durable record**: `outbox_events` in Postgres is authoritative. Append stages row in caller transaction and never commits (`append_event`); caller owns commit. `append_best_effort` commits only for post-commit branches (e.g. api_request_logs edge cases, holds).
-- **Event types & money adoption**: `MONEY_TYPES = ("usage.recorded", "hold.settled", "hold.refunded")` identified by partial unique index `uq_outbox_events_request_type` on `(request_id, type)` WHERE request_id IS NOT NULL AND type IN (...). Double-append for money type adopts existing row (exactly-once money authority). Non-money events (`ledger.persisted`, etc.) may repeat; consumers dedupe.
-- **Stream**: Valkey Stream `tollma:events` via `XADD` with `MAXLEN ~ OUTBOX_STREAM_MAXLEN` (100,000 approximate trim, real bound cap + at most one macro-node). Best-effort fan-out, not record of truth.
-- **Delivery**: publish-then-mark: XADD row then set `published_at` in same commit scope; crash between replays (at-least-once). Failed publish stays unpublished and retries next pass; field coercion prevents poison rows. Rows claimed in batches with `FOR UPDATE SKIP LOCKED`; cross-replica guarded by `LOCK_OUTBOX_RELAY` TTL lock.
-- **Consumer rules** (no consumer exists yet; creating group speculative): dedupe key mandatory `(request_id, event_id)` (event_id = outbox row id); use plain XREAD + dedupe; move to consumer groups (`XREADGROUP`/`XACK`/ack-based retention) only when a second real consumer is demonstrated; entries trimmed before read are lost to that consumer by accepted design; unpublished PG rows always replay.
-- **Shutdown**: `stop()` bounded join ≤10s; in-flight publish abandoned daemon thread leaves row unpublished → replay; published rows retained until operator cleanup (no in-process cleanup).
-- **Full event payloads**: `usage_record.schema.json` defines `usage.recorded`; ledger rows carry `request_id`; consumer dedupe/adaptation rules in contract docs.
+- **Durable record**: `outbox_events` in PostgreSQL is the durable audit/idempotency event record. `append_event` stages a row in the caller transaction and never commits; caller owns commit. Canonical accounting finalize/refund stages ledger/hold events in the same transaction. `append_best_effort` commits only for documented post-commit branches for **non-money informational events**; passing any `MONEY_TYPES` event logs an error and raises `ValueError` before touching the session (money events must use owning-transaction `append_event` and can never be silently dropped).
+- **Event types & money adoption**: `MONEY_TYPES = ("usage.recorded", "hold.settled", "hold.refunded")` identified by partial unique index `uq_outbox_events_request_type` on `(request_id, type)` WHERE request_id IS NOT NULL AND type IN (...). Double-append for money type adopts existing row; non-money events (`ledger.persisted`, etc.) may repeat.
+- **Consumers**: none in repository; Valkey Stream fan-out/`tollma:events` removed. Future consumers read durable rows directly and dedupe `(request_id, event_id)`.
+- **Retention cleanup**: daily `retention-purge` calls `purge_old_events`; rows older than `OUTBOX_RETENTION_DAYS` (180 days) are hard-purged (idempotent, fail-open 0), aligned past the 90-day terminal hold/180-day budget-event windows so money-event idempotency rows outlive replay windows. This is the only row-retention mechanism for the table.
+- **Full event payloads**: `usage_record.schema.json` defines `usage.recorded`; ledger rows carry `request_id`.
 
-## KB ingest worker and sweeper
+## KB ingest / purge
 
-- `platform-workspace` starts worker thread(s) in `start_background_pipelines` (shutdown join ≤30s). Jobs claimed with `FOR UPDATE SKIP LOCKED` under `LOCK_KB_INGEST`; job states queued/processing/ready/failed; per-step timeouts (600s extract/index cap); orphaned processing jobs recovered at startup and by 10-minute sweep when stuck >1h; failed jobs record error and leave no partial ready document.
+- Ingest runs in the single durable worker pass (`kb-ingest`), row-claimed with `FOR UPDATE SKIP LOCKED`; job states queued/processing/ready/failed; bounded retry via `next_attempt_at`; failures leave no partial ready document. Extraction routes native vs OCR (`ocr` service); PDF rasterization settings apply.
 - Document purge sweeper enforces tombstone-first order: PG tombstone (`status='purged'`, reads fail closed) → Qdrant delete per collection → read-back confirmation with bounded retries/backoff → storage object delete → hard-delete chunk/mapping rows; unconfirmed points abort before rows delete; crashes leave detectable orphans cleaned later.
-- Embedding migration operations run synchronously via API/background endpoints with state rows `kb_embedding_migrations` (create/dual-write/backfill/cutover/rollback/retire).
+- Embedding migration backfill is a durable worker pass (`kb-embedding-migrations`); API lifecycle controls create/dual-write/cutover/rollback/retire with count gating.
 
-## Prompt-log queue
+## Prompt logging (synchronous fail-open)
 
-- `services/prompt_logging/queue.py`: in-process bounded queue per deployable (platform-workspace + gateway-python-legacy each own one); writer thread batches/flushes rows; fail-open enqueue (`put_nowait`; full/error increments dropped counters, never blocks request); whole-row encryption happens before enqueue; graceful stop drains up to 10s; retention job/scheduler NULLs bodies past `expires_at` while keeping metadata.
+- No queue/thread: `services/prompt_logging/capture.py` resolves policy, truncates, encrypts and persists synchronously in the caller/ledger path, fail-open (config/capture errors logged and dropped, never break the request); `services/prompt_logging/queue.py` is removed.
 - Capture resolution (`resolution.py`): workspace pin from key row first (fail-closed unknown on lookup error) → setting disabled/absent no-capture → zero-retention veto (fail-closed suppress, counter `promptlog.zero_check_failed`) → global mode match or keys-mode allow-list/override (empty targets no-capture) → effective scope-stamped row kwargs and `expires_at`. Default off; no team layer.
+- The internal seam `POST /internal/v1/prompt-log-append` uses the same capture engine (dedupe `(request_id, generation_id)`; policy-disabled returns `stored=false`).
 
-## Generation sweep and repair
+## Generation sweep, approvals, and recovery
 
-- `gateway-python-legacy` startup: `_sweep_stale_generations("gateway restarted")` marks `QUEUED/RUNNING` messages/runs `FAILED` (tasks gone after restart), clears non-durable active-state cache. Shutdown: stops drivers, persists partial text as `FAILED`, sweeps. `platform-workspace` clears cached state on startup but never sweeps (pinned by ownership test). Rust gateway has no generation state.
-- Approval expiration sweep helper (`services/tools/approvals.py::sweep_expired_approvals`) expires pending approvals; execution state remains persisted for cancel/recovery.
+- `platform-workspace` startup/shutdown: marks `QUEUED/RUNNING` generations `FAILED` (`services/generation/runs.py::sweep_stale_running`), clears non-durable active-state cache; shutdown stops drivers/drains ≤10 s then sweeps. Rust gateway has no generation state; provider-runtime none.
+- Approval expiration sweep (`approval-expiry` job) expires pending approvals; worker claim/recovery handles stale agent runs and parked approvals on restart.
+- Evals reclaim stalled running runs at startup/periodically; exhausted attempts fail terminally.
 
 ## Failure and ordering guarantees
 
+- Worker passes isolate per-pass exceptions; row claims prevent duplicate processing across passes/replicas; startup recovery hooks run before first pass.
 - Scheduler jobs never crash process; per-job try/except + logs; lock contention skips.
-- Outbox at-least-once; PG durable; Valkey stream bounded; money events unique per request/type.
+- Outbox is durable same-transaction PostgreSQL; no best-effort Valkey fan-out path exists anymore.
 - Purge fail-closed on legal hold; per-user transaction rollback protects other purges; storage/Qdrant best-effort with logs and read-time orphan dropping.
 - Email routing: pytest captured, local sandbox reroute, otherwise SMTP/outbox log; never silently drops.
 
 ## Tests
 
-`test_outbox.py`, `test_reliability_p2b.py`, scheduler/purge/retention tests, KB ingest/purge sweeper tests, prompt-log queue/resolution tests, ownership tests (sweep/scheduler), `test_sweep_ownership`, and contract `ledger_append`/`usage_record` fixtures.
+`test_outbox.py`, `test_reliability_p2b.py`, scheduler/purge/retention tests, KB ingest/purge sweeper/migration tests, memory embedding worker tests, eval worker/executor tests, agent worker tests, prompt-log capture/resolution tests, ownership tests (`test_sweep_ownership`, `test_phase1_architecture.py` asserting deleted `gateway_app`, no outbox relay, no prompt-log queue), contract `ledger_append`/`usage_record` fixtures.
 
 ## Known limitations
 
-- In-process schedulers/queues assume one active replica per owner; lock TTL expiry can overlap work but row claims/dedupe prevent duplicates (not all jobs have row-level claims; documented limitation).
-- Published outbox rows never auto-cleaned in-process; stream entries can be lost before consumer reads (accepted).
+- Single-active-replica scheduling/worker assumption; row claims/locks are not leader election.
+- `outbox_events` has no in-repo consumer; durable audit/idempotency rows are hard-purged daily after 180 days (`OUTBOX_RETENTION_DAYS`) by `retention-purge`; same-transaction append only, and money events are rejected by `append_best_effort`.
 - No external job broker/worker deployable; backups/OTel/alerting remain manual/gap areas.
-- Eval worker durable queue scheduling deferred (helpers exist); prompt-log purge of metadata is not implemented (bodies only).
-- Scheduler `wait=False` shutdown can drop in-flight scheduled work (accepted risk); relay join bounded.
+- Prompt-log capture is synchronous (latency on request path bounded/fail-open); prompt-log metadata persists after body expiry.
+- Scheduler `wait=False` shutdown can drop in-flight scheduled work (accepted risk); durable worker join bounded and in-flight claims recover at next startup.
+- MCP/external tool live verification requires public HTTPS endpoints + creds (loopback/private SSRF-blocked).

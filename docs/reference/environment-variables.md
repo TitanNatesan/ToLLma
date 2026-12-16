@@ -1,6 +1,6 @@
 # Environment Variables Reference
 
-`.env.example` is the authoritative, complete list of documented variables with defaults/comments. This page groups them for navigation; when in doubt read `.env.example` and [`../operations/configuration.md`](../operations/configuration.md). Never commit real values or `.env`.
+`.env.example` is the authoritative, complete list of documented Compose-facing variables with defaults/comments. This page groups them for navigation and also documents code-level offline/tests-only flags that are intentionally not enabled in Compose (for example `PROVIDER_RUNTIME_ALLOW_EMBEDDED`). When in doubt read `.env.example`, source config, and [`../operations/configuration.md`](../operations/configuration.md). Never commit real values or `.env`.
 
 ## Projects and runtime
 
@@ -8,11 +8,11 @@
 
 ## Ports and URLs
 
-`FRONTEND_PORT` (host 3000), `BACKEND_PORT` (host 8000; platform-workspace), `GATEWAY_PORT` (8101 Rust), `RUNTIME_PORT` (8102 provider-runtime), `GATEWAY_FALLBACK_PORT` (8103 Python fallback), `POSTGRES_PORT` (5432), `VALKEY_PORT` (6379); `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_GATEWAY_URL`, `BACKEND_URL` (SSR); `BACKEND_CORS_ORIGINS`; `TRUSTED_PROXIES`.
+`FRONTEND_PORT` (host 3000), `BACKEND_PORT` (host 8000; platform-workspace), `GATEWAY_PORT` (8101 Rust edge), `RUNTIME_PORT` (8102 provider-runtime), `POSTGRES_PORT` (5432), `VALKEY_PORT` (6379); `NEXT_PUBLIC_API_URL` (all browser calls via `apiBase()`), `BACKEND_URL` (SSR), `BACKEND_CORS_ORIGINS`, `TRUSTED_PROXIES` (Python platform: extra proxy peers beyond loopback/private default; Rust gateway: **explicit-only** direct proxy IPs/CIDRs — unset trusts no peer, including loopback/private Compose bridge peers). `GATEWAY_FALLBACK_PORT`/`NEXT_PUBLIC_GATEWAY_URL`/`8103` removed.
 
 ## Inter-service and service identity
 
-`INTERNAL_SERVICE_TOKEN` (32-byte hex; empty local-dev only unless split URLs set, then boot fails; malformed always fails boot), `PROVIDER_RUNTIME_BASE_URL`, `PLATFORM_BASE_URL`, `WORKSPACE_BASE_URL` (canonical; `PLATFORM_WORKSPACE_BASE_URL` alias), `SPEND_SNAPSHOT_URL` (Rust edge; compose pins platform endpoint), `SERVICE_JWT_SECRET` (Rust edge; required at boot), `SERVICE_IDENTITY`, `BIND_ADDR`, `DEFAULT_DEADLINE_MS`, `EVALUATOR_TIMEOUT_MS`, `INTERNAL_TIMEOUT_MS`, `VALKEY_URL` (Rust override).
+`INTERNAL_SERVICE_TOKEN` (32-byte hex; empty local-dev only unless split URLs set, then boot fails; malformed always fails boot), `PROVIDER_RUNTIME_BASE_URL` (required for platform boot/canonical client; Compose pins `http://provider-runtime:8000`), `PROVIDER_RUNTIME_ALLOW_EMBEDDED` (explicit offline/tests opt-in to the embedded canonical execution core when `PROVIDER_RUNTIME_BASE_URL` is unset; default false; missing URL without opt-in refuses platform boot and fails closed in the client; never enable in production), `PLATFORM_BASE_URL`, `WORKSPACE_BASE_URL` (canonical; `PLATFORM_WORKSPACE_BASE_URL` alias; platform Compose forces platform/workspace empty and pins runtime URL), `SPEND_SNAPSHOT_URL` (legacy Rust setting retained/validated; canonical accounting snapshot is used), `SERVICE_JWT_SECRET` (Rust edge; required at boot; sender cache keyed by service identity `sub`), `SERVICE_IDENTITY`, `BIND_ADDR`, `DEFAULT_DEADLINE_MS`, `EVALUATOR_TIMEOUT_MS`, `INTERNAL_TIMEOUT_MS`, `VALKEY_URL` (Rust override). Internal service-identity allowlists are compile-time constants; `INTERNAL_ALLOWED_SERVICES`/`PROVIDER_RUNTIME_ALLOWED_IDENTITIES` never widen or replace them (do not rely on them for configuration).
 
 ## Databases and storage
 

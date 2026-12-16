@@ -35,6 +35,7 @@ from urllib.parse import urljoin, urlparse
 
 from sqlalchemy.orm import Session
 
+from tollms.core.egress import is_public_ip
 from tollms.core.exceptions import ForbiddenError
 
 logger = logging.getLogger(__name__)
@@ -67,17 +68,27 @@ def _default_resolve(host: str) -> list[str]:
     return list({info[4][0] for info in infos})
 
 
+def _parse_ip_literal(host: str) -> ipaddress._BaseAddress | None:
+    """Standard IPs plus legacy/encoded numeric IPv4 (decimal/hex/octal)."""
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    if not host or any(c not in "0123456789abcdefABCDEFxX." for c in host):
+        return None
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except (OSError, ValueError):
+        return None
+
+
 def _ip_denied(ip: str) -> str | None:
     try:
-        addr = ipaddress.ip_address(ip)
+        ipaddress.ip_address(ip)
     except ValueError:
         return f"not an IP address: {ip}"
-    if (addr.is_loopback or addr.is_private or addr.is_link_local
-            or addr.is_multicast or addr.is_reserved
-            or addr.is_unspecified):
+    if not is_public_ip(ip):
         return f"non-public IP {ip}"
-    if ip == "0.0.0.0":
-        return "non-public IP 0.0.0.0"
     return None
 
 
@@ -130,10 +141,10 @@ def assert_url_allowed(url: str, *, allowlist: list[str] | None = None,
         raise ForbiddenError("egress_blocked: URL has no host")
     if allowlist is not None and host not in {h.lower() for h in allowlist}:
         raise ForbiddenError(f"egress_blocked: host not in allowlist ({_METADATA_NOTE})")
-    try:
-        ipaddress.ip_address(host)
-        ips = [host]
-    except ValueError:
+    literal = _parse_ip_literal(host)
+    if literal is not None:
+        ips = [str(literal)]
+    else:
         ips = (resolve or _default_resolve)(host)
     if _pins is not None:
         _pins[host] = list(ips)
@@ -172,7 +183,8 @@ def walk_redirects(url: str, *, fetch: Callable[[str], tuple[int, dict, Any]],
 
 def pre_tool_guardrails(db: Session, *, user_id: uuid.UUID | None,
                         org_id: uuid.UUID | None, text: str,
-                        endpoint: str = "tool_invoke") -> None:
+                        endpoint: str = "tool_invoke",
+                        agent_version_id: uuid.UUID | None = None) -> None:
     """Pre-execution guardrail gate. Blocks raise; engine errors fail open."""
     try:
         from tollms.services.guardrails import enforcement as guardrail_engine
@@ -180,6 +192,7 @@ def pre_tool_guardrails(db: Session, *, user_id: uuid.UUID | None,
         guardrail_engine.check_pre_sync(
             db, text=text[:32000], user_id=user_id, org_id=org_id,
             source="tool", endpoint=endpoint,
+            agent_version_id=agent_version_id,
             request_id=f"tool_{uuid.uuid4().hex[:12]}")
     except ForbiddenError:
         raise
@@ -189,7 +202,8 @@ def pre_tool_guardrails(db: Session, *, user_id: uuid.UUID | None,
 
 def post_tool_guardrails(db: Session, *, user_id: uuid.UUID | None,
                          org_id: uuid.UUID | None, text: str,
-                         endpoint: str = "tool_invoke") -> None:
+                         endpoint: str = "tool_invoke",
+                         agent_version_id: uuid.UUID | None = None) -> None:
     """Post-execution audit hook. Never raises, never blocks delivery."""
     try:
         from tollms.services.guardrails import enforcement as guardrail_engine
@@ -197,6 +211,7 @@ def post_tool_guardrails(db: Session, *, user_id: uuid.UUID | None,
         guardrail_engine.record_post_sync(
             db, text=text[:32000], user_id=user_id, org_id=org_id,
             source="tool", endpoint=endpoint,
+            agent_version_id=agent_version_id,
             request_id=f"tool_{uuid.uuid4().hex[:12]}")
     except Exception:
         logger.warning("tools: guardrail post failed (audit-only)", exc_info=True)

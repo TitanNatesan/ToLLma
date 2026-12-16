@@ -1,18 +1,14 @@
-"""Shared lifespan block helpers (PY-06).
+"""Shared lifespan block helpers.
 
-Single home for the startup/shutdown blocks previously duplicated across
-``tollms.main`` and ``apps.platform_app.main``. Each app's ``lifespan``
-keeps its own composition (mounts, scheduler set, A-03 sweep ownership —
-see below) and delegates the shared blocks here. No behavior change.
+Single home for startup/shutdown blocks used by ``apps.platform_app.main``.
+The app's ``lifespan`` keeps its own composition (mounts, scheduler set,
+sweep call) and delegates the shared blocks here.
 
-A-03 single-owner sweep rule: the gateway owns the stale-generation sweep.
-The canonical sweep lives in :func:`sweep_stale_generations` (used by the
-monolith); the gateway keeps its own verbatim local copy because
-``test_sweep_ownership`` pins ``_sweep_stale_generations`` /
-``_shutdown_generations`` as module-level names in
-``apps.gateway_app.main`` — and the platform must not reference the sweep
-at all (same test asserts zero ``sweep_stale_running`` references there,
-so the platform only uses :func:`stop_generation_tasks`).
+A-03 single-owner sweep rule: platform-workspace owns the stale-generation
+sweep. The canonical sweep lives in :func:`sweep_stale_generations` and
+:func:`shutdown_generations`; the platform app also exposes its own
+``_sweep_stale_generations`` / ``_shutdown_generations`` wrappers used by
+its lifespan.
 """
 
 import logging
@@ -42,7 +38,7 @@ async def stop_generation_tasks(reason: str) -> None:
 
 
 async def shutdown_generations(reason: str) -> None:
-    """Shutdown: stop drivers, persist partial text as FAILED (monolith path)."""
+    """Shutdown: stop drivers, persist partial text as FAILED, sweep rows."""
     from tollms.db.session import SessionLocal
     from tollms.services.generation import sweep_stale_running
 
@@ -55,7 +51,7 @@ async def shutdown_generations(reason: str) -> None:
 
 
 def start_schedulers() -> None:
-    """Start the model-repository + jobs schedulers (monolith + platform)."""
+    """Start the model-repository + jobs schedulers (platform-workspace)."""
     from tollms.services.jobs import scheduler as jobs_scheduler
     from tollms.services.model_repository import scheduler as repository_scheduler
 
@@ -64,7 +60,7 @@ def start_schedulers() -> None:
 
 
 def stop_schedulers() -> None:
-    """Shut down the model-repository + jobs schedulers (monolith + platform)."""
+    """Shut down the model-repository + jobs schedulers (platform-workspace)."""
     from tollms.services.jobs import scheduler as jobs_scheduler
     from tollms.services.model_repository import scheduler as repository_scheduler
 
@@ -72,40 +68,42 @@ def stop_schedulers() -> None:
     repository_scheduler.shutdown()
 
 
-def start_background_pipelines() -> None:
-    """Start the workspace background consumers (platform-workspace owner).
+def start_platform_worker() -> None:
+    """Start the single platform durable worker (row-claimed queue passes).
 
-    Single-owner rule: only the platform-workspace deployable starts these.
-    ``gateway_app``/``runtime_app`` never do, and the opt-in monolith profile
-    does not either, so no two deployables consume the same queue
-    concurrently. Each consumer is lock-guarded (crash-recovery dedup with a
-    TTL, not leader election - deploy one active replica) and claims work with
-    Postgres row locks, so an expired lock can never double-run one item.
+    Single-owner rule: only the platform-workspace deployable starts it;
+    runtime_app never does. Passes claim rows with FOR UPDATE SKIP LOCKED, so
+    no Valkey lock or extra thread is needed; deploy one active replica.
     """
-    from tollms.api.kb import ingest_worker
-    from tollms.services.outbox import relay as outbox_relay
+    from tollms.services.jobs import worker as platform_worker
 
-    outbox_relay.start()
-    ingest_worker.start()
+    platform_worker.start()
+
+
+def stop_platform_worker() -> None:
+    """Stop the platform durable worker (bounded join; in-flight claims
+    recover at next startup)."""
+    from tollms.services.jobs import worker as platform_worker
+
+    platform_worker.stop()
+
+
+# Backwards-compatible names (no thread/relay consumers remain).
+def start_background_pipelines() -> None:
+    start_platform_worker()
 
 
 def stop_background_pipelines() -> None:
-    """Stop the workspace background consumers (bounded joins; in-flight work
-    recovers at next startup)."""
-    from tollms.api.kb import ingest_worker
-    from tollms.services.outbox import relay as outbox_relay
-
-    ingest_worker.stop()
-    outbox_relay.stop()
+    stop_platform_worker()
 
 
 def log_scheduler_ownership() -> None:
     """One startup line naming both schedulers plus the replica policy (single active; locks are crash-recovery dedup, not leader election)."""
     logging.getLogger(__name__).info(
         "schedulers started: model-repository-sync (startup + every 6h, tollma:lock:model_repo_sync) + "
-        "operations (9 jobs, shared tollma:lock:model_repo_scheduler). "
-        "Replica policy: single active replica — a second live scheduler would contend on the same "
-        "locks and log skips, never double-run"
+        "operations (9 clock-maintenance jobs, per-job tollma:lock:scheduler:<job> locks). "
+        "Replica policy: single active replica — a second live scheduler would contend per job "
+        "and log skips, never double-run"
     )
 
 
@@ -118,7 +116,7 @@ def log_seam_visibility() -> None:
     platform_base = base_url("platform")
     workspace_base = base_url("workspace")
     logger.info(
-        "seam effective-mode: provider_runtime=%s (base_url=%s, credential_ref=per-call broker-minted; URL alone stays same-process) "
+        "seam effective-mode: provider_runtime=%s (base_url=%s, credential_ref=per-call broker-minted) "
         "platform=%s (base_url=%s) workspace=%s (base_url=%s)",
         "http-cut-armed" if provider_base else "same-process",
         provider_base or "unset",
@@ -130,11 +128,11 @@ def log_seam_visibility() -> None:
     if platform_base is not None:
         logger.warning("PLATFORM_BASE_URL is set but check_pools is CUTOVER-only and ignores it (same-process engine still authoritative)")
     if workspace_base is not None:
-        logger.warning("WORKSPACE_BASE_URL is set but enqueue_promptlog is CUTOVER-only and ignores it (same-process queue still authoritative)")
+        logger.warning("WORKSPACE_BASE_URL is set but enqueue_promptlog is CUTOVER-only and ignores it (same-process synchronous capture still authoritative)")
 
 
 def register_kb_purge_backends() -> None:
-    """Register the default KB purge backends (monolith + platform startup)."""
+    """Register the default KB purge backends (platform-workspace startup)."""
     from tollms.api.kb import purge as kb_purge
 
     kb_purge.register_default_backends()

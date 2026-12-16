@@ -4,47 +4,85 @@ Never fabricate model access: validation probes /health (else /models) per
 the deployment's own config, and reports what the server says.
 """
 
+import ipaddress
 import logging
+import socket
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx  # noqa: F401 - kept so tests can monkeypatch module.httpx.AsyncClient
 
+from tollms.core.egress import is_public_ip
 from tollms.services.clients.transport import pooled_client
 
 logger = logging.getLogger(__name__)
 
-_BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal")
+_BLOCKED_HOST_SUFFIXES = (
+    ".localhost", ".local", ".internal", ".lan", ".localdomain", ".invalid",
+)
+RESOLVE_TIMEOUT_SECONDS = 5.0
 
 
-def _looks_like_blocked_literal(host: str) -> bool:
-    """Hostname-spelled private ranges (no DNS is ever consulted)."""
-    if host in ("::1",):
-        return True
-    if host.startswith(("127.", "10.", "169.254.", "192.168.")):
-        return True
-    if host.startswith("172."):
+def _parse_ip_literal(host: str) -> ipaddress._BaseAddress | None:
+    """Parse standard IPs plus legacy/encoded numeric IPv4 spellings.
+
+    Handles ``2130706433`` (decimal), ``0x7f000001``, ``017700000001`` and
+    shorthand ``127.1`` — libc passes all of them to 127.0.0.1 on connect.
+    """
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    if not host or any(c not in "0123456789abcdefABCDEFxX." for c in host):
+        return None
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except (OSError, ValueError):
+        return None
+
+
+def _ip_denied(ip: ipaddress._BaseAddress) -> bool:
+    return not is_public_ip(ip)
+
+
+def _resolve_and_check(host: str) -> str | None:
+    """Resolve a hostname and deny if ANY A/AAAA answer is non-public."""
+    old_timeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(RESOLVE_TIMEOUT_SECONDS)
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return "base_url host does not resolve"
+    finally:
+        socket.setdefaulttimeout(old_timeout)
+    if not infos:
+        return "base_url host does not resolve"
+    for info in infos:
         try:
-            second = int(host.split(".")[1])
-        except (IndexError, ValueError):
-            return False
-        if 16 <= second <= 31:
-            return True
-    return False
+            raw_ip = str(info[4][0]).split("%", 1)[0]
+            ip = ipaddress.ip_address(raw_ip)
+        except (IndexError, TypeError, ValueError):
+            return "base_url host does not resolve"
+        if _ip_denied(ip):
+            return "base_url host is not allowed"
+    return None
 
 
 def base_url_error(raw: object) -> str | None:
     """Allowlist for user-supplied evaluator hosts. Returns None when the
     URL is safe to contact, otherwise a short denial reason.
 
-    Only http(s) URLs pass. Literal IPs must be globally routable
-    (ipaddress rejects loopback/link-local/private/multicast/reserved);
-    hostnames reject localhost, .local, .internal and private-range spellings.
+    Only http(s) URLs pass. Embedded credentials are refused. Literal IPs
+    (including encoded/decimal/hex/octal IPv4 forms) must be globally
+    routable. Hostnames reject localhost/.local/.internal suffixes and are
+    DNS-resolved before EVERY validate/evaluate call: any private, loopback,
+    link-local/metadata, multicast, reserved or unspecified answer denies
+    (fail-closed on resolution errors).
+
     Callers must check this BEFORE attaching the user's api_key to any
     outbound Authorization header — no request leaves for denied hosts.
     """
-    from urllib.parse import urlsplit
-
     if not raw or not str(raw).strip():
         return "base_url is required"
     try:
@@ -53,21 +91,25 @@ def base_url_error(raw: object) -> str | None:
         return "base_url is not a valid URL"
     if parts.scheme not in ("http", "https"):
         return "base_url must be http(s)"
+    if parts.username is not None or parts.password is not None or "@" in (parts.netloc or ""):
+        return "base_url must not embed credentials"
+    try:
+        _ = parts.port
+    except ValueError:
+        return "base_url has an invalid port"
     host = (parts.hostname or "").strip().lower().rstrip(".")
     if not host:
         return "base_url must include a host"
     if host == "localhost" or host.endswith(_BLOCKED_HOST_SUFFIXES):
         return "base_url host is not allowed"
-    import ipaddress
-
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        if _looks_like_blocked_literal(host):
+    literal = _parse_ip_literal(host)
+    if literal is not None:
+        if _ip_denied(literal):
             return "base_url host is not allowed"
         return None
-    if not ip.is_global:
-        return "base_url host is not allowed"
+    resolved = _resolve_and_check(host)
+    if resolved is not None:
+        return resolved
     return None
 
 

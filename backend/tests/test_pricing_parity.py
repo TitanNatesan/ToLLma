@@ -27,7 +27,6 @@ from types import SimpleNamespace
 from tollms.api.gateway import service as internal_gateway
 from tollms.api.gateway import chat_service as _chat_service  # canonical: _finalize_usage reads chat_service.find_for_model
 from tollms.api.public_gateway import _shared as public_gateway
-from tollms.api.public_gateway import _shared as _pg_shared  # moved-home seam (identical: workspace.find_model_entry)
 from tollms.services import cost_estimator as ce
 from tollms.services.budgets.pools import usd_to_micros
 from tollms.services.gateway import limits
@@ -235,28 +234,29 @@ def test_h1_unpriced_is_null_cost() -> None:
 # --- (e) cross-plane parity + usage edge cases --------------------------------
 
 
-def test_cross_plane_parity_internal_eq_public(monkeypatch) -> None:
-    """Internal and public shims return byte-identical tuples (DUP-05 core)."""
+def test_internal_finalize_matches_canonical(monkeypatch) -> None:
+    """Surviving internal shim == canonical finalize(...) (DUP-05 core).
+
+    Phase 1 removed the dead public_gateway ``_finalize_usage`` helper
+    (public chat ingress is the Rust gateway); the internal shim remains
+    and must stay byte-identical to the shared ``finalize`` it wraps.
+    """
     repo = _repo(
         {"input": Decimal("0.000003")},  # per-token -> $3/1M (repo wins)
         updated_at=datetime(2026, 11, 20, tzinfo=timezone.utc),
     )
     monkeypatch.setattr(_chat_service, "find_for_model", lambda *a, **k: repo)
-    monkeypatch.setattr(_pg_shared, "find_for_model", lambda *a, **k: repo)
     model, provider, history = _model(), _provider(), "history text here"
     usage = _result()
     left = internal_gateway._finalize_usage(None, provider, model, history, usage)  # noqa: SLF001
-    right = public_gateway._finalize_usage(None, provider, model, history, usage.text, usage)  # noqa: SLF001
+    right = finalize(history, usage, model, repo)
     assert left == right
+    assert not hasattr(public_gateway, "_finalize_usage")
     tokens, total, breakdown, estimated, pin, priced = left
     assert isinstance(tokens, UsageTokens) and isinstance(breakdown, CostBreakdown)
     assert (total, estimated, priced) == (150, False, True)
     assert breakdown.input_cost == Decimal("0.00018")  # (100-30-10)*3/1M
     assert pin == SNAPSHOT_PIN  # pricing_snapshot.valid.json pin
-    # The public `text` arg is dead: finalize reads result.text directly
-    # (public_gateway/service.py:338-342); a stale arg changes nothing.
-    stale = public_gateway._finalize_usage(None, provider, model, history, "stale", usage)  # noqa: SLF001
-    assert stale == right
 
 
 def test_zero_partial_missing_usage_and_cached_tokens() -> None:

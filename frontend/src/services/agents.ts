@@ -10,8 +10,7 @@
  * Authz is server-owned (404-oracle); this client never gates on roles.
  */
 
-import { ApiError, apiRequest, apiUrl } from "@/services/api";
-import { getAccessToken } from "@/store/auth";
+import { ApiError, apiFetch, apiRequest } from "@/services/api";
 
 export const AGENTS_BASE = "/api/v1/agents";
 export const SECRETS_BASE = "/api/v1/secrets";
@@ -224,34 +223,12 @@ function pageQuery(params: Record<string, string | number | boolean | null | und
   return s ? `?${s}` : "";
 }
 
-/**
- * Paged read with explicit token injection. Callers pass primitives (ids,
- * paging); the token defaults to the auth-store getter so background reads
- * stay one-liners while tests can inject `token: null` explicitly.
- */
+/** Paged read (cookie session; shared 401 refresh-and-retry transport). */
 async function listPaged<T>(
   path: string,
   opts?: { token?: string | null; signal?: AbortSignal },
 ): Promise<{ items: T[]; nextCursor: string | null }> {
-  const headers = new Headers();
-  const token = opts?.token ?? getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(apiUrl(path), {
-    cache: "no-store",
-    credentials: "include",
-    headers,
-    signal: opts?.signal,
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let data: unknown = body;
-    try {
-      data = JSON.parse(body);
-    } catch {
-      /* not JSON */
-    }
-    throw new ApiError(res.status, res.statusText, data, `GET ${path} -> ${res.status}`);
-  }
+  const res = await apiFetch(path, { signal: opts?.signal });
   const payload: unknown = await res.json().catch(() => []);
   const items = Array.isArray(payload) ? (payload as T[]) : [];
   return { items, nextCursor: res.headers.get("X-Next-Cursor") };
@@ -259,7 +236,7 @@ async function listPaged<T>(
 
 // --- agents ---------------------------------------------------------------
 
-/** Token/signal injection for paged reads. Omitted → auth-store fallback. */
+/** Options for paged reads (cookie-only auth; `token` is ignored). */
 export interface ListOpts {
   token?: string | null;
   signal?: AbortSignal;

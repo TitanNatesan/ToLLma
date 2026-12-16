@@ -20,7 +20,8 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.models.message import Message, MessageStatus, Role
+from tollms.models.accounting import UsageLedger
+from tollms.models.message import Message, Role
 from tollms.models.user import User
 from tollms.services.admin import AdminWindow
 from tollms.services.admin import models as models_service
@@ -69,12 +70,18 @@ def sql_timezone(db: Session, name: str) -> str:
 def bucket_expr(db: Session, window: AdminWindow, column: Any = None) -> Any:
     """``date_trunc`` bucket for the window granularity in its timezone."""
     granularity = window.granularity if window.granularity in _GRANULARITIES else "day"
-    target = Message.created_at if column is None else column
+    target = UsageLedger.created_at if column is None else column
     return func.date_trunc(granularity, func.timezone(sql_timezone(db, window.timezone), target))
 
 
 def scope_conditions(window: AdminWindow, *, previous: bool = False) -> list[Any]:
-    """Fact-table filters: live assistant generations in the window."""
+    """Canonical fact-table filters: usage_ledger rows in the window."""
+    start, end = (window.prev_start, window.prev_end) if previous else (window.start, window.end)
+    return [UsageLedger.created_at >= start, UsageLedger.created_at < end]
+
+
+def message_scope_conditions(window: AdminWindow, *, previous: bool = False) -> list[Any]:
+    """Message-domain filters (media metadata) for the same window."""
     start, end = (window.prev_start, window.prev_end) if previous else (window.start, window.end)
     return [
         Message.is_deleted.is_(False),
@@ -90,13 +97,13 @@ def _series(db: Session, window: AdminWindow) -> list[dict[str, Any]]:
     rows = db.execute(
         select(
             bucket,
-            func.count(Message.id),
-            func.coalesce(func.sum(Message.total_tokens), 0),
-            func.coalesce(func.sum(Message.total_cost), 0),
-            func.count(Message.id).filter(Message.status == MessageStatus.FAILED),
-            func.coalesce(func.sum(Message.cache_read_tokens), 0),
+            func.count(UsageLedger.id),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.total_cost), 0),
+            func.count(UsageLedger.id).filter(UsageLedger.status == "failed"),
+            func.coalesce(func.sum(UsageLedger.cache_read_tokens), 0),
         )
-        .select_from(Message)
+        .select_from(UsageLedger)
         .where(*scope_conditions(window))
         .group_by(bucket)
         .order_by(bucket)
@@ -119,14 +126,14 @@ def usage(db: Session, window: AdminWindow) -> dict[str, Any]:
     """Usage totals, trend and top model/provider rows (matches ``AdminUsage``)."""
     requests, failed, active_users, total_tokens, total_cost, conversations = db.execute(
         select(
-            func.count(Message.id),
-            func.count(Message.id).filter(Message.status == MessageStatus.FAILED),
-            func.count(func.distinct(Message.user_id)),
-            func.coalesce(func.sum(Message.total_tokens), 0),
-            func.coalesce(func.sum(Message.total_cost), 0),
-            func.count(func.distinct(Message.conversation_id)),
+            func.count(UsageLedger.id),
+            func.count(UsageLedger.id).filter(UsageLedger.status == "failed"),
+            func.count(func.distinct(UsageLedger.user_id)),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.total_cost), 0),
+            func.count(func.distinct(UsageLedger.conversation_id)),
         )
-        .select_from(Message)
+        .select_from(UsageLedger)
         .where(*scope_conditions(window))
     ).one()
     new_users = db.execute(

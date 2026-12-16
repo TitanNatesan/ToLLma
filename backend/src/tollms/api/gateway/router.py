@@ -1,4 +1,9 @@
-"""Gateway endpoints only. No business logic."""
+"""In-app gateway/chat/picker endpoints (platform-workspace).
+
+Ownership: platform-workspace owns session/app chat, in-app streaming,
+media/attachments, and chat key/model pickers. The Rust gateway owns public
+LLM ingress. Routes only — no business logic.
+"""
 
 import uuid
 
@@ -43,8 +48,8 @@ def chat_models(
 
 
 # NOTE: chat_router is NOT nested via router.include_router (prefixes would
-# compose into /api/v1/gateway/api/v1/chat/...). main.py includes it directly,
-# mirroring the attachments router (/api/v1/chat/attachments).
+# compose into /api/v1/gateway/api/v1/chat/...). platform_app/main.py includes
+# it directly, mirroring the attachments router (/api/v1/chat/attachments).
 
 
 def _with_idempotency(data: ChatRequest, idempotency_key: str | None) -> ChatRequest:

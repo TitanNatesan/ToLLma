@@ -358,12 +358,12 @@ export function IntelligencePanel({ keyEntries }: { keyEntries: KeyModelsEntry[]
                 ) : null}
               </div>
 
-              {(usage?.by_provider.length ?? 0) > 0 && (
+              {((usage?.by_provider?.length ?? 0) > 0) && (
                 <div className="mt-2 border-t border-zinc-100 pt-1.5 dark:border-zinc-800" data-testid="usage-by-provider">
                   <p className="text-[9px] font-semibold uppercase text-zinc-500 dark:text-zinc-400 mb-1">
                     By Provider
                   </p>
-                  {usage!.by_provider.map((b) => (
+                  {(usage?.by_provider ?? []).map((b) => (
                     <StatRow
                       key={b.provider_id ?? "unknown"}
                       label={b.provider_name ?? "unknown"}
@@ -374,12 +374,12 @@ export function IntelligencePanel({ keyEntries }: { keyEntries: KeyModelsEntry[]
                 </div>
               )}
 
-              {(usage?.by_model.length ?? 0) > 0 && (
+              {((usage?.by_model?.length ?? 0) > 0) && (
                 <div className="mt-2 border-t border-zinc-100 pt-1.5 dark:border-zinc-800" data-testid="usage-by-model">
                   <p className="text-[9px] font-semibold uppercase text-zinc-500 dark:text-zinc-400 mb-1">
                     By Model
                   </p>
-                  {usage!.by_model.map((b) => (
+                  {(usage?.by_model ?? []).map((b) => (
                     <StatRow
                       key={b.model_id ?? "unknown"}
                       label={b.model_name ?? "unknown"}

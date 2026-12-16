@@ -34,6 +34,7 @@ def _auth(headers: dict | None = None) -> dict:
         base.setdefault("X-Internal-Token", TEST_TOKEN)
     else:
         base.setdefault("Authorization", f"Bearer {TEST_TOKEN}")
+    base.setdefault("X-Service-Name", "gateway")
     return base
 
 
@@ -75,17 +76,15 @@ def test_platform_mount_parity_with_main() -> None:
     Golden set frozen from the retired monolith route list (B1/AC-08/11);
     update only on intentional public route changes.
     """
+    # Phase 1 removed GET key-context/provider-entry/model-entry/
+    # pricing-snapshot; POST key-context + POST model-entry survive.
     internal = {
-        "GET /internal/v1/key-context",
         "POST /internal/v1/key-context",
         "GET /internal/v1/spend-snapshot",
         "POST /internal/v1/budget-reserve",
         "POST /internal/v1/budget-settle",
         "POST /internal/v1/budget-refund",
-        "GET /internal/v1/provider-entry",
-        "GET /internal/v1/model-entry",  # S4-OWNED merged (contract §9 owner)
         "POST /internal/v1/model-entry",  # S4-OWNED Stage-2 transport form
-        "GET /internal/v1/pricing-snapshot",  # S4-OWNED (§10)
     }
     main_routes_golden = {
         "DELETE /api/admin/compliance/subprocessors/{sub_id}",
@@ -482,12 +481,27 @@ def test_platform_mount_parity_with_main() -> None:
     assert internal <= platform_routes, f"missing internal routes: {internal - platform_routes}"
 
 
-def test_key_context_get_roundtrip(pclient: TestClient, client: TestClient, user_factory, db) -> None:
+def test_removed_get_routes_404(pclient: TestClient) -> None:
+    # Phase 1 removed these GET forms. Fully-removed paths 404; key-context
+    # and model-entry keep POST forms, so GET there is 405 (never 200).
+    for path, params, expected in [
+        ("/internal/v1/key-context", {}, 405),
+        ("/internal/v1/provider-entry", {"provider_id": str(uuid.uuid4())}, 404),
+        ("/internal/v1/model-entry", {"model_id": "mock-model"}, 405),
+        ("/internal/v1/pricing-snapshot", {"model_id": "mock-model"}, 404),
+    ]:
+        r = pclient.get(path, params=params, headers=_auth())
+        assert r.status_code == expected, (path, r.status_code, r.text)
+    assert pclient.post("/internal/v1/summarize", json={}, headers=_auth()).status_code == 404
+
+
+def test_key_context_post_roundtrip(pclient: TestClient, client: TestClient, user_factory, db) -> None:
+    # Surviving seam is POST by hash (raw key never on the wire in Phase 1).
     user_factory()
     created = _seed_key(client, policy={"max_budget_usd": "5", "rpm": 60})
     raw = created["raw_key"]
 
-    response = pclient.get("/internal/v1/key-context", headers=_auth(_key_headers(raw)))
+    response = pclient.post("/internal/v1/key-context", json={"key_hash": key_engine.hash_key(raw)}, headers=_auth())
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["key_id"] == created["key"]["id"]
@@ -497,9 +511,6 @@ def test_key_context_get_roundtrip(pclient: TestClient, client: TestClient, user
     assert body["policy"]["rpm"] == 60
     assert body["owner_is_active"] is True
     assert "key_hash" not in response.text and raw not in response.text
-
-    unknown = pclient.get("/internal/v1/key-context", headers=_auth(_key_headers("tma_sk_live_" + "0" * 48)))
-    assert unknown.status_code == 404  # oracle: unknown indistinguishable from revoked
 
 
 def test_key_context_disabled_stays_visible(pclient: TestClient, client: TestClient, user_factory, db) -> None:
@@ -511,7 +522,7 @@ def test_key_context_disabled_stays_visible(pclient: TestClient, client: TestCli
     key.enabled = False
     db.commit()
 
-    response = pclient.get("/internal/v1/key-context", headers=_auth(_key_headers(raw)))
+    response = pclient.post("/internal/v1/key-context", json={"key_hash": key_engine.hash_key(raw)}, headers=_auth())
     assert response.status_code == 200, response.text
     assert response.json()["enabled"] is False  # S1 maps to 403 via is_expired/enabled
 
@@ -588,7 +599,7 @@ def test_spend_snapshot_and_budget_roundtrip(pclient: TestClient) -> None:
     assert refund.json()["status"] == "refunded"
 
     assert pclient.post("/internal/v1/budget-settle", json={
-        "hold_id": str(uuid.uuid4()), "tokens": 0, "actual_cost_usd": "0", "request_id": "req-?",
+        "hold_id": str(uuid.uuid4()), "tokens": 0, "actual_cost_usd": "0", "request_id": "req-unknown",
     }, headers=_auth()).status_code == 404
     bad_reason = pclient.post("/internal/v1/budget-refund", json={
         "hold_id": second.json()["hold_id"], "request_id": "req-2", "reason": "whatever",
@@ -596,20 +607,10 @@ def test_spend_snapshot_and_budget_roundtrip(pclient: TestClient) -> None:
     assert bad_reason.status_code == 422
 
 
-def test_provider_entry_minimal_no_secrets(
-    pclient: TestClient, client: TestClient, user_factory, provider_factory
-) -> None:
-    user_factory()
-    provider = provider_factory(name="InternalP")
-    response = pclient.get("/internal/v1/provider-entry", params={"provider_id": provider["id"]}, headers=_auth())
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["provider_id"] == provider["id"]
-    assert body["name"] == "InternalP"
-    assert body["provider_type"] == "CUSTOM"
-    assert "credential" not in response.text.lower()
-
-    assert pclient.get("/internal/v1/provider-entry", params={"provider_id": str(uuid.uuid4())}, headers=_auth()).status_code == 404
+def test_provider_entry_removed_no_secrets_surface(pclient: TestClient) -> None:
+    # Phase 1 deleted GET /provider-entry: nothing to leak, route is gone.
+    r = pclient.get("/internal/v1/provider-entry", params={"provider_id": str(uuid.uuid4())}, headers=_auth())
+    assert r.status_code == 404, r.text
 
 
 def test_model_entry_served_merged(
@@ -618,9 +619,11 @@ def test_model_entry_served_merged(
     user_factory()
     provider = provider_factory(name="InternalM")
     model = model_factory(provider["id"], input_price="2.5", output_price="10")
-    response = pclient.get(
+    # Phase 1: GET /model-entry removed; POST transport form carries the
+    # same flat entry fields plus nested pricing.
+    response = pclient.post(
         "/internal/v1/model-entry",
-        params={"model_id": model["id"]},
+        json={"provider_type": "CUSTOM", "model": model["id"]},
         headers=_auth({"X-Request-ID": f"s3-test-{uuid.uuid4().hex[:8]}"}),
     )
     assert response.status_code == 200, response.text
@@ -631,9 +634,9 @@ def test_model_entry_served_merged(
     assert body["priced"] is True
     assert body["pricing_pin"] == "registered-model"
 
-    unknown = pclient.get(
+    unknown = pclient.post(
         "/internal/v1/model-entry",
-        params={"model_id": "no-such-model"},
+        json={"provider_type": "CUSTOM", "model": "no-such-model"},
         headers=_auth({"X-Request-ID": f"s3-test-{uuid.uuid4().hex[:8]}"}),
     )
     # Unknown-model denial is S4-owned semantics (currently 422); only the

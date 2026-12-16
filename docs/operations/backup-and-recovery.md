@@ -6,7 +6,7 @@ Status: manual procedure (design note + tested scratch restore flow); **no autom
 
 | Asset | Location | Criticality | Rebuildable? |
 |---|---|---|---|
-| PostgreSQL (all 100 tables: users, keys, budgets, ledgers, conversations, KB metadata, agents, etc.) | `postgres_data` volume / host `:5432` | Critical (source of truth) | No |
+| PostgreSQL (all 101 tables: users, keys, canonical `usage_ledger`/`budget_holds`, legacy projections, conversations, KB metadata, agents, outbox_events, etc.) | `postgres_data` volume / host `:5432` | Critical (source of truth) | No |
 | Qdrant vectors | `qdrant_data` volume; snapshots via REST | Important (vectors derived from PG metadata + embeddings, but expensive to re-ingest) | Mostly (re-ingest from KB originals) |
 | Uploaded/KB blobs | local filesystem under configured `STORAGE_DIR` / backend volume layout (`attachments`, `kb` blobs) | Important (original content) | No (originals) |
 | Valkey | `valkey_data` volume + AOF | Low (sessions/cache/counters) | Yes/self-healing; loss = forced re-login |
@@ -41,7 +41,7 @@ docker exec tollms-postgres psql -U postgres -d tollms_verify_restore \
 # Cleanup scratch DB/dump after verification
 ```
 
-Historical verification evidence (archived `DEPLOYMENT_AND_RECOVERY_GUIDE.md`): 100/100 tables restored, zero row-count mismatches, head matched, app-level read OK. Current schema is 100 tables / head `sec05_kek_status_index`; re-run verification on any restore.
+Historical verification evidence (archived `DEPLOYMENT_AND_RECOVERY_GUIDE.md`): 100/100 tables restored, zero row-count mismatches, head matched, app-level read OK. Current schema is **101 tables / head `p4a_async_runtime`**; re-run verification on any restore, including canonical `usage_ledger`/`budget_holds` row counts and legacy projection consistency.
 
 ## Qdrant backup and restore
 
@@ -56,17 +56,18 @@ Qdrant has no host port; use REST from inside a container (e.g. `docker compose 
 ## Valkey
 
 - AOF enabled (`valkey-server --appendonly yes`) + `valkey_data` volume. Loss impact: forced re-login and reset ephemeral caches/limits; no durable data loss (sessions/caches/counters reconstruct from traffic). Restore = restart with AOF; accept session invalidation.
-- Do not rely on Valkey for record-keeping; Postgres outbox/replay restores derived views.
+- Do not rely on Valkey for record-keeping; it holds operational/session/coordination state only (no money authority, no outbox stream). Durable `outbox_events` rows live in PostgreSQL backups.
 
 ## Storage blobs
 
-- Local filesystem uploads/KB originals must be backed up alongside PostgreSQL dumps (same snapshot point when possible). Restore and verify ownership/access through owned endpoints; path traversal guards reject invalid paths. S3 object storage is not implemented in backend (local storage only; future option via boto3 appears in dependencies/design notes).
+- Local filesystem uploads/KB originals must be backed up alongside PostgreSQL dumps (same snapshot point when possible). Restore and verify ownership/access through owned endpoints; path traversal guards reject invalid paths. S3 object storage is not implemented in backend (local storage only; production requirement).
 
 ## Restore drill and RTO/RPO
 
 - Proposed (unratified): RTO ≤4h / RPO ≤24h for single-node self-hosting.
 - Restore drill log in `docs/security/devsecops/BACKUP_RESTORE.md` is empty ("pending first drill"). Perform and record a drill before any production use.
 - Legal hold note: any active legal hold blocks account purge jobs (global fail-closed gate); backups must honor retention/deletion policy requirements.
+- Migration note: `acct_p3_canonical_ledger` downgrade is destructive/lossy and guarded (including narrow guard edge where a `projection='none'` canonical row shares a request_id with a projected legacy row); restore from backup rather than downgrade where canonical `usage_ledger` data exists, and take a pre-migration snapshot for large upgrades. Final review verdict APPROVE_WITH_NOTES: plan a maintenance window for budget_holds ACCESS EXCLUSIVE/DDL/update/indexes in the single transaction and note request_logs backfill/request_logs.message_id guard lookups lack supporting indexes.
 
 ## Related
 

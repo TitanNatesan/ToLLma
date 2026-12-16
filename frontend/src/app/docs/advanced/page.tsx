@@ -10,7 +10,7 @@ export default function DocsAdvancedPage() {
         <p><code>POST /v1/responses</code> accepts <code>input</code> plus optional <code>instructions</code>, and streams <code>response.output_text.delta</code> events.</p>
         <DocCode testId="docs-advanced-responses-code">
           {`response = client.post(
-    "http://localhost:8000/v1/responses",
+    "http://localhost:8101/v1/responses",
     headers={"Authorization": "Bearer tma_sk_live_..."},
     json={"model": "google/gemini-2.5-pro", "input": "Hello!"},
 )`}
@@ -37,7 +37,7 @@ export default function DocsAdvancedPage() {
       <DocSection title="Key identity" testId="docs-advanced-me">
         <p><code>GET /v1/me</code> returns the calling key, its allowed models and current spend versus budget.</p>
         <DocCode testId="docs-advanced-me-code">
-          {`curl http://localhost:8000/v1/me -H "Authorization: Bearer tma_sk_live_..."
+          {`curl http://localhost:8101/v1/me -H "Authorization: Bearer tma_sk_live_..."
 # → {"key": "research", "models": ["openai/gpt-5", ...],
 #     "spend_usd": 1.42, "max_budget_usd": 10.0}`}
         </DocCode>
@@ -46,12 +46,12 @@ export default function DocsAdvancedPage() {
         <p>Budgets are checked before the provider call (403, no overage); rate windows answer 429 with <code>Retry-After</code>. See Authentication for the full budget, rate-limit and error-code reference.</p>
       </DocSection>
       <DocSection title="Other SDKs" testId="docs-advanced-sdks">
-        <p>LangChain, LlamaIndex, CrewAI, Vercel AI SDK, OpenWebUI, Cursor, Continue and OpenHands all work by setting their OpenAI-compatible base URL to <code>http://localhost:8000/v1</code> with the API key.</p>
+        <p>LangChain, LlamaIndex, CrewAI, Vercel AI SDK, OpenWebUI, Cursor, Continue and OpenHands all work by setting their OpenAI-compatible base URL to <code>http://localhost:8101/v1</code> with the API key.</p>
         <DocCode testId="docs-advanced-sdks-code">
           {`import { createOpenAI } from "@ai-sdk/openai";
 
 const tollma = createOpenAI({
-  baseURL: "http://localhost:8000/v1",
+  baseURL: "http://localhost:8101/v1",
   apiKey: "tma_sk_live_...",
 });`}
         </DocCode>

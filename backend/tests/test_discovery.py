@@ -173,6 +173,13 @@ def test_bedrock_converse_discovery_sets_converse_endpoint(
             )
         ]
 
+    # Phase 2: discovery routes through runtime /probe (offline execution
+    # core), which validates credentials BEFORE discovering — mock both so
+    # no live Bedrock call is made; enrichment assertions below unchanged.
+    async def _mock_validate(self):
+        return True, "credentials valid", 1.0
+
+    monkeypatch.setattr(BedrockAdapter, "validate_credentials", _mock_validate)
     monkeypatch.setattr(BedrockAdapter, "discover_models", _mock_discover)
 
     res = asyncio.run(discover_provider_models(db, uuid.UUID(p["id"])))

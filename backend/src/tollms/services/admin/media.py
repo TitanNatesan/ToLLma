@@ -14,9 +14,10 @@ import logging
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
+from tollms.models.accounting import UsageLedger
 from tollms.models.attachment import Attachment
 from tollms.models.message import Message
 from tollms.models.registered_model import AIModel
@@ -30,8 +31,15 @@ _KIND_LABELS = {"image": "Images", "video": "Videos"}
 
 
 def _kind_expr() -> Any:
-    """JSONB ``metadata.generation_type`` as text (filter/comparison column)."""
-    return Message.metadata_["generation_type"].astext
+    """Media kind from linked message metadata, else canonical ledger endpoint."""
+    return func.coalesce(
+        Message.metadata_["generation_type"].astext,
+        case(
+            (UsageLedger.endpoint.in_(("images", "image_edits")), "image"),
+            (UsageLedger.endpoint == "videos", "video"),
+            else_=None,
+        ),
+    )
 
 
 def _media_scope(window: AdminWindow) -> list[Any]:
@@ -61,10 +69,11 @@ def _series(db: Session, window: AdminWindow) -> list[dict[str, Any]]:
         select(
             message_bucket,
             kind_column,
-            func.count(Message.id),
-            func.coalesce(func.sum(Message.total_cost), 0),
+            func.count(UsageLedger.id),
+            func.coalesce(func.sum(UsageLedger.total_cost), 0),
         )
-        .select_from(Message)
+        .select_from(UsageLedger)
+        .outerjoin(Message, Message.id == UsageLedger.message_id)
         .where(*_media_scope(window))
         .group_by(message_bucket, kind_column)
         .order_by(message_bucket)
@@ -108,19 +117,20 @@ def _by_model(db: Session, window: AdminWindow, limit: int) -> list[dict[str, An
     )
     rows = db.execute(
         select(
-            Message.model_id,
-            AIModel.name,
+            UsageLedger.model_id,
+            func.coalesce(AIModel.name, UsageLedger.model_label),
             kind_column,
-            func.count(Message.id),
-            func.coalesce(func.sum(Message.total_cost), 0),
+            func.count(UsageLedger.id),
+            func.coalesce(func.sum(UsageLedger.total_cost), 0),
             func.coalesce(func.sum(sizes.c.bytes), 0),
         )
-        .select_from(Message)
-        .outerjoin(sizes, sizes.c.message_id == Message.id)
-        .outerjoin(AIModel, AIModel.id == Message.model_id)
+        .select_from(UsageLedger)
+        .outerjoin(Message, Message.id == UsageLedger.message_id)
+        .outerjoin(sizes, sizes.c.message_id == UsageLedger.message_id)
+        .outerjoin(AIModel, AIModel.id == UsageLedger.model_id)
         .where(*_media_scope(window))
-        .group_by(Message.model_id, AIModel.name, kind_column)
-        .order_by(func.coalesce(func.sum(Message.total_cost), 0).desc())
+        .group_by(UsageLedger.model_id, AIModel.name, UsageLedger.model_label, kind_column)
+        .order_by(func.coalesce(func.sum(UsageLedger.total_cost), 0).desc())
         .limit(limit)
     ).all()
     return [
@@ -164,8 +174,9 @@ def media(db: Session, window: AdminWindow, *, limit: int = 10) -> dict[str, Any
     totals = {kind: {"count": 0, "cost": Decimal(0)} for kind in KINDS}
     kind_column = _kind_expr()
     for kind, count, cost in db.execute(
-        select(kind_column, func.count(Message.id), func.coalesce(func.sum(Message.total_cost), 0))
-        .select_from(Message)
+        select(kind_column, func.count(UsageLedger.id), func.coalesce(func.sum(UsageLedger.total_cost), 0))
+        .select_from(UsageLedger)
+        .outerjoin(Message, Message.id == UsageLedger.message_id)
         .where(*_media_scope(window))
         .group_by(kind_column)
     ).all():

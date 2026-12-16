@@ -49,12 +49,63 @@ class UnsafeEgressError(ValueError):
     """Raised when a provider URL must not be dialed. Message is log/display safe."""
 
 
-def _reject_ip(addr: ipaddress._BaseAddress, *, what: str) -> None:
-    if (
+# RFC 6052 well-known NAT64 prefix: 64:ff9b::/96 embeds an IPv4 address in the
+# low 32 bits. Python marks the whole block reserved, so unwrap/validate the
+# embedded IPv4 instead of rejecting valid dual-stack providers (e.g. NVIDIA).
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _unwrap_embedded_ipv4(addr: ipaddress._BaseAddress) -> ipaddress._BaseAddress:
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return addr.ipv4_mapped
+        if addr in _NAT64_WELL_KNOWN:
+            return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+    return addr
+
+
+def _is_public_addr(addr: ipaddress._BaseAddress) -> bool:
+    return not (
         addr.is_private or addr.is_loopback or addr.is_link_local
         or addr.is_multicast or addr.is_reserved or addr.is_unspecified
-    ):
+        or not addr.is_global
+    )
+
+
+def is_public_ip(value: ipaddress._BaseAddress | str) -> bool:
+    """True only when the address (or NAT64/IPv4-mapped embedded IPv4) is public."""
+    if isinstance(value, str):
+        try:
+            value = ipaddress.ip_address(value)
+        except ValueError:
+            return False
+    return _is_public_addr(_unwrap_embedded_ipv4(value))
+
+
+def _reject_ip(addr: ipaddress._BaseAddress, *, what: str) -> None:
+    if not is_public_ip(addr):
         raise UnsafeEgressError(f"refused egress to non-public address ({what})")
+
+
+def _parse_ip_literal(host: str) -> ipaddress._BaseAddress | None:
+    """Parse standard IPs plus legacy/encoded numeric IPv4 forms.
+
+    ``2130706433``, ``0x7f000001``, ``017700000001`` and shorthand forms like
+    ``127.1`` all reach 127.0.0.1 via libc; reject them as literals instead of
+    letting DNS/connect-time parsing decide.
+    """
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    if not host or any(c not in "0123456789abcdefABCDEFxX." for c in host):
+        return None
+    try:
+        import socket
+
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except (OSError, ValueError):
+        return None
 
 
 def assert_safe_url(raw_url: str, *, resolve_dns: bool = True) -> str:
@@ -89,10 +140,7 @@ def assert_safe_url(raw_url: str, *, resolve_dns: bool = True) -> str:
         )
     ):
         raise UnsafeEgressError("refused egress to non-public address (local)")
-    try:
-        literal = ipaddress.ip_address(host)
-    except ValueError:
-        literal = None
+    literal = _parse_ip_literal(host)
     if literal is not None:
         _reject_ip(literal, what="literal")
         return parts.geturl()
@@ -101,8 +149,8 @@ def assert_safe_url(raw_url: str, *, resolve_dns: bool = True) -> str:
     old_timeout = socket.getdefaulttimeout()
     socket.setdefaulttimeout(RESOLVE_TIMEOUT_SECONDS)
     try:
-        infos = socket.getaddrinfo(host, None, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM)
-    except (socket.gaierror, socket.timeout, OSError):
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
         raise UnsafeEgressError("provider host does not resolve") from None
     finally:
         socket.setdefaulttimeout(old_timeout)

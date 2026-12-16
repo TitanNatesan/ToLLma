@@ -1,10 +1,10 @@
 """MCP engine (V2 Phase 5, 5.6): client, discovery → registration, invocation.
 
-No live MCP server exists in this environment, so the transport is injected:
-tests use ``MockMcpTransport`` (live-server verification stays BLOCKED) and
-production uses ``HttpxMcpTransport`` (streamable-http / SSE-shaped JSON-RPC
-POST). Invocation always funnels through ``registry.invoke`` — agents never
-touch MCP directly — and failures map to the tool error taxonomy with audit.
+Production uses the real SSRF-strict ``HttpxMcpTransport`` (streamable-http /
+SSE-shaped JSON-RPC POST); tests inject ``MockMcpTransport`` at the same
+transport seam. Invocation always funnels through ``registry.invoke`` — agents
+never touch MCP directly — and failures map to the tool error taxonomy with
+audit.
 """
 
 from __future__ import annotations
@@ -27,11 +27,6 @@ from tollms.services.tools.registry import (
 )
 
 logger = logging.getLogger(__name__)
-
-# No live MCP server in this environment: live-server verification stays
-# BLOCKED until one is provisioned; MockMcpTransport covers the contract.
-LIVE_BLOCKED = True
-
 
 @dataclass
 class ToolCandidate:
@@ -209,6 +204,9 @@ def prepare_call(db: Session, tool: Tool, args: dict, *,
     server = db.get(McpServer, tool.mcp_server_id)
     if server is None or server.is_deleted:
         raise NotFoundError("mcp server not found")
+    if (server.owner_user_id != tool.owner_user_id
+            or server.owner_org_id != tool.owner_org_id):
+        raise ValidationError("mcp server owner scope does not match tool")
     _server_scope_ok(db, server, invoked_by)
     security_engine.assert_url_allowed(server.base_url, allowlist=allowlist)
     secret: str | None = None

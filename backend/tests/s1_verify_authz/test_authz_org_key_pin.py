@@ -174,7 +174,8 @@ def test_org_membership_loss_kills_org_key(
     ctx = key_engine.authenticate(db, org_raw)
     assert ctx is not None
     assert ctx.org_id == uuid.UUID(oid)
-    live = read_key_context_by_hash(KeyHashIn(key_hash=key_hash), db=db)
+    live = read_key_context_by_hash(KeyHashIn(key_hash=key_hash), db=db,
+                                    x_request_id="pin-req-1")
     assert live is not None
     assert live.org_id == uuid.UUID(oid)
 
@@ -183,4 +184,5 @@ def test_org_membership_loss_kills_org_key(
     _login_owner(client)
     _remove_member(client, oid, member_id)
     assert key_engine.authenticate(db, org_raw) is None
-    assert read_key_context_by_hash(KeyHashIn(key_hash=key_hash), db=db) is None
+    assert read_key_context_by_hash(KeyHashIn(key_hash=key_hash), db=db,
+                                    x_request_id="pin-req-2") is None

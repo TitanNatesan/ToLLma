@@ -14,11 +14,11 @@ the run back to ``queued`` below the cap (retry) and ``failed`` at it.
 Per-case attribution sinks through the runner's ``record_score`` path
 (Score.experiment_id = run id) exactly like the inline path.
 
-``default_execute_case`` fails closed (NO_EXECUTOR): there is no honest
-default backend — items carry (input_ref, expected) but no execution
-context — so the worker never fabricates an ``actual``. Operators wire a
-live backend at the same seam tests use; unwired runs fail visibly with
-the wiring note in ``last_error`` instead of rotting as ``queued``.
+The default case executor is the real services-layer
+``tollms.services.evals.executor`` (documented minimal ``input_ref``
+contract); tests may inject an ``execute_case`` override at the same seam.
+Per-case deterministic failures land terminal/partial; whole-run infra
+errors retry below the attempt cap and fail at it.
 
 ORM-agnostic like the runner: claims/reclaims are raw SQL over the
 canonical ``eval_runs`` columns and stay worker-owned here; the case store
@@ -38,7 +38,6 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from tollms.services.evals.runner import (
-    CaseOutcome,
     EvalStore,
     embed_summary,
     run_eval,
@@ -54,15 +53,6 @@ WORKER_CLAIM_LIMIT = 10
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def default_execute_case(target_type: str, target_id: str,
-                         item: dict[str, Any]) -> CaseOutcome:
-    """Fail-closed default: no live backend is wired at this seam."""
-    return CaseOutcome(
-        error_code="NO_EXECUTOR",
-        error=(f"no live executor wired for target_type {target_type!r}: "
-               "inject execute_case (same seam tests use)"))
 
 
 def reclaim_stalled(db: Session, *, now: datetime | None = None,
@@ -91,6 +81,7 @@ def reclaim_stalled(db: Session, *, now: datetime | None = None,
             db.execute(text(
                 "UPDATE eval_runs SET status = 'failed', "
                 "last_error = 'worker restart recovery: attempts exhausted', "
+                "finished_at = COALESCE(finished_at, :now), "
                 "updated_at = :now WHERE id = :id"),
                 {"now": moment, "id": row["id"]})
         else:
@@ -98,12 +89,13 @@ def reclaim_stalled(db: Session, *, now: datetime | None = None,
             db.execute(text(
                 "UPDATE eval_runs SET status = 'queued', "
                 "last_error = 'worker restart recovery', "
-                "updated_at = :now WHERE id = :id"),
+                "finished_at = NULL, updated_at = :now WHERE id = :id"),
                 {"now": moment, "id": row["id"]})
     for row in exhausted:
         db.execute(text(
             "UPDATE eval_runs SET status = 'failed', "
             "last_error = 'attempts exhausted', "
+            "finished_at = COALESCE(finished_at, :now), "
             "updated_at = :now WHERE id = :id"),
             {"now": moment, "id": row["id"]})
     if stale or exhausted:
@@ -127,12 +119,13 @@ def claim_due_runs(db: Session, *, limit: int = WORKER_CLAIM_LIMIT,
     # from queueing behind each other.
     rows = db.execute(text(
         "UPDATE eval_runs SET status = 'running', attempts = attempts + 1, "
-        "updated_at = :now WHERE id IN ("
+        "finished_at = NULL, updated_at = :now WHERE id IN ("
         "  SELECT id FROM eval_runs WHERE status = 'queued' "
         "  AND attempts < :cap ORDER BY created_at LIMIT :n"
         "  FOR UPDATE SKIP LOCKED"
         ") AND status = 'queued' AND attempts < :cap "
-        "RETURNING id, dataset_id, target_type, target_id, attempts"),
+        "RETURNING id, dataset_id, target_type, target_id, model_id, "
+        "attempts"),
         {"now": moment, "cap": max_attempts, "n": max(1, limit)}).mappings().all()
     claimed = [dict(r) for r in rows]
     if claimed:
@@ -377,7 +370,8 @@ def _embedding_model_owner(db: Session, target_id: str) -> tuple | None:
 
 
 def authorize_target(db: Session, *, target_type: str, target_id: str,
-                     owner_user_id=None, owner_org_id=None) -> bool:
+                     owner_user_id=None, owner_org_id=None,
+                     model_id: str | None = None) -> bool:
     """Confused-deputy gate: may the run owner scope execute this target?
 
     Fail-closed False on any ambiguity (unresolvable id, missing table,
@@ -420,8 +414,20 @@ def authorize_target(db: Session, *, target_type: str, target_id: str,
                 return False
             return _visible_authorized(db, policy, run_owner,
                                        platform_visible=True)
-        # model_behavior / ocr_quality: no resolvable owner scope in the
-        # backend registry - fail closed rather than guess.
+        if target_type == "model_behavior":
+            from tollms.services.evals import executor as eval_executor
+
+            owner = eval_executor.model_behavior_owner(db, target_id)
+            if owner is None and model_id:
+                owner = eval_executor.model_behavior_owner(db, str(model_id))
+            if owner is None:
+                return False
+            return _same_scope(owner, run_owner)
+        if target_type == "ocr_quality":
+            # Platform OCR sidecar has no per-owner registry row; any run
+            # owner scope may execute the platform resource.
+            return bool(str(target_id or "").strip())
+        # unknown target types fail closed
         return False
     except Exception:
         logger.warning("eval worker: authorization failed (fail-closed)",
@@ -434,6 +440,7 @@ def _deny(db: Session, run_id: str, *, now: datetime) -> None:
     db.execute(text(
         "UPDATE eval_runs SET status = 'failed', "
         "last_error = 'target not authorized for run owner scope', "
+        "finished_at = COALESCE(finished_at, :now), "
         "updated_at = :now WHERE id = :id"),
         {"now": now, "id": run_id})
     db.commit()
@@ -447,7 +454,8 @@ def _park(db: Session, run_id: str, *, attempts: int,
     status = "failed" if attempts >= max_attempts else "queued"
     db.execute(text(
         "UPDATE eval_runs SET status = :st, last_error = :err, "
-        "updated_at = :now WHERE id = :id"),
+        "finished_at = CASE WHEN :st = 'failed' THEN COALESCE(finished_at, :now) "
+        "ELSE NULL END, updated_at = :now WHERE id = :id"),
         {"st": status, "err": error[:2000], "now": now, "id": run_id})
     db.commit()
     return status
@@ -466,25 +474,46 @@ def run_worker_pass(db: Session, *, execute_case=None,
     if not claimed:
         return report
     st = store or PgEvalStore(db)
-    run = execute_case or default_execute_case
     for header in claimed:
         run_id = str(header["id"])
         try:
-            from tollms.services.evals.metrics import TARGET_TYPES
+            from tollms.services.evals import executor as eval_executor
 
-            if header["target_type"] not in TARGET_TYPES:
-                raise ValueError(
-                    f"unknown target_type {header['target_type']!r}")
+            if not eval_executor.is_supported_target_type(header["target_type"]):
+                db.execute(text(
+                    "UPDATE eval_runs SET status = 'failed', "
+                    "last_error = :err, finished_at = COALESCE(finished_at, :now), "
+                    "updated_at = :now WHERE id = :id"),
+                    {"err": f"unsupported target_type {header['target_type']!r}",
+                     "now": _utcnow(), "id": header["id"]})
+                db.commit()
+                report["failed"] += 1
+                continue
             # Confused-deputy gate: the run owner scope must reach the
             # target. Denied runs fail loudly here - the executor never fires.
             scope = _run_owner_scope(db, run_id)
             if scope is None or not authorize_target(
                     db, target_type=header["target_type"],
                     target_id=header["target_id"],
-                    owner_user_id=scope[0], owner_org_id=scope[1]):
+                    owner_user_id=scope[0], owner_org_id=scope[1],
+                    model_id=(str(header.get("model_id"))
+                              if header.get("model_id") else None)):
                 _deny(db, run_id, now=_utcnow())
                 report["failed"] += 1
                 continue
+            if execute_case is not None:
+                run = execute_case
+            else:
+                context = {
+                    "run_id": run_id,
+                    "dataset_id": str(header["dataset_id"]),
+                    "target_type": header["target_type"],
+                    "target_id": header["target_id"],
+                    "model_id": header.get("model_id"),
+                    "owner_user_id": scope[0],
+                    "owner_org_id": scope[1],
+                }
+                run = eval_executor.make_executor(db, context)
             summary = run_eval(
                 st, run, run_id=run_id,
                 dataset_id=str(header["dataset_id"]),

@@ -91,6 +91,9 @@ class GenerationSpec:
     # null). Plain values: ORM rows stay in the request session.
     provider_name: str | None = None
     model_name: str | None = None
+    # Canonical runtime envelope (provider/model metadata, tuning, caching,
+    # tools). Built by the gateway setup path; None only for legacy callers.
+    unified: object | None = None
 
 
 @dataclass
@@ -235,12 +238,23 @@ class DriverMixin:
         last_flush = time.monotonic()
         terminal: dict | None = None
         ttfb_ms: float | None = None
-        # SEAM: provider-runtime invoke (SSE) via the client; same-process fallback
-        # is today's direct adapter iteration verbatim (cancel propagates as
-        # close + Valkey flag in _cancellable_stream, unchanged).
-        provider_iter = provider_runtime_client.chat_stream(
-            spec.adapter, spec.history, request_id=spec.key_request_id
-        )
+        # SEAM: canonical provider-runtime client (HTTP SSE in production;
+        # offline/test embedded transport otherwise). Media progress facades
+        # are local orchestrators that call the runtime media endpoint per item.
+        if getattr(spec.adapter, "local_orchestrator", False):
+            provider_iter = provider_runtime_client.local_adapter_stream(
+                spec.adapter, spec.history
+            )
+        else:
+            provider_iter = provider_runtime_client.chat_stream(
+                spec.adapter, spec.history,
+                request_id=spec.key_request_id or str(spec.generation_id),
+                unified=spec.unified,
+                provider_id=spec.provider_id,
+                provider_type=spec.provider_type,
+                model_metadata=getattr(spec.unified, "model_metadata", None),
+                prompt_cache=getattr(spec.unified, "prompt_cache", None),
+            )
         run_wall = time.monotonic()
         try:
             try:

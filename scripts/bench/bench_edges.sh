@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # N-07 reproducible local benchmark harness (loopback only, read-only).
-# GET-only against 127.0.0.1 :8101 / :8103 /health + /health/ready.
+# GET-only against 127.0.0.1 :8101 / :8000 /health + /health/ready
+# (Rust gateway :8101 vs Python platform-workspace :8000).
 # NO POST, NO spend, NO ledger writes. 5s timeout per request.
 #
 # Usage:
@@ -36,8 +37,8 @@ echo "pass,service,endpoint,concurrency,latency_ms,http_code" > "$OUT_CSV"
 
 # service | endpoint-path | url
 ENDPOINTS=(
-  "python|/health|http://127.0.0.1:8103/health"
-  "python|/health/ready|http://127.0.0.1:8103/health/ready"
+  "python|/health|http://127.0.0.1:8000/health"
+  "python|/health/ready|http://127.0.0.1:8000/health/ready"
   "rust|/health|http://127.0.0.1:8101/health"
   "rust|/health/ready|http://127.0.0.1:8101/health/ready"
 )

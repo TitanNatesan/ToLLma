@@ -22,6 +22,15 @@ pub struct CacheValue {
     pub raw: Option<String>,
 }
 
+/// Strict single-key read result for security-sensitive checks that must tell
+/// a genuinely absent key apart from a cache/transport failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheRead {
+    Present(String),
+    Missing,
+    Unavailable,
+}
+
 type EntryMap = HashMap<String, (String, Option<Instant>)>;
 
 #[async_trait]
@@ -29,6 +38,16 @@ pub trait Cache: Clone + Send + Sync + 'static {
     /// Stored value for `key`. `None` means missing or unavailable; callers
     /// cannot distinguish the two from this method alone.
     async fn get(&self, key: &str) -> Option<String>;
+    /// Strict read distinguishing present, missing, and unavailable. The
+    /// default keeps custom/stub caches source-compatible (get-None = missing);
+    /// production `ValkeyCache` overrides it so security checks fail closed on
+    /// transport errors.
+    async fn get_checked(&self, key: &str) -> CacheRead {
+        match self.get(key).await {
+            Some(value) => CacheRead::Present(value),
+            None => CacheRead::Missing,
+        }
+    }
     /// Atomic fetch-and-delete (single-use consume, Python `manager.getdel`).
     /// `None` = missing or unavailable (fail-closed for consume paths).
     async fn getdel(&self, key: &str) -> Option<String>;
@@ -131,6 +150,12 @@ impl Cache for MemoryCache {
         let mut map = self.inner.lock().await;
         self.gc(&mut map).await;
         map.get(key).map(|(v, _)| v.clone())
+    }
+    async fn get_checked(&self, key: &str) -> CacheRead {
+        match self.get(key).await {
+            Some(value) => CacheRead::Present(value),
+            None => CacheRead::Missing,
+        }
     }
     async fn getdel(&self, key: &str) -> Option<String> {
         let mut map = self.inner.lock().await;
@@ -242,6 +267,24 @@ impl Cache for ValkeyCache {
         }
         let mut conn = self.client.get_multiplexed_async_connection().await.ok()?;
         redis::cmd("GET").arg(key).query_async(&mut conn).await.ok()
+    }
+    async fn get_checked(&self, key: &str) -> CacheRead {
+        if !self.enabled {
+            // Intentionally disabled cache behaves like the backend's
+            // `_is_tombstoned`: absent (no stale-cache window is being created
+            // by Valkey itself).
+            return CacheRead::Missing;
+        }
+        let Ok(mut conn) = self.client.get_multiplexed_async_connection().await else {
+            return CacheRead::Unavailable;
+        };
+        let result: Result<Option<String>, redis::RedisError> =
+            redis::cmd("GET").arg(key).query_async(&mut conn).await;
+        match result {
+            Ok(Some(value)) => CacheRead::Present(value),
+            Ok(None) => CacheRead::Missing,
+            Err(_) => CacheRead::Unavailable,
+        }
     }
     async fn getdel(&self, key: &str) -> Option<String> {
         if !self.enabled {
@@ -451,6 +494,26 @@ impl Cache for ValkeyCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn memory_get_checked_distinguishes_present_and_missing() {
+        let c = MemoryCache::new();
+        assert_eq!(c.get_checked("missing").await, CacheRead::Missing);
+        c.set("present", "value", Some(60)).await;
+        assert_eq!(
+            c.get_checked("present").await,
+            CacheRead::Present("value".into())
+        );
+        // Intentionally disabled Valkey reads as absent (not unavailable).
+        let disabled = ValkeyCache::new("redis://127.0.0.1:1", false).unwrap();
+        assert_eq!(disabled.get_checked("k").await, CacheRead::Missing);
+    }
+
+    #[tokio::test]
+    async fn valkey_get_checked_reports_unavailable_on_transport_failure() {
+        let dead = ValkeyCache::new("redis://127.0.0.1:1", true).unwrap();
+        assert_eq!(dead.get_checked("k").await, CacheRead::Unavailable);
+    }
+
     #[tokio::test]
     async fn memory_counter_roundtrip_with_expire_nx() {
         let c = MemoryCache::new();

@@ -195,11 +195,12 @@ def list_org_keys(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID, *,
                   search: str | None = None, limit: int | None = None,
                   offset: int = 0) -> list[OrgKeyRead]:
     """Metadata only — never hashes or raw key material. Each key carries
-    spend_usd = SUM(api_request_logs.cost) over successful gateway traffic
+    spend_usd = SUM(usage_ledger.total_cost) over successful traffic
     (0.0 with no traffic), resolved with one grouped query for the page.
     ?search= matches the key name; limit/offset paginate (absent limit =
     full list, the historical default)."""
-    from tollms.models.api_key import ApiKey, ApiRequestLog
+    from tollms.models.accounting import UsageLedger
+    from tollms.models.api_key import ApiKey
 
     org, mem = require_org_member(db, org_id, caller_id)
     require_org_perm(db, org, mem, caller_id, "Keys.Read")
@@ -223,9 +224,9 @@ def list_org_keys(db: Session, caller_id: uuid.UUID, org_id: uuid.UUID, *,
         ids = [k.id for k in rows]
         spend = {
             kid: float(total or 0) for kid, total in db.execute(
-                select(ApiRequestLog.api_key_id, func.coalesce(func.sum(ApiRequestLog.cost), 0))
-                .where(ApiRequestLog.api_key_id.in_(ids), ApiRequestLog.status == "success")
-                .group_by(ApiRequestLog.api_key_id)
+                select(UsageLedger.api_key_id, func.coalesce(func.sum(UsageLedger.cost), 0))
+                .where(UsageLedger.api_key_id.in_(ids), UsageLedger.status == "success")
+                .group_by(UsageLedger.api_key_id)
             ).all()
         }
     names = keys_service.permission_name_maps(

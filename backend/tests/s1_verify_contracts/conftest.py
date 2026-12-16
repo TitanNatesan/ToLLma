@@ -15,10 +15,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from tollms.api.budgets.internal import internal_router as budgets_router
-from tollms.api.conversations.internal import internal_router as summarize_router
 from tollms.api.evals.internal import internal_router as guardrail_router
 from tollms.api.keys.internal import internal_router as keys_router
-from tollms.api.providers.internal import internal_router as providers_router
 from tollms.api.repository.internal import internal_router as repository_router
 from tollms.api.request_logs.internal import internal_router as ledger_router
 from tollms.core.deps import get_db
@@ -35,8 +33,10 @@ def iclient(db: Session, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", TEST_TOKEN)
     app = FastAPI()
     register_handlers(app)
-    for r in (keys_router, budgets_router, providers_router, repository_router,
-              ledger_router, guardrail_router, summarize_router):
+    # Phase 1: provider-entry/summarize internal routers deleted with
+    # gateway_app; only the surviving same-process seams mount here.
+    for r in (keys_router, budgets_router, repository_router,
+              ledger_router, guardrail_router):
         app.include_router(r)
 
     def _override():

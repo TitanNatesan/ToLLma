@@ -28,7 +28,8 @@ from sqlalchemy import and_, case, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from tollms.core.exceptions import NotFoundError
-from tollms.models.api_key import ApiKey, ApiRequestLog
+from tollms.models.accounting import UsageLedger
+from tollms.models.api_key import ApiKey
 from tollms.services.analytics.aggregations import (
     STATUS_CANCELLED,
     STATUS_FAILED,
@@ -40,6 +41,10 @@ from tollms.services.analytics.costs import row_savings
 from tollms.services.analytics.providers import price_subquery
 
 logger = logging.getLogger(__name__)
+
+#: Legacy ``api_request_logs`` carried public-gateway traffic only. Canonical
+#: public gateway sources are exact values written by the public plane.
+PUBLIC_GATEWAY_SOURCES = ("public", "public_media", "public_chat")
 
 
 def require_owned_key(
@@ -131,27 +136,30 @@ def key_breakdown(
 ) -> list[dict[str, Any]]:
     """Per (key, model) request/spend/token/cache aggregates with model prices."""
     prices = price_subquery()
-    conditions = scope(window, user_id=user_id, key_id=key_id)
+    conditions = [
+        *scope(window, user_id=user_id, key_id=key_id),
+        UsageLedger.source.in_(PUBLIC_GATEWAY_SOURCES),
+    ]
     rows = db.execute(
         select(
-            ApiRequestLog.api_key_id,
+            UsageLedger.api_key_id,
             ApiKey.name,
-            ApiRequestLog.model,
-            func.count(ApiRequestLog.id),
-            func.count(ApiRequestLog.id).filter(
-                ApiRequestLog.status.in_((STATUS_FAILED, STATUS_CANCELLED))
+            UsageLedger.model,
+            func.count(UsageLedger.id),
+            func.count(UsageLedger.id).filter(
+                UsageLedger.status.in_((STATUS_FAILED, STATUS_CANCELLED))
             ),
-            func.coalesce(func.sum(ApiRequestLog.cost), 0),
-            func.coalesce(func.sum(ApiRequestLog.total_tokens), 0),
-            func.coalesce(func.sum(ApiRequestLog.cache_read_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.cost), 0),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.cache_read_tokens), 0),
             func.max(prices.c.input_price),
             func.max(prices.c.cache_read_price),
         )
-        .select_from(ApiRequestLog)
-        .join(ApiKey, ApiKey.id == ApiRequestLog.api_key_id)
-        .outerjoin(prices, prices.c.model_id == ApiRequestLog.model)
+        .select_from(UsageLedger)
+        .join(ApiKey, ApiKey.id == UsageLedger.api_key_id)
+        .outerjoin(prices, prices.c.model_id == UsageLedger.model)
         .where(*conditions, ApiKey.is_deleted.is_(False))
-        .group_by(ApiRequestLog.api_key_id, ApiKey.name, ApiRequestLog.model)
+        .group_by(UsageLedger.api_key_id, ApiKey.name, UsageLedger.model)
     ).all()
     return [
         {
@@ -239,9 +247,10 @@ def key_metrics(rows: list[dict[str, Any]], *, limit: int = TOP_LIMIT) -> dict[s
 def list_keys(db: Session, user_id: uuid.UUID, window: Any) -> list[dict[str, Any]]:
     """One outer-join scan: live keys of one user with window aggregates."""
     join_condition = and_(
-        ApiRequestLog.api_key_id == ApiKey.id,
-        ApiRequestLog.created_at >= window.start,
-        ApiRequestLog.created_at < window.end,
+        UsageLedger.api_key_id == ApiKey.id,
+        UsageLedger.created_at >= window.start,
+        UsageLedger.created_at < window.end,
+        UsageLedger.source.in_(PUBLIC_GATEWAY_SOURCES),
     )
     rows = db.execute(
         select(
@@ -250,17 +259,17 @@ def list_keys(db: Session, user_id: uuid.UUID, window: Any) -> list[dict[str, An
             ApiKey.key_prefix,
             ApiKey.enabled,
             ApiKey.last_used_at,
-            func.count(ApiRequestLog.id),
-            func.count(ApiRequestLog.id).filter(ApiRequestLog.status == "success"),
-            func.count(ApiRequestLog.id).filter(
-                ApiRequestLog.status.in_((STATUS_FAILED, STATUS_CANCELLED))
+            func.count(UsageLedger.id),
+            func.count(UsageLedger.id).filter(UsageLedger.status == "success"),
+            func.count(UsageLedger.id).filter(
+                UsageLedger.status.in_((STATUS_FAILED, STATUS_CANCELLED))
             ),
-            func.coalesce(func.sum(ApiRequestLog.cost), 0),
-            func.coalesce(func.sum(ApiRequestLog.total_tokens), 0),
-            func.avg(ApiRequestLog.latency_ms),
+            func.coalesce(func.sum(UsageLedger.cost), 0),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.avg(UsageLedger.latency_ms),
         )
         .select_from(ApiKey)
-        .outerjoin(ApiRequestLog, join_condition)
+        .outerjoin(UsageLedger, join_condition)
         .where(ApiKey.user_id == user_id, ApiKey.is_deleted.is_(False))
         .group_by(
             ApiKey.id,
@@ -269,7 +278,7 @@ def list_keys(db: Session, user_id: uuid.UUID, window: Any) -> list[dict[str, An
             ApiKey.enabled,
             ApiKey.last_used_at,
         )
-        .order_by(func.count(ApiRequestLog.id).desc(), ApiKey.created_at.desc())
+        .order_by(func.count(UsageLedger.id).desc(), ApiKey.created_at.desc())
     ).all()
     return [
         {

@@ -1,4 +1,7 @@
-"""Gateway policy service: key-picker + key/model gate (PY-02 split 7).
+"""In-app policy service: key-picker + key/model gate (platform-workspace).
+
+Ownership: platform-workspace owns session/app chat, in-app streaming,
+media/attachments, and pickers; the Rust gateway owns public LLM ingress.
 
 Split out of tollms.api.gateway.service: validate_key_for_model, chat_keys
 and chat_models_for_key are verbatim moves — service.py keeps thin

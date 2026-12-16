@@ -1,24 +1,25 @@
-# 06 — AI Gateway Architecture (Rust Edge + Python Fallback Edge)
+# 06 — AI Gateway Architecture (Rust Edge)
 
 ## Scope and responsibility
 
-The edge gateway is the untrusted ingress for external `/v1/*` API traffic and exposes a minimal in-app non-stream chat route on the Rust edge. It enforces API-key identity/policy, rate and budget limits, idempotency, deterministic guardrails, model resolution/pricing, credential ref minting, provider invocation, SSE framing, costing, ledger append, and settlement/refund. It holds **no database engine** and no durable state; all persistence and credential authority is delegated to `platform-workspace` HTTP seams and provider bytes to `provider-runtime`.
+The Rust edge gateway is the untrusted ingress for the **authoritative public LLM chat edge** (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/models`, `/v1/me`) and exposes a minimal API-key non-stream in-app chat route (`POST /api/v1/gateway/chat`). It enforces API-key identity/policy, operational rate limits, idempotency, guardrail evaluation, model resolution/pricing, credential ref minting, canonical accounting reserve/finalize/refund, provider invocation through `provider-runtime`, SSE framing, and costing. It holds **no database engine** and no durable state; all persistence, canonical accounting, and credential authority is delegated to `platform-workspace` HTTP seams and provider bytes to `provider-runtime`.
 
-Two edges exist today:
+ToLLma currently runs **two authoritative public API edges** (intentional cutover split):
 
-| Edge | Service/port | Status | Surface |
+| Public edge | Service/port | Status | Surface |
 |---|---|---|---|
-| **Rust edge** | `gateway` `:8101` | Live authoritative edge (chat-first) | `GET /health`, `/health/live`, `/health/ready`, `/health/cache`; `POST /v1/chat/completions` (+SSE), `/v1/responses`, `/v1/messages`, `GET /v1/me`, `GET /v1/models`, `POST /api/v1/gateway/chat` (non-stream JSON); media endpoints return 422 `not_implemented` |
-| **Python fallback** | `gateway-python-legacy` `:8103` | Retained fallback/burn-in edge | Full `/v1/*` including media, `/api/v1/gateway/*` streaming/cancel/status/reattach, `/api/v1/chat/*`, `/api/v1/chat/attachments`, storage-backed session chat |
+| **Public LLM chat edge** | Rust `gateway` `:8101` | Live authoritative public LLM chat ingress | `GET /health`, `/health/live`, `/health/ready`, `/health/cache`; `POST /v1/chat/completions` (+SSE), `/v1/responses`, `/v1/messages`, `GET /v1/me`, `GET /v1/models`, `POST /api/v1/gateway/chat` (non-stream JSON); media endpoints return 422 `not_implemented` |
+| **Public media API edge** | `platform-workspace` `:8000` (`api/public_gateway`) | Live authoritative public media API | `POST /v1/images/generations`, `/v1/images/edits`, `/v1/videos/generations` with direct-PostgreSQL API-key auth, own key-policy/guardrail/idempotency/accounting pipeline, canonical provider-runtime invoke |
 
-The Rust edge is the production edge target for `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/models`, `/v1/me`. `POST /v1/agents/{id}/invoke` is platform-origin-only and intentionally absent on Rust. Media route handlers remain on the Python edge until cutover authorization; no Rust media implementation exists.
+Platform `:8000` also serves all in-app streaming/reattach/cancel/status/attachments/chat pickers and public agent invoke (`POST /v1/agents/{id}/invoke`, platform-origin-only and intentionally absent on Rust). The retired `gateway-python-legacy` edge (`:8103`) is removed; no Python public LLM chat gateway exists. Both public edges converge on canonical `provider-runtime` execution and canonical PostgreSQL accounting, but their admission/policy/guardrail/idempotency implementations are separate (Rust vs Python). **Policy-drift risk and cross-edge parity contract-test ownership** are tracked architectural limitations/roadmap items (see [`TOLLMA_SERVICE_CONNECTION_ARCHITECTURE.md`](TOLLMA_SERVICE_CONNECTION_ARCHITECTURE.md) §13.3/§14.1 and [`../reference/roadmap.md`](../reference/roadmap.md)); changes to key policy, guardrail hooks, idempotency, or error shapes must update both edges and both test surfaces.
 
 ## Boot, startup readiness, and shutdown
 
 - **Configuration (`rust/gateway/src/config.rs`)**: `ENVIRONMENT` must be a known value (`local`, `dev`, `test`, `staging`, `prod`, `production`, or `prod*`); unknown values refuse boot. `SERVICE_JWT_SECRET` is required at boot (empty/missing bails before bind). In `prod*`, placeholder/blank `SERVICE_JWT_SECRET` and `INTERNAL_SERVICE_TOKEN` also refuse boot (fail-closed). Malformed `INTERNAL_SERVICE_TOKEN` refuses boot in every environment; blank off-prod is allowed but internal calls fail with 503.
-- **Startup readiness gate (`main.rs`)**: before binding, the gateway probes Valkey PING plus one GET per required downstream (`invoke` → provider-runtime, `broker`/`catalog` → platform-workspace) with 2s timeout. Unreachable required downstream logs a warning and exits non-zero — the gateway never serves degraded from boot. Disabled cache (`CACHE_ENABLED=false`) counts as satisfied. Steady-state degradation is per-request.
-- **Health endpoints (`routes.rs`)**: `/health` and `/health/live` always 200; `/health/cache` reports Valkey reachable/degraded (still 200); `/health/ready` returns 503 unless Valkey (when cache enabled) and all three downstream probes are reachable.
-- **Graceful shutdown**: serve future and OS signal (SIGTERM/Ctrl-C) raced; after signal, graceful trigger fires and drains in-flight connections within a 25s budget (below compose 30s `stop_grace_period`). Timed-out in-flight SSE streams cancel; no settle-after-shutdown.
+- **Startup readiness gate (`main.rs`)**: before binding, the gateway probes Valkey PING plus one GET per required downstream (`invoke` → provider-runtime, `broker`/`catalog` → platform-workspace) with 2 s timeout. Unreachable required downstream exits non-zero — the gateway never serves degraded from boot. Disabled cache (`CACHE_ENABLED=false`) counts as satisfied. Steady-state degradation is per-request.
+- **Health endpoints (`routes.rs`)**: `/health` and `/health/live` always 200; `/health/cache` reports Valkey reachable/degraded (still 200); `/health/ready` returns 503 unless Valkey (when cache enabled) and the invoke/broker/catalog probes are reachable.
+- **Graceful shutdown**: serve future and OS signal (SIGTERM/Ctrl-C) raced; after signal, graceful trigger fires and drains in-flight connections within a 25 s budget (below compose 30 s `stop_grace_period`). Timed-out in-flight SSE streams cancel; no settle-after-shutdown.
+- **Legacy config setting**: `SPEND_SNAPSHOT_URL` is still accepted/validated for compatibility (compose pins the legacy URL), but spend reads now use canonical `POST /internal/v1/accounting/snapshot` on the platform base. The legacy `GET /internal/v1/spend-snapshot` endpoint has no production caller (compatibility shim).
 
 ## Request pipeline
 
@@ -26,79 +27,80 @@ The Rust edge is the production edge target for `/v1/chat/completions`, `/v1/res
 request_context middleware (X-Request-ID, deadline)
   → ingress translator (OpenAI Chat / Responses / Anthropic Messages)
   → key auth (Authorization Bearer or x-api-key; hash-only wire)
-  → key policy (owner status, enabled/expiry, IP rules, model permissions)
-  → spend check (BrokerSnapshot or Valkey fallback) + budget/pool checks
-  → limits reservation (fixed windows + micro-USD spend counters)
   → idempotency claim (optional Idempotency-Key)
-  → model-entry / pricing-snapshot
-  → deterministic guardrails + remote guardrail-eval
-  → credential-mint (vault:s3-cred:* single-use 60s ref)
-  → provider-runtime POST /internal/v1/invoke
-  → SSE framing (OpenAI / Anthropic / Responses) or JSON response
-  → costing + ledger-append + prompt-log-append
-  → budget-settle or refund (reconcile counters)
+  → gate (ordered):
+      key policy (owner status, enabled/expiry, IP rules)
+      → owner-scoped POST /internal/v1/model-entry (scoped 404 deny; fallback registered pricing)
+      → model allow-list by canonical row UUIDs
+      → canonical accounting reserve POST /internal/v1/accounting/reserve
+      → operational Valkey rate limits (tollma:apilim:*; denial releases hold)
+      → credential-mint (vault:s3-cred:* single-use 60s ref; failure releases hold)
+  → guardrail pre (POST /internal/v1/guardrail-eval; block releases hold)
+  → provider-runtime POST /internal/v1/invoke (single logical invoke; JSON or SSE)
+  → costing + canonical finalize POST /internal/v1/accounting/finalize
+      (transactional usage_ledger + hold terminal + outbox + legacy projections)
+  → guardrail post (non-stream may withhold; stream audit-only)
+  → prompt-log append (POST /internal/v1/prompt-log-append, fail-open)
+  → response (JSON or SSE close)
 ```
 
 ### Key authentication and policies
 
-- `routes.rs` accepts `Authorization: Bearer <raw-key>` or `x-api-key`; a non-blank `x-api-key` wins, matching Python precedence. Raw keys are hashed with SHA-256 and sent to `GET/POST /internal/v1/key-context`; raw key material is never stored/logged/cached.
-- Live key contexts are cached in-process (`HttpPorts.key_cache`, key `tollma:gateway:keyctx:<sha256>`, cap `KEY_CACHE_CAP=10_000`, TTL 30s). Cache hits still reflect valid contexts ≤30s old; platform invalidates its own Valkey context cache immediately. Cold misses / dependency errors map to 401 only for genuinely invalid credentials; transport/5xx errors map to 503 `DATABASE_ERROR`.
-- IP allow/deny rules: deny wins; if rules exist and client IP is missing/unparseable, request is denied. Client IP comes from `X-Forwarded-For` only when direct peer is loopback/private or listed in `TRUSTED_PROXIES`; otherwise direct peer IP. Missing peer never elects XFF.
-- Org-scoped keys resolve only their own org (`org_ids=[key.org_id]` for model-entry; personal keys omit scope); cross-org visibility returns 404 at platform seams.
+- `routes.rs` accepts `Authorization: Bearer <raw-key>` or `x-api-key`; a non-blank `x-api-key` wins, matching Python precedence. Raw keys are hashed with SHA-256 and sent to `POST /internal/v1/key-context`; raw key material is never stored/logged/cached.
+- Live key contexts are cached in-process (`HttpPorts` local cache keyed `tollma:gateway:keyctx:<sha256>`, cap `KEY_CACHE_CAP=10_000`, TTL 30 s). **Before serving any cached hit the gateway checks Valkey revocation tombstone (`tollma:keytomb:<hash>`) and platform context invalidation/version (`tollma:apikey:<hash>`); if the store check is unavailable it fails closed 503.** Revocation and policy invalidation take effect immediately on cached hits (non-revoked valid entries still served locally for ≤30 s). Cold misses/dependency errors map to 401 only for genuinely invalid credentials; transport/5xx errors map to 503 `DATABASE_ERROR`.
+- IP allow/deny rules: deny wins; if rules exist and client IP is missing/unparseable, request is denied. On the Rust edge, forwarding headers (`X-Forwarded-For` leftmost, else `X-Real-IP`) are honored **only** when the direct socket peer is explicitly listed in `TRUSTED_PROXIES` (exact IP or CIDR, comma-separated, read live); unset means no peer is trusted, including loopback/private Compose bridge peers (deliberate no implicit private trust). Otherwise the direct socket peer IP is used. Missing peer never elects forwarding headers. (Python platform proxy trust is separate and documented in [`../security/security-controls.md`](../security/security-controls.md).)
+- Org-scoped keys resolve only their own org (`org_ids=[key.org_id]` for model-entry; personal keys omit scope); cross-org visibility returns scoped 404 at platform seams.
 
-### Limits and reservation protocol (`limits.rs`, `services/gateway/limits.py`)
+### Operational limits (`limits.rs`, `services/gateway/limits.py`)
 
-Valkey keys (prefix `tollma:apilim:`):
-- Fixed epoch-aligned windows: `rpm`, `rph`, `rpd`, `tpm`, `tpd` per key; optional per-model scope `model:{provider}:{model}`; window lengths 60/3600/86400s; `Retry-After` computed to window edge.
-- Spend counters in integer **micro-USD** (1e-6; `to_micros` rounds up via ceiling so estimates never under-reserve): `spend:{period}` (period folds `budget_reset_days`), `spend:d:{YYYY-MM-DD}`, `spend:m:{YYYY-MM}`, per-model spend, org spend.
-- Reservation slot `reserve:{provider}:{model}:{request_id}` (fallback legacy key without request_id) TTL 3600s. Check increments token/cost counters by estimate; if readable spend + estimate exceeds cap, deny 403 and roll back own reservation.
-- `record_usage` reconciles counters to actuals (INCRBY delta clamped at zero); post-call overage never denies but sets `overbudget` flag (Valkey TTL to next UTC day), which makes subsequent `check_request` deny 403.
-- **Fail polarity:** unreadable rate/spend counters fail **open** (log warning; availability over throttling); budgets are hard while readable; Postgres cap backstop (`key_policy.postgres_deny`) runs on capped keys before Valkey limits; ledger writes are always fail-closed. This matches Python `limits.py` and `key_policy.py`.
+Valkey keys (prefix `tollma:apilim:`) are **operational only**: fixed epoch-aligned rate windows (`rpm/rph/rph/rpd/tpm/tpd`) per key with optional per-model scope; `Retry-After` computed to window edge. Money limits, budget caps, and pools are NOT enforced by Valkey counters anymore — they are enforced atomically by canonical PostgreSQL accounting reserve. Denials return 403/429 via the backend taxonomy; a rate denial releases the already-reserved hold. Unreadable rate windows fail open per operating policy; accounting remains fail-closed.
 
-### Spend source and fallback polarity
+### Canonical accounting integration
 
-`HttpPorts` selects `SpendSource` at boot based on `SPEND_SNAPSHOT_URL` (`live.rs`, `config.rs`):
-
-- **`BrokerSnapshot { url }`** when `SPEND_SNAPSHOT_URL` is a valid `http(s)` URL (compose pins `http://platform-workspace:8000/internal/v1/spend-snapshot`). Spend reads call `GET /internal/v1/spend-snapshot?scope_type=key&scope_id=…` through platform-workspace. A 200 response with `spent_usd: "0"` is a valid zero balance; transport errors, non-2xx, or non-string payloads return 503 (never silent zero).
-- **`ValkeyFallback { cache }`** when the URL is unset/blank (pre-cutover fallback; logs a loud warning at startup and per use). It reads the lifetime period counter using a single `MGET` (`Cache::read_many_raw`):
-  - missing counter (`None`) = **zero spend** (fresh key is not an outage);
-  - corrupt/unparseable counter = **503** (fail closed; never zero, never second read);
-  - read failure/outage = **503** (fail closed).
-  Fallback conservative semantics over-estimate windowed spend (lifetime counter) so it can only over-deny, never under-deny.
-- **`Misconfigured`** when URL is set but malformed: startup warning and spend gate fails closed with 503 until fixed or unset.
+- `HttpPorts` implements the `Accounting` port over `POST /internal/v1/accounting/{reserve,finalize,refund,snapshot}` with service auth and `X-Request-ID`/body request-id binding.
+- **Reserve** is transactional/idempotent and checks key lifetime/daily/monthly/reset-window caps and org/model/user/key pools against `usage_ledger` + open holds; inserts a durable `budget_holds` row with TTL/default 300 s. DB/accounting failure → 503 fail-closed before provider I/O.
+- **Finalize** is transactional/idempotent: locks the hold, validates request_id/fingerprint/status, writes one `usage_ledger` row (unknown pricing → cost NULL), transitions hold to terminal status (including zero-usage refund semantics), stages same-transaction `outbox_events`, and writes legacy projections (`api_request_logs`/`request_logs`). Success is never returned unless finalize committed.
+- **Refund** releases a held reservation with the canonical zero-usage ledger/projection outcome for failed/cancelled paths. **Snapshot** backs `/v1/me` and any spend display (ledger actuals + open holds).
+- Legacy endpoints (`/internal/v1/spend-snapshot`, `/budget-reserve`, `/budget-settle`, `/budget-refund`, `/pool-check`, `/ledger-append`) remain compatibility shims with no Rust production caller (see service connection architecture §8.6).
 
 ### Idempotency (`idempotency.rs`, `services/reliability/idempotency.py`)
 
-`Idempotency-Key` optional; shape `^[A-Za-z0-9:_\-.]{1,128}$` (bad shape → 422). Claims are fingerprint-bound per key scope in Valkey. Winner executes; mismatched fingerprint → 422; in-flight duplicate waits (up to 30s) then 409 `Conflict`; completed duplicate replays stored outcome with zero provider I/O and zero accounting touch. Media outcomes >256 KiB are not replayable and are documented in accepted risks (same-key retry can re-execute/re-bill).
+`Idempotency-Key` optional; shape `^[A-Za-z0-9:_\-.]{1,128}$` (bad shape → 422). Claims are fingerprint-bound per key scope in Valkey. Winner executes; mismatched fingerprint → 422; in-flight duplicate waits (up to 30 s) then 409 `Conflict`; completed duplicate replays stored outcome with zero provider I/O and zero accounting touch. Media outcomes >256 KiB are not replayable and are documented in accepted risks (same-key retry can re-execute/re-bill; public media idempotency lives on platform). On Valkey outage claims fail open (accepted risk) while cached key-context revocation/invalidation checks fail closed.
 
 ### Guardrails
 
-Deterministic scans are ported into the edge (`guardrails.rs`) with compiled-once regexes (secret patterns, prompt injection, tool risk), resolved per policy with fail-open semantics unless a blocking policy demands `block`. Remote evaluators (Laya, LLM, moderation, JEV) remain remote calls through `POST /internal/v1/guardrail-eval`; remote failures stay fail-open unless an applied blocking pre policy has `failure_action == block`. Guardrail catalog resolution in Rust currently returns no local policies (`policies()` staged), so guardrail evaluation runs via the platform seam. See [`../design/guardrails/README.md`](../design/guardrails/README.md).
+Deterministic scans are ported into the edge (`guardrails.rs`) with compiled-once regexes; policy resolution/evaluation live behind `POST /internal/v1/guardrail-eval` because local `PolicySource::policies()` is staged empty. Remote evaluator failures stay fail-open unless an applied blocking pre policy has `failure_action == block`. Platform evaluation parses LLM-judge output strictly: invalid/unparseable/malformed judge output raises `GuardrailEvaluationError`, so policy `failure_action` (allow fallback vs fail-closed block) and `failure_kind` decide rather than a fabricated allow. Pre blocks return 403 category-only and release the canonical hold; non-stream post can withhold a blocked `buffer_then_inspect` result; stream post is audit-only. See [`../design/guardrails/README.md`](../design/guardrails/README.md).
 
 ### Credentials
 
-The edge never decrypts or persists provider secrets. It requests a short-lived `credential_ref` from platform (`POST /internal/v1/credential-mint`, TTL 60s) and passes only that ref in `POST /internal/v1/invoke`. `provider-runtime` redeems the ref; raw credentials stay server-side. If credentials are invalid/unknown, both fresh miss and cached hit return 401 `UNAUTHENTICATED` (no 502-on-invalid-credential path).
+The edge never decrypts or persists provider secrets. It requests a short-lived `credential_ref` from platform (`POST /internal/v1/credential-mint`, TTL 60 s) after the canonical hold exists and passes only that ref in `POST /internal/v1/invoke` (minted once per logical invoke; `provider-runtime` owns provider retries so the single-use ref is not refreshed/retried by the edge). `provider-runtime` redeems the ref via `POST /internal/v1/credential/redeem`; raw credentials stay server-side. If credential mint fails, the hold is refunded and the request fails closed 503. Invalid credentials map to 401 `UNAUTHENTICATED` (no 502-on-invalid-credential path).
+
+### Provider invocation and retries
+
+- The edge makes **exactly one logical invoke** to `provider-runtime` per request (`/internal/v1/invoke` JSON non-stream or SSE stream). `ReqwestUpstream` performs no retries; provider retries/circuit breaker are owned by the runtime's canonical execution core. The Rust breaker remains fast-fail/record only (`guarded_call(..., 1, false, ...)`), so duplicate provider attempts are never made at the edge.
+- Timeouts: provider family timeout from catalog provider type or identifier hint (`OPENAI`/`CUSTOM` 120 s, `ANTHROPIC` 120 s, `GEMINI`/`VERTEX` 180 s, `BEDROCK` 300 s); explicit inbound `X-Deadline-Ms` clamps, otherwise the family timeout governs and the request budget extends to it for downstream accounting/ledger calls. Internal timeout default 50 s, clamped by remaining deadline.
+- Provider errors are classified by runtime with typed `ProviderHTTPError` mapping (401/403→`INVALID_CREDENTIALS`, 404→`MODEL_NOT_FOUND`, 402→`PROVIDER_ERROR` non-retryable with fixed sanitized message `provider payment required`, 429→`RATE_LIMITED`, timeout→`TIMEOUT`, 5xx→`MODEL_UNAVAILABLE`) preserving additive `provider_status`/`provider_code`; raw provider bodies/messages never reach clients verbatim.
 
 ### Costing (`costing.rs`, `services/gateway/costing.py`)
 
-- Prices are per-1M tokens as Decimal strings on the wire; micro-USD only in Valkey counters. `rust_decimal` is used for all money math in Rust (never `f64`).
-- `calculate(tokens, prices)`: prompt totals are inclusive of cache/reasoning tokens; input cost bills uncached prompt remainder; cache read/write bill explicit discounted rates; reasoning bills explicit reasoning rate or output rate; output bills non-reasoning completion portion. `priced=false` (all rates zero) → money fields null downstream, never `$0`.
+- Prices are per-1M tokens as Decimal strings on the wire; `rust_decimal` is used for all money math in Rust (never `f64`). Wire decimal strings carry cost into canonical accounting; PostgreSQL `usage_ledger` stores authoritative money; legacy projections keep legacy column shapes.
+- `calculate(tokens, prices)`: prompt totals are inclusive of cache/reasoning tokens; input cost bills uncached prompt remainder; cache read/write bill explicit discounted rates; reasoning bills explicit reasoning rate or output rate; output bills non-reasoning completion portion. `priced=false` (all rates zero) → money fields `NULL` downstream, never `$0`.
 - Pricing pin: `models.dev:<updated_at>` when repository-priced, `registered-model` when only provider-model price applied, null unknown; history never re-prices.
 - Missing provider token counters trigger text-based estimation and `usage_estimated=true`; identical inputs produce identical output (differential parity via `rust/gateway/tests/costing_oracle.rs` and `differential.rs`).
 
 ### Wire/SSE contracts (`sse.rs`, `translate.rs`, `error.rs`)
 
-- SSE framing is byte-compatible with Python for OpenAI Chat (`data: {...}\n\n` + `[DONE]`), Anthropic Messages events, and OpenAI Responses events. `sse_bytes.rs` / `sse_formats.rs` + vectors prove compatibility.
-- Error envelope matches Python exactly; `ErrorCode` is screaming-snake; retryable codes are timeouts/rate-limit/unavailable/stream-interrupt/database/cache/unknown; 429/503 include `Retry-After`; provider raw status/code are preserved additively as `provider_status`/`provider_code` for diagnostics only.
-- Retry policy: bounded 3 attempts, safe codes only, never after first client-visible byte; per-family call timeouts clamped by request deadline (`OPENAI/CUSTOM` 120s, `ANTHROPIC` 120s, `GEMINI/VERTEX` 180s, `BEDROCK` 300s). Breaker `guarded_call` records success/failure; stream failure after bytes stops retries.
+- SSE framing is byte-compatible with Python for OpenAI Chat (`data: {...}\n\n` + `[DONE]`), Anthropic Messages events, and OpenAI Responses events. Vectors prove compatibility. **Rust OpenAI Chat streaming always emits a terminal finish chunk with non-null `finish_reason` before the usage chunk and `[DONE]`:** provider-supplied reason preserved; text-only fallback `stop`, tool calls `tool_calls`, Anthropic `tool_use` normalized to `tool_calls`; `sse_formats` vectors updated.
+- Error envelope matches Python exactly; `ErrorCode` is screaming-snake; retryable codes are timeouts/rate-limit/unavailable/stream-interrupt/database/cache/unknown; 429/503 include `Retry-After`; provider raw status/code are preserved additively as `provider_status`/`provider_code` for diagnostics only. Unknown model returns HTTP 404 `MODEL_NOT_FOUND` (generic unmatched routes remain `NOT_FOUND`). Provider 402 maps to non-retryable `PROVIDER_ERROR` with fixed sanitized message `provider payment required` (raw body dropped). Error messages are sanitized (secret shapes redacted/truncated) in Rust and provider error classification.
+- Request-id/error/health sanitization is implemented in Rust (`error.rs`, `request_context.rs`, `routes.rs`) to prevent secret/URL/credential leakage.
 
 ### Service identity and internal calls (`service_auth.rs`, `live.rs`)
 
-Every internal call sends `X-Request-ID`, split `X-Service-Name`/`X-Service-Version`, and `Authorization: Bearer <INTERNAL_SERVICE_TOKEN>` or a short-lived HS256 service JWT (`SERVICE_JWT_SECRET`, 60s TTL; cached ≤30s). No headerless internal calls exist. `DEBUG`/secrets never appear in Debug output (`<redacted>`, URL host scrubbed).
+Every internal call sends `X-Request-ID`, split `X-Service-Name`/`X-Service-Version`, and `Authorization: Bearer <INTERNAL_SERVICE_TOKEN>` or a short-lived HS256 service JWT (`SERVICE_JWT_SECRET`, 60 s TTL; cached ≤30 s **keyed by service identity (`sub`)** so one token source can present distinct identities without cross-identity reuse). Platform seams enforce exact `gateway` identity allowlist; runtime invoke/probe enforce exact `gateway`/`platform-workspace` allowlist with header/body/JWT/request-id binding. `DEBUG`/secrets never appear in Debug output (`<redacted>`, URL host scrubbed).
 
 ### Deterministic routing configuration
 
-Key routing config (`key_routing_configs`, `routing_decisions`, API `/api/v1/keys/{id}/routing`) uses `services/routing/selector.py`: allow-list → capability filter → strategy (`cost` = price then context, `quality` = context window, `latency` = smaller window static proxy) → explicit override (override wins over strategy/capabilities but never outside allow-list; rejected override returns no selection with recorded reason). Decisions are append-only (`routing_decisions`). Rust gateway production path currently resolves the explicit model named by the request; selector integration remains part of the Python gateway/public gateway routing flow.
+Key routing config (`key_routing_configs`, `routing_decisions`, API `/api/v1/keys/{id}/routing`) uses `services/routing/selector.py`: allow-list → capability filter → strategy (`cost` = price then context, `quality` = context window, `latency` = smaller window static proxy) → explicit override (override wins over strategy/capabilities but never outside allow-list; rejected override returns no selection with recorded reason). Decisions are append-only (`routing_decisions`). Rust gateway production path resolves the explicit model named by the request; selector integration remains part of the Python gateway/public gateway routing flow.
 
 ## Rust module map and tests
 
@@ -108,9 +110,11 @@ Tests: unit tests across modules; integration suites `rust/gateway/tests/api.rs`
 
 ## Known limitations
 
-- Rust edge is chat-first: images/video 422 by design; in-app streaming/cancel/reattach and attachments are Python-only.
+- Rust edge is chat-first: images/video 422 by design; public media API (`/v1/images/*`, `/v1/videos/generations`) is the authoritative `platform-workspace :8000` edge (`api/public_gateway`) with its own API-key policy/guardrail/idempotency/accounting pipeline; in-app streaming/cancel/reattach and attachments are also platform-owned.
+- **Dual-edge policy-drift limitation:** Rust LLM chat edge and platform public media edge implement policy, guardrails, idempotency, operational limits, prompt-log capture, and error normalization separately; they share canonical provider-runtime execution and canonical PostgreSQL accounting, but no shared cross-edge policy engine. Cross-edge parity contract-test ownership is a roadmap follow-up (see [`TOLLMA_SERVICE_CONNECTION_ARCHITECTURE.md`](TOLLMA_SERVICE_CONNECTION_ARCHITECTURE.md) §13.3/§14.1).
 - Guardrail policy resolution in Rust is staged (`policies()` empty); live policy evaluation goes through the platform seam.
-- Key-context cache can lag key policy edits up to ~30s; platform caches invalidate immediately.
+- Local key-context cache (30 s TTL) checks Valkey revocation tombstone `tollma:keytomb:*` and platform context invalidation/version `tollma:apikey:*` on every cached hit and fails closed if the store is unavailable; revocation/policy invalidation is immediate, while valid non-revoked entries remain cached locally.
 - Pre-auth `/v1/*` flood guard proposed in old security materials is not implemented in Rust; rate limiting begins after key authentication.
-- Valkey outage makes rate windows and idempotency fail open (accepted design polarity); budgets fail closed only when counters are readable (and spend snapshot/fallback failures are 503).
+- Operational Valkey rate windows fail open on outage (accounting/money enforcement stays fail-closed in PostgreSQL); no mTLS (shared token + service JWT trust boundary).
+- Legacy `SPEND_SNAPSHOT_URL` setting/compatibility seams remain for cutover compatibility but have no production caller.
 - See [`../security/security-limitations.md`](../security/security-limitations.md) and [`../design/usage-and-billing/README.md`](../design/usage-and-billing/README.md) for detailed risk decisions.

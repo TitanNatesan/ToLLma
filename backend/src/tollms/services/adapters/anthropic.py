@@ -5,6 +5,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 
+from tollms.core.exceptions import ProviderHTTPError, ProviderTimeoutError, ProviderError
 from tollms.services.adapters.caching import anthropic_messages, anthropic_system
 from tollms.services.adapters.base import (
     THINK_CLOSE,
@@ -13,6 +14,7 @@ from tollms.services.adapters.base import (
     ChatMessage,
     DiscoveredModel,
     StreamChunk,
+    provider_http_error,
     thinking_params,
     usage_extras,
     validated_join,
@@ -29,6 +31,19 @@ def _scrub_log(value: str) -> str:
     from tollms.core.sanitize import sanitize_validation_message
 
     return sanitize_validation_message(value) or ""
+
+
+def _http_error(status: int, detail: str) -> ProviderHTTPError:
+    return provider_http_error(status, detail[:500])
+
+
+def _transport_error(exc: BaseException, context: str) -> Exception:
+    if isinstance(exc, ProviderHTTPError):
+        return exc
+    if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
+        return ProviderTimeoutError(_scrub_log(f"{context} timed out") or f"{context} timed out")
+    detail = _scrub_log(str(exc)) or type(exc).__name__
+    return ProviderError(f"{context} failed: {detail}")
 
 
 def _normalize_anthropic_tools(tools: list[dict] | None) -> list[dict]:
@@ -146,7 +161,8 @@ class AnthropicAdapter(BaseProviderAdapter):
             return True, "credentials valid", ms, r.json().get("data", [])
         except Exception as e:
             logger.exception("anthropic models request failed")
-            return False, f"validation request failed: {e}", (time.monotonic() - start) * 1000, []
+            detail = _scrub_log(str(e)) or type(e).__name__
+            return False, f"validation request failed: {detail}", (time.monotonic() - start) * 1000, []
 
     async def validate_credentials(self) -> tuple[bool, str, float]:
         valid, message, ms, _ = await self._get_models()
@@ -163,8 +179,19 @@ class AnthropicAdapter(BaseProviderAdapter):
         ]
 
     async def chat_stream(
-        self, messages: list[ChatMessage], tools: list[dict] | None = None, tool_choice: dict | str | None = None
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict] | None = None,
+        tool_choice: dict | str | None = None,
+        *,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        stop: list[str] | None = None,
     ) -> AsyncIterator[StreamChunk]:
+        max_tokens, temperature, top_p, stop = self.sampling_params(
+            max_tokens, temperature, top_p, stop
+        )
         system = "\n".join(m.content for m in messages if m.role == "system")
         rest = [
             {"role": "user" if m.role == "tool" else m.role, "content": self._request_content(m)}
@@ -172,20 +199,34 @@ class AnthropicAdapter(BaseProviderAdapter):
             if m.role != "system"
         ]
         rest = anthropic_messages(self.prompt_cache, rest)
-        body: dict = {"model": self.model_id, "messages": rest, "stream": True, "max_tokens": 4096}
+        body: dict = {
+            "model": self.model_id,
+            "messages": rest,
+            "stream": True,
+            "max_tokens": max_tokens if max_tokens is not None else 4096,
+        }
         if tools is not None:
             body["tools"] = _normalize_anthropic_tools(tools)
         if tool_choice is not None:
             body["tool_choice"] = _normalize_anthropic_tool_choice(tool_choice)
+        if temperature is not None:
+            body["temperature"] = temperature
+        if top_p is not None:
+            body["top_p"] = top_p
+        if stop:
+            body["stop_sequences"] = stop
         if system:
             body["system"] = anthropic_system(self.prompt_cache, system)
         params = thinking_params(self.reasoning_level, self.max_output_tokens)
         if params is not None:
             # Extended thinking must be explicitly requested or Claude emits
             # no thinking blocks at all. max_tokens must exceed the budget.
-            budget, max_tokens = params
+            budget, thinking_max = params
             body["thinking"] = {"type": "enabled", "budget_tokens": budget}
-            body["max_tokens"] = max_tokens
+            if max_tokens is None or max_tokens <= budget:
+                body["max_tokens"] = thinking_max
+            else:
+                body["max_tokens"] = max_tokens
         headers = self._headers()
         try:
             async with self._client() as client, client.stream(
@@ -194,7 +235,7 @@ class AnthropicAdapter(BaseProviderAdapter):
                 if resp.status_code >= 400:
                     detail = (await resp.aread()).decode()[:500]
                     logger.warning("anthropic error %s: %s", resp.status_code, _scrub_log(detail))
-                    raise RuntimeError(f"provider error {resp.status_code}: {detail}")
+                    raise _http_error(resp.status_code, detail)
                 in_reasoning = False
                 tool_ids: dict = {}
                 async for line in resp.aiter_lines():
@@ -276,11 +317,11 @@ class AnthropicAdapter(BaseProviderAdapter):
                             )
                 if in_reasoning:
                     yield StreamChunk(delta=THINK_CLOSE)
-        except RuntimeError:
+        except ProviderHTTPError:
             raise
         except Exception as e:
-            logger.exception("anthropic stream failed")
-            raise RuntimeError(f"streaming failed: {e}") from e
+            logger.warning("anthropic stream failed: %s", _scrub_log(str(e)))
+            raise _transport_error(e, "streaming") from e
 
 
 def _parse_tool_arguments(arguments) -> dict:

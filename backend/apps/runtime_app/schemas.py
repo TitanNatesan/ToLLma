@@ -66,6 +66,11 @@ class UnifiedProviderRequest(_Wire):
     media_options: dict[str, Any] = Field(default_factory=dict)
     raw: dict[str, Any] = Field(default_factory=dict)
     response_format: str = "openai"
+    # Additive v1 fields: provider family + registered model metadata/caching
+    # plan so the runtime can apply capability flags without model rows.
+    provider_type: str | None = None
+    model_metadata: dict[str, Any] = Field(default_factory=dict)
+    prompt_cache: dict[str, Any] | None = None
     request_id: str = Field(min_length=1)
     deadline_ms: int = Field(ge=1)
     credential_ref: CredentialRef
@@ -95,8 +100,15 @@ class ProviderStreamChunkBody(_Wire):
     finish_reason: str | None = None
 
 
+class MediaOutput(_Wire):
+    kind: str
+    mime_type: str
+    data_b64: str
+    filename: str = ""
+
+
 class ProviderResponseBody(_Wire):
-    """provider-runtime->gateway non-streaming result (contract §6, verbatim ChatResult)."""
+    """provider-runtime->gateway non-streaming result (contract §6 + additive)."""
 
     text: str
     prompt_tokens: int = 0
@@ -108,6 +120,10 @@ class ProviderResponseBody(_Wire):
     images: list = Field(default_factory=list)
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     finish_reason: str | None = None
+    # Additive endpoint fields (ignored by v1 chat consumers).
+    embeddings: list[list[float]] | None = None
+    media: list[MediaOutput] = Field(default_factory=list)
+    media_usage: dict[str, Any] | None = None
 
 
 class ProbeRequest(_Wire):

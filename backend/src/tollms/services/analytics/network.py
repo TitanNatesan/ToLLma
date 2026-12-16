@@ -30,7 +30,7 @@ from typing import Any, Callable, Iterable
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.models.api_key import ApiRequestLog
+from tollms.models.accounting import UsageLedger
 
 logger = logging.getLogger(__name__)
 
@@ -93,26 +93,26 @@ def _matcher(
 
 def _window_conditions(window: Any, key_id: Any) -> list[Any]:
     return [
-        ApiRequestLog.api_key_id == key_id,
-        ApiRequestLog.created_at >= window.start,
-        ApiRequestLog.created_at < window.end,
+        UsageLedger.api_key_id == key_id,
+        UsageLedger.created_at >= window.start,
+        UsageLedger.created_at < window.end,
     ]
 
 
 def _ip_rows(db: Session, window: Any, key_id: Any) -> list[Any]:
-    window_count = func.count(ApiRequestLog.id).filter(
-        ApiRequestLog.created_at >= window.start,
-        ApiRequestLog.created_at < window.end,
+    window_count = func.count(UsageLedger.id).filter(
+        UsageLedger.created_at >= window.start,
+        UsageLedger.created_at < window.end,
     )
     return db.execute(
         select(
-            ApiRequestLog.ip_address,
+            UsageLedger.ip_address,
             window_count,
-            func.min(ApiRequestLog.created_at),
-            func.max(ApiRequestLog.created_at),
+            func.min(UsageLedger.created_at),
+            func.max(UsageLedger.created_at),
         )
-        .where(ApiRequestLog.api_key_id == key_id, ApiRequestLog.ip_address.is_not(None))
-        .group_by(ApiRequestLog.ip_address)
+        .where(UsageLedger.api_key_id == key_id, UsageLedger.ip_address.is_not(None))
+        .group_by(UsageLedger.ip_address)
         .having(window_count > 0)
     ).all()
 
@@ -120,14 +120,14 @@ def _ip_rows(db: Session, window: Any, key_id: Any) -> list[Any]:
 def _location_rows(db: Session, window: Any, key_id: Any) -> list[Any]:
     return db.execute(
         select(
-            ApiRequestLog.country,
-            ApiRequestLog.city,
-            ApiRequestLog.region,
-            func.count(ApiRequestLog.id),
+            UsageLedger.country,
+            UsageLedger.city,
+            UsageLedger.region,
+            func.count(UsageLedger.id),
         )
         .where(*_window_conditions(window, key_id))
-        .group_by(ApiRequestLog.country, ApiRequestLog.city, ApiRequestLog.region)
-        .order_by(func.count(ApiRequestLog.id).desc())
+        .group_by(UsageLedger.country, UsageLedger.city, UsageLedger.region)
+        .order_by(func.count(UsageLedger.id).desc())
         .limit(_TOP)
     ).all()
 
@@ -135,29 +135,29 @@ def _location_rows(db: Session, window: Any, key_id: Any) -> list[Any]:
 def _device_rows(db: Session, window: Any, key_id: Any) -> list[Any]:
     return db.execute(
         select(
-            ApiRequestLog.device_type,
-            ApiRequestLog.platform,
-            ApiRequestLog.browser,
-            ApiRequestLog.user_agent,
-            func.count(ApiRequestLog.id),
+            UsageLedger.device_type,
+            UsageLedger.platform,
+            UsageLedger.browser,
+            UsageLedger.user_agent,
+            func.count(UsageLedger.id),
         )
         .where(*_window_conditions(window, key_id))
         .group_by(
-            ApiRequestLog.device_type,
-            ApiRequestLog.platform,
-            ApiRequestLog.browser,
-            ApiRequestLog.user_agent,
+            UsageLedger.device_type,
+            UsageLedger.platform,
+            UsageLedger.browser,
+            UsageLedger.user_agent,
         )
-        .order_by(func.count(ApiRequestLog.id).desc())
+        .order_by(func.count(UsageLedger.id).desc())
         .limit(_TOP)
     ).all()
 
 
 def _client_rows(db: Session, window: Any, key_id: Any) -> tuple[list[dict[str, Any]], int]:
     rows = db.execute(
-        select(ApiRequestLog.user_agent, ApiRequestLog.browser, func.count(ApiRequestLog.id))
+        select(UsageLedger.user_agent, UsageLedger.browser, func.count(UsageLedger.id))
         .where(*_window_conditions(window, key_id))
-        .group_by(ApiRequestLog.user_agent, ApiRequestLog.browser)
+        .group_by(UsageLedger.user_agent, UsageLedger.browser)
     ).all()
     buckets: dict[tuple[str, str], int] = {}
     for user_agent, browser, requests in rows:
@@ -187,10 +187,10 @@ def top_countries(
     many cities — or pushed past the locations limit — still counts exactly.
     """
     rows = db.execute(
-        select(ApiRequestLog.country, func.count(ApiRequestLog.id))
-        .where(*_window_conditions(window, key_id), ApiRequestLog.country.is_not(None))
-        .group_by(ApiRequestLog.country)
-        .order_by(func.count(ApiRequestLog.id).desc())
+        select(UsageLedger.country, func.count(UsageLedger.id))
+        .where(*_window_conditions(window, key_id), UsageLedger.country.is_not(None))
+        .group_by(UsageLedger.country)
+        .order_by(func.count(UsageLedger.id).desc())
         .limit(limit)
     ).all()
     return [{"country": row[0], "requests": int(row[1] or 0)} for row in rows]

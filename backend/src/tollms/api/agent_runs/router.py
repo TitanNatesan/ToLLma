@@ -16,6 +16,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from tollms.api.agent_runs import service
+from tollms.api import rate_limits
 from tollms.api.agent_runs.schemas import (
     ApprovalDecisionIn,
     ApprovalOut,
@@ -48,6 +49,7 @@ def test_invoke(
     db: DbSession,
     user: SessionUser,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    _: None = Depends(rate_limits.high_risk("agent-runs:test-invoke")),
 ) -> RunOut:
     run, replayed = service.test_invoke(
         db, agent_id=data.agent_id, user_id=user.id,
@@ -136,7 +138,8 @@ def read_events(run_id: uuid.UUID, db: DbSession, user: SessionUser) -> Streamin
 
 @router.post("/api/v1/agent-runs/{run_id}/cancel", response_model=RunOut,
              summary="Cancel a live run")
-def cancel_run(run_id: uuid.UUID, db: DbSession, user: SessionUser) -> RunOut:
+def cancel_run(run_id: uuid.UUID, db: DbSession, user: SessionUser,
+               _: None = Depends(rate_limits.high_risk("agent-runs:cancel"))) -> RunOut:
     return _run_out(service.cancel_or_404(
         db, run_id, user.id, service.caller_team_ids(db, user.id)))
 
@@ -144,7 +147,8 @@ def cancel_run(run_id: uuid.UUID, db: DbSession, user: SessionUser) -> RunOut:
 @router.post("/api/v1/agent-runs/approvals/{approval_id}/approve",
              response_model=RunOut, summary="Approve a parked tool call")
 def approve_gate(approval_id: uuid.UUID, data: ApprovalDecisionIn,
-                 db: DbSession, user: SessionUser) -> RunOut:
+                 db: DbSession, user: SessionUser,
+                 _: None = Depends(rate_limits.high_risk("agent-runs:approval"))) -> RunOut:
     return _run_out(service.decide_or_404(
         db, approval_id, user.id, approved=True, note=data.comment,
         team_ids=service.caller_team_ids(db, user.id)))
@@ -153,7 +157,8 @@ def approve_gate(approval_id: uuid.UUID, data: ApprovalDecisionIn,
 @router.post("/api/v1/agent-runs/approvals/{approval_id}/reject",
              response_model=RunOut, summary="Reject a parked tool call")
 def reject_gate(approval_id: uuid.UUID, data: ApprovalDecisionIn,
-                db: DbSession, user: SessionUser) -> RunOut:
+                db: DbSession, user: SessionUser,
+                _: None = Depends(rate_limits.high_risk("agent-runs:approval"))) -> RunOut:
     return _run_out(service.decide_or_404(
         db, approval_id, user.id, approved=False, note=data.comment,
         team_ids=service.caller_team_ids(db, user.id)))

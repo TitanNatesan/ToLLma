@@ -1,19 +1,16 @@
-"""same-process platform+workspace deployable: one-Python platform app.
+"""platform-workspace deployable: one Python app for platform + workspace.
 
 Run from ``backend/``::
 
-    ../.venv/bin/uvicorn apps.platform_app.main:app --port 8001
+    .venv/bin/uvicorn apps.platform_app.main:app --port 8001
 
-Moved verbatim from `tollms.main`: lifespan owns ALL existing
-schedulers (jobs + repository + prompt-log queue), the workspace background
-consumers (outbox relay, KB ingest), and the kb purge backends; same
-middleware, same exception handlers, same mount order.
+Ownership: platform-workspace owns session/app chat, in-app streaming,
+media/attachments, and chat key/model pickers (plus schedulers, the single
+durable platform worker, stale-generation sweep, and KB purge backends). The Rust gateway owns public LLM ingress.
 
-Mount ownership (same-process split):
-- `# platform-OWNED` — platform side, owned by this task.
-- `# workspace-OWNED` — workspace side, mounted here until the workspace sibling
-  wires its own mounts (this app stays bootable on its own).
-- `# gateway-OWNED` — served by gateway_app; temporary mount for bootability.
+Mount ownership:
+- `# platform-OWNED` — platform side.
+- `# workspace-OWNED` — workspace side.
 - `# SHARED` — infra mount (health), no single owner.
 - platform internal seams (`/internal/v1/*`, same-process, `# SEAM`).
 """
@@ -41,8 +38,8 @@ from tollms.api.embedding_models.router import router as embedding_models_router
 from tollms.api.embedding_service.router import router as embedding_service_router  # workspace-OWNED
 from tollms.api.evals.router import router as evals_router  # workspace-OWNED
 from tollms.api.exports.router import router as exports_router  # workspace-OWNED
-from tollms.api.gateway.router import chat_router as chat_router  # gateway-OWNED (gateway_app)
-from tollms.api.gateway.router import router as gateway_router  # gateway-OWNED (gateway_app)
+from tollms.api.gateway.router import chat_router as chat_router  # workspace-OWNED (in-app pickers)
+from tollms.api.gateway.router import router as gateway_router  # workspace-OWNED (in-app chat/stream)
 from tollms.api.governance.router import router as governance_router  # platform-OWNED
 from tollms.api.guardrails.router import router as guardrails_router  # workspace-OWNED
 from tollms.api.health.router import router as health_router  # SHARED
@@ -59,7 +56,7 @@ from tollms.api.privacy.router import router as privacy_router  # platform-OWNED
 from tollms.api.prompt_logging.router import router as prompt_logging_router  # workspace-OWNED
 from tollms.api.prompts.router import router as prompts_router  # workspace-OWNED
 from tollms.api.providers.router import router as providers_router  # platform-OWNED
-from tollms.api.public_gateway.router import router as public_gateway_router  # gateway-OWNED (gateway_app)
+from tollms.api.public_gateway.router import router as public_gateway_router  # workspace-OWNED (public media edge; chat ingress is Rust gateway)
 from tollms.api.repository.router import router as repository_router  # workspace-OWNED
 from tollms.api.request_logs.router import router as request_logs_router  # workspace-OWNED
 from tollms.api.scores.router import router as scores_router  # workspace-OWNED
@@ -70,18 +67,18 @@ from tollms.api.shares.router import router as shares_router  # workspace-OWNED
 from tollms.api.tools.router import mcp_router as mcp_servers_router  # workspace-OWNED
 from tollms.api.tools.router import router as tools_router  # workspace-OWNED
 from tollms.api.traces.router import router as traces_router  # workspace-OWNED
+from tollms.api.accounting.router import internal_router as accounting_internal_router  # platform-OWNED
 from tollms.api.keys.internal import internal_router as keys_internal_router  # platform-OWNED
 from tollms.api.budgets.internal import internal_router as budgets_internal_router  # platform-OWNED
-from tollms.api.providers.internal import internal_router as providers_internal_router  # platform-OWNED
 from tollms.api.repository.internal import internal_router as repository_internal_router  # workspace-OWNED
 from tollms.api.request_logs.internal import internal_router as ledger_internal_router  # workspace-OWNED
 from tollms.api.evals.internal import internal_router as guardrail_internal_router  # workspace-OWNED
-from tollms.api.conversations.internal import internal_router as summarize_internal_router  # workspace-OWNED
 from tollms.core.config import (
     effective_allowed_origins,
     ensure_internal_service_token,
     ensure_prod_debug_off,
     ensure_prod_secrets,
+    ensure_provider_runtime_configured,
     get_settings,
 )
 from tollms.core.exceptions import register_handlers
@@ -90,57 +87,72 @@ from tollms.api.lifespan import (
     log_scheduler_ownership,
     log_seam_visibility,
     register_kb_purge_backends,
-    start_background_pipelines,
+    start_platform_worker,
     start_schedulers,
-    stop_background_pipelines,
+    stop_platform_worker,
     stop_generation_tasks,
     stop_schedulers,
 )
 from tollms.api.middleware import add_access_log, add_csrf_protection, add_security_headers
 from tollms.services import cache as cache_service
 from tollms.services import generation as generation_engine
-from tollms.services.prompt_logging import queue as promptlog_queue
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_core_ports()
     await cache_service.connect()
-    # A-03 single-owner sweep rule: gateway_app is the canonical generation
-    # owner — platform lifespan must not sweep stale generations.
+    # platform-workspace is the single owner of the stale-generation sweep:
+    # tasks are gone after a restart, so RUNNING/QUEUED rows become FAILED.
+    # Sweep DB state before dropping the non-durable active-state cache.
+    _sweep_stale_generations("platform-workspace restarted")
     await generation_engine.manager.clear_all_cached_state()
+    # Purge backends before the worker: KB ingest reads stored objects and
+    # purge/retire use the shared services-layer storage seams.
+    register_kb_purge_backends()
     start_schedulers()
     log_scheduler_ownership()
     log_seam_visibility()
-    # Purge backends first: the KB ingest thread can call purge.read_object
-    # immediately after it starts.
-    register_kb_purge_backends()
-    # Outbox relay + KB ingest consumers: platform-workspace is their single
-    # owner (gateway/runtime/monolith never start them).
-    start_background_pipelines()
-    promptlog_queue.start()
+    # Single platform durable worker: agent runs, eval runs, KB ingest +
+    # embedding migrations, memory-embedding Phase 4b hook.
+    start_platform_worker()
     yield
-    stop_background_pipelines()
-    promptlog_queue.stop()
+    stop_platform_worker()
     await _shutdown_generations()
     stop_schedulers()
     await cache_service.disconnect()
 
 
+def _sweep_stale_generations(reason: str) -> None:
+    """Startup/shutdown: tasks are gone, so any RUNNING row is dead — FAILED."""
+    from tollms.db.session import SessionLocal
+    from tollms.services.generation import sweep_stale_running
+
+    db = SessionLocal()
+    try:
+        sweep_stale_running(db, reason=reason)
+    finally:
+        db.close()
+
+
 async def _shutdown_generations() -> None:
-    """Shutdown: stop drivers (A-03: no sweep — gateway owns stale-generation sweep)."""
-    await stop_generation_tasks("backend shutting down")
+    """Shutdown: stop drivers, wait for drain, then sweep stale rows."""
+    reason = "platform-workspace shutting down"
+    await stop_generation_tasks(reason)
+    _sweep_stale_generations(reason)
 
 
 def create_app() -> FastAPI:
     settings = get_settings()
     configure_core_ports()
     # Fail-closed boot gates (monolith mirror): prod placeholder secrets
-    # (M2) + required internal service token + no debug in prod (L1).
-    # Non-prod boots unchanged.
+    # (M2) + required internal service token + no debug in prod (L1) +
+    # explicit provider-runtime HTTP wiring or embedded-offline opt-in (M6).
+    # Non-prod secret/token gates remain unchanged.
     ensure_prod_secrets(settings)
     ensure_internal_service_token(settings)
     ensure_prod_debug_off(settings)
+    ensure_provider_runtime_configured(settings)
     logging.basicConfig(
         level=settings.log_level,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
@@ -221,13 +233,12 @@ def create_app() -> FastAPI:
     app.include_router(governance_router)
     app.include_router(incidents_router)
     # Internal seams (same-process; caller checks per §3 at the cut).
+    app.include_router(accounting_internal_router)
     app.include_router(keys_internal_router)
     app.include_router(budgets_internal_router)
-    app.include_router(providers_internal_router)
     app.include_router(repository_internal_router)
     app.include_router(ledger_internal_router)
     app.include_router(guardrail_internal_router)
-    app.include_router(summarize_internal_router)
     logger.info("%s starting (env=%s)", settings.project_name, settings.environment)
     return app
 

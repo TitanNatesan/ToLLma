@@ -118,6 +118,7 @@ def test_invoke_non_streaming_returns_provider_response(runtime_client, auth_hea
 
 def test_invoke_wires_canonical_request_fields(runtime_client, auth_headers):
     body = invoke_body(reasoning_level="medium", max_tokens=64,
+                       model_metadata={"max_output_tokens": 4096},
                        tools=[{"type": "function", "function": {"name": "f"}}])
     resp = runtime_client.post("/internal/v1/invoke", json=body, headers=auth_headers)
     assert resp.status_code == 200, resp.text
@@ -125,7 +126,10 @@ def test_invoke_wires_canonical_request_fields(runtime_client, auth_headers):
     assert seen["provider_type"] == "OPENAI" and seen["endpoint"] == "chat_completions"
     adapter = seen["adapter"]
     assert adapter.reasoning_level == "medium"
-    assert adapter.max_output_tokens == 64
+    # Phase 2: request max_tokens is request-scoped; the model's declared
+    # max_output_tokens (metadata) stays separate and is never overwritten.
+    assert adapter.request_max_tokens == 64
+    assert adapter.max_output_tokens == 4096
     assert adapter.timeout == pytest.approx(60.0)  # min(family 120s, deadline 60s)
 
 

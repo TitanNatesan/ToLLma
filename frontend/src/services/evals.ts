@@ -9,8 +9,7 @@
  * Authz is server-owned (404-oracle); this client never gates on roles.
  */
 
-import { ApiError, apiRequest, apiUrl } from "@/services/api";
-import { getAccessToken, useAuthStore } from "@/store/auth";
+import { ApiError, apiFetch, apiRequest } from "@/services/api";
 
 export const EVALS_BASE = "/api/v1/evals";
 
@@ -28,7 +27,7 @@ export const EVAL_TARGET_TYPES = [
 ] as const;
 export type EvalTargetType = (typeof EVAL_TARGET_TYPES)[number];
 
-export const EVAL_RUN_STATUSES = ["queued", "running", "succeeded", "failed"] as const;
+export const EVAL_RUN_STATUSES = ["queued", "running", "succeeded", "failed", "partial"] as const;
 export type EvalRunStatus = (typeof EVAL_RUN_STATUSES)[number] | string;
 
 export interface EvalDataset {
@@ -211,7 +210,7 @@ export function parseBulkItems(raw: string): { items: EvalItemInput[]; error: st
 
 /** Terminal run statuses stop polling; queued/running keep polling. */
 export function isEvalRunTerminal(status: string | undefined): boolean {
-  return status === "succeeded" || status === "failed";
+  return status === "succeeded" || status === "failed" || status === "partial";
 }
 
 export function isEvalStatus(error: unknown, status: number): boolean {
@@ -233,35 +232,13 @@ function pageQuery(params: Record<string, string | number | undefined>): string 
   return s ? `?${s}` : "";
 }
 
-/**
- * Paged read with explicit token injection (primitives in, items out).
- * Defaults to the auth-store getter; pass `token: null` to force anonymous.
- */
+/** Paged read (cookie session; shared 401 refresh-and-retry transport). */
 async function listPaged<T>(
   path: string,
   normalize: (raw: unknown) => T | null,
   opts?: { token?: string | null; signal?: AbortSignal },
 ): Promise<EvalList<T>> {
-  const headers = new Headers();
-  const token = opts?.token ?? getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(apiUrl(path), {
-    cache: "no-store",
-    credentials: "include",
-    headers,
-    signal: opts?.signal,
-  });
-  if (res.status === 401) useAuthStore.getState().reset();
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let data: unknown = body;
-    try {
-      data = JSON.parse(body);
-    } catch {
-      /* not JSON */
-    }
-    throw new ApiError(res.status, res.statusText, data, `GET ${path} -> ${res.status}`);
-  }
+  const res = await apiFetch(path, { signal: opts?.signal });
   const payload: unknown = await res.json().catch(() => []);
   const envelope = asRecord(payload);
   const raw = Array.isArray(payload) ? payload : Array.isArray(envelope.items) ? envelope.items : [];
@@ -272,14 +249,16 @@ async function listPaged<T>(
   return { items, nextCursor: res.headers.get("X-Next-Cursor") || bodyCursor || null };
 }
 
-/** Token/signal injection for paged reads. Omitted → auth-store fallback. */
+/** Options for paged reads (cookie-only auth; `token` is ignored). */
 export interface ListOpts {
   token?: string | null;
   signal?: AbortSignal;
 }
 
-export function getEvalDataset(datasetId: string): Promise<EvalDataset> {
-  return apiRequest<EvalDataset>(`${EVALS_BASE}/datasets/${encodeURIComponent(datasetId)}`);
+export function getEvalDataset(datasetId: string, orgId?: string | null): Promise<EvalDataset> {
+  return apiRequest<EvalDataset>(
+    `${EVALS_BASE}/datasets/${encodeURIComponent(datasetId)}${pageQuery({ org_id: orgId ?? undefined })}`,
+  );
 }
 
 export function listEvalDatasets(params: { org_id?: string | null; limit?: number } & ListOpts = {}) {
@@ -309,9 +288,13 @@ export function listEvalItems(datasetId: string, params: { org_id?: string | nul
 }
 
 /** Single item add (`{input_ref, expected}`). */
-export async function addEvalItem(datasetId: string, body: EvalItemInput): Promise<EvalItem> {
+export async function addEvalItem(
+  datasetId: string,
+  body: EvalItemInput,
+  orgId?: string | null,
+): Promise<EvalItem> {
   const raw = await apiRequest<unknown>(
-    `${EVALS_BASE}/datasets/${encodeURIComponent(datasetId)}/items`,
+    `${EVALS_BASE}/datasets/${encodeURIComponent(datasetId)}/items${pageQuery({ org_id: orgId ?? undefined })}`,
     { method: "POST", body: JSON.stringify(body) },
   );
   // Single-add may return the EvalItemList envelope; unwrap like the bulk helper.
@@ -323,9 +306,13 @@ export async function addEvalItem(datasetId: string, body: EvalItemInput): Promi
 }
 
 /** Bulk item add (`{items: [...]}` ≤ 500). Returns the created rows. */
-export async function addEvalItemsBulk(datasetId: string, items: EvalItemInput[]): Promise<EvalItem[]> {
+export async function addEvalItemsBulk(
+  datasetId: string,
+  items: EvalItemInput[],
+  orgId?: string | null,
+): Promise<EvalItem[]> {
   const raw = await apiRequest<unknown>(
-    `${EVALS_BASE}/datasets/${encodeURIComponent(datasetId)}/items`,
+    `${EVALS_BASE}/datasets/${encodeURIComponent(datasetId)}/items${pageQuery({ org_id: orgId ?? undefined })}`,
     { method: "POST", body: JSON.stringify({ items }) },
   );
   const list = Array.isArray(raw) ? raw : asRecord(raw).items;
@@ -342,9 +329,13 @@ export function listEvalRuns(datasetId: string, params: { org_id?: string | null
 }
 
 /** Start an async run (202 `{run_id, status: queued}`). */
-export async function startEvalRun(datasetId: string, body: EvalRunCreateInput): Promise<EvalRun> {
+export async function startEvalRun(
+  datasetId: string,
+  body: EvalRunCreateInput,
+  orgId?: string | null,
+): Promise<EvalRun> {
   const raw = await apiRequest<unknown>(
-    `${EVALS_BASE}/datasets/${encodeURIComponent(datasetId)}/runs`,
+    `${EVALS_BASE}/datasets/${encodeURIComponent(datasetId)}/runs${pageQuery({ org_id: orgId ?? undefined })}`,
     { method: "POST", body: JSON.stringify(body) },
   );
   const run = normalizeRun(raw, datasetId);
@@ -352,8 +343,10 @@ export async function startEvalRun(datasetId: string, body: EvalRunCreateInput):
   return run;
 }
 
-export async function getEvalRun(runId: string): Promise<EvalRun> {
-  const raw = await apiRequest<unknown>(`${EVALS_BASE}/runs/${encodeURIComponent(runId)}`);
+export async function getEvalRun(runId: string, orgId?: string | null): Promise<EvalRun> {
+  const raw = await apiRequest<unknown>(
+    `${EVALS_BASE}/runs/${encodeURIComponent(runId)}${pageQuery({ org_id: orgId ?? undefined })}`,
+  );
   return normalizeRun(raw) ?? Promise.reject(new Error("The server returned an unreadable run."));
 }
 

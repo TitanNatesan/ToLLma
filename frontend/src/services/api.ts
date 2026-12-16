@@ -60,32 +60,12 @@ function apiBase(): string {
 }
 
 /**
- * Gateway origin for stateless B2/media calls only (attachments, key/model
- * pickers). Generation streaming stays on apiBase (:8000): generation state
- * lives in the platform process's in-process registry, and :8103/:8000 are
- * distinct processes with distinct registries — a stream created on one is
- * invisible to the other, so refresh-reattach must hit the same registry
- * that runs the stream. Keep gatewayBase off registry-bound calls until
- * generation state is shared/durable.
- */
-function gatewayBase(): string {
-  return process.env.NEXT_PUBLIC_GATEWAY_URL ?? "http://localhost:8103";
-}
-
-/**
  * Absolute backend URL for a relative API path. Use this when the raw
  * Response is needed (e.g. reading the `X-Next-Cursor` pagination header),
  * since apiRequest only returns the parsed body.
  */
 export function apiUrl(path: string): string {
   return `${apiBase()}${path}`;
-}
-
-/**
- * Absolute gateway URL for a relative path (B2/media calls).
- */
-export function gatewayUrl(path: string): string {
-  return `${gatewayBase()}${path}`;
 }
 
 export class ApiError extends Error {
@@ -189,7 +169,8 @@ export async function withRefresh<T>(
   const formatError =
     opts.formatError ?? ((method, p, status, body) => `${method} ${p} -> ${status} ${body.slice(0, 200)}`);
   const headers = new Headers(init?.headers);
-  if (init?.body && !headers.has("Content-Type")) {
+  const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
+  if (init?.body && !isFormData && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
   // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
@@ -228,9 +209,15 @@ export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T
   return req<T>(path, init);
 }
 
-async function reqWithBase<T>(base: string, path: string, init?: RequestInit, retry = true): Promise<T> {
+async function fetchWithBase(
+  base: string,
+  path: string,
+  init?: RequestInit,
+  retry = true,
+): Promise<Response> {
   const headers = new Headers(init?.headers);
-  if (init?.body && !headers.has("Content-Type")) {
+  const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
+  if (init?.body && !isFormData && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
   // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
@@ -241,11 +228,11 @@ async function reqWithBase<T>(base: string, path: string, init?: RequestInit, re
     ...init,
     headers,
   });
-  if (res.status === 204) return undefined as T;
+  if (res.status === 204) return res;
   if (res.status === 401 && retry && !path.startsWith("/auth/")) {
     // Access token may have expired mid-session: one silent refresh, then retry.
     const refreshed = await refreshAccessToken("both");
-    if (refreshed.ok) return reqWithBase<T>(base, path, init, false);
+    if (refreshed.ok) return fetchWithBase(base, path, init, false);
     useAuthStore.getState().reset();
   }
   if (!res.ok) {
@@ -286,7 +273,22 @@ async function reqWithBase<T>(base: string, path: string, init?: RequestInit, re
       retryAfterSeconds,
     );
   }
+  return res;
+}
+
+async function reqWithBase<T>(base: string, path: string, init?: RequestInit, retry = true): Promise<T> {
+  const res = await fetchWithBase(base, path, init, retry);
+  if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;
+}
+
+/**
+ * Authenticated raw fetch (cookie session, one silent refresh-and-retry on
+ * 401). For callers that need response headers or a streamed body, which
+ * apiRequest cannot expose.
+ */
+export async function apiFetch(path: string, init?: RequestInit, retry = true): Promise<Response> {
+  return fetchWithBase(apiBase(), path, init, retry);
 }
 
 
@@ -301,17 +303,10 @@ async function req<T>(path: string, init?: RequestInit, retry = true): Promise<T
   return reqWithBase<T>(apiBase(), path, init, retry);
 }
 
-async function gatewayReq<T>(path: string, init?: RequestInit, retry = true): Promise<T> {
-  return reqWithBase<T>(gatewayBase(), path, init, retry);
-}
-
 const get = <T,>(path: string) => req<T>(path);
 const post = <T,>(path: string, body: unknown) => req<T>(path, { method: "POST", body: JSON.stringify(body) });
 const patch = <T,>(path: string, body: unknown) => req<T>(path, { method: "PATCH", body: JSON.stringify(body) });
 const del = <T,>(path: string) => req<T>(path, { method: "DELETE" });
-const gget = <T,>(path: string) => gatewayReq<T>(path);
-const gpost = <T,>(path: string, body: unknown) =>
-  gatewayReq<T>(path, { method: "POST", body: JSON.stringify(body) });
 
 export function getLiveness(): Promise<HealthResponse> {
   return get<HealthResponse>("/health");
@@ -392,19 +387,8 @@ export const listConversationPage = async (
   if (search) q.set("search", search);
   q.set("limit", String(opts?.limit ?? 20));
   if (opts?.cursor) q.set("cursor", opts.cursor);
-  // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
-  const res = await fetch(apiUrl(`/api/v1/conversations?${q.toString()}`), {
-    cache: "no-store",
-    credentials: "include",
-    signal: opts?.signal,
-  });
+  const res = await apiFetch(`/api/v1/conversations?${q.toString()}`, { signal: opts?.signal });
   const headerCursor = res.headers.get("X-Next-Cursor");
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let data: unknown = body;
-    try { data = JSON.parse(body); } catch { /* not JSON */ }
-    throw new ApiError(res.status, res.statusText, data, `GET /api/v1/conversations -> ${res.status}`);
-  }
   const payload: unknown = await res.json().catch(() => []);
   const page = asConversationPage(payload);
   return { items: page.items, nextCursor: headerCursor || page.nextCursor };
@@ -452,8 +436,8 @@ export interface UploadedAttachment {
 
 /**
  * Multipart upload with real progress. XHR is the only browser transport that
- * exposes upload progress events; fetch does not. Cookies + bearer ride along
- * exactly like the fetch version it replaces.
+ * exposes upload progress events; fetch does not. The httpOnly session cookie
+ * rides along via withCredentials.
  */
 export function uploadChatAttachment(
   file: File,
@@ -466,7 +450,7 @@ export function uploadChatAttachment(
 
   return new Promise<UploadedAttachment>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${gatewayBase()}/api/v1/chat/attachments`);
+    xhr.open("POST", `${apiBase()}/api/v1/chat/attachments`);
     xhr.withCredentials = true;
     xhr.upload.onprogress = (e) => {
       if (onProgress && e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total);
@@ -497,7 +481,7 @@ export function uploadChatAttachment(
 }
 
 export function attachmentContentUrl(attachmentId: string): string {
-  return `${gatewayBase()}/api/v1/chat/attachments/${attachmentId}/content`;
+  return `${apiBase()}/api/v1/chat/attachments/${attachmentId}/content`;
 }
 
 export async function streamChat(
@@ -527,13 +511,9 @@ export async function streamChat(
 
 /** Refresh recovery: reattach to a running generation (snapshot + live). */
 export async function streamGeneration(generationId: string, cb: StreamCallbacks): Promise<void> {
-  // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
   let res: Response;
   try {
-    res = await fetch(`${apiBase()}/api/v1/gateway/stream/${generationId}`, {
-      signal: cb.signal,
-      credentials: "include",
-    });
+    res = await streamFetch(`/api/v1/gateway/stream/${generationId}`, {}, cb.signal);
   } catch (e) {
     if ((e as Error).name === "AbortError") return;
     cb.onError(e instanceof Error ? e.message : "request failed");
@@ -574,48 +554,41 @@ export async function getGenerationByClientKey(clientKey: string): Promise<Activ
   }
 }
 
+/**
+ * Cookie-authenticated stream fetch: one silent refresh-and-retry on 401.
+ * Shared by POST /gateway/stream and GET refresh-reattach.
+ */
+async function streamFetch(path: string, init: RequestInit, signal: AbortSignal): Promise<Response> {
+  const url = `${apiBase()}${path}`;
+  const doFetch = () => fetch(url, { ...init, signal, credentials: "include" });
+  let res = await doFetch();
+  if (res.status !== 401) return res;
+  const refreshed = await refreshAccessToken("both").catch(() => ({ ok: false, token: null }));
+  if (!refreshed.ok) {
+    // Refresh itself failed: session is gone, reset like req/withRefresh do.
+    useAuthStore.getState().reset();
+    return res;
+  }
+  res = await doFetch();
+  if (res.status === 401) useAuthStore.getState().reset();
+  return res;
+}
+
 async function postStream(path: string, body: unknown, cb: StreamCallbacks): Promise<void> {
   // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
   const headers: Record<string, string> = { "Content-Type": "application/json" };
-
   let res: Response;
   try {
-    res = await fetch(`${apiBase()}${path}`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-      signal: cb.signal,
-      credentials: "include",
-    });
+    res = await streamFetch(
+      path,
+      { method: "POST", headers, body: JSON.stringify(body) },
+      cb.signal,
+    );
   } catch (e) {
     if ((e as Error).name === "AbortError") return;
     cb.onError(e instanceof Error ? e.message : "request failed");
     return;
   }
-
-  // Handle 401 session expiration mid-use with silent refresh and a single retry
-  if (res.status === 401) {
-    let refreshed = false;
-    try {
-      const result = await refreshAccessToken("both");
-      refreshed = result.ok;
-      if (result.ok) {
-        res = await fetch(`${apiBase()}${path}`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(body),
-          signal: cb.signal,
-          credentials: "include",
-        });
-      }
-    } catch {
-      // refresh failed; fall through to error handling
-    }
-    // Refresh itself failed (not just the retry): session is gone, reset like
-    // req/withRefresh do.
-    if (!refreshed) useAuthStore.getState().reset();
-  }
-
   await consumeStream(res, cb);
 }
 
@@ -636,6 +609,7 @@ async function consumeStream(res: Response, cb: StreamCallbacks): Promise<void> 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
+  let settled = false;
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -655,12 +629,22 @@ async function consumeStream(res: Response, cb: StreamCallbacks): Promise<void> 
         // Terminal frames carry the full content too — done MUST win over
         // content/snapshot, otherwise onDone (usage, toast, cleanup) never
         // fires and the stream just ends silently.
-        if (event.done) cb.onDone(event as unknown as StreamDone);
-        else if (typeof event.delta === "string") cb.onDelta(event.delta);
+        if (event.done) {
+          settled = true;
+          cb.onDone(event as unknown as StreamDone);
+        } else if (typeof event.delta === "string") cb.onDelta(event.delta);
         else if (typeof event.content === "string") cb.onSnapshot?.(event.content);
         else if (typeof event.conversation_id === "string") cb.onMeta?.(event as unknown as StreamMeta);
-        else if (typeof event.error === "string" && !event.done) cb.onError(event.error);
+        else if (typeof event.error === "string") {
+          settled = true;
+          cb.onError(event.error);
+        }
       }
+    }
+    // Clean EOF without a terminal frame (done/error): settle explicitly so
+    // the UI never stays stuck in the streaming state.
+    if (!settled && !cb.signal.aborted) {
+      cb.onError("Stream ended unexpectedly before completion.");
     }
   } catch (e) {
     if ((e as Error).name !== "AbortError") cb.onError(e instanceof Error ? e.message : "stream failed");
@@ -977,10 +961,7 @@ export async function downloadAnalyticsExport(
   dataset: AnalyticsDataset,
   format: "csv" | "json" | "xlsx",
 ): Promise<ExportResult> {
-  const url = `${apiBase()}/api/v1/analytics/export?${analyticsQuery(params, { dataset, format })}`;
-  // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
-  const res = await fetch(url, { credentials: "include", cache: "no-store" });
-  if (!res.ok) throw new ApiError(res.status, res.statusText, null, `export failed (${res.status})`);
+  const res = await apiFetch(`/api/v1/analytics/export?${analyticsQuery(params, { dataset, format })}`);
   const blob = await res.blob();
   const disposition = res.headers.get("content-disposition") ?? "";
   const match = /filename="?([^";]+)"?/.exec(disposition);
@@ -1011,18 +992,7 @@ export const searchConversations = (
 };
 
 async function downloadFile(path: string, fallbackName: string): Promise<ExportResult> {
-  // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
-  const res = await fetch(`${apiBase()}${path}`, { credentials: "include", cache: "no-store" });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let data: unknown = body;
-    try {
-      data = JSON.parse(body);
-    } catch {
-      // not JSON
-    }
-    throw new ApiError(res.status, res.statusText, data, `download failed (${res.status})`);
-  }
+  const res = await apiFetch(path);
   const blob = await res.blob();
   const disposition = res.headers.get("content-disposition") ?? "";
   const match = /filename="?([^";]+)"?/.exec(disposition);
@@ -1045,24 +1015,11 @@ export async function exportConversations(payload: {
   all?: boolean;
   format: "md" | "json" | "pdf";
 }): Promise<ExportResult> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  // Cookie-only: the httpOnly session cookie rides `credentials: "include"`.
-  const res = await fetch(`${apiBase()}/api/v1/exports/conversations`, {
+  const res = await apiFetch(`/api/v1/exports/conversations`, {
     method: "POST",
-    headers,
-    credentials: "include",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let data: unknown = body;
-    try {
-      data = JSON.parse(body);
-    } catch {
-      // not JSON
-    }
-    throw new ApiError(res.status, res.statusText, data, `export failed (${res.status})`);
-  }
   const blob = await res.blob();
   const disposition = res.headers.get("content-disposition") ?? "";
   const match = /filename="?([^";]+)"?/.exec(disposition);
@@ -1152,7 +1109,11 @@ export const createShare = (conversationId: string, expiresInHours?: number) =>
 export const disableShare = (shareId: string) => del<ConversationShare>(`/api/v1/shares/${shareId}`);
 export const regenerateShare = (shareId: string) =>
   post<ConversationShare>(`/api/v1/shares/${shareId}/regenerate`, {});
-export const getPublicShare = (token: string) => get<PublicShare>(`/api/v1/shares/public/${token}`);
+export const getPublicShare = (token: string, signal?: AbortSignal) =>
+  req<PublicShare>(
+    `/api/v1/shares/public/${encodeURIComponent(token)}`,
+    signal ? { signal } : undefined,
+  );
 
 export const getRequestLogs = (params: { conversationId?: string; limit?: number } = {}) => {
   const q = new URLSearchParams();
@@ -1163,9 +1124,9 @@ export const getRequestLogs = (params: { conversationId?: string; limit?: number
 
 // --- Chat API keys (BYOK composer) -------------------------------------------
 
-export const listChatKeys = () => gget<ChatKey[]>("/api/v1/chat/keys");
+export const listChatKeys = () => get<ChatKey[]>("/api/v1/chat/keys");
 export const listChatKeyModels = (keyId: string) =>
-  gget<ChatKeyModel[]>(`/api/v1/chat/models?key_id=${encodeURIComponent(keyId)}`);
+  get<ChatKeyModel[]>(`/api/v1/chat/models?key_id=${encodeURIComponent(keyId)}`);
 
 /**
  * Classify gateway key denials from the error envelope so the composer can

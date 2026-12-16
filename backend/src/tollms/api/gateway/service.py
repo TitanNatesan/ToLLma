@@ -1,4 +1,7 @@
-"""Unified gateway: route -> stream -> usage/cost -> persist. All adapters behave the same.
+"""Unified in-app gateway: route -> stream -> usage/cost -> persist. All adapters behave the same.
+
+Ownership: platform-workspace owns session/app chat, in-app streaming,
+media/attachments, and pickers; the Rust gateway owns public LLM ingress.
 
 Streaming is backend-owned: POST /stream creates the user + assistant rows
 (assistant starts RUNNING) and spawns a background generation task. The HTTP

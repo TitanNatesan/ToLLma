@@ -1,13 +1,15 @@
 """Periodic operations scheduler (APScheduler).
 
-One engine, one scheduler (see JOB_DEFS): budget-hold expiry and the eval
-worker every 5 minutes; usage rollups hourly; and daily — provider health
+One engine, one scheduler (see JOB_DEFS): budget-hold expiry, approval-expiry
+sweep every 5 minutes; usage rollups hourly; and daily — provider health
 checks (24h), expired-token cleanup, account-deletion processing,
 prompt-log cleanup, memory sweep, and terminal-row retention purge.
-Model repository sync keeps its own scheduler.
+Model repository sync keeps its own scheduler. Request-driven queues
+(agent runs, eval runs, KB ingest/migrations, memory embeddings) belong to
+the single platform durable worker, never to this clock scheduler.
 
-Every job except expired-token cleanup runs under the shared scheduler
-lock (cleanup is a single DELETE that needs no lock) so overlapping ticks
+Every job uses its own per-job Valkey lock (``scheduler:<job-id>``) so
+overlapping different jobs never starve each other; same-job ticks still
 skip instead of double-running. Jobs are per-item exception-safe and
 skipped under pytest — a failed job never takes down the process or
 other jobs.
@@ -32,11 +34,18 @@ logger = logging.getLogger(__name__)
 _scheduler: BackgroundScheduler | None = None
 
 
+def _job_lock(job_id: str):
+    """Per-job lock context manager (distinct key per job id)."""
+    return locked_sync(
+        cache_keys.scheduler_job(job_id), cache_ttl.LOCK_SCHEDULER * 1000
+    )
+
+
 def _provider_health_job() -> None:
     """Re-validate every active provider so admin sees healthy/broken states."""
     from tollms.services import provider_health as health_engine
 
-    with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
+    with _job_lock("provider-health") as acquired:
         if not acquired:
             logger.warning("provider health check skipped: lock held")
             return
@@ -53,7 +62,7 @@ def _usage_rollup_job() -> None:
     """Rebuild usage aggregates for yesterday + today (idempotent upsert)."""
     from tollms.services.admin import rollup as rollup_engine
 
-    with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
+    with _job_lock("usage-rollup") as acquired:
         if not acquired:
             logger.warning("usage rollup skipped: lock held")
             return
@@ -77,7 +86,7 @@ def _budget_holds_job() -> None:
     """
     from tollms.services.budgets import holds as hold_engine
 
-    with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
+    with _job_lock("budget-holds") as acquired:
         if not acquired:
             logger.warning("budget holds sweep skipped: lock held")
             return
@@ -99,23 +108,27 @@ def _cleanup_job() -> None:
 
     from tollms.models.password_reset import PasswordResetToken
 
-    db = SessionLocal()
-    try:
-        result = db.execute(
-            delete(PasswordResetToken).where(
-                or_(
-                    PasswordResetToken.used_at.is_not(None),
-                    PasswordResetToken.expires_at < datetime.now(timezone.utc),
+    with _job_lock("ops-cleanup") as acquired:
+        if not acquired:
+            logger.warning("ops cleanup skipped: lock held")
+            return
+        db = SessionLocal()
+        try:
+            result = db.execute(
+                delete(PasswordResetToken).where(
+                    or_(
+                        PasswordResetToken.used_at.is_not(None),
+                        PasswordResetToken.expires_at < datetime.now(timezone.utc),
+                    )
                 )
             )
-        )
-        db.commit()
-        logger.info("cleanup finished: %d used/expired reset tokens purged", result.rowcount)
-    except Exception:
-        db.rollback()
-        logger.exception("cleanup crashed")
-    finally:
-        db.close()
+            db.commit()
+            logger.info("cleanup finished: %d used/expired reset tokens purged", result.rowcount)
+        except Exception:
+            db.rollback()
+            logger.exception("cleanup crashed")
+        finally:
+            db.close()
 
 
 # --- account deletion ----------------------------------------------------------
@@ -649,8 +662,9 @@ def _purge_prompt_logging_plane(db, user_id: uuid.UUID) -> dict[str, int]:
 
 def _purge_request_logs_plane(db, user_id: uuid.UUID) -> dict[str, int]:
     """Request-log plane of _purge_user_data. No commit; caller commits once."""
-    from sqlalchemy import delete
+    from sqlalchemy import delete, update
 
+    from tollms.models.accounting import UsageLedger
     from tollms.models.api_key import ApiRequestLog
     from tollms.models.request_log import ExportEvent, RequestLog
 
@@ -660,6 +674,23 @@ def _purge_request_logs_plane(db, user_id: uuid.UUID) -> dict[str, int]:
     api_request_logs = db.execute(
         delete(ApiRequestLog).where(ApiRequestLog.user_id == user_id)
     ).rowcount or 0
+    # Canonical financial ledger rows stay (org/billing totals) but all
+    # user-attributed fields are scrubbed on erasure.
+    usage_ledger_anonymized = db.execute(
+        update(UsageLedger)
+        .where(UsageLedger.user_id == user_id)
+        .values(
+            user_id=None,
+            ip_address=None,
+            user_agent=None,
+            device_type=None,
+            platform=None,
+            browser=None,
+            country=None,
+            city=None,
+            region=None,
+        )
+    ).rowcount or 0
     export_events = db.execute(
         delete(ExportEvent).where(ExportEvent.user_id == user_id)
     ).rowcount or 0
@@ -667,6 +698,7 @@ def _purge_request_logs_plane(db, user_id: uuid.UUID) -> dict[str, int]:
     return {
         "request_logs": request_logs,
         "api_request_logs": api_request_logs,
+        "usage_ledger_anonymized": usage_ledger_anonymized,
         "export_events": export_events,
     }
 
@@ -1032,7 +1064,7 @@ def _deletion_job() -> None:
     """Reminders (7-day, 1-day) then hard purge of due deletion requests."""
     from datetime import datetime, timezone
 
-    with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
+    with _job_lock("account-deletion") as acquired:
         if not acquired:
             logger.warning("account deletion job skipped: lock held")
             return
@@ -1063,7 +1095,7 @@ def _memory_sweep_job() -> None:
         sweep_expired_memory as _sweep_expired_memory,
     )
 
-    with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
+    with _job_lock("memory-sweep") as acquired:
         if not acquired:
             logger.warning("memory sweep skipped: lock held")
             return
@@ -1083,7 +1115,7 @@ def _promptlog_cleanup_job() -> None:
     zero-retention scopes). Metadata rows are never deleted."""
     from tollms.services.prompt_logging import retention as retention_engine
 
-    with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
+    with _job_lock("promptlog-cleanup") as acquired:
         if not acquired:
             logger.warning("promptlog cleanup skipped: lock held")
             return
@@ -1091,9 +1123,13 @@ def _promptlog_cleanup_job() -> None:
         try:
             count = retention_engine.expire_due_logs(db)
             zero = retention_engine.expire_zero_retention_logs(db)
+            from tollms.services.agents import executor as agent_executor
+
+            scrubbed = agent_executor.scrub_terminal_run_inputs(db)
             logger.info(
-                "promptlog cleanup finished: %d rows expired, %d zero-retention",
-                count, zero)
+                "promptlog cleanup finished: %d rows expired, %d zero-retention, "
+                "%d terminal agent inputs scrubbed",
+                count, zero, scrubbed)
         except Exception:
             logger.exception("promptlog cleanup crashed")
         finally:
@@ -1103,16 +1139,18 @@ def _promptlog_cleanup_job() -> None:
 def _retention_purge_job() -> None:
     """Hard-purge terminal retention rows past their windows (daily).
 
-    Budget holds (settled/refunded/expired), budget events, and terminal KB
-    ingest jobs (done/failed). Open/live rows are never touched — each engine
-    filters to terminal states only. Lock-guarded, fail-open, idempotent
-    (deleted rows stay deleted; a rerun purges zero).
+    Budget holds (settled/refunded/expired), budget events, durable outbox
+    rows (180 days; audit/idempotency only, no stream consumer), and terminal
+    KB ingest jobs (done/failed). Open/live rows are never touched — each
+    engine filters by terminal state or retention timestamp. Lock-guarded,
+    fail-open, idempotent (deleted rows stay deleted; a rerun purges zero).
     """
     from tollms.services.budgets import holds as hold_engine
     from tollms.services.budgets import pools as pools_engine
     from tollms.services.kb import sweeper as sweeper_engine
+    from tollms.services.outbox import append as outbox_engine
 
-    with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
+    with _job_lock("retention-purge") as acquired:
         if not acquired:
             logger.warning("retention purge skipped: lock held")
             return
@@ -1120,37 +1158,31 @@ def _retention_purge_job() -> None:
         try:
             holds = hold_engine.purge_terminal(db)
             events = pools_engine.purge_old_events(db)
+            outbox = outbox_engine.purge_old_events(db)
             jobs = sweeper_engine.purge_terminal_jobs(db)
             logger.info(
-                "retention purge finished: %d holds, %d events, %d kb jobs",
-                holds, events, jobs)
+                "retention purge finished: %d holds, %d events, %d outbox, %d kb jobs",
+                holds, events, outbox, jobs)
         except Exception:
             logger.exception("retention purge crashed")
         finally:
             db.close()
 
 
-def _eval_worker_job() -> None:
-    """Drive queued eval runs to terminal (durable worker, no new infra).
+def _approval_expiry_job() -> None:
+    """Expire pending agent approvals past expires_at (runs fail approval_expired)."""
+    from tollms.services.tools import approvals as approvals_engine
 
-    Reclaims stalled ``running`` rows (restart recovery), claims queued rows
-    with attempt tracking (failure/retry), and executes each via the default
-    fail-closed executor — operators wire a live backend at the injected
-    seam; unwired runs fail visibly instead of rotting as queued.
-    Lock-guarded, fail-open, skipped under pytest like every other job.
-    """
-    from tollms.services.evals import worker as worker_engine
-
-    with locked_sync(cache_keys.LOCK_SCHEDULER, cache_ttl.LOCK_SCHEDULER * 1000) as acquired:
+    with _job_lock("approval-expiry") as acquired:
         if not acquired:
-            logger.warning("eval worker skipped: lock held")
+            logger.warning("approval expiry sweep skipped: lock held")
             return
         db = SessionLocal()
         try:
-            report = worker_engine.run_worker_pass(db)
-            logger.info("eval worker finished: %s", report)
+            expired = approvals_engine.sweep_expired_approvals(db)
+            logger.info("approval expiry sweep finished: %d gates expired", expired)
         except Exception:
-            logger.exception("eval worker crashed")
+            logger.exception("approval expiry sweep crashed")
         finally:
             db.close()
 
@@ -1162,14 +1194,22 @@ def _eval_worker_job() -> None:
 # Dedup policy (every entry): coalesce missed runs into one, never run two
 # copies concurrently, tolerate late firing well under the interval
 # (5m jobs: 120s grace; 1h job: 600s; 24h/1d jobs: 3600s).
-# Lock note: all ops jobs share LOCK_SCHEDULER, so any two jobs overlapping in
-# time contend — the loser skips and logs, then self-heals on its next tick.
-# Windows are small (jobs run seconds; intervals are minutes to days), so skips
-# are rare; split to per-job locks if skip logs become frequent.
+# Lock note: each job guards on its own ``scheduler:<job-id>`` lock, so
+# different jobs never starve each other; same-job overlap skips and
+# self-heals on its next tick.
 JOB_DEFS: tuple[dict, ...] = (
     {
         "id": "budget-holds",
         "func": _budget_holds_job,
+        "trigger": "interval",
+        "minutes": 5,
+        "misfire_grace_time": 120,
+        "coalesce": True,
+        "max_instances": 1,
+    },
+    {
+        "id": "approval-expiry",
+        "func": _approval_expiry_job,
         "trigger": "interval",
         "minutes": 5,
         "misfire_grace_time": 120,
@@ -1239,24 +1279,15 @@ JOB_DEFS: tuple[dict, ...] = (
         "coalesce": True,
         "max_instances": 1,
     },
-    {
-        "id": "eval-worker",
-        "func": _eval_worker_job,
-        "trigger": "interval",
-        "minutes": 5,
-        "misfire_grace_time": 120,
-        "coalesce": True,
-        "max_instances": 1,
-    },
 )
 
 
 def start() -> None:
     """Start the operations scheduler. Idempotent; skipped under pytest.
 
-    Replica policy: deploy a single active replica. The shared LOCK_SCHEDULER
-    guard is crash-recovery dedup, not leader election — a second live
-    scheduler would contend on the same lock and log skips, never double-run.
+    Replica policy: deploy a single active replica. Each job uses its own
+    Valkey lock as crash-recovery dedup, not leader election — a second live
+    scheduler would contend per job and log skips, never double-run.
     """
     global _scheduler
     if _scheduler is not None or os.getenv("PYTEST_CURRENT_TEST"):
@@ -1270,7 +1301,7 @@ def start() -> None:
         sched.add_job(func, trigger, id=job_id, replace_existing=True, **options)
     sched.start()
     _scheduler = sched
-    logger.info("operations scheduler started (holds 5m, eval 5m, health 24h, rollup 1h, cleanup 1d, deletion 1d, promptlog 1d, memory 1d, retention 1d; dedup: coalesce=True, max_instances=1, per-job misfire grace)")
+    logger.info("operations scheduler started (holds 5m, approvals 5m, health 24h, rollup 1h, cleanup 1d, deletion 1d, promptlog 1d, memory 1d, retention 1d; dedup: coalesce=True, max_instances=1, per-job locks, per-job misfire grace)")
 
 
 def shutdown() -> None:

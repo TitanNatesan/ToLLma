@@ -3,7 +3,7 @@
 //!
 //! - `_sse` = `data: <compact-json>\n\n` (`json.dumps(separators=(',',':'))`
 //!   parity — `serde_json::to_string` is compact by construction.
-//! - OpenAI chat: delta chunks, terminal usage chunk, `data: [DONE]`.
+//! - OpenAI chat: delta chunks, terminal finish chunk, usage chunk, `data: [DONE]`.
 //! - Anthropic messages + Responses API variants.
 //! - Mid-stream failure after delivered bytes ⇒ interrupt envelope first.
 //!
@@ -109,16 +109,39 @@ pub fn openai_close(ids: &ChatStreamIds, tokens: &UsageTokens, total: i64) -> Ve
     vec![sse_frame(&payload, None), DONE.to_string()]
 }
 
-/// Terminal tool_calls chunk (`finish_reason` normalized: `tool_use`→`tool_calls`).
-pub fn openai_tool_close(ids: &ChatStreamIds, finish_reason: Option<&str>) -> String {
-    // Python `result.finish_reason or "tool_calls"`: blank behaves as absent.
-    let mut reason = match finish_reason {
-        Some(r) if !r.is_empty() => r,
-        _ => "tool_calls",
-    };
-    if reason == "tool_use" {
-        reason = "tool_calls";
+/// Resolve the OpenAI terminal `finish_reason`: preserve a provider-supplied
+/// non-blank reason, normalize Anthropic's `tool_use` to `tool_calls`, and
+/// fall back to `tool_calls` for tool streams / `stop` for text streams.
+pub fn resolve_openai_finish_reason(finish_reason: Option<&str>, has_tools: bool) -> &str {
+    match finish_reason {
+        Some(r) if !r.is_empty() => {
+            if r == "tool_use" {
+                "tool_calls"
+            } else {
+                r
+            }
+        }
+        _ => {
+            if has_tools {
+                "tool_calls"
+            } else {
+                "stop"
+            }
+        }
     }
+}
+
+/// Terminal `finish_reason` chunk (`delta: {}`), emitted before the usage
+/// chunk and `[DONE]` on every completed OpenAI-format stream.
+pub fn openai_tool_close(ids: &ChatStreamIds, finish_reason: Option<&str>) -> String {
+    // Legacy/tool caller shape: blank falls back to `tool_calls` (tools path).
+    let reason = resolve_openai_finish_reason(finish_reason, true);
+    openai_finish_close(ids, reason)
+}
+
+/// Terminal finish chunk for an arbitrary resolved reason (`stop`, `length`,
+/// `tool_calls`, ...).
+pub fn openai_finish_close(ids: &ChatStreamIds, reason: &str) -> String {
     let payload = format!(
         "{{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{reason}\"}}]}}",
         ids.stream_id, ids.created, ids.model,
@@ -317,7 +340,7 @@ mod tests {
     }
     #[test]
     fn termination_is_exactly_once_per_format() {
-        // OpenAI: terminal usage chunk, then exactly one [DONE].
+        // OpenAI: terminal finish chunk, usage chunk, then exactly one [DONE].
         let mut f = StreamFormatter::with_ids(StreamFormat::Openai, "s", "i", "m", 1);
         let t = UsageTokens {
             prompt: 10,
@@ -325,8 +348,10 @@ mod tests {
             ..Default::default()
         };
         let close = f.close_frames(&t, 15, "hi", &[], Some("stop"));
-        assert_eq!(close.len(), 2);
-        assert_eq!(close[1], "data: [DONE]\n\n");
+        assert_eq!(close.len(), 3);
+        assert!(close[0].contains("\"finish_reason\":\"stop\""));
+        assert!(close[1].contains("\"usage\""));
+        assert_eq!(close[2], "data: [DONE]\n\n");
         assert_eq!(
             close
                 .iter()
@@ -385,6 +410,46 @@ mod tests {
         );
         assert!(close[0].contains("\"tool_calls\""), "blank close reason");
     }
+    #[test]
+    fn text_only_close_emits_resolved_finish_reason_before_usage_done() {
+        let ids = ChatStreamIds {
+            stream_id: "s".into(),
+            model: "m".into(),
+            created: 1,
+        };
+        let t = UsageTokens {
+            prompt: 10,
+            completion: 5,
+            ..Default::default()
+        };
+        // Provider-supplied reasons are preserved verbatim (length,
+        // content_filter, tool_calls...) exactly like the tool-close chunk.
+        for reason in ["stop", "length", "content_filter", "tool_calls"] {
+            let mut f = StreamFormatter::with_ids(StreamFormat::Openai, "s", "i", "m", 1);
+            let close = f.close_frames(&t, 15, "hi", &[], Some(reason));
+            assert_eq!(close.len(), 3, "reason={reason}");
+            let frame = openai_finish_close(&ids, reason);
+            assert_eq!(close[0], frame, "reason={reason}");
+            assert!(close[0].contains(&format!("\"finish_reason\":\"{reason}\"")));
+            assert!(close[1].contains("\"usage\""));
+            assert_eq!(close[2], "data: [DONE]\n\n");
+        }
+        // Missing/blank reason on a text-only stream resolves to `stop`.
+        for reason in [None, Some("")] {
+            let mut f = StreamFormatter::with_ids(StreamFormat::Openai, "s", "i", "m", 1);
+            let close = f.close_frames(&t, 15, "hi", &[], reason);
+            assert_eq!(close.len(), 3, "reason={reason:?}");
+            assert_eq!(close[0], openai_finish_close(&ids, "stop"));
+            assert!(close[1].contains("\"usage\""));
+            assert_eq!(close[2], "data: [DONE]\n\n");
+        }
+        // `tool_use` normalizes to `tool_calls` for OpenAI wire parity.
+        assert_eq!(
+            resolve_openai_finish_reason(Some("tool_use"), false),
+            "tool_calls"
+        );
+    }
+
     #[test]
     fn openai_tool_frames_omit_blank_name() {
         // Python `if delta.get("name")`: "" carries no name key.
@@ -772,8 +837,8 @@ impl StreamFormatter {
     }
 
     /// Terminal frames for this format on successful completion. OpenAI
-    /// prepends a tool-close chunk when tool blocks were streamed;
-    /// Anthropic derives its stop reason from those streamed blocks and
+    /// emits a terminal finish chunk (resolved reason) before usage/[DONE];
+    /// Anthropic derives its stop reason from streamed tool blocks and
     /// ignores the `text`/`tool_calls` arguments; Responses emits a
     /// `function_call_arguments.done` per entry in `tool_calls` and ends
     /// with `response.completed` carrying `text` plus those calls.
@@ -793,19 +858,13 @@ impl StreamFormatter {
                     created: self.created,
                 };
                 let mut frames = vec![];
-                if !self.tool_blocks.is_empty() {
-                    // Python `result.finish_reason or "tool_calls"`: blank ⇒ fallback.
-                    let reason = match finish_reason {
-                        Some(r) if !r.is_empty() => r,
-                        _ => "tool_calls",
-                    };
-                    let reason = if reason == "tool_use" {
-                        "tool_calls"
-                    } else {
-                        reason
-                    };
-                    frames.push(openai_tool_close(&ids, Some(reason)));
-                }
+                // Every completed OpenAI stream emits a terminal finish chunk
+                // before usage/[DONE]: preserve stop/length/tool_calls etc.;
+                // blank falls back to tool_calls for tool streams, stop for
+                // text-only streams (`tool_use` normalized to tool_calls).
+                let has_tools = !self.tool_blocks.is_empty();
+                let reason = resolve_openai_finish_reason(finish_reason, has_tools);
+                frames.push(openai_finish_close(&ids, reason));
                 frames.extend(openai_close(&ids, tokens, total));
                 frames
             }

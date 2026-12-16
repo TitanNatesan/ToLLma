@@ -1,7 +1,7 @@
-"""workspace internal model-entry (same-process seam).
+"""workspace internal model-entry/list seam (same-process).
 
-Contract: INTER_SERVICE_CONTRACTS.md §9 (ModelEntry) + §10 (PricingSnapshot),
-schemas model_entry.schema.json / pricing_snapshot.schema.json.
+Contract: INTER_SERVICE_CONTRACTS.md §9 (ModelEntryPOST) + §10 (model-list),
+schemas model_entry_post.schema.json / model_list.schema.json.
 
 Source: ``AIModel`` (``models/registered_model.py``) merged with repository
 intelligence (``services.model_repository.lookup.suggest_payload``,
@@ -23,12 +23,15 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, Query
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Header
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tollms.api.internal_auth import require_internal_auth
+from tollms.api.internal_auth import (
+    normalize_request_id,
+    require_gateway_service,
+)
 from tollms.api.repository import service
 from tollms.core.deps import get_db
 from tollms.core.exceptions import NotFoundError, ValidationError
@@ -36,35 +39,6 @@ from tollms.core.exceptions import NotFoundError, ValidationError
 logger = logging.getLogger(__name__)
 
 internal_router = APIRouter(prefix="/internal/v1", tags=["internal-model"])
-
-
-class ModelEntryResponse(BaseModel):
-    model_id: str
-    name: str
-    input_price: str
-    output_price: str
-    priced: bool
-    provider_id: str | None = None
-    provider_type: str | None = None
-    primary_endpoint: str | None = None
-    supported_endpoints: list[str] = Field(default_factory=list)
-    cache_read_price: str | None = None
-    cache_write_price: str | None = None
-    context_window: int | None = None
-    max_output_tokens: int | None = None
-    repository_model_key: str | None = None
-    pricing_pin: str | None = None
-    capabilities: dict[str, bool] = Field(default_factory=dict)
-
-
-class PricingSnapshotResponse(BaseModel):
-    input: str
-    output: str
-    cache_read: str
-    cache_write: str
-    reasoning: str
-    pricing_pin: str | None = None
-    priced: bool
 
 
 def _q(value: Decimal | None) -> str:
@@ -307,19 +281,6 @@ def pricing_snapshot(
     }
 
 
-@internal_router.get("/model-entry", response_model=ModelEntryResponse)
-def get_model_entry(
-    _: None = Depends(require_internal_auth),
-    model_id: str = Query(min_length=1),
-    provider_type: str | None = Query(default=None),
-    db: Session = Depends(get_db),
-    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
-) -> ModelEntryResponse:
-    if not x_request_id or not x_request_id.strip():
-        raise ValidationError("X-Request-ID header is required")
-    return ModelEntryResponse(**model_entry(db, model_id=model_id, provider_type=provider_type))
-
-
 class ModelEntryPostRequest(BaseModel):
     """HTTP-cut transport shape spoken by services/clients/workspace.py
     (payload {"provider_type", "model"}). Same lookup, client-nested reply."""
@@ -337,12 +298,11 @@ class ModelEntryPostRequest(BaseModel):
 @internal_router.post("/model-entry")
 def post_model_entry(
     data: ModelEntryPostRequest,
-    _: None = Depends(require_internal_auth),
+    _: None = Depends(require_gateway_service),
     db: Session = Depends(get_db),
     x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> dict[str, Any]:
-    if not x_request_id or not x_request_id.strip():
-        raise ValidationError("X-Request-ID header is required")
+    normalize_request_id(x_request_id, required=True)
     label = data.model or data.model_id
     if not label or not label.strip():
         raise ValidationError("model (or model_id) is required")
@@ -357,8 +317,7 @@ def post_model_entry(
         user_id=data.user_id, org_ids=data.org_ids,
     )
     # Flat contract fields + the nested envelope the gateway client reads
-    # (.get("pricing"), .get("pricing_pin")). Additive on this POST route
-    # only; the GET route stays byte-exact to model_entry.schema.json.
+    # (.get("pricing"), .get("pricing_pin")).
     return {
         **entry,
         "pricing": {
@@ -370,19 +329,6 @@ def post_model_entry(
         "priced": snap["priced"],
         "supports_prompt_caching": _prompt_caching(db, label.strip(), data.provider_type),
     }
-
-
-@internal_router.get("/pricing-snapshot", response_model=PricingSnapshotResponse)
-def get_pricing_snapshot(
-    _: None = Depends(require_internal_auth),
-    model_id: str = Query(min_length=1),
-    provider_type: str | None = Query(default=None),
-    db: Session = Depends(get_db),
-    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
-) -> PricingSnapshotResponse:
-    if not x_request_id or not x_request_id.strip():
-        raise ValidationError("X-Request-ID header is required")
-    return PricingSnapshotResponse(**pricing_snapshot(db, model_id=model_id, provider_type=provider_type))
 
 
 class ModelListRequest(BaseModel):
@@ -414,7 +360,7 @@ class ModelListResponse(BaseModel):
 @internal_router.post("/model-list", response_model=ModelListResponse)
 def post_model_list(
     data: ModelListRequest,
-    _: None = Depends(require_internal_auth),
+    _: None = Depends(require_gateway_service),
     db: Session = Depends(get_db),
     x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> ModelListResponse:
@@ -425,8 +371,7 @@ def post_model_list(
     ``user_id``
     (including ``org_ids`` without one) is a 422.
     """
-    if not x_request_id or not x_request_id.strip():
-        raise ValidationError("X-Request-ID header is required")
+    normalize_request_id(x_request_id, required=True)
     return ModelListResponse(
         items=service.list_owner_models(db, user_id=data.user_id, org_ids=data.org_ids)
     )

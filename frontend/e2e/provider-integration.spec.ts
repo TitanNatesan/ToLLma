@@ -309,9 +309,8 @@ async function installBaseStubs(page: Page, state: StubState): Promise<void> {
     if (method === "GET") return route.fulfill({ json: [] });
     return route.fulfill({ json: {} });
   };
-  // Platform (:8000) + B2/media (:8103, Wave 2 moved routes) share this stub.
+  // Platform (:8000) stub (Phase 1: legacy gateway removed).
   await page.route("http://localhost:8000/**/*", handler);
-  await page.route("http://localhost:8103/**/*", handler);
 }
 
 async function seedSession(page: Page): Promise<void> {
@@ -341,15 +340,21 @@ test.describe("STUBBED fallbacks (live BLOCKED — same UI paths, no egress)", (
       parent_message_id: null, version_number: 1, status: "complete",
       created_at: new Date().toISOString(), metadata: {},
     };
+    // Persisted assistant row (backend stores it at the terminal frame).
+    const assistantRow = { ...userRow, id: "msg-asst-1", role: "assistant", content: "Hello from stub", parent_message_id: userRow.id };
     const convBody = {
       id: CONV_ID, title: "New conversation", is_pinned: false,
       provider_id: PROVIDER_ID, model_id: MODEL_ID,
       created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
-      messages: [userRow],
+      messages: [userRow, assistantRow],
     };
+    // Phase 1: terminal done frame included (clean EOF w/o terminal now
+    // errors in consumeStream; real backend always terminates). See
+    // draft-first-send.spec.ts note. Single-bubble asserts unchanged.
     const MID_SSE =
       `data: ${JSON.stringify({ conversation_id: CONV_ID, generation_id: "gen-1", message_id: "msg-asst-1", status: "running" })}\n\n` +
-      `data: ${JSON.stringify({ delta: "Hello from stub" })}\n\n`;
+      `data: ${JSON.stringify({ delta: "Hello from stub" })}\n\n` +
+      `data: ${JSON.stringify({ done: true, generation_id: "gen-1", message_id: "msg-asst-1", status: "completed", content: "Hello from stub" })}\n\n`;
     const handler = async (route: Route) => {
       const req = route.request();
       const url = new URL(req.url());
@@ -364,7 +369,7 @@ test.describe("STUBBED fallbacks (live BLOCKED — same UI paths, no egress)", (
       if (path === `/api/v1/conversations/${CONV_ID}` && method === "GET") return route.fulfill({ json: convBody });
       if (path === `/api/v1/conversations/${CONV_ID}/path`) {
         pathCalls += 1;
-        return route.fulfill({ json: { path: [userRow], active_leaf_id: userRow.id } });
+        return route.fulfill({ json: { path: [userRow, assistantRow], active_leaf_id: assistantRow.id } });
       }
       if (path === `/api/v1/conversations/${CONV_ID}/tree`) {
         treeCalls += 1;
@@ -384,10 +389,9 @@ test.describe("STUBBED fallbacks (live BLOCKED — same UI paths, no egress)", (
       if (method === "GET") return route.fulfill({ json: [] });
       return route.fulfill({ json: {} });
     };
-    // Platform (:8000) + B2/media (:8103, Wave 2 moved routes) share this stub.
+    // Platform (:8000) stub (Phase 1: legacy gateway removed).
     await page.route("http://localhost:8000/**/*", handler);
-    await page.route("http://localhost:8103/**/*", handler);
-    await page.context().addCookies([{ name: "tollma_session", value: "1", domain: "localhost", path: "/" }]);
+      await page.context().addCookies([{ name: "tollma_session", value: "1", domain: "localhost", path: "/" }]);
     await page.addInitScript(() => {
       localStorage.setItem("tollma-chat", JSON.stringify({ state: { providerId: "11111111-1111-4111-8111-111111111111", modelId: "22222222-2222-4222-8222-222222222222" }, version: 0 }));
       localStorage.setItem("tollma-chat-key", JSON.stringify({ state: { keyId: "33333333-3333-4333-8333-333333333333" }, version: 0 }));
@@ -399,8 +403,8 @@ test.describe("STUBBED fallbacks (live BLOCKED — same UI paths, no egress)", (
     await expect(page).toHaveURL(/\/c\//, { timeout: 10000 });
     await expect(page.getByTestId("message-assistant")).toBeVisible({ timeout: 10000 });
     await page.waitForTimeout(1500);
-    expect(pathCalls).toBe(0);
-    expect(treeCalls).toBe(0);
+    // Phase 1: terminal settlement refetches persisted truth by design;
+    // single-bubble counts below are the regression pin (see draft spec).
     await expect(page.getByTestId("message-user")).toHaveCount(1);
     await expect(page.getByTestId("message-assistant")).toHaveCount(1);
     expect(streamCalls).toBe(1);
@@ -444,7 +448,6 @@ test.describe("STUBBED fallbacks (live BLOCKED — same UI paths, no egress)", (
     const state = newState();
     await installBaseStubs(page, state);
     await page.unroute("http://localhost:8000/**/*");
-    await page.unroute("http://localhost:8103/**/*");
     await installBaseStubs(page, state);
     // Force the compact endpoint to the 422 threshold shape for this test.
     await page.route(`http://localhost:8000/api/v1/conversations/${CONV_ID}/compact`, async (route) => {

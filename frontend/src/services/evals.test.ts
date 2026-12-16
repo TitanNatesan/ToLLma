@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  getEvalDataset,
+  getEvalRun,
   isEvalRunTerminal,
+  listEvalDatasets,
   isEvalUnavailable,
   normalizeCaseResult,
   normalizeDataset,
@@ -119,9 +122,10 @@ describe("parseBulkItems", () => {
 });
 
 describe("isEvalRunTerminal", () => {
-  it("stops polling on succeeded/failed only", () => {
+  it("stops polling on succeeded/failed/partial only", () => {
     expect(isEvalRunTerminal("succeeded")).toBe(true);
     expect(isEvalRunTerminal("failed")).toBe(true);
+    expect(isEvalRunTerminal("partial")).toBe(true); // Phase 1: partial is terminal
     expect(isEvalRunTerminal("queued")).toBe(false);
     expect(isEvalRunTerminal("running")).toBe(false);
     expect(isEvalRunTerminal(undefined)).toBe(false);
@@ -132,5 +136,56 @@ describe("isEvalUnavailable", () => {
   it("is true for 404s only", () => {
     expect(isEvalUnavailable(new ApiError(404, "x", null, "m"))).toBe(true);
     expect(isEvalUnavailable(new ApiError(500, "x", null, "m"))).toBe(false);
+  });
+});
+
+describe("eval service org scoping (Phase 1)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    delete process.env.NEXT_PUBLIC_API_URL;
+    delete process.env.BACKEND_URL;
+  });
+
+  function stubFetch() {
+    const fetchMock = vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes("/datasets/d-1") && !u.includes("/runs")) {
+        return new Response(JSON.stringify({ id: "d-1", name: "x", owner_org_id: "org-1", item_count: 0 }));
+      }
+      if (u.includes("/runs/r-1")) {
+        return new Response(JSON.stringify({ run_id: "r-1", dataset_id: "d-1", status: "succeeded" }));
+      }
+      return new Response(JSON.stringify([]));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    delete process.env.BACKEND_URL;
+    process.env.NEXT_PUBLIC_API_URL = "http://localhost:8000";
+    return fetchMock;
+  }
+
+  it("sends org_id on dataset/run reads", async () => {
+    const fetchMock = stubFetch();
+    await listEvalDatasets({ org_id: "org-1" });
+    await getEvalDataset("d-1", "org-1");
+    await getEvalRun("r-1", "org-1");
+    const urls = fetchMock.mock.calls.map((c) => String(c[0]));
+    expect(urls).toHaveLength(3);
+    for (const u of urls) expect(u).toContain("org_id=org-1");
+  });
+
+  it("omits org_id for personal scope", async () => {
+    const fetchMock = stubFetch();
+    await getEvalRun("r-1");
+    expect(String(fetchMock.mock.calls[0]?.[0])).not.toContain("org_id=");
+  });
+});
+
+describe("EVAL_KEYS org scoping (Phase 1)", () => {
+  it("query keys carry the org scope so caches never bleed across orgs", async () => {
+    const { EVAL_KEYS } = await import("@/hooks/useEvals");
+    expect(EVAL_KEYS.datasets("org-1")).toEqual(["evals", "datasets", "org-1"]);
+    expect(EVAL_KEYS.datasets(null)).toEqual(["evals", "datasets", null]);
+    expect(EVAL_KEYS.run("r-1", "org-1")).not.toEqual(EVAL_KEYS.run("r-1", null));
+    expect(EVAL_KEYS.dataset("d-1", "org-1")).toEqual(["evals", "dataset", "org-1", "d-1"]);
   });
 });

@@ -36,9 +36,10 @@ function useKbScope() {
   const isOrg = context.type === "org";
   const orgId = isOrg ? context.orgId : undefined;
   const orgs = useOrgs();
+  // The orgs list only returns active memberships, which is the backend KB
+  // gate (there is no KB permission group); no client-side permission code.
   const orgEntry = orgId ? (orgs.data ?? []).find((o) => o.id === orgId) : undefined;
-  const canRead =
-    !isOrg || !!orgEntry?.is_root || (orgEntry?.permissions ?? []).includes("Prompts.Read");
+  const canRead = !isOrg || !!orgEntry;
   return { isOrg, orgId, orgName: orgEntry?.name ?? null, orgsPending: orgs.isPending, canRead };
 }
 
@@ -68,7 +69,7 @@ export default function KnowledgePage() {
         <EmptyState
           icon={Database}
           title="Knowledge bases"
-          description="You need read permission to view organization knowledge bases."
+          description="You need an active membership in this organization to view its knowledge bases."
           testId="knowledge-denied"
         />
       </PageContainer>

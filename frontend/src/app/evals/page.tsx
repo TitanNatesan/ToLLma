@@ -30,17 +30,15 @@ export default function EvalsPage() {
   const isOrg = context.type === "org";
   const orgId = isOrg ? context.orgId : null;
   const router = useRouter();
-  const mut = useEvalMutations();
   const [q, setQ] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
 
-  const list = useEvalDatasets();
+  const list = useEvalDatasets({ org_id: orgId });
 
   const rows = useMemo(() => {
     const items = list.data?.items ?? [];
-    // The datasets list call sends no org filter (useEvalDatasets has no
-    // org_id parameter): the org view renders rows as returned, while the
-    // personal view drops org-owned rows client-side.
+    // The list call carries org_id in org scope and omits it for personal
+    // scope; the client filter remains as a defensive scope guard.
     const scoped =
       context.type === "org" ? items : items.filter((d) => d.owner_org_id == null);
     const needle = q.trim().toLowerCase();

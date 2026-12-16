@@ -55,8 +55,21 @@ def test_health_503_when_model_not_loaded_same_keys():
 
 def test_ready_true_when_loaded():
     c = _client(StubEngine())
-    body = c.get("/ready").json()
+    r = c.get("/ready")
+    assert r.status_code == 200
+    body = r.json()
     assert body == {"ready": True, "model_loaded": True,
+                    "model_version": body["model_version"]}
+
+
+def test_ready_503_when_model_not_loaded_same_keys():
+    engine = StubEngine()
+    engine.loaded = False
+    c = _client(engine)
+    r = c.get("/ready")
+    assert r.status_code == 503
+    body = r.json()
+    assert body == {"ready": False, "model_loaded": False,
                     "model_version": body["model_version"]}
 
 

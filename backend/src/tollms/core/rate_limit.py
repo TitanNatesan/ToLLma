@@ -14,7 +14,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from fastapi import Request
+from fastapi import Depends, Request
 from redis.asyncio import Redis
 
 from tollms.core.config import get_settings
@@ -111,6 +111,32 @@ async def check_fixed_window(*, key: str, limit: int, window_seconds: int, scope
         raise TooManyRequestsError(
             "too many requests, please try again later", retry_after=retry_after
         )
+
+
+def principal_limit(
+    scope: str, *, max_attempts: int = 20, window_seconds: int = 60
+) -> Any:
+    """FastAPI dependency factory: fixed-window limit per authenticated principal.
+
+    Keyed by the authenticated user id (never IP), so rotating source IPs does
+    not widen the bucket. Fail-closed: 503 when Valkey is unavailable; 429 +
+    Retry-After when the window is exceeded.
+    """
+
+    from tollms.core.dependencies import require_active_user
+
+    async def _dependency(user: Any = Depends(require_active_user)) -> None:
+        principal = str(getattr(user, "id", "") or "")
+        if not principal:
+            raise ServiceUnavailableError("authentication temporarily unavailable")
+        await check_fixed_window(
+            key=_auth_rate_limit_key(scope, principal),
+            limit=max_attempts,
+            window_seconds=window_seconds,
+            scope=scope,
+        )
+
+    return _dependency
 
 
 def limit(scope: str, *, max_attempts: int | None = None, window_seconds: int | None = None) -> Any:

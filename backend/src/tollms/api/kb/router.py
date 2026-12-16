@@ -8,6 +8,7 @@ from fastapi import (APIRouter, Depends, File, Header, HTTPException, Query,
 from sqlalchemy.orm import Session
 
 from tollms.api.kb import service
+from tollms.api import rate_limits
 from tollms.api.kb.schemas import (
     CitationOut,
     DocumentRead,
@@ -35,6 +36,7 @@ router = APIRouter(prefix="/api/v1/kb", tags=["kb"])
 def create_kb(
     data: KBIn, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.mutation("kb:create")),
 ) -> KBRead:
     return KBRead(**service.create_kb(db, data, user.id))
 
@@ -73,6 +75,7 @@ def get_kb(
 def patch_kb(
     kb_id: uuid.UUID, data: KBPatch, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.mutation("kb:update")),
 ) -> KBRead:
     return KBRead(**service.patch_kb(db, kb_id, data, user.id))
 
@@ -81,6 +84,7 @@ def patch_kb(
 def delete_kb(
     kb_id: uuid.UUID, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("kb:delete")),
 ) -> None:
     service.delete_kb(db, kb_id, user.id)
 
@@ -99,6 +103,7 @@ def patch_retrieval_config(
     kb_id: uuid.UUID, data: RetrievalConfigPatch,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.mutation("kb:update")),
 ) -> RetrievalConfigRead:
     return RetrievalConfigRead(
         **service.patch_retrieval_config(db, kb_id, data, user.id))
@@ -113,6 +118,7 @@ async def upload_document(
                                          alias="Idempotency-Key"),
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.upload("kb:upload")),
 ) -> DocumentUploadOut:
     provenance_doc = (json.loads(provenance) if provenance else None)
     if provenance is not None and not isinstance(provenance_doc, dict):
@@ -160,6 +166,7 @@ def list_documents(
 def reindex_document(
     kb_id: uuid.UUID, doc_id: uuid.UUID, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("kb:document-mutate")),
 ) -> ReindexOut:
     return ReindexOut(**service.reindex_document(db, kb_id, doc_id, user.id))
 
@@ -170,6 +177,7 @@ def delete_document(
     version_no: int | None = Query(default=None, ge=1),
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("kb:document-mutate")),
 ) -> None:
     service.delete_document(db, kb_id, doc_id, user.id,
                             version_no=version_no)
@@ -180,6 +188,7 @@ def delete_document(
 def start_migration(
     kb_id: uuid.UUID, data: MigrationStartIn, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("kb:migration")),
 ) -> MigrationRead:
     return MigrationRead(**service.start_migration(db, kb_id, data, user.id))
 
@@ -197,6 +206,7 @@ def migration_status(
 def cutover_migration(
     kb_id: uuid.UUID, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("kb:migration")),
 ) -> MigrationRead:
     return MigrationRead(**service.cutover_migration(db, kb_id, user.id))
 
@@ -206,6 +216,7 @@ def cutover_migration(
 def rollback_migration(
     kb_id: uuid.UUID, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("kb:migration")),
 ) -> MigrationRead:
     return MigrationRead(**service.rollback_migration(db, kb_id, user.id))
 
@@ -214,6 +225,7 @@ def rollback_migration(
 def retire_migration(
     kb_id: uuid.UUID, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("kb:migration")),
 ) -> MigrationRead:
     return MigrationRead(**service.retire_migration(db, kb_id, user.id))
 

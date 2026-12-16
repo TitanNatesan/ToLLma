@@ -13,8 +13,7 @@
  * below stays raw: it needs the response headers.
  */
 
-import { ApiError, apiUrl, withRefresh, type SignupAccepted } from "@/services/api";
-import { getAccessToken } from "@/store/auth";
+import { ApiError, apiFetch, withRefresh, type SignupAccepted } from "@/services/api";
 import type { AuthResponse } from "@/types";
 import type {
   AbuseReviewItem,
@@ -206,20 +205,7 @@ function complianceQuery(params: ComplianceListParams): string {
 
 /** Raw fetch returning the parsed body (for X-Next-Cursor header reads use adminComplianceFetch). */
 export async function adminComplianceFetch<T>(path: string, signal?: AbortSignal): Promise<{ data: T; nextCursor: string | null }> {
-  const headers = new Headers();
-  const token = getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(apiUrl(path), { cache: "no-store", credentials: "include", headers, signal });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    let data: unknown = text;
-    try {
-      data = JSON.parse(text);
-    } catch {
-      // not JSON
-    }
-    throw new ApiError(res.status, res.statusText, data, `GET ${path} -> ${res.status}`);
-  }
+  const res = await apiFetch(path, { signal });
   const headerCursor = res.headers.get("X-Next-Cursor");
   const data = (await res.json()) as T;
   const bodyCursor =

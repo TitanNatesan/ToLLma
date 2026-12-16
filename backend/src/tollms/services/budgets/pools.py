@@ -17,32 +17,21 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_CEILING
+from decimal import Decimal
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.models.budgets import BudgetEvent, BudgetHold, BudgetPool
+from tollms.models.budgets import BudgetEvent, BudgetPool
+from tollms.services.accounting.money import MICROS_PER_USD as MICROS_PER_USD
+from tollms.services.accounting.money import usd_to_micros as usd_to_micros
 
 logger = logging.getLogger(__name__)
 
-MICROS_PER_USD = Decimal(1_000_000)
 # Spend counts OPEN holds only. Settled rows stay in the table for audit but
-# their actuals already live in the ledgers — counting them double-bills.
+# their actuals already live in the canonical usage_ledger — counting them double-bills.
 OPEN_HOLD_STATUSES = ("held",)
-#: Back-compat alias (settled excluded from spend since the P2 double-count fix).
 HELD_STATUSES = OPEN_HOLD_STATUSES
-
-
-def usd_to_micros(amount: Decimal | float | int | str) -> int:
-    """USD -> integer micro-USD, rounded up so a sub-micro estimate never under-counts.
-
-    Same ceiling polarity as gateway ``limits._to_micros``: the Valkey gate
-    reserves ``ceil`` while pools previously truncated (banker's), so a
-    fractional-micro estimate reserved 1 micro at the gate but counted 0 in
-    pool spend. Exact-micro values are unchanged by the ceiling.
-    """
-    return int((Decimal(str(amount)) * MICROS_PER_USD).to_integral_value(rounding=ROUND_CEILING))
 
 
 def window_start(pool: BudgetPool, *, now: datetime | None = None) -> datetime | None:
@@ -54,76 +43,43 @@ def window_start(pool: BudgetPool, *, now: datetime | None = None) -> datetime |
 
 
 def pool_spent_micros(db: Session, pool: BudgetPool) -> int:
-    """Ledger actuals in-window + OPEN holds, for one pool scope (micro-USD).
+    """Canonical spend for one pool scope: usage_ledger actuals + OPEN holds.
 
-    Single chat calls write no hold row, so scope ledgers are included — the
-    pool sees every dollar the key/user/org spent, never a parallel truth.
-    Settled holds are excluded (audit only): their actuals already live in
-    the ledgers.
+    Autoritative sums come from the canonical accounting service; DB errors
+    propagate (fail-closed, never a 0 fallback).
     """
+    from tollms.services import accounting
+
     since = window_start(pool)
-    return holds_spent_micros(db, pool.scope_type, pool.scope_id, since=since) + _ledger_spent_micros(
-        db, pool.scope_type, pool.scope_id, since=since
+    ledger = accounting.ledger_spent_micros(
+        db, scope_type=pool.scope_type, scope_id=pool.scope_id, since=since
     )
+    holds = accounting.open_holds_micros(
+        db, scope_type=pool.scope_type, scope_id=pool.scope_id, since=since
+    )
+    return ledger + holds
 
 
 def holds_spent_micros(
     db: Session, scope_type: str, scope_id: uuid.UUID, *, since: datetime | None = None
 ) -> int:
-    """Outstanding (OPEN) hold reservations for one scope (micro-USD).
+    """Outstanding (OPEN) hold reservations for one scope (canonical holds)."""
+    from tollms.services import accounting
 
-    Settled/refunded/expired rows are audit history, never spend.
-    """
-    stmt = select(func.coalesce(func.sum(BudgetHold.amount_micros), 0)).where(
-        BudgetHold.scope_type == scope_type,
-        BudgetHold.scope_id == scope_id,
-        BudgetHold.status.in_(OPEN_HOLD_STATUSES),
+    return accounting.open_holds_micros(
+        db, scope_type=scope_type, scope_id=scope_id, since=since
     )
-    if since is not None:
-        stmt = stmt.where(BudgetHold.created_at >= since)
-    total = db.scalar(stmt)
-    return int(total or 0)
 
 
 def _ledger_spent_micros(
     db: Session, scope_type: str, scope_id: uuid.UUID, *, since: datetime | None = None
 ) -> int:
-    """Stored ledger spend for one scope in-window (micro-USD). Never raises (0 on error)."""
-    try:
-        from tollms.models.api_key import ApiRequestLog
-        from tollms.models.request_log import RequestLog
+    """Canonical usage_ledger actuals for one scope in-window (fail-closed)."""
+    from tollms.services import accounting
 
-        if scope_type == "key":
-            api_q = select(func.coalesce(func.sum(ApiRequestLog.cost), 0)).where(
-                ApiRequestLog.api_key_id == scope_id
-            )
-            chat_q = select(func.coalesce(func.sum(RequestLog.total_cost), 0)).where(
-                RequestLog.api_key_id == scope_id
-            )
-        elif scope_type == "user":
-            api_q = select(func.coalesce(func.sum(ApiRequestLog.cost), 0)).where(
-                ApiRequestLog.user_id == scope_id
-            )
-            chat_q = select(func.coalesce(func.sum(RequestLog.total_cost), 0)).where(
-                RequestLog.user_id == scope_id
-            )
-        elif scope_type == "org":
-            api_q = select(func.coalesce(func.sum(ApiRequestLog.cost), 0)).where(
-                ApiRequestLog.org_id == scope_id
-            )
-            chat_q = select(func.coalesce(func.sum(RequestLog.total_cost), 0)).where(
-                RequestLog.org_id == scope_id
-            )
-        else:  # agent scope: no ledger rows carry this scope; holds only
-            return 0
-        if since is not None:
-            api_q = api_q.where(ApiRequestLog.created_at >= since)
-            chat_q = chat_q.where(RequestLog.created_at >= since)
-        total = db.execute(select(api_q.scalar_subquery() + chat_q.scalar_subquery())).scalar()
-        return usd_to_micros(total or 0)
-    except Exception:
-        logger.warning("budgets: ledger spend lookup failed", exc_info=True)
-        return 0
+    return accounting.ledger_spent_micros(
+        db, scope_type=scope_type, scope_id=scope_id, since=since
+    )
 
 
 def matching_pools(db: Session, *, key_id=None, user_id=None, org_id=None) -> list[BudgetPool]:
@@ -143,54 +99,17 @@ def matching_pools(db: Session, *, key_id=None, user_id=None, org_id=None) -> li
 
 
 def check_pools(db: Session, ctx, estimated_cost: Decimal) -> tuple[str, uuid.UUID] | None:
-    """(reason, pool_id) when a covering pool is breached, else None.
+    """Pure fail-closed pool read; breaches do not commit side effects.
 
-    Called inside the ordered key-policy gate (spend position, before Valkey
-    limits). Writes one `threshold_exceeded` event per breach. Fail-open:
-    any DB error returns None — the Valkey limits remain the live gate.
-    """
-    try:
-        pools = matching_pools(
-            db, key_id=ctx.key_id, user_id=ctx.user_id, org_id=getattr(ctx, "org_id", None)
-        )
-    except Exception:
-        logger.warning("budgets: pool lookup failed (fail-open)", exc_info=True)
-        return None
-    estimate = usd_to_micros(estimated_cost or 0)
-    for pool in sorted(pools, key=lambda p: (p.scope_type, str(p.scope_id))):
-        try:
-            spent = pool_spent_micros(db, pool)
-            if spent + estimate > usd_to_micros(pool.limit_usd):
-                db.add(BudgetEvent(pool_id=pool.id, kind="threshold_exceeded"))
-                db.commit()
-                logger.info("budgets: pool breached: %s (%s)", pool.id, pool.scope_type)
-                return f"pool_limit_exceeded:{pool.scope_type}", pool.id
-        except Exception:
-            logger.warning("budgets: pool check failed (fail-open)", exc_info=True)
-            try:
-                db.rollback()
-            except Exception:
-                pass
-    return None
-
-
-def check_pools_closed(
-    db: Session, *, key_id=None, user_id=None, org_id=None,
-    estimated_cost: Decimal,
-) -> tuple[str, uuid.UUID] | None:
-    """Fail-CLOSED pool check for NEW session-billed paths (agent session
-    runs, embedding probe). Same breach semantics as :func:`check_pools`, but
-    any lookup failure raises 503 instead of allowing unseen spend — a pool
-    position that cannot be read must deny, never permit. :func:`check_pools`
-    keeps its pre-existing fail-open behavior (gateway legacy); new paths opt
-    in here. Breach still appends one ``threshold_exceeded`` event (best
-    effort: a failed event write never un-denies the breach).
+    Canonical writes route through ``accounting.reserve`` (which records the
+    threshold event and denies). Any DB error raises 503 instead of allowing.
     """
     from tollms.core.exceptions import ServiceUnavailableError
 
     try:
         pools = matching_pools(
-            db, key_id=key_id, user_id=user_id, org_id=org_id)
+            db, key_id=ctx.key_id, user_id=ctx.user_id, org_id=getattr(ctx, "org_id", None)
+        )
     except Exception:
         logger.warning("budgets: pool lookup failed (fail-closed)", exc_info=True)
         raise ServiceUnavailableError("budget pool check unavailable") from None
@@ -199,23 +118,22 @@ def check_pools_closed(
         try:
             spent = pool_spent_micros(db, pool)
         except Exception:
-            logger.warning("budgets: pool spend lookup failed (fail-closed)",
-                           exc_info=True)
+            logger.warning("budgets: pool spend lookup failed (fail-closed)", exc_info=True)
             raise ServiceUnavailableError("budget pool check unavailable") from None
         if spent + estimate > usd_to_micros(pool.limit_usd):
-            try:
-                db.add(BudgetEvent(pool_id=pool.id, kind="threshold_exceeded"))
-                db.commit()
-            except Exception:
-                logger.warning("budgets: breach event write failed", exc_info=True)
-                try:
-                    db.rollback()
-                except Exception:
-                    pass
-            logger.info("budgets: pool breached (fail-closed): %s (%s)",
-                        pool.id, pool.scope_type)
             return f"pool_limit_exceeded:{pool.scope_type}", pool.id
     return None
+
+
+def check_pools_closed(
+    db: Session, *, key_id=None, user_id=None, org_id=None,
+    estimated_cost: Decimal,
+) -> tuple[str, uuid.UUID] | None:
+    """Fail-CLOSED pure pool read (no side-effect commits)."""
+    from types import SimpleNamespace
+
+    ctx = SimpleNamespace(key_id=key_id, user_id=user_id, org_id=org_id)
+    return check_pools(db, ctx, estimated_cost)
 
 
 def check_pools_for_request(
@@ -224,11 +142,8 @@ def check_pools_for_request(
 ) -> tuple[str, uuid.UUID] | None:
     """Fail-open pool check by scope ids for context-free callers (internal seam).
 
-    Thin adapter over :func:`check_pools`: builds the same scope view a
-    ``KeyContext`` carries (key + user + org), so ``/internal/v1/pool-check``
-    reports exactly the gateway gate's verdict. Polarity is unchanged:
-    FAIL-OPEN (a DB failure reads as "no breach" because the Valkey limits stay
-    the live gate). New session-billed paths use :func:`check_pools_closed`.
+    Thin adapter over :func:`check_pools` (fail-closed pure read) for the
+    legacy ``/internal/v1/pool-check`` shim.
     """
     from types import SimpleNamespace
 
@@ -288,23 +203,15 @@ def _utcnow() -> datetime:
 
 def spend_snapshot_micros(
     db: Session, *, scope_type: str, scope_id: uuid.UUID,
-    since: datetime | None = None,
+    since: datetime | None = None, until: datetime | None = None,
 ) -> tuple[int, int]:
-    """(ledger_micros, open_holds_micros) for one scope. platform spend seam.
+    """(ledger_micros, open_holds_micros) from canonical accounting (fail-closed)."""
+    from tollms.services import accounting
 
-    Same dual-ledger SUM + OPEN-holds math as pool_spent_micros, exposed for
-    the internal spend-snapshot endpoint. Fail-open (0, 0): a snapshot read
-    never breaks the spend gate (fail polarity lives in the caller).
-    """
-    try:
-        return (
-            _ledger_spent_micros(db, scope_type, scope_id, since=since),
-            holds_spent_micros(db, scope_type, scope_id, since=since),
-        )
-    except Exception:
-        db.rollback()
-        logger.warning("budgets: spend snapshot failed", exc_info=True)
-        return 0, 0
+    result = accounting.snapshot(
+        db, scope_type=scope_type, scope_id=scope_id, since=since, until=until
+    )
+    return result.ledger_micros, result.open_holds_micros
 
 
 def allocated_budget(db: Session, org_id: uuid.UUID) -> Decimal:

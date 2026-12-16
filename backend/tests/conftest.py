@@ -15,6 +15,15 @@ if not os.environ.get("VALKEY_DB") or os.environ["VALKEY_DB"] == "0":
     _digest = hashlib.sha256(_test_db.encode()).hexdigest()
     os.environ["VALKEY_DB"] = str(1 + int(_digest, 16) % 15)
 
+# Provider-runtime boot gate (fail-fast): platform create_app refuses to boot
+# without PROVIDER_RUNTIME_BASE_URL unless the embedded offline transport is
+# explicitly opted in. The suite runs offline (same-process execution core),
+# so opt in BEFORE any tollms/app import below instantiates Settings.
+# setdefault: an explicitly armed run (URL set by the harness) still wins via
+# _runtime_mode precedence (URL checked first); monkeypatch restores this
+# value after any test that toggles the flag.
+os.environ.setdefault("PROVIDER_RUNTIME_ALLOW_EMBEDDED", "true")
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text

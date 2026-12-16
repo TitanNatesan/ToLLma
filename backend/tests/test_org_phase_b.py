@@ -12,10 +12,10 @@ from sqlalchemy import select
 
 from apps.platform_app.main import app
 from tollms.core.exceptions import ForbiddenError, NotFoundError
-from tollms.models.api_key import ApiKey, ApiRequestLog
+from tollms.models.accounting import UsageLedger
+from tollms.models.api_key import ApiKey
 from tollms.models.organization import AuditLog, Invitation
 from tollms.models.provider import Provider
-from tollms.models.request_log import RequestLog
 from tollms.services.api_keys import keys as key_engine
 from tollms.api.public_gateway import _shared as _pg_shared
 
@@ -430,17 +430,21 @@ def test_invite_preview_happy_path_and_404s(client: TestClient, db, user_factory
 
 
 def _seed_org_traffic(db, oid: str, user_a: str, user_b: str) -> None:
-    db.add(RequestLog(user_id=uuid.UUID(user_a), org_id=uuid.UUID(oid),
-                      api_key_id=None, total_tokens=100, total_cost=Decimal("0.5"),
-                      status="success"))
-    db.add(ApiRequestLog(request_id=f"req-{uuid.uuid4().hex[:8]}",
-                         user_id=uuid.UUID(user_b), org_id=uuid.UUID(oid),
-                         endpoint="chat_completions", status="success",
-                         model="m", provider="p",
-                         total_tokens=50, cost=Decimal("0.25")))
+    # Phase 3+: org analytics reads the canonical ledger.
+    db.add(UsageLedger(request_id=f"req-{uuid.uuid4().hex[:8]}", source="internal_chat",
+                       endpoint="chat", user_id=uuid.UUID(user_a),
+                       organization_id=uuid.UUID(oid),
+                       api_key_id=None, total_tokens=100, total_cost=Decimal("0.5"),
+                       status="success"))
+    db.add(UsageLedger(request_id=f"req-{uuid.uuid4().hex[:8]}", source="public",
+                       user_id=uuid.UUID(user_b), organization_id=uuid.UUID(oid),
+                       endpoint="chat_completions", status="success",
+                       model_label="m", provider_label="p",
+                       total_tokens=50, total_cost=Decimal("0.25")))
     # Personal traffic elsewhere must not leak in.
-    db.add(RequestLog(user_id=uuid.UUID(user_a), org_id=None,
-                      total_tokens=999, total_cost=Decimal("9")))
+    db.add(UsageLedger(request_id=f"req-{uuid.uuid4().hex[:8]}", source="internal_chat",
+                       endpoint="chat", user_id=uuid.UUID(user_a), organization_id=None,
+                       total_tokens=999, total_cost=Decimal("9"), status="success"))
     db.commit()
 
 
@@ -618,17 +622,21 @@ def test_org_analytics_counts_only_successful_requests(
     _invite_and_accept(client, viewer, db, oid, [member_set])
     viewer_id = _me(viewer)["id"]
 
-    db.add(RequestLog(user_id=uuid.UUID(viewer_id), org_id=uuid.UUID(oid),
-                      total_tokens=100, total_cost=Decimal("0.5"),
-                      status="success"))
-    db.add(RequestLog(user_id=uuid.UUID(viewer_id), org_id=uuid.UUID(oid),
-                      total_tokens=0, total_cost=Decimal("0"),
-                      status="failed"))
-    db.add(ApiRequestLog(request_id=f"req-{uuid.uuid4().hex[:8]}",
-                         user_id=uuid.UUID(viewer_id), org_id=uuid.UUID(oid),
-                         endpoint="chat_completions", status="failed",
-                         model="probed-model", provider="p",
-                         total_tokens=0, cost=Decimal("0")))
+    db.add(UsageLedger(request_id=f"req-{uuid.uuid4().hex[:8]}", source="internal_chat",
+                       endpoint="chat", user_id=uuid.UUID(viewer_id),
+                       organization_id=uuid.UUID(oid),
+                       total_tokens=100, total_cost=Decimal("0.5"),
+                       status="success"))
+    db.add(UsageLedger(request_id=f"req-{uuid.uuid4().hex[:8]}", source="internal_chat",
+                       endpoint="chat", user_id=uuid.UUID(viewer_id),
+                       organization_id=uuid.UUID(oid),
+                       total_tokens=0, total_cost=Decimal("0"),
+                       status="failed"))
+    db.add(UsageLedger(request_id=f"req-{uuid.uuid4().hex[:8]}", source="public",
+                       user_id=uuid.UUID(viewer_id), organization_id=uuid.UUID(oid),
+                       endpoint="chat_completions", status="failed",
+                       model_label="probed-model", provider_label="p",
+                       total_tokens=0, total_cost=Decimal("0")))
     db.commit()
 
     body = client.get(f"{ORG}/{oid}/analytics/overview").json()

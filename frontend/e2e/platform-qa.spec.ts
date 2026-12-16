@@ -53,8 +53,19 @@ async function apiEnsureUser(request: APIRequestContext, email: string) {
 async function uiLogin(page: Page, email: string) {
   await page.goto("/login");
   // Settle guard (D2 class): fill/click before hydration drops the submit.
-  await page.waitForLoadState("networkidle");
+  // Wait for React to attach to the SSR form instead of `networkidle`, which
+  // the dev server's HMR WebSocket can keep pending indefinitely under load.
   await expect(page.getByTestId("login-page")).toBeVisible({ timeout: 30000 });
+  await page.waitForFunction(
+    () => {
+      const el = document.querySelector('[data-testid="login-submit"]');
+      return !!el && Object.keys(el).some(
+        (k) => k.startsWith("__reactProps$") || k.startsWith("__reactFiber$"),
+      );
+    },
+    undefined,
+    { timeout: 30000 },
+  );
   await page.getByTestId("login-email").fill(email);
   await page.getByTestId("login-password").fill(PW);
   await page.getByTestId("login-submit").click();

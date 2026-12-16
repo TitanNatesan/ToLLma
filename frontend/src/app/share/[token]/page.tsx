@@ -1,22 +1,55 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { Eye, Lock } from "lucide-react";
-import { getPublicShare } from "@/services/api";
+import { ApiError, getPublicShare } from "@/services/api";
+import type { PublicShare } from "@/types";
 import { PublicConversationView } from "./components/PublicConversationView";
+
+type ShareLoad =
+  | { token: string; status: "ready"; data: PublicShare }
+  | { token: string; status: "error"; notFound: boolean };
 
 /** Public, read-only conversation view. No auth, no user or credential data. */
 export default function PublicSharePage() {
   const params = useParams<{ token: string }>();
   const token = typeof params?.token === "string" ? params.token : "";
+  const [loaded, setLoaded] = useState<ShareLoad | null>(null);
 
-  const { data, isLoading, isError } = useQuery({
-    queryKey: ["public-share", token],
-    queryFn: () => getPublicShare(token),
-    enabled: Boolean(token),
-    retry: false,
-  });
+  // Load directly rather than through the shared query cache: session
+  // bootstrap clears that cache when identity resolves, which can drop a
+  // just-failed public-share query and strand the page in loading. This also
+  // owns its abort so unmount/token changes never update state late.
+  useEffect(() => {
+    if (!token) return;
+    const controller = new AbortController();
+    let active = true;
+    getPublicShare(token, controller.signal)
+      .then((share) => {
+        if (!active || controller.signal.aborted) return;
+        setLoaded({ token, status: "ready", data: share });
+      })
+      .catch((err: unknown) => {
+        if (!active || controller.signal.aborted) return;
+        if (err instanceof Error && err.name === "AbortError") return;
+        setLoaded({
+          token,
+          status: "error",
+          notFound: err instanceof ApiError && err.status === 404,
+        });
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [token]);
+
+  const current = token && loaded?.token === token ? loaded : null;
+  const data = current?.status === "ready" ? current.data : null;
+  const isError = !token || current?.status === "error";
+  const notFound = !token || (current?.status === "error" && current.notFound);
+  const isLoading = Boolean(token) && !current;
 
   return (
     <div className="min-h-screen bg-zinc-50 dark:bg-zinc-950">
@@ -34,10 +67,12 @@ export default function PublicSharePage() {
         {isError && (
           <div className="mx-auto max-w-3xl rounded-xl border border-zinc-200 bg-white p-6 text-center dark:border-zinc-800 dark:bg-zinc-900">
             <p className="text-sm font-medium" data-testid="public-share-error">
-              This share link is no longer available.
+              {notFound ? "This share link is no longer available." : "Could not load this shared conversation."}
             </p>
             <p className="mt-1 text-xs text-zinc-500">
-              It may have been disabled, regenerated, or expired.
+              {notFound
+                ? "It may have been disabled, regenerated, or expired."
+                : "Check your connection and try again."}
             </p>
           </div>
         )}

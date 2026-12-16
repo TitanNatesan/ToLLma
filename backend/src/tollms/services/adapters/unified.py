@@ -34,6 +34,10 @@ class UnifiedRequest:
     raw: dict[str, Any] = field(default_factory=dict)
     # Response shape to emit for streaming (openai | anthropic | responses).
     response_format: str = "openai"
+    # Additive runtime envelope hints (provider family metadata/caching plan).
+    provider_type: str | None = None
+    model_metadata: dict[str, Any] = field(default_factory=dict)
+    prompt_cache: dict[str, Any] | None = None
 
     def as_chat_messages(self) -> list[ChatMessage]:
         """System prompt first (adapters split it back out where needed)."""

@@ -13,9 +13,12 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator
+from urllib.parse import urljoin
 
 import httpx
 
+from tollms.core.egress import UnsafeEgressError, assert_safe_url
+from tollms.core.exceptions import ProviderError, ProviderHTTPError, ProviderTimeoutError
 from tollms.services.adapters.caching import openai_params
 from tollms.services.adapters.base import (
     THINK_CLOSE,
@@ -24,6 +27,7 @@ from tollms.services.adapters.base import (
     ChatMessage,
     DiscoveredModel,
     StreamChunk,
+    provider_http_error,
     reasoning_effort,
     sse_data_lines,
     usage_extras,
@@ -41,6 +45,31 @@ def _scrub_log(value: str) -> str:
     from tollms.core.sanitize import sanitize_validation_message
 
     return sanitize_validation_message(value) or ""
+
+
+def _provider_code(detail: str) -> str | None:
+    try:
+        data = json.loads(detail)
+    except (ValueError, TypeError):
+        return None
+    error = data.get("error") if isinstance(data, dict) else None
+    if isinstance(error, dict):
+        code = error.get("code") or error.get("type")
+        return str(code)[:120] if code else None
+    return None
+
+
+def _http_error(status: int, detail: str) -> ProviderHTTPError:
+    return provider_http_error(status, detail[:500], provider_code=_provider_code(detail))
+
+
+def _transport_error(exc: BaseException, context: str) -> ProviderError:
+    if isinstance(exc, ProviderHTTPError):
+        return exc
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        return ProviderTimeoutError(_scrub_log(f"{context} timed out") or f"{context} timed out")
+    detail = _scrub_log(str(exc)) or type(exc).__name__
+    return ProviderError(f"{context} failed: {detail}")
 
 
 def _normalize_chat_tools(tools: list[dict] | None) -> list[dict]:
@@ -280,7 +309,8 @@ class OpenAIBaseAdapter(BaseProviderAdapter):
             return True, "credentials valid", ms, r.json().get("data", [])
         except Exception as e:
             logger.exception("openai models request failed")
-            return False, f"validation request failed: {e}", (time.monotonic() - start) * 1000, []
+            detail = _scrub_log(str(e)) or type(e).__name__
+            return False, f"validation request failed: {detail}", (time.monotonic() - start) * 1000, []
 
     async def validate_credentials(self) -> tuple[bool, str, float]:
         valid, message, ms, _ = await self._get_models()
@@ -341,8 +371,19 @@ class OpenAIChatAdapter(OpenAIBaseAdapter):
         return message
 
     async def chat_stream(
-        self, messages: list[ChatMessage], tools: list[dict] | None = None, tool_choice: dict | str | None = None
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict] | None = None,
+        tool_choice: dict | str | None = None,
+        *,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        stop: list[str] | None = None,
     ) -> AsyncIterator[StreamChunk]:
+        max_tokens, temperature, top_p, stop = self.sampling_params(
+            max_tokens, temperature, top_p, stop
+        )
         body = {
             "model": self.model_id,
             "messages": [self._message(m) for m in messages],
@@ -353,6 +394,14 @@ class OpenAIChatAdapter(OpenAIBaseAdapter):
             body["tools"] = _normalize_chat_tools(tools)
         if tool_choice is not None:
             body["tool_choice"] = _normalize_chat_tool_choice(tool_choice)
+        if max_tokens is not None:
+            body["max_tokens"] = max_tokens
+        if temperature is not None:
+            body["temperature"] = temperature
+        if top_p is not None:
+            body["top_p"] = top_p
+        if stop:
+            body["stop"] = stop
         body.update(openai_params(self.prompt_cache))
         effort = reasoning_effort(self.reasoning_level)
         if effort:
@@ -366,7 +415,7 @@ class OpenAIChatAdapter(OpenAIBaseAdapter):
                 if resp.status_code >= 400:
                     detail = (await resp.aread()).decode()[:500]
                     logger.warning("openai chat error %s: %s", resp.status_code, _scrub_log(detail))
-                    raise RuntimeError(f"provider error {resp.status_code}: {detail}")
+                    raise _http_error(resp.status_code, detail)
                 async for line in resp.aiter_lines():
                     for payload in sse_data_lines(line):
                         try:
@@ -401,11 +450,11 @@ class OpenAIChatAdapter(OpenAIBaseAdapter):
                             )
                 if in_reasoning:
                     yield StreamChunk(delta=THINK_CLOSE)
-        except RuntimeError:
+        except ProviderHTTPError:
             raise
         except Exception as e:
-            logger.exception("openai chat stream failed")
-            raise RuntimeError(f"streaming failed: {e}") from e
+            logger.warning("openai chat stream failed: %s", _scrub_log(str(e)))
+            raise _transport_error(e, "streaming") from e
 
 
 class OpenAIResponsesAdapter(OpenAIChatAdapter):
@@ -455,8 +504,19 @@ class OpenAIResponsesAdapter(OpenAIChatAdapter):
         return items
 
     async def chat_stream(
-        self, messages: list[ChatMessage], tools: list[dict] | None = None, tool_choice: dict | str | None = None
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict] | None = None,
+        tool_choice: dict | str | None = None,
+        *,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        stop: list[str] | None = None,
     ) -> AsyncIterator[StreamChunk]:
+        max_tokens, temperature, top_p, stop = self.sampling_params(
+            max_tokens, temperature, top_p, stop
+        )
         body = {
             "model": self.model_id,
             "input": self._input_items(messages),
@@ -466,6 +526,14 @@ class OpenAIResponsesAdapter(OpenAIChatAdapter):
             body["tools"] = _normalize_responses_tools(tools)
         if tool_choice is not None:
             body["tool_choice"] = _normalize_responses_tool_choice(tool_choice)
+        if max_tokens is not None:
+            body["max_output_tokens"] = max_tokens
+        if temperature is not None:
+            body["temperature"] = temperature
+        if top_p is not None:
+            body["top_p"] = top_p
+        if stop:
+            body["stop"] = stop
         body.update(openai_params(self.prompt_cache))
         effort = reasoning_effort(self.reasoning_level)
         if effort:
@@ -481,7 +549,7 @@ class OpenAIResponsesAdapter(OpenAIChatAdapter):
                 if resp.status_code >= 400:
                     detail = (await resp.aread()).decode()[:500]
                     logger.warning("openai responses error %s: %s", resp.status_code, _scrub_log(detail))
-                    raise RuntimeError(f"provider error {resp.status_code}: {detail}")
+                    raise _http_error(resp.status_code, detail)
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -548,11 +616,11 @@ class OpenAIResponsesAdapter(OpenAIChatAdapter):
                         )
                 if in_reasoning:
                     yield StreamChunk(delta=THINK_CLOSE)
-        except RuntimeError:
+        except ProviderHTTPError:
             raise
         except Exception as e:
-            logger.exception("openai responses stream failed")
-            raise RuntimeError(f"streaming failed: {e}") from e
+            logger.warning("openai responses stream failed: %s", _scrub_log(str(e)))
+            raise _transport_error(e, "streaming") from e
 
 
 class OpenAIEmbeddingsAdapter(OpenAIBaseAdapter):
@@ -572,7 +640,7 @@ class OpenAIEmbeddingsAdapter(OpenAIBaseAdapter):
         if r.status_code >= 400:
             detail = r.text[:500]
             logger.warning("openai embeddings error %s: %s", r.status_code, _scrub_log(detail))
-            raise RuntimeError(f"provider error {r.status_code}: {detail}")
+            raise _http_error(r.status_code, detail)
         data = r.json().get("data") or []
         return [item["embedding"] for item in data if isinstance(item, dict) and item.get("embedding")]
 
@@ -584,23 +652,48 @@ class OpenAIImagesAdapter(OpenAIBaseAdapter):
     supports_vision = False
     supports_audio = False
 
+    async def _download_image_url(self, client: httpx.AsyncClient, url: str) -> bytes:
+        """Fetch a provider-returned image URL with SSRF + redirect containment.
+
+        Provider responses are untrusted input: validate scheme/host/DNS
+        before every hop, follow redirects manually (max 3, each re-validated),
+        and never attach provider Authorization headers to the image host.
+        """
+        current = str(url)
+        for _ in range(4):
+            try:
+                assert_safe_url(current)
+            except UnsafeEgressError as exc:
+                raise ProviderError("image download destination is not allowed") from exc
+            fetched = await client.get(current, follow_redirects=False)
+            if fetched.status_code in (301, 302, 303, 307, 308):
+                location = fetched.headers.get("location")
+                if not location:
+                    raise ProviderError("image download redirect has no location")
+                current = urljoin(current, location)
+                continue
+            if fetched.status_code < 200 or fetched.status_code >= 300:
+                raise _http_error(
+                    fetched.status_code,
+                    f"image download failed ({fetched.status_code})",
+                )
+            return fetched.content
+        raise ProviderError("image download too many redirects")
+
     async def _first_image_bytes(self, client: httpx.AsyncClient, payload: dict) -> bytes:
         """First image from a generations/edits payload (b64 inline or URL)."""
         usage = payload.get("usage")
         self.last_media_usage = usage if isinstance(usage, dict) else None
         items = payload.get("data") or []
         if not items:
-            raise RuntimeError("provider returned no image data")
+            raise ProviderError("provider returned no image data")
         item = items[0]
         if item.get("b64_json"):
             return base64.b64decode(item["b64_json"])
         url = item.get("url")
         if not url:
-            raise RuntimeError("provider returned neither b64_json nor url")
-        fetched = await client.get(validated_join(url))
-        if fetched.status_code >= 400:
-            raise RuntimeError(f"image download failed ({fetched.status_code})")
-        return fetched.content
+            raise ProviderError("provider returned neither b64_json nor url")
+        return await self._download_image_url(client, str(url))
 
     async def generate_image(
         self,
@@ -633,7 +726,7 @@ class OpenAIImagesAdapter(OpenAIBaseAdapter):
             if r.status_code >= 400:
                 detail = r.text[:500]
                 logger.warning("openai images error %s: %s", r.status_code, _scrub_log(detail))
-                raise RuntimeError(f"provider error {r.status_code}: {detail}")
+                raise _http_error(r.status_code, detail)
             return await self._first_image_bytes(client, r.json())
 
     async def _edit_image(self, prompt: str, *, size: str | None, image: bytes) -> bytes:
@@ -652,7 +745,7 @@ class OpenAIImagesAdapter(OpenAIBaseAdapter):
             if r.status_code >= 400:
                 detail = r.text[:500]
                 logger.warning("openai image edits error %s: %s", r.status_code, _scrub_log(detail))
-                raise RuntimeError(f"provider error {r.status_code}: {detail}")
+                raise _http_error(r.status_code, detail)
             return await self._first_image_bytes(client, r.json())
 
 
@@ -673,7 +766,7 @@ class OpenAIAudioTranscriptionsAdapter(OpenAIBaseAdapter):
         if r.status_code >= 400:
             detail = r.text[:500]
             logger.warning("openai transcription error %s: %s", r.status_code, _scrub_log(detail))
-            raise RuntimeError(f"provider error {r.status_code}: {detail}")
+            raise _http_error(r.status_code, detail)
         return str(r.json().get("text") or "")
 
 
@@ -698,7 +791,7 @@ class OpenAIAudioSpeechAdapter(OpenAIBaseAdapter):
         if r.status_code >= 400:
             detail = r.text[:500]
             logger.warning("openai speech error %s: %s", r.status_code, _scrub_log(detail))
-            raise RuntimeError(f"provider error {r.status_code}: {detail}")
+            raise _http_error(r.status_code, detail)
         return r.content
 
 
@@ -752,38 +845,39 @@ class OpenAIVideoAdapter(OpenAIBaseAdapter):
             if created.status_code >= 400:
                 detail = created.text[:500]
                 logger.warning("openai video create error %s: %s", created.status_code, _scrub_log(detail))
-                raise RuntimeError(f"provider error {created.status_code}: {detail}")
+                raise _http_error(created.status_code, detail)
             job = created.json()
             video_id = job.get("id")
             if not video_id:
-                raise RuntimeError("provider returned no video id")
+                raise ProviderError("provider returned no video id")
 
             start = time.monotonic()
             status = job.get("status", "queued")
             while status in ("queued", "in_progress", "processing"):
                 if time.monotonic() - start > deadline:
-                    raise RuntimeError(f"video {video_id} not ready after {int(deadline)}s (status={status})")
+                    raise ProviderTimeoutError(f"video {video_id} not ready after {int(deadline)}s (status={status})")
                 await asyncio.sleep(poll_interval)
                 poll = await _with_transport_retries(
                     lambda: client.get(validated_join(self._base_url(), f"/videos/{video_id}"), headers=self._headers())
                 )
                 if poll.status_code >= 400:
                     detail = poll.text[:300]
-                    raise RuntimeError(f"video poll failed ({poll.status_code}): {detail}")
+                    raise _http_error(poll.status_code, detail)
                 payload = poll.json()
                 status = payload.get("status", status)
                 if status == "failed":
-                    raise RuntimeError(f"video {video_id} failed: {payload.get('error') or 'provider reported failure'}")
+                    err = _scrub_log(str(payload.get("error") or "provider reported failure"))
+                    raise ProviderError(f"video {video_id} failed: {err}")
                 logger.info("openai video %s status=%s (%.0fs)", video_id, status, time.monotonic() - start)
             if status != "completed":
-                raise RuntimeError(f"video {video_id} ended in status={status}")
+                raise ProviderError(f"video {video_id} ended in status={status}")
 
             content = await _with_transport_retries(
                 lambda: client.get(validated_join(self._base_url(), f"/videos/{video_id}/content"), headers=self._headers())
             )
         if content.status_code >= 400:
             detail = content.text[:300]
-            raise RuntimeError(f"video download failed ({content.status_code}): {detail}")
+            raise _http_error(content.status_code, detail)
         return content.content
 
 

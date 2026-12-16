@@ -11,13 +11,12 @@ and keeps the import direction acyclic). Same-package ONLY.
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
 from sqlalchemy.orm import Session
 
-from tollms.core.exceptions import ErrorCode, ServiceUnavailableError
-from tollms.models.api_key import ApiRequestLog
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
 from tollms.services.api_keys.keys import KeyContext
@@ -28,7 +27,6 @@ from tollms.services.cost_estimator import (
     estimate_video_cost,
     media_rate_card,
 )
-from tollms.services.gateway.api_logs import ApiLogEntry
 from tollms.services.gateway.costing import CostBreakdown, UsageTokens
 from tollms.services.adapters.unified import UnifiedRequest
 from tollms.services.observability.events import incr_counter
@@ -46,45 +44,8 @@ ClientMeta = Any
 def _media_rate_card_for(db: Session, provider: Provider, model: AIModel):
     import tollms.api.public_gateway._shared as _sh
 
-    # SEAM: workspace model-entry (GET /internal/v1/model-entry).
+    # SEAM: workspace model-entry (POST /internal/v1/model-entry).
     return media_rate_card(model, _sh.find_for_model(db, provider.provider_type.value, model.model_id))
-
-
-def _record_usage(
-    ctx: KeyContext,
-    provider: Provider,
-    model: AIModel,
-    *,
-    tokens: int,
-    cost: Decimal,
-    request_id: str | None = None,
-    org_cap: Decimal | None = None,
-) -> None:
-    try:
-        import tollms.api.public_gateway._shared as _sh
-
-        # SEAM: route through _shared so the long-standing
-        # _shared.record_usage mock point keeps working.
-        _sh.record_usage(
-            ctx,
-            tokens=tokens,
-            cost=cost,
-            provider_id=provider.id,
-            model_id=model.id,
-            request_id=request_id,
-            org_max_spend_usd=org_cap,
-        )
-    except Exception:
-        logger.warning("public gateway: record_usage failed", exc_info=True)
-
-
-def _release_reservation(prepared: _Prepared) -> None:
-    """Refund the pre-flight reservation when a call ends with no billable usage."""
-    _record_usage(
-        prepared.ctx, prepared.provider, prepared.model,
-        tokens=0, cost=Decimal(0), request_id=prepared.meta.request_id,
-        org_cap=prepared.org_cap,
-    )
 
 
 async def _promptlog_capture(db: Session, prepared: _Prepared, *,
@@ -108,7 +69,7 @@ async def _promptlog_capture(db: Session, prepared: _Prepared, *,
         # SEAM: workspace prompt-log-append (POST /internal/v1/prompt-log-append,
         # adopt on (request_id, generation_id)); same-process runs the seam
         # in-process (committed by the seam, fail-open); the verbatim
-        # queue.enqueue_post engine stays as the fallback.
+        # synchronous capture is the only path (no in-memory queue).
 
         ctx = prepared.ctx
         unified = prepared.unified
@@ -170,81 +131,53 @@ def _log_request(
     is_streaming: bool = False,
     usage_estimated: bool = False,
     require_persisted: bool = False,
+    provider_id=None,
+    model_id=None,
+    projection: str | None = "api_request_logs",
 ) -> None:
-    """Billing ledger write. Success rows bill: pass require_persisted=True
-    so a missing row fails closed (503) instead of succeeding with only a
-    warning. Failure/cancel records stay best-effort (never mask the error
-    they annotate) — callers leave the flag off. Raises ServiceUnavailableError
-    (DATABASE_ERROR, retryable) on ledger failure.
-    """
-    import tollms.api.public_gateway._shared as _sh
+    """Compatibility audit writer delegating to canonical accounting finalize.
 
-    entry = ApiLogEntry(
+    Failures propagate (the canonical transaction is the ledger authority; no
+    success may be reported without a committed ledger row). ``require_persisted``
+    is retained for signature compatibility — finalize is always persisted.
+    """
+    from tollms.services import accounting
+
+    del require_persisted
+    source = (
+        "public_media"
+        if unified.endpoint in ("images", "image_edits", "videos")
+        else "public"
+    )
+    accounting.finalize(
+        db,
         request_id=meta.request_id,
-        api_key_id=ctx.key_id,
-        user_id=ctx.user_id,
-        # Server-derived attribution: the resolving key's org (None = personal).
-        org_id=getattr(ctx, "org_id", None),
-        provider=provider_label,
-        model=model_label,
-        endpoint=unified.endpoint,
+        source=source,
         status=status,
-        error_code=error_code,
-        latency_ms=latency_ms,
-        cost=cost,
-        input_tokens=tokens.prompt if tokens else None,
-        output_tokens=tokens.completion if tokens else None,
-        cache_read_tokens=tokens.cache_read if tokens else None,
-        cache_write_tokens=tokens.cache_write if tokens else None,
-        reasoning_tokens=tokens.reasoning if tokens else None,
+        user_id=ctx.user_id,
+        organization_id=getattr(ctx, "org_id", None),
+        api_key_id=ctx.key_id,
+        provider_id=provider_id,
+        model_id=model_id,
+        endpoint=unified.endpoint,
+        provider_label=provider_label,
+        model_label=model_label,
+        prompt_tokens=tokens.prompt if tokens is not None else None,
+        completion_tokens=tokens.completion if tokens is not None else None,
+        cache_read_tokens=tokens.cache_read if tokens is not None else None,
+        cache_write_tokens=tokens.cache_write if tokens is not None else None,
+        reasoning_tokens=tokens.reasoning if tokens is not None else None,
         total_tokens=total_tokens,
+        total_cost=cost,
+        usage_estimated=bool(usage_estimated),
+        latency_ms=latency_ms,
+        request_completed_at=datetime.now(timezone.utc),
+        error_code=error_code,
+        is_streaming=is_streaming,
         ip_address=meta.ip_address,
         user_agent=meta.user_agent,
-        is_streaming=is_streaming,
-        usage_estimated=usage_estimated,
+        projection=projection,
     )
-    if require_persisted:
-        # Fail-closed: log_request swallows internally, so confirm the row
-        # before reporting success. Missing row (or unreadable ledger) ->
-        # 503; the caller's except path refunds the still-held Valkey
-        # reservation (0/0, reservation intact — ledger runs before Valkey
-        # reconcile on success paths) and fails the idempotency claim.
-        try:
-            # SEAM: platform api_request_logs (POST /internal/v1/ledger-append,
-            # target=api_request_logs) via _shared.log_request; same-process
-            # runs the ledger seam in-process (adopt-on-request_id + outbox),
-            # keeping the savepoint-isolated commit-inside semantics verbatim.
-            _sh.log_request(db, entry)
-            if db is None:
-                # Tests-only db=None callers (mocked log_request): keep the
-                # recorded write above, skip the verify read — no Session
-                # to read back from. Production Session path below unchanged.
-                return
-            row = (
-                db.query(ApiRequestLog.id)
-                .filter(ApiRequestLog.request_id == entry.request_id)
-                .first()
-            )
-            if row is None:
-                raise ServiceUnavailableError(
-                    "billing ledger unavailable", code=ErrorCode.DATABASE_ERROR,
-                )
-        except ServiceUnavailableError:
-            raise
-        except Exception as exc:
-            raise ServiceUnavailableError(
-                "billing ledger unavailable", code=ErrorCode.DATABASE_ERROR,
-            ) from exc
-    else:
-        try:
-            # SEAM: platform api_request_logs (POST /internal/v1/ledger-append,
-            # target=api_request_logs) via _shared.log_request; same-process
-            # runs the ledger seam in-process (adopt-on-request_id + outbox),
-            # keeping the savepoint-isolated commit-inside semantics verbatim.
-            _sh.log_request(db, entry)
-        except Exception:
-            logger.warning("public gateway: log_request failed", exc_info=True)
-    # Metrics-only request counter per plane + status (fail-open; the DB row above is the record).
     incr_counter("gateway.request", {"plane": "public", "status": status})
 
 
@@ -292,7 +225,7 @@ def _media_cost(
             price_per_second=card.video_per_second,
         )
         return estimate.estimated_cost, True
-    usage = getattr(prepared.adapter, "last_media_usage", None)
+    usage = getattr(prepared, "media_usage", None) or getattr(prepared.adapter, "last_media_usage", None)
     count = max(1, len(payloads))
     if isinstance(usage, dict) and usage.get("output_tokens"):
         details = usage.get("input_tokens_details") or {}

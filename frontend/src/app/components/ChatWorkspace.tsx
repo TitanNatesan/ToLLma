@@ -923,6 +923,13 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
   //   by client key (refresh lost the response, not the generation).
   const recoveredFor = useRef<string | null>(null);
   const pendingChecked = useRef(false);
+  // One-shot reconciliation for a conversation whose fetched snapshot may
+  // predate generation completion (see the race note below).
+  const [idleProbe, setIdleProbe] = useState<{
+    conversationId: string;
+    terminal: boolean;
+  } | null>(null);
+  const reconciledFor = useRef<string | null>(null);
   useEffect(() => {
     if (useChatStore.getState().streaming) return;
     // Draft route with a known pending conversation (send raced the reload):
@@ -958,16 +965,31 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
       abortRef.current = ctrl;
       void (async () => {
         let active = null;
+        let probeFailed = false;
         try {
           active = await getActiveGeneration(activeId);
         } catch {
           // Best-effort recovery probe; a miss means nothing running — stay
           // on cached truth.
+          probeFailed = true;
           active = null;
         }
         if (cancelled) return;
+        // A live send started while the probe was in flight: never attach a
+        // second recovery subscriber or reconcile over its stream.
+        if (useChatStore.getState().streaming) {
+          recoveredFor.current = null;
+          return;
+        }
         if (!active || (active.status !== "running" && active.status !== "queued")) {
           recoveredFor.current = null;
+          if (!probeFailed) {
+            // Race: the initial conversation fetch can capture a partial
+            // running row, then the generation finishes before this probe
+            // returns null/terminal. Flag one reconciliation so the effect
+            // below refreshes that snapshot instead of leaving partial UI.
+            setIdleProbe({ conversationId: activeId, terminal: active !== null });
+          }
           return;
         }
         try {
@@ -1042,6 +1064,37 @@ export function ChatWorkspace({ conversationId }: { conversationId: string | nul
       // truth in place (the error panel/retry covers a real outage).
     });
   }, [activeId, attachToGeneration, refreshAll, setConversation, router]);
+
+  // Reset the one-shot reconciliation claim when the route conversation changes.
+  useEffect(() => {
+    reconciledFor.current = null;
+  }, [activeId]);
+
+  useEffect(() => {
+    if (!activeId || !idleProbe || idleProbe.conversationId !== activeId) return;
+    if (streaming) return;
+    if (convLoading || !conversation) return;
+    if (reconciledFor.current === activeId) return;
+    // Only the stale-mid-generation shape needs a second read: the fetched
+    // snapshot still carries a queued/running row, or the probe itself saw a
+    // terminal generation. Idle/empty/draft loads stay on their first read.
+    const snapshotMayBeMidGeneration = conversation.messages.some(
+      (m) => m.status === "queued" || m.status === "running",
+    );
+    if (!snapshotMayBeMidGeneration && !idleProbe.terminal) return;
+    reconciledFor.current = activeId;
+    // The probe proved there is no live generation to reattach, so reconcile
+    // the partial snapshot once with authoritative state. Invalidate the
+    // path/tree/usage reads too because they can hold the same partial copy.
+    // The ref guard above bounds this to one refetch per conversation, even
+    // if the refreshed data still renders a transition state.
+    void refetchConversation().catch(() => {
+      // The conversation query owns error state/retry; never loop refetches.
+    });
+    void qc.invalidateQueries({ queryKey: ["conversation-path", activeId] });
+    void qc.invalidateQueries({ queryKey: ["conversation-tree", activeId] });
+    void qc.invalidateQueries({ queryKey: ["usage", activeId] });
+  }, [activeId, idleProbe, streaming, convLoading, conversation, refetchConversation, qc]);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [highlightId, setHighlightId] = useState<string | null>(null);

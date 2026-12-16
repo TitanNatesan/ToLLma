@@ -262,6 +262,7 @@ class AgentRun(TimestampedModel):
         Index("ix_agent_runs_version_created", "agent_version_id", "created_at"),
         Index("ix_agent_runs_conversation", "conversation_id"),
         Index("ix_agent_runs_status_created", "status", "created_at"),
+        Index("ix_agent_runs_status_heartbeat", "status", "heartbeat_at"),
         Index("ix_agent_runs_org_created", "owner_org_id", "created_at"),
         Index("ix_agent_runs_user_created", "owner_user_id", "created_at"),
         Index("ix_agent_runs_key_created", "api_key_id", "created_at"),
@@ -300,6 +301,14 @@ class AgentRun(TimestampedModel):
     trace_id: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(Text, default="queued", nullable=False)
     idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
+    # Input is encrypted at rest and scrubbed on terminal transition; never
+    # logged or exposed by any read surface (zero-retention safe).
+    input_cipher: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     total_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     total_cost_usd: Mapped[float] = mapped_column(
         Numeric(12, 6), default=0, nullable=False)

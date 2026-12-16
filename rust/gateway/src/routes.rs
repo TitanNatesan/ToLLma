@@ -1,5 +1,6 @@
-//! Unified ingress: authenticate → resolve → policy → reserve → provider-runtime invoke
-//! → finalize costing → ledger-append → settle/refund.
+//! Unified ingress: authenticate → resolve → policy → canonical accounting reserve
+//! → operational rate limits → credential mint → guardrail → provider-runtime invoke
+//! → canonical accounting finalize/refund.
 //!
 //! Routes:
 //! - `GET /health`, `GET /health/cache` (Valkey ping; degraded is still 200)
@@ -19,16 +20,19 @@
 use crate::{
     breaker::Breakers,
     config::Settings,
-    costing::{calculate, PriceSet},
+    costing::{calculate, CostBreakdown, PriceSet, UsageTokens},
     error::{AppError, ErrorCode, WireError},
     guardrails::{self, GuardrailCall, GuardrailEval, PolicyView},
     idempotency,
     limits::{self, LimitsDecision},
     providers::{
-        CatalogModel, KeyContext, LedgerSink, LedgerTarget, ModelCatalog, ModelEntryScope,
-        PromptLogSink, SpendProvider,
+        Accounting, AccountingFinalizeRequest, AccountingRefundRequest, AccountingReserveRequest,
+        AccountingSnapshotRequest, CatalogModel, KeyContext, ModelCatalog, ModelEntryScope,
+        PromptLogSink,
     },
-    request_context::{request_context_middleware, ContextConfig, RequestContext},
+    request_context::{
+        normalize_request_id, request_context_middleware, ContextConfig, RequestContext,
+    },
     sse::{self, format_of, StreamFormat, StreamFormatter},
     store::Cache,
     translate::{from_anthropic_messages, from_openai_chat, from_responses, TranslatedRequest},
@@ -71,28 +75,24 @@ pub trait PolicySource: Clone + Send + Sync + 'static {
 #[async_trait]
 pub trait ProviderPorts:
     crate::providers::KeyContextProvider
-    + SpendProvider
+    + Accounting
     + ModelCatalog
-    + LedgerSink
     + StreamUpstream
     + PolicySource
     + crate::guardrails::RemoteEvaluator
     + crate::providers::CredentialBroker
-    + crate::providers::PoolChecker
     + PromptLogSink
 {
 }
 #[async_trait]
 impl<T> ProviderPorts for T where
     T: crate::providers::KeyContextProvider
-        + SpendProvider
+        + Accounting
         + ModelCatalog
-        + LedgerSink
         + StreamUpstream
         + PolicySource
         + crate::guardrails::RemoteEvaluator
         + crate::providers::CredentialBroker
-        + crate::providers::PoolChecker
         + PromptLogSink
 {
 }
@@ -128,49 +128,53 @@ impl<S: Send + Sync> FromRequestParts<S> for PeerIp {
     }
 }
 
-/// `TRUSTED_PROXIES` (`core/config.py:123-126`): extra trusted direct peers
-/// (IPs or CIDRs, comma-separated) beyond the loopback/private default. Read
-/// live — never snapshotted — so deploys rotate it without a rebuild and the
-/// edge never carries a stale trust list.
+/// `TRUSTED_PROXIES` env var: explicit comma-separated allowlist of direct
+/// proxy peer IPs/CIDRs whose forwarding headers may be honored. Read live —
+/// never snapshotted — so deploys rotate it without a rebuild and the edge
+/// never carries a stale trust list. Unset means NO peer is trusted,
+/// including loopback/private bridge peers (Compose-published private peers
+/// must not be able to spoof X-Forwarded-For).
 fn trusted_proxies_raw() -> String {
     std::env::var("TRUSTED_PROXIES").unwrap_or_default()
 }
 
-/// `_peer_trusted` (`core/sessions.py:124-141`): true when X-Forwarded-For may
-/// be honored from this direct peer. Loopback and private peers (RFC 1918
-/// incl. the docker bridge; v6 unique-local) are trusted by default — the
-/// gateway normally sits behind such a hop. Anything else must be listed in
-/// `TRUSTED_PROXIES`; an unparsable rule never matches (same as
-/// [`match_network`]). Unparsable peers never trust XFF.
+/// True only when the direct peer is explicitly listed in `TRUSTED_PROXIES`
+/// (exact IP or CIDR, comma-separated). There is deliberately NO implicit
+/// loopback/private trust: a private Docker bridge peer can be reached by a
+/// spoofing client. An unparsable rule never matches (same as
+/// [`match_network`]).
 fn peer_trusted(peer: &IpAddr, trusted_proxies: &str) -> bool {
-    let local = match peer {
-        IpAddr::V4(v) => v.is_loopback() || v.is_private(),
-        IpAddr::V6(v) => v.is_loopback() || v.is_unique_local(),
-    };
-    if local {
-        return true;
-    }
     trusted_proxies
         .split(',')
         .any(|rule| !rule.trim().is_empty() && match_network(peer, rule))
 }
 
-/// `gateway_client_ip` (`core/sessions.py:144-162`): policy-grade client IP —
-/// XFF only behind a trusted direct peer, else the peer itself. Never trust
-/// X-Forwarded-For blindly: any client can forge it. No peer (oneshot-style
-/// tests, proxy misconfig) never elects XFF — returns `None` so key IP rules
-/// fail closed exactly like the Python empty-string path.
+/// Policy-grade client IP: forwarding headers (`X-Forwarded-For` leftmost,
+/// else `X-Real-IP`) are honored ONLY when the direct socket peer is
+/// explicitly in `TRUSTED_PROXIES`; otherwise they are ignored and the
+/// socket peer itself is used. No peer (oneshot-style tests, proxy misconfig)
+/// never elects a forwarding header — returns `None` so key IP rules fail
+/// closed exactly like the Python empty-string path.
 fn client_ip(headers: &HeaderMap, peer: Option<IpAddr>, trusted_proxies: &str) -> Option<String> {
-    let first_xff = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let (Some(xff), Some(peer)) = (first_xff, peer) {
+    if let Some(peer) = peer {
         if peer_trusted(&peer, trusted_proxies) {
-            // Code-point clip like Python's `[:64]`.
-            return Some(xff.chars().take(64).collect());
+            let forwarded = headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    headers
+                        .get("x-real-ip")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            if let Some(value) = forwarded {
+                // Code-point clip like Python's `[:64]`.
+                return Some(value.chars().take(64).collect());
+            }
         }
     }
     peer.map(|p| p.to_string().chars().take(64).collect())
@@ -273,10 +277,10 @@ fn probe_client() -> reqwest::Client {
 async fn reachability(client: &reqwest::Client, url: &str) -> (&'static str, Option<String>) {
     match client.get(url).send().await {
         Ok(r) => ("reachable", Some(r.status().as_u16().to_string())),
-        Err(e) => (
-            "unreachable",
-            Some(e.to_string().chars().take(120).collect()),
-        ),
+        // Never echo transport error text: it can carry internal hostnames or
+        // URLs. The status field already distinguishes unreachable; detail
+        // stays null for failures (useful HTTP codes remain for reachable).
+        Err(_) => ("unreachable", None),
     }
 }
 
@@ -345,8 +349,8 @@ struct Prepared {
     bearer_key_id: String,
     /// Canonical provider row UUID (catalog `provider_id`): the only value
     /// UUID-typed consumers (allow-list, limits scope, guardrail metadata,
-    /// credential mint) may see. Retained so retries can mint a fresh ref
-    /// per attempt — a redeemed single-use ref can never be reused.
+    /// credential mint, breaker key) may see. The credential ref is minted
+    /// once per logical invoke; provider-runtime owns provider retries.
     provider_id: String,
     /// Canonical model row UUID (catalog `model_row_id`): allow-list and
     /// model-scoped limit overrides key on it and guardrail `model_id`
@@ -359,21 +363,191 @@ struct Prepared {
     /// request hint).
     entry_model_id: String,
     entry_provider_label: String,
+    /// Canonical provider family used for the breaker timeout table
+    /// (`breaker::provider_timeout`): resolved from the catalog entry's
+    /// provider_type, else the identifier prefix, else the OpenAI fallback.
+    provider_family: &'static str,
     entry_prices: PriceSet,
     /// Cost-version pin (`models.dev:<ts>` / `registered-model`): prompt-log
     /// `pricing_version` when priced (`accounting.py:147`).
     pricing_pin: Option<String>,
     priced: bool,
-    org_cap: Option<Decimal>,
+    /// Canonical accounting attribution snapshot (reserve/finalize/refund).
+    acct: AccountingMeta,
+    /// Durable hold id returned by canonical reserve.
+    hold_id: String,
     invoke: InvokeRequest,
     /// System + message text (estimate fallback + guardrail pre corpus).
     history_text: String,
     /// Ingress plane (`external` | `internal`): guardrail `source` metadata
-    /// (`_shared.py:639,707` parity). Set by `run_chat` after `enforce`.
+    /// (`_shared.py:639,707` parity).
     source: String,
     /// `X-Tollma-Session-Key` from ingress: prompt-log `session_key`
     /// (`accounting.py:134`).
     session_key: Option<String>,
+}
+
+fn non_blank(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Canonical accounting attribution shared by reserve, finalize, and refund.
+/// Built once after catalog resolution so every lifecycle call carries the
+/// same ids/labels/fingerprint (and server-side request_id dedupe works).
+#[derive(Debug, Clone)]
+struct AccountingMeta {
+    request_id: String,
+    source: String,
+    request_fingerprint: String,
+    user_id: Option<String>,
+    organization_id: Option<String>,
+    api_key_id: Option<String>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    endpoint: String,
+    provider_label: String,
+    model_label: String,
+    priced: bool,
+    pricing_version: Option<String>,
+    request_started_at: chrono::DateTime<chrono::Utc>,
+    ip_address: Option<String>,
+    user_agent: Option<String>,
+}
+
+impl AccountingMeta {
+    fn reserve_request(
+        &self,
+        estimated_tokens: i64,
+        estimated_cost_usd: Decimal,
+    ) -> AccountingReserveRequest {
+        AccountingReserveRequest {
+            request_id: self.request_id.clone(),
+            source: self.source.clone(),
+            request_fingerprint: Some(self.request_fingerprint.clone()),
+            user_id: self.user_id.clone(),
+            organization_id: self.organization_id.clone(),
+            api_key_id: self.api_key_id.clone(),
+            provider_id: self.provider_id.clone(),
+            model_id: self.model_id.clone(),
+            conversation_id: None,
+            message_id: None,
+            agent_run_id: None,
+            endpoint: non_blank(&self.endpoint),
+            estimated_tokens: estimated_tokens.max(0),
+            estimated_cost_usd: Some(estimated_cost_usd.max(Decimal::ZERO)),
+            estimated_micros: None,
+            ttl_seconds: None,
+            run_id: None,
+            provider_label: non_blank(&self.provider_label),
+            model_label: non_blank(&self.model_label),
+            deadline_ms: None,
+        }
+    }
+
+    fn refund_request(
+        &self,
+        hold_id: Option<&str>,
+        reason: &str,
+        projection: &str,
+        error_code: Option<&str>,
+        latency_ms: Option<f64>,
+    ) -> AccountingRefundRequest {
+        AccountingRefundRequest {
+            request_id: self.request_id.clone(),
+            hold_id: hold_id.and_then(non_blank),
+            reason: reason.to_string(),
+            source: non_blank(&self.source),
+            projection: non_blank(projection),
+            request_fingerprint: Some(self.request_fingerprint.clone()),
+            event_request_id: None,
+            allow_request_id_mismatch: false,
+            user_id: self.user_id.clone(),
+            organization_id: self.organization_id.clone(),
+            api_key_id: self.api_key_id.clone(),
+            provider_id: self.provider_id.clone(),
+            model_id: self.model_id.clone(),
+            conversation_id: None,
+            message_id: None,
+            agent_run_id: None,
+            endpoint: non_blank(&self.endpoint),
+            provider_label: non_blank(&self.provider_label),
+            model_label: non_blank(&self.model_label),
+            latency_ms,
+            error_code: error_code.map(str::to_string),
+            deadline_ms: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_request(
+        &self,
+        hold_id: Option<&str>,
+        status: &str,
+        usage: Option<&UsageTokens>,
+        total: Option<i64>,
+        cost: Option<&CostBreakdown>,
+        estimated: bool,
+        error_code: Option<&str>,
+        latency_ms: Option<f64>,
+        is_streaming: bool,
+        projection: &str,
+        reason: Option<&str>,
+    ) -> AccountingFinalizeRequest {
+        let money = if self.priced { cost } else { None };
+        let total_tokens = usage.map(|u| total.unwrap_or(u.prompt + u.completion));
+        AccountingFinalizeRequest {
+            request_id: self.request_id.clone(),
+            hold_id: hold_id.and_then(non_blank),
+            source: non_blank(&self.source),
+            status: status.to_string(),
+            request_fingerprint: Some(self.request_fingerprint.clone()),
+            user_id: self.user_id.clone(),
+            organization_id: self.organization_id.clone(),
+            api_key_id: self.api_key_id.clone(),
+            provider_id: self.provider_id.clone(),
+            model_id: self.model_id.clone(),
+            conversation_id: None,
+            message_id: None,
+            agent_run_id: None,
+            endpoint: non_blank(&self.endpoint),
+            prompt_tokens: usage.map(|u| u.prompt),
+            completion_tokens: usage.map(|u| u.completion),
+            cache_read_tokens: usage.map(|u| u.cache_read),
+            cache_write_tokens: usage.map(|u| u.cache_write),
+            reasoning_tokens: usage.map(|u| u.reasoning),
+            total_tokens,
+            input_cost_usd: money.map(|c| c.input_cost),
+            output_cost_usd: money.map(|c| c.output_cost),
+            total_cost_usd: money.map(|c| c.total_cost),
+            cache_read_cost_usd: money.map(|c| c.cache_read_cost),
+            cache_write_cost_usd: money.map(|c| c.cache_write_cost),
+            reasoning_cost_usd: money.map(|c| c.reasoning_cost),
+            currency: "USD".into(),
+            usage_estimated: estimated,
+            pricing_version: self.pricing_version.clone().filter(|_| self.priced),
+            latency_ms,
+            request_started_at: Some(
+                self.request_started_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            ),
+            request_completed_at: Some(
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            ),
+            error_code: error_code.map(str::to_string),
+            provider_label: non_blank(&self.provider_label),
+            model_label: non_blank(&self.model_label),
+            is_streaming,
+            is_regeneration: false,
+            ip_address: self.ip_address.clone(),
+            user_agent: self.user_agent.clone(),
+            projection: non_blank(projection),
+            event_request_id: None,
+            reason: reason.map(str::to_string),
+            allow_request_id_mismatch: false,
+            deadline_ms: None,
+        }
+    }
 }
 
 /// `_estimate_tokens` parity (`services/tokens.py:12-22` +
@@ -449,6 +623,17 @@ fn denied(decision: &LimitsDecision, message: &str) -> (StatusCode, HeaderMap, J
         }
     }
     (status, headers, Json(err.wire()))
+}
+
+fn error_tuple(e: AppError) -> Box<(StatusCode, HeaderMap, Json<WireError>)> {
+    let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut headers = HeaderMap::new();
+    if let Some(ra) = e.retry_after {
+        if let Ok(v) = axum::http::HeaderValue::from_str(&ra.to_string()) {
+            headers.insert(axum::http::header::RETRY_AFTER, v);
+        }
+    }
+    Box::new((status, headers, Json(e.wire())))
 }
 
 /// `api_keys/keys.py::parse_bearer`: extract a raw key from
@@ -542,12 +727,11 @@ async fn require_key<C: Cache, D: ProviderPorts>(
 }
 
 /// Ordered key-policy gate: owner/enabled/expiry/IP policy → scoped catalog
-/// resolution → allow-list → Postgres spend → pool check → credential mint →
-/// Valkey limits. Pool checks call platform-workspace `/internal/v1/pool-check`
-/// and fail open on an unreadable position (`pools.py:228`; the Valkey limits
-/// stay the live gate); the spend fallback fails closed when unreadable.
-/// Policy denials on this public edge are 403 with the Python messages (see
-/// `enforce`), not the Python dependency's 404 oracle.
+/// resolution → allow-list → canonical accounting reserve (atomic caps, pools,
+/// and durable hold) → operational Valkey rate limits → credential mint.
+/// Money denials come from platform-workspace accounting (403/429/409/422/
+/// 503); policy denials on this public edge are 403 with the Python messages
+/// (see `enforce`), not the Python dependency's 404 oracle.
 struct Gate<'a> {
     /// Provider-family hint from the identifier prefix (never a ProviderType
     /// by itself; mapped by `provider_type_for_hint`).
@@ -556,6 +740,10 @@ struct Gate<'a> {
     estimated_tokens: i64,
     estimated_cost: &'a Decimal,
     request_id: &'a str,
+    request_fingerprint: &'a str,
+    source: &'a str,
+    started_at: chrono::DateTime<chrono::Utc>,
+    user_agent: Option<&'a str>,
     /// Live request context: remaining budget is recomputed per internal
     /// call, never snapshotted once for the whole pipeline.
     rctx: &'a RequestContext,
@@ -595,15 +783,23 @@ async fn enforce<C: Cache, D: ProviderPorts>(
             provider_type_for_hint(gate.provider_hint),
             gate.model_identifier,
             &scope,
+            gate.request_id,
             Some(gate.rctx.remaining_ms()),
         )
         .await;
     if let Err(e) = &entry_result {
-        if e.code == ErrorCode::NotFound {
+        if matches!(e.code, ErrorCode::NotFound | ErrorCode::ModelNotFound) {
+            // Public contract: an unknown/out-of-scope model is HTTP 404 with
+            // code MODEL_NOT_FOUND (not generic NOT_FOUND). Other not-found
+            // routes keep NOT_FOUND.
+            let mut mapped = e.clone();
+            mapped.code = ErrorCode::ModelNotFound;
+            mapped.status = 404;
+            mapped.retryable = false;
             return Err(Box::new((
                 StatusCode::NOT_FOUND,
                 HeaderMap::new(),
-                Json(e.clone().wire()),
+                Json(mapped.wire()),
             )));
         }
     }
@@ -631,106 +827,98 @@ async fn enforce<C: Cache, D: ProviderPorts>(
             Json(e.wire()),
         )));
     }
-    // Spend gate (fail-closed when unreadable): one lifetime-spend call
-    // reused across caps (over-denying windowed caps, never under).
-    let org_cap = state.deps.org_cap_usd(key_ctx).await.unwrap_or(None);
-    match state
-        .deps
-        .spend_since(key_ctx, gate.request_id, Some(gate.rctx.remaining_ms()))
-        .await
-    {
-        Ok(spent) => {
-            // Verbatim `_deny_over_postgres` order + reasons: budget,
-            // daily_spend, monthly_spend. Daily/monthly carry their
-            // day/month-end Retry-After via the shared denied() helper.
-            let now = chrono::Utc::now();
-            for (limit, reason, retry_after) in [
-                (&key_ctx.policy.max_budget_usd, "budget", None),
-                (
-                    &key_ctx.policy.daily_spend_limit,
-                    "daily_spend",
-                    Some(crate::limits::seconds_until_utc_day_end(&now)),
-                ),
-                (
-                    &key_ctx.policy.monthly_spend_limit,
-                    "monthly_spend",
-                    Some(crate::limits::seconds_until_utc_month_end(&now)),
-                ),
-            ] {
-                if let Some(lim) = limit {
-                    if spent + *gate.estimated_cost > *lim {
-                        let decision = LimitsDecision {
-                            allowed: false,
-                            reason: Some(reason.into()),
-                            retry_after,
-                            status_code: 403,
-                        };
-                        return Err(Box::new(denied(&decision, reason)));
-                    }
-                }
-            }
-        }
-        Err(_) => {
-            let e = AppError::new(ErrorCode::DatabaseError, 503, "spend ledger unreachable");
-            return Err(Box::new((
-                StatusCode::SERVICE_UNAVAILABLE,
-                HeaderMap::new(),
-                Json(e.wire()),
-            )));
-        }
-    }
-    // Pool gate (`key_policy._deny_over_pools` parity: after the Postgres
-    // spend fallback, before the Valkey limits). FAIL-OPEN: an unreadable pool
-    // position is not a breach (`pools.py:228`) because the Valkey limits below
-    // stay the live gate. A breach is 429 with the pool reason and no forced
-    // Retry-After (Python passes `retry_after=None`).
-    let pool = match state
-        .deps
-        .check_pools(
-            &key_ctx.key_id,
-            &key_ctx.user_id,
-            key_ctx.org_id.as_deref(),
-            *gate.estimated_cost,
-            gate.request_id,
-            Some(gate.rctx.remaining_ms()),
-        )
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(error = %e, "pool check failed (fail-open)");
-            crate::providers::PoolVerdict::default()
-        }
-    };
-    if pool.breached {
-        let reason = pool.reason.unwrap_or_else(|| "pool_limit_exceeded".into());
-        let e = AppError::new(ErrorCode::RateLimited, 429, reason);
-        return Err(Box::new((
-            StatusCode::TOO_MANY_REQUESTS,
-            HeaderMap::new(),
-            Json(e.wire()),
-        )));
-    }
     let entry_prices = entry.price_set();
     let priced = entry.priced || crate::costing::is_priced(&entry_prices);
-    // Mint the first single-use credential ref via the platform-workspace
-    // broker. The invoke contract requires `credential_ref` (422 without
-    // one), so a missing/unresolvable provider row or a broker failure
-    // fails closed here with 503 — before any reservation exists to roll
-    // back, and provider-runtime is never sent an unauthenticated request.
-    // Retry attempts mint fresh refs (see `run_chat`).
     if provider_uuid.is_empty() {
         let e = AppError::new(
             ErrorCode::DatabaseError,
             503,
             "credential broker requires a resolved provider",
         );
-        return Err(Box::new((
-            StatusCode::SERVICE_UNAVAILABLE,
-            HeaderMap::new(),
-            Json(e.wire()),
+        return Err(error_tuple(e));
+    }
+    let provider_label = entry
+        .provider_type
+        .clone()
+        .unwrap_or_else(|| gate.provider_hint.into())
+        .to_lowercase();
+    let accounting_source = if gate.source == "internal" {
+        "internal_chat"
+    } else {
+        "public"
+    };
+    let meta = AccountingMeta {
+        request_id: gate.request_id.into(),
+        source: accounting_source.into(),
+        request_fingerprint: gate.request_fingerprint.into(),
+        user_id: non_blank(&key_ctx.user_id),
+        organization_id: key_ctx.org_id.as_deref().and_then(non_blank),
+        api_key_id: non_blank(&key_ctx.key_id),
+        provider_id: non_blank(&provider_uuid),
+        model_id: non_blank(&model_row_uuid),
+        endpoint: gate.invoke.endpoint.clone(),
+        provider_label: provider_label.clone(),
+        model_label: entry.model_id.clone(),
+        priced,
+        pricing_version: entry.pricing_pin.clone(),
+        request_started_at: gate.started_at,
+        ip_address: gate.client_ip.map(str::to_string),
+        user_agent: gate.user_agent.map(str::to_string),
+    };
+    // Canonical accounting reserve: atomic caps/pools/durable hold in
+    // PostgreSQL BEFORE credential mint, guardrail evaluation, or provider
+    // invoke. Denials map to the backend's 403/429 error taxonomy.
+    let mut reserve_req = meta.reserve_request(gate.estimated_tokens.max(0), *gate.estimated_cost);
+    reserve_req.deadline_ms = Some(gate.rctx.remaining_ms());
+    let hold = match state.deps.reserve(&reserve_req).await {
+        Ok(h) => h,
+        Err(e) => return Err(error_tuple(e)),
+    };
+    let hold_id = match hold
+        .hold_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            return Err(error_tuple(AppError::new(
+                ErrorCode::DatabaseError,
+                503,
+                "accounting reserve response malformed",
+            )))
+        }
+    };
+    // Operational Valkey rate limits (never money authority). A denial
+    // releases the canonical hold explicitly.
+    let decision = limits::check_rate_limits(
+        &state.cache,
+        key_ctx,
+        &provider_uuid,
+        &model_row_uuid,
+        gate.estimated_tokens,
+        &chrono::Utc::now(),
+    )
+    .await;
+    if !decision.allowed {
+        let mut refund = meta.refund_request(Some(&hold_id), "cancel", "none", None, None);
+        refund.deadline_ms = Some(gate.rctx.remaining_ms());
+        if let Err(e) = state.deps.refund(&refund).await {
+            tracing::warn!(error = %e, "accounting hold release after rate denial failed");
+        }
+        return Err(Box::new(denied(
+            &decision,
+            decision
+                .reason
+                .clone()
+                .unwrap_or_else(|| "rate_limited".into())
+                .as_str(),
         )));
     }
+    // Mint one single-use credential ref per logical invoke via the
+    // platform-workspace broker AFTER the hold exists; a mint failure
+    // releases the hold and fails closed (provider-runtime never receives an
+    // unbacked request).
     let credential_ref = match state
         .deps
         .mint_credential_ref(
@@ -742,57 +930,38 @@ async fn enforce<C: Cache, D: ProviderPorts>(
     {
         Ok(r) => r,
         Err(e) => {
-            // Fail closed 503: never send provider-runtime an unbacked request. The broker
-            // stub/HTTP layer already classifies (503 when unreachable).
-            let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-            return Err(Box::new((status, HeaderMap::new(), Json(e.wire()))));
+            let mut refund =
+                meta.refund_request(Some(&hold_id), "fail", "none", Some(&e.code_str()), None);
+            refund.deadline_ms = Some(gate.rctx.remaining_ms());
+            if let Err(re) = state.deps.refund(&refund).await {
+                tracing::warn!(error = %re, "accounting hold release after credential mint failure failed");
+            }
+            return Err(error_tuple(e));
         }
     };
-    let decision = limits::check_request(
-        &state.cache,
-        key_ctx,
-        &provider_uuid,
-        &model_row_uuid,
-        gate.estimated_tokens,
-        gate.estimated_cost,
-        Some(gate.request_id),
-        org_cap.as_ref(),
-        &chrono::Utc::now(),
-    )
-    .await;
-    if !decision.allowed {
-        return Err(Box::new(denied(
-            &decision,
-            decision
-                .reason
-                .clone()
-                .unwrap_or_else(|| "rate_limited".into())
-                .as_str(),
-        )));
-    }
     let mut invoke = gate.invoke.clone();
     invoke.request_id = gate.request_id.into();
     invoke.deadline_ms = 0; // filled by the caller from the RequestContext
     invoke.service_identity = state.config.service_identity.clone();
     invoke.credential_ref = Some(credential_ref);
+    let provider_family =
+        provider_timeout_family(entry.provider_type.as_deref(), gate.provider_hint);
     Ok(Prepared {
         bearer_key_id: key_ctx.key_id.clone(),
         provider_id: provider_uuid,
         model_id: model_row_uuid,
         model_identifier: gate.model_identifier.into(),
         entry_model_id: entry.model_id.clone(),
-        entry_provider_label: entry
-            .provider_type
-            .clone()
-            .unwrap_or_else(|| gate.provider_hint.into())
-            .to_lowercase(),
+        entry_provider_label: provider_label,
+        provider_family,
         entry_prices,
         pricing_pin: entry.pricing_pin.clone(),
         priced,
-        org_cap,
+        acct: meta,
+        hold_id,
         invoke,
         history_text: gate.history_text.into(),
-        source: String::new(),
+        source: gate.source.into(),
         session_key: gate.rctx.session_key.clone(),
         ctx: key_ctx.clone(),
     })
@@ -1003,6 +1172,18 @@ fn provider_type_for_hint(hint: &str) -> Option<&'static str> {
     }
 }
 
+/// Resolve the breaker timeout family from the catalog-resolved entry first,
+/// then the model-identifier hint; unknown inputs keep the OpenAI/CUSTOM 120s
+/// fallback instead of guessing a family.
+fn provider_timeout_family(entry_provider_type: Option<&str>, hint: &str) -> &'static str {
+    entry_provider_type
+        .and_then(crate::breaker::normalize_provider_family)
+        .or_else(|| {
+            provider_type_for_hint(hint).and_then(crate::breaker::normalize_provider_family)
+        })
+        .unwrap_or("OPENAI")
+}
+
 /// UUID-typed metadata only: the endpoint's Pydantic fields are `uuid.UUID`
 /// (`api/evals/internal.py:57-65`), so a label (e.g. a model slug) would 422
 /// the whole call. Python always has row UUIDs; this edge forwards what it has.
@@ -1162,21 +1343,6 @@ pub fn guardrail_post_local(
         }
     }
     worst
-}
-
-async fn ledger_or_fail<C: Cache, D: ProviderPorts>(
-    state: &AppState<C, D>,
-    target: LedgerTarget,
-    request_id: &str,
-    row: &serde_json::Value,
-    deadline_ms: Option<u64>,
-) -> Result<(), AppError> {
-    // Fail closed: propagate the append error so callers release the
-    // reservation and never settle against an unaudited success.
-    state
-        .deps
-        .ledger_append(target, request_id, row, deadline_ms)
-        .await
 }
 
 // --- prompt-log capture (fail-open) ------------------------------------------
@@ -1576,7 +1742,7 @@ async fn anthropic_chat<C: Cache, D: ProviderPorts>(
 #[allow(clippy::too_many_lines)]
 async fn run_chat<C: Cache, D: ProviderPorts>(
     state: Arc<AppState<C, D>>,
-    rctx: RequestContext,
+    mut rctx: RequestContext,
     headers: HeaderMap,
     peer: Option<IpAddr>,
     raw_body: Bytes,
@@ -1586,7 +1752,12 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
     source: &'static str,
 ) -> Response {
     let started = Instant::now();
+    let started_at = chrono::Utc::now();
     let request_id = rctx.request_id.clone();
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     // 1. authenticate first (401 before any 422; invalid stays 401 verbatim;
     // dependency outage is 503, never masked as an invalid key). `x-api-key`
     // and Bearer share one parse.
@@ -1628,6 +1799,7 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
                 provider_type_for_hint(&provider_hint),
                 &t.model_identifier,
                 &ModelEntryScope::from_key_context(&key_ctx),
+                &request_id,
                 Some(rctx.remaining_ms()),
             )
             .await,
@@ -1745,6 +1917,10 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
             estimated_tokens,
             estimated_cost: &estimated_cost,
             request_id: &request_id,
+            request_fingerprint: &fingerprint,
+            source,
+            started_at,
+            user_agent: user_agent.as_deref(),
             rctx: &rctx,
             client_ip: ip.as_deref(),
             invoke: &invoke,
@@ -1764,35 +1940,52 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
             return (s, h, payload).into_response();
         }
     };
-    prep.invoke.deadline_ms = rctx.outgoing_deadline_ms();
-    prep.source = source.into();
+    // Provider-family timeout resolution: an explicit inbound X-Deadline-Ms
+    // clamps the family timeout; with no inbound deadline the family timeout
+    // governs (so Gemini/Vertex 180s and Bedrock 300s are never truncated to
+    // DEFAULT_DEADLINE_MS = 120s). Extend the request budget to the family
+    // timeout in that case so post-invoke accounting/ledger calls are not
+    // cut off by the default while the provider call is still allowed to run.
+    let explicit_deadline = rctx.has_explicit_deadline();
+    let family_timeout = crate::breaker::provider_timeout(Some(prep.provider_family));
+    if !explicit_deadline {
+        let family_deadline_ms = (family_timeout * 1000.0).round() as u64;
+        if family_deadline_ms > rctx.deadline_ms {
+            rctx.deadline_ms = family_deadline_ms;
+        }
+    }
     // 8. guardrail pre
     if let Err(e) = guardrail_pre(&state, &prep, &history_text, &rctx).await {
         if let Some(claim) = &claim {
             idempotency::fail(&state.cache, &claim.redis_key).await;
         }
-        limits::record_usage(
-            &state.cache,
-            &prep.ctx,
-            0,
-            &Decimal::ZERO,
-            &prep.provider_id,
-            &prep.model_id,
-            Some(&request_id),
-            prep.org_cap.as_ref(),
-            &chrono::Utc::now(),
-        )
-        .await;
+        // Guardrail block after reserve: release the canonical hold.
+        let mut refund = prep.acct.refund_request(
+            Some(&prep.hold_id),
+            "cancel",
+            "none",
+            Some(&e.code_str()),
+            None,
+        );
+        refund.deadline_ms = Some(rctx.remaining_ms());
+        if let Err(re) = state.deps.refund(&refund).await {
+            tracing::warn!(error = %re, "accounting hold release after guardrail block failed");
+        }
         return e.into_response();
     }
-    // 9. Provider-runtime invoke (breaker-guarded). The timeout is computed
-    // once here — the OpenAI family timeout clamped to the remaining
-    // request deadline — and passed to both paths below; it is not derived
-    // from the resolved provider family.
-    let timeout = state.config.call_timeout_secs(
-        rctx.remaining_ms(),
-        crate::breaker::provider_timeout(Some("openai")),
+    // 9. Provider-runtime invoke (breaker-guarded). Provider-runtime owns
+    // provider retries and breaker accounting; the edge makes exactly one
+    // logical invoke attempt per request (streaming is likewise a single
+    // attempt and is never retried after any byte). The timeout is resolved
+    // from the provider family and request deadline once here and passed to
+    // both paths. The outgoing deadline_ms mirrors the effective timeout so
+    // the invoke body/header and the stream read budget agree with the
+    // transport timeout.
+    let timeout = state.config.provider_invoke_timeout_secs(
+        explicit_deadline.then(|| rctx.remaining_ms()),
+        family_timeout,
     );
+    prep.invoke.deadline_ms = (timeout * 1000.0).round().max(1.0) as u64;
     let provider_key = format!("{}:{}", prep.provider_id, prep.model_id);
     if t.stream {
         return stream_chat(
@@ -1806,36 +1999,15 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
         )
         .await;
     }
-    // Single-use refs die on first redemption: each retry attempt
-    // mints a FRESH ref, or the retry reuses a consumed ref, always 404s,
-    // and masks the real provider error with MODEL_NOT_FOUND.
-    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    // Single attempt: the single-use credential_ref minted in `enforce` is
+    // sent once and never refreshed; provider-runtime owns provider retries.
+    // The Rust breaker remains fast-fail/record only (no duplicate attempts).
     let result = state
         .breakers
-        .guarded_call(Some(&provider_key), 3, false, || {
+        .guarded_call(Some(&provider_key), 1, false, || {
             let state = state.clone();
-            let mut req = prep.invoke.clone();
-            let attempts = attempts.clone();
-            let provider_uuid = prep.provider_id.clone();
-            let request_id = request_id.clone();
-            let retry_ctx = rctx.clone();
-            async move {
-                let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if n > 0 {
-                    // Fresh remaining budget per attempt, never the ingress snapshot.
-                    req.credential_ref = Some(
-                        state
-                            .deps
-                            .mint_credential_ref(
-                                &provider_uuid,
-                                &request_id,
-                                Some(retry_ctx.remaining_ms()),
-                            )
-                            .await?,
-                    );
-                }
-                state.deps.invoke_once(&req, timeout).await
-            }
+            let req = prep.invoke.clone();
+            async move { state.deps.invoke_once(&req, timeout).await }
         })
         .await;
     let result: ChatResultData = match result {
@@ -1844,42 +2016,20 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
             if let Some(claim) = &claim {
                 idempotency::fail(&state.cache, &claim.redis_key).await;
             }
-            limits::record_usage(
-                &state.cache,
-                &prep.ctx,
-                0,
-                &Decimal::ZERO,
-                &prep.provider_id,
-                &prep.model_id,
-                Some(&request_id),
-                prep.org_cap.as_ref(),
-                &chrono::Utc::now(),
-            )
-            .await;
-            // Failed-attempt audit row (Python `_log_request(status="failed")`
-            // parity): zero usage, NULL cost — best-effort, never masks the
-            // provider error.
-            let failed_row = api_log_row(
-                &prep,
-                &request_id,
-                "failed",
+            let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+            // Provider failure with no reported usage: zero-usage refund
+            // (backend maps reason=fail to a failed zero ledger + projection).
+            let mut refund = prep.acct.refund_request(
+                Some(&prep.hold_id),
+                "fail",
+                "api_request_logs",
                 Some(&e.code_str()),
-                None,
-                None,
-                None,
-                false,
-                started.elapsed().as_secs_f64() * 1000.0,
-                false,
+                Some(latency_ms),
             );
-            let _ = state
-                .deps
-                .ledger_append(
-                    LedgerTarget::ApiRequestLogs,
-                    &request_id,
-                    &failed_row,
-                    Some(rctx.remaining_ms()),
-                )
-                .await;
+            refund.deadline_ms = Some(rctx.remaining_ms());
+            if let Err(re) = state.deps.refund(&refund).await {
+                tracing::warn!(error = %re, "accounting refund after provider failure failed");
+            }
             // Prompt-log capture mirrors the failed attempt (fail-open):
             // the prompt the gateway saw, the empty output the failure never
             // generated, the attested error code and message
@@ -1902,62 +2052,44 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
             return provider_error_response(e);
         }
     };
-    // 10. Finalize costing (terminal usage, NULL-when-unpriced, estimate fallback).
+    // 10. Canonical finalize: one transactional call commits usage_ledger +
+    // hold transition + legacy projection + outbox. Never report success
+    // without a committed ledger response.
     let (usage, estimated) = finalize_usage(&result, &history_text);
     let breakdown = calculate(&usage, &prep.entry_prices);
     let total = usage.prompt + usage.completion;
-    // 11. Ledger append (fail-closed), then settle (refund on ledger
-    // failure). The guardrail post audit further below runs after both
-    // and does not feed these values.
     let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let priced_total = if prep.priced {
-        Some(breakdown.total_cost)
-    } else {
-        None
-    };
-    let row = api_log_row(
-        &prep,
-        &request_id,
+    let mut finalize_req = prep.acct.finalize_request(
+        Some(&prep.hold_id),
         "success",
-        None,
         Some(&usage),
         Some(total),
-        priced_total,
+        Some(&breakdown),
         estimated,
-        latency_ms,
+        None,
+        Some(latency_ms),
         false,
+        "api_request_logs",
+        None,
     );
-    if let Err(e) = ledger_or_fail(
-        &state,
-        LedgerTarget::ApiRequestLogs,
-        &request_id,
-        &row,
-        Some(rctx.remaining_ms()),
-    )
-    .await
-    {
+    finalize_req.deadline_ms = Some(rctx.remaining_ms());
+    if let Err(e) = state.deps.finalize(&finalize_req).await {
         if let Some(claim) = &claim {
             idempotency::fail(&state.cache, &claim.redis_key).await;
         }
-        // Fail closed with NO settle — release the reservation
-        // (`_release_reservation` parity: reconcile 0/0 so the estimate is
-        // refunded and nothing billable is recorded).
-        limits::record_usage(
-            &state.cache,
-            &prep.ctx,
-            0,
-            &Decimal::ZERO,
-            &prep.provider_id,
-            &prep.model_id,
-            Some(&request_id),
-            prep.org_cap.as_ref(),
-            &chrono::Utc::now(),
-        )
-        .await;
-        // The failed ledger write is still captured before the terminal
-        // response (fail-open), matching the Python except path that logs the
-        // failure and prompt-logs it (`_shared.py:930-934`): failed status,
-        // attested error, no invented usage.
+        // Best-effort release: the request failed closed (never a success
+        // response without a committed canonical ledger).
+        let mut refund = prep.acct.refund_request(
+            Some(&prep.hold_id),
+            "fail",
+            "none",
+            Some(&e.code_str()),
+            Some(latency_ms),
+        );
+        refund.deadline_ms = Some(rctx.remaining_ms());
+        if let Err(re) = state.deps.refund(&refund).await {
+            tracing::warn!(error = %re, "accounting refund after finalize failure failed");
+        }
         let payload = prompt_log_payload(
             &PromptLogFacts::from_prepared(&prep),
             &request_id,
@@ -1974,22 +2106,6 @@ async fn run_chat<C: Cache, D: ProviderPorts>(
         prompt_log_append(&state, &request_id, &payload, Some(rctx.remaining_ms())).await;
         return e.into_response();
     }
-    limits::record_usage(
-        &state.cache,
-        &prep.ctx,
-        total,
-        if prep.priced {
-            &breakdown.total_cost
-        } else {
-            &Decimal::ZERO
-        },
-        &prep.provider_id,
-        &prep.model_id,
-        Some(&request_id),
-        prep.org_cap.as_ref(),
-        &chrono::Utc::now(),
-    )
-    .await;
     // Guardrail post audit (never raises, never touches counters): this
     // non-streaming path may withhold a blocked buffer_then_inspect verdict.
     // A blocked verdict replaces the delivered text with a withheld marker
@@ -2114,125 +2230,63 @@ impl<C: Cache> Drop for ClaimGuard<C> {
     }
 }
 
-/// Refund backstop for the pre-flight reservation: an SSE body dropped before
-/// a terminal outcome (client disconnect, task cancellation) refunds the
-/// reservation exactly once, mirroring Python's `CancelledError` /
-/// `GeneratorExit` release (`_shared.py:1536-1579`). Disarmed on every
-/// explicit settle or refund, so a completed request never refunds twice. The
-/// refund pops the request-scoped reservation (`limits.py:783-795`), so a
-/// stale guard can never touch another request's slot.
-struct ReservationGuard<C: Cache> {
-    cache: C,
-    ctx: KeyContext,
-    provider_id: String,
-    model_id: String,
-    request_id: String,
-    org_cap: Option<Decimal>,
-    armed: bool,
-    /// Effective refunds dispatched; asserted by tests to prove exactly-once.
-    #[cfg(test)]
-    refunds: Arc<std::sync::atomic::AtomicUsize>,
+fn usage_reported(acc: &ChatResultData) -> bool {
+    acc.prompt_tokens > 0
+        || acc.completion_tokens > 0
+        || acc.total_tokens > 0
+        || acc.cache_read_tokens > 0
+        || acc.cache_write_tokens > 0
+        || acc.reasoning_tokens > 0
 }
 
-impl<C: Cache> ReservationGuard<C> {
-    fn new(
-        cache: C,
-        ctx: KeyContext,
-        provider_id: String,
-        model_id: String,
-        request_id: String,
-        org_cap: Option<Decimal>,
-    ) -> Self {
-        Self {
-            cache,
-            ctx,
-            provider_id,
-            model_id,
-            request_id,
-            org_cap,
-            armed: true,
-            #[cfg(test)]
-            refunds: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }
-    }
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-    #[cfg(test)]
-    fn refunds(&self) -> Arc<std::sync::atomic::AtomicUsize> {
-        self.refunds.clone()
-    }
+fn streamed_billing(
+    acc: &ChatResultData,
+    history_text: &str,
+    prices: &PriceSet,
+) -> (UsageTokens, bool, CostBreakdown, i64) {
+    let (usage, estimated) = if usage_reported(acc) {
+        (acc.usage(), false)
+    } else {
+        finalize_usage(acc, history_text)
+    };
+    let breakdown = calculate(&usage, prices);
+    let total = usage.prompt + usage.completion;
+    (usage, estimated, breakdown, total)
 }
 
-impl<C: Cache> Drop for ReservationGuard<C> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let cache = self.cache.clone();
-        let ctx = self.ctx.clone();
-        let provider_id = self.provider_id.clone();
-        let model_id = self.model_id.clone();
-        let request_id = self.request_id.clone();
-        let org_cap = self.org_cap;
-        #[cfg(test)]
-        let refunds = self.refunds.clone();
-        // Drop cannot await: hand the 0/0 refund to the runtime (same pattern
-        // as `ClaimGuard`); outside a runtime there is nothing to release.
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let refunded = limits::record_usage(
-                    &cache,
-                    &ctx,
-                    0,
-                    &Decimal::ZERO,
-                    &provider_id,
-                    &model_id,
-                    Some(&request_id),
-                    org_cap.as_ref(),
-                    &chrono::Utc::now(),
-                )
-                .await;
-                #[cfg(test)]
-                if refunded {
-                    refunds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                #[cfg(not(test))]
-                let _ = refunded;
-            });
-        }
-    }
-}
-
-/// Disconnect ledger backstop: an SSE body dropped before a terminal outcome
-/// still leaves its `cancelled` audit row, mirroring Python's `CancelledError` /
-/// `GeneratorExit` paths (`_shared.py:1536-1579`: a best-effort
-/// `status="cancelled"` record beside the refund and the prompt-log capture).
-/// Disarmed on every explicit terminal append, so a finished request never
-/// logs twice. The write is best-effort — the cancel record never masks a
-/// response — and outside a runtime there is nothing to notify.
-struct LedgerCancelGuard<C: Cache, D: ProviderPorts> {
+/// Canonical accounting backstop for a stream dropped before a terminal
+/// outcome (client disconnect / task cancellation). Drop cannot await, so it
+/// finalizes partial consumption (streamed usage or estimate) when any output
+/// or provider usage was observed, otherwise refunds the zero-usage hold.
+/// Explicit terminal paths disarm it after their awaited accounting call.
+struct AccountingGuard<C: Cache, D: ProviderPorts> {
     state: Arc<AppState<C, D>>,
-    ident: LedgerIdentity,
-    request_id: String,
-    rctx: RequestContext,
+    meta: AccountingMeta,
+    hold_id: String,
+    history_text: String,
+    prices: PriceSet,
+    progress: Arc<std::sync::Mutex<ChatResultData>>,
+    deadline_ctx: RequestContext,
     started: Instant,
     armed: bool,
 }
 
-impl<C: Cache, D: ProviderPorts> LedgerCancelGuard<C, D> {
+impl<C: Cache, D: ProviderPorts> AccountingGuard<C, D> {
     fn new(
         state: Arc<AppState<C, D>>,
-        ident: LedgerIdentity,
-        request_id: String,
-        rctx: RequestContext,
+        prep: &Prepared,
+        progress: Arc<std::sync::Mutex<ChatResultData>>,
+        deadline_ctx: RequestContext,
         started: Instant,
     ) -> Self {
         Self {
             state,
-            ident,
-            request_id,
-            rctx,
+            meta: prep.acct.clone(),
+            hold_id: prep.hold_id.clone(),
+            history_text: prep.history_text.clone(),
+            prices: prep.entry_prices.clone(),
+            progress,
+            deadline_ctx,
             started,
             armed: true,
         }
@@ -2242,34 +2296,60 @@ impl<C: Cache, D: ProviderPorts> LedgerCancelGuard<C, D> {
     }
 }
 
-impl<C: Cache, D: ProviderPorts> Drop for LedgerCancelGuard<C, D> {
+impl<C: Cache, D: ProviderPorts> Drop for AccountingGuard<C, D> {
     fn drop(&mut self) {
         if !self.armed {
             return;
         }
-        let row = api_log_row_parts(
-            &self.ident,
-            &self.request_id,
-            "cancelled",
-            None,
-            None,
-            None,
-            None,
-            false,
-            self.started.elapsed().as_secs_f64() * 1000.0,
-            true,
-        );
+        let acc = match self.progress.lock() {
+            Ok(p) => p.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
         let state = self.state.clone();
-        let request_id = self.request_id.clone();
-        let deadline_ms = Some(self.rctx.remaining_ms());
-        // Drop cannot await: hand the best-effort append to the runtime (same
-        // pattern as `ClaimGuard`); outside a runtime there is nothing to log.
+        let meta = self.meta.clone();
+        let hold_id = self.hold_id.clone();
+        let history_text = self.history_text.clone();
+        let prices = self.prices.clone();
+        let deadline_ctx = self.deadline_ctx.clone();
+        let started = self.started;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _ = state
-                    .deps
-                    .ledger_append(LedgerTarget::ApiRequestLogs, &request_id, &row, deadline_ms)
-                    .await;
+                let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let has_output = !acc.text.is_empty() || !acc.tool_calls.is_empty();
+                let has_usage = usage_reported(&acc);
+                if has_output || has_usage {
+                    let (usage, estimated, breakdown, total) =
+                        streamed_billing(&acc, &history_text, &prices);
+                    let mut req = meta.finalize_request(
+                        Some(&hold_id),
+                        "cancelled",
+                        Some(&usage),
+                        Some(total),
+                        Some(&breakdown),
+                        estimated,
+                        None,
+                        Some(latency_ms),
+                        true,
+                        "api_request_logs",
+                        Some("cancel"),
+                    );
+                    req.deadline_ms = Some(deadline_ctx.remaining_ms().max(1));
+                    if let Err(e) = state.deps.finalize(&req).await {
+                        tracing::warn!(error = %e, "stream-disconnect accounting finalize failed");
+                    }
+                } else {
+                    let mut req = meta.refund_request(
+                        Some(&hold_id),
+                        "cancel",
+                        "api_request_logs",
+                        None,
+                        Some(latency_ms),
+                    );
+                    req.deadline_ms = Some(deadline_ctx.remaining_ms().max(1));
+                    if let Err(e) = state.deps.refund(&req).await {
+                        tracing::warn!(error = %e, "stream-disconnect accounting refund failed");
+                    }
+                }
             });
         }
     }
@@ -2287,43 +2367,24 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
     let fmt = format_of(&prep.invoke.response_format);
     let mut formatter = StreamFormatter::new(fmt, &prep.model_identifier);
     let request_id = rctx.request_id.clone();
-    // Owned clone: `remaining_ms()` recomputes against the same absolute
-    // deadline at every ledger call inside the stream.
     let deadline_ctx = rctx.clone();
     let history_text = prep.history_text.clone();
     let provider_key = provider_key.to_string();
-    // Disconnect backstop for the pre-flight reservation, armed before the
-    // stream exists: even an SSE body dropped without its first poll still
-    // releases the reservation (Python starts refunding at its first terminal
-    // path, `_shared.py:1536-1579`). Disarmed on every explicit settle/refund.
-    let mut reservation_guard = ReservationGuard::new(
-        state.cache.clone(),
-        prep.ctx.clone(),
-        prep.provider_id.clone(),
-        prep.model_id.clone(),
-        request_id.clone(),
-        prep.org_cap,
-    );
-    // Same disconnect backstop for the ledger audit (fail-open): armed until
-    // a terminal path appends explicitly, like the reservation/prompt-log
-    // guards above.
-    let mut ledger_guard = LedgerCancelGuard::new(
+    let progress = Arc::new(std::sync::Mutex::new(ChatResultData::default()));
+    // Disconnect backstop armed before the stream exists: even an SSE body
+    // dropped without its first poll releases/finalizes the canonical hold.
+    let mut accounting_guard = AccountingGuard::new(
         state.clone(),
-        LedgerIdentity::from_prepared(&prep),
-        request_id.clone(),
-        rctx.clone(),
+        &prep,
+        progress.clone(),
+        deadline_ctx.clone(),
         started,
     );
     let stream = async_stream::stream! {
-        // Cancellation backstop: if the client drops us, fail the claim.
         let mut claim_guard = ClaimGuard::new(
             state.cache.clone(),
             claim_key.as_ref().map(|(k, _)| k.clone()),
         );
-        // Same disconnect backstop for prompt-log capture (fail-open): armed
-        // until a terminal path appends explicitly. `delivered` is the text
-        // handed to the client so far, read by the guard on drop to pick
-        // `partial` vs `cancelled`.
         let delivered = Arc::new(std::sync::Mutex::new(String::new()));
         let mut promptlog_guard = PromptLogGuard::new(
             state.clone(),
@@ -2337,58 +2398,31 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
         for frame in formatter.open_frames() {
             yield Ok::<_, AppError>(axum::body::Bytes::from(frame));
         }
-        // The breaker admits (or denies) this single streaming attempt up
-        // front; a stream is never retried. Pre-bytes exits mirror the
-        // non-stream path: release the reservation (0/0 refund) and fail
-        // the idempotency claim so a same-key retry executes fresh instead
-        // of conflicting.
         if !state.breakers.allow(Some(&provider_key)) {
-            limits::record_usage(
-                &state.cache,
-                &prep.ctx,
-                0,
-                &Decimal::ZERO,
-                &prep.provider_id,
-                &prep.model_id,
-                Some(&request_id),
-                prep.org_cap.as_ref(),
-                &chrono::Utc::now(),
-            )
-            .await;
-            reservation_guard.disarm();
-            ledger_guard.disarm();
+            let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let mut refund = prep.acct.refund_request(
+                Some(&prep.hold_id),
+                "fail",
+                "api_request_logs",
+                Some("MODEL_UNAVAILABLE"),
+                Some(latency_ms),
+            );
+            refund.deadline_ms = Some(deadline_ctx.remaining_ms());
+            if let Err(re) = state.deps.refund(&refund).await {
+                tracing::warn!(error = %re, "accounting refund after circuit-open failed");
+            }
+            accounting_guard.disarm();
             if let Some((redis_key, _)) = &claim_key {
                 idempotency::fail(&state.cache, redis_key).await;
             }
             claim_guard.disarm();
-            let failed_row = api_log_row(
-                &prep,
-                &request_id,
-                "failed",
-                Some("MODEL_UNAVAILABLE"),
-                None,
-                None,
-                None,
-                false,
-                started.elapsed().as_secs_f64() * 1000.0,
-                true,
-            );
-            let _ = state
-                .deps
-                .ledger_append(
-                    LedgerTarget::ApiRequestLogs,
-                    &request_id,
-                    &failed_row,
-                    Some(deadline_ctx.remaining_ms()),
-                )
-                .await;
             promptlog_guard.disarm();
             let payload = prompt_log_payload(
                 &PromptLogFacts::from_prepared(&prep),
                 &request_id,
                 PromptLogCapture {
                     status: PromptLogStatus::Failed,
-                    latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    latency_ms,
                     input_text: Some(&history_text),
                     output_text: Some(&acc.text),
                     error_code: Some("MODEL_UNAVAILABLE"),
@@ -2407,52 +2441,30 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
             Ok(s) => s,
             Err(e) => {
                 state.breakers.on_failure(Some(&provider_key), Some(&e));
-                limits::record_usage(
-                    &state.cache,
-                    &prep.ctx,
-                    0,
-                    &Decimal::ZERO,
-                    &prep.provider_id,
-                    &prep.model_id,
-                    Some(&request_id),
-                    prep.org_cap.as_ref(),
-                    &chrono::Utc::now(),
-                )
-                .await;
-                reservation_guard.disarm();
-            ledger_guard.disarm();
+                let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let mut refund = prep.acct.refund_request(
+                    Some(&prep.hold_id),
+                    "fail",
+                    "api_request_logs",
+                    Some(&e.code_str()),
+                    Some(latency_ms),
+                );
+                refund.deadline_ms = Some(deadline_ctx.remaining_ms());
+                if let Err(re) = state.deps.refund(&refund).await {
+                    tracing::warn!(error = %re, "accounting refund after pre-output stream failure failed");
+                }
+                accounting_guard.disarm();
                 if let Some((redis_key, _)) = &claim_key {
                     idempotency::fail(&state.cache, redis_key).await;
                 }
                 claim_guard.disarm();
-                let failed_row = api_log_row(
-                    &prep,
-                    &request_id,
-                    "failed",
-                    Some(&e.code_str()),
-                    None,
-                    None,
-                    None,
-                    false,
-                    started.elapsed().as_secs_f64() * 1000.0,
-                    true,
-                );
-                let _ = state
-                    .deps
-                    .ledger_append(
-                        LedgerTarget::ApiRequestLogs,
-                        &request_id,
-                        &failed_row,
-                        Some(deadline_ctx.remaining_ms()),
-                    )
-                    .await;
                 promptlog_guard.disarm();
                 let payload = prompt_log_payload(
                     &PromptLogFacts::from_prepared(&prep),
                     &request_id,
                     PromptLogCapture {
                         status: PromptLogStatus::Failed,
-                        latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        latency_ms,
                         input_text: Some(&history_text),
                         output_text: Some(&acc.text),
                         error_code: Some(&e.code_str()),
@@ -2472,6 +2484,9 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
             match upstream.next().await {
                 Some(Ok(chunk)) => {
                     acc.absorb(&chunk);
+                    if let Ok(mut p) = progress.lock() {
+                        *p = acc.clone();
+                    }
                     if !chunk.delta.is_empty() {
                         if let Ok(mut text) = delivered.lock() {
                             text.push_str(&chunk.delta);
@@ -2489,67 +2504,58 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                             yield Ok(axum::body::Bytes::from(frame));
                         }
                     }
-                    // No break on finish: provider-runtime emits usage AFTER the finish
-                    // chunk (adapter yields finish then usage as separate
-                    // chunks). Draining to stream end matches Python, which
-                    // never breaks on finish_reason (`_stream_chat`).
                 }
                 Some(Err(e)) => {
-                    // Provider failure from the chunk stream (Python
-                    // `except` parity): breaker records the failure, the
-                    // reservation refunds (no settle — partial output is
-                    // never billed), the claim fails so a retry executes
-                    // fresh, and a FAILED audit row lands best-effort. If
-                    // assistant text was accumulated, the interrupt
-                    // envelope is emitted first; the per-format error
-                    // frame(s) always follow, and no close frames are sent.
                     state.breakers.on_failure(Some(&provider_key), Some(&e));
-                    limits::record_usage(
-                        &state.cache,
-                        &prep.ctx,
-                        0,
-                        &Decimal::ZERO,
-                        &prep.provider_id,
-                        &prep.model_id,
-                        Some(&request_id),
-                        prep.org_cap.as_ref(),
-                        &chrono::Utc::now(),
-                    )
-                    .await;
-                    reservation_guard.disarm();
-            ledger_guard.disarm();
+                    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let has_output = !acc.text.is_empty() || !acc.tool_calls.is_empty();
+                    let has_usage = usage_reported(&acc);
+                    if has_output || has_usage {
+                        let (usage, estimated, breakdown, total) =
+                            streamed_billing(&acc, &history_text, &prep.entry_prices);
+                        let status = if has_output { "partial" } else { "failed" };
+                        let mut finalize_req = prep.acct.finalize_request(
+                            Some(&prep.hold_id),
+                            status,
+                            Some(&usage),
+                            Some(total),
+                            Some(&breakdown),
+                            estimated,
+                            Some(&e.code_str()),
+                            Some(latency_ms),
+                            true,
+                            "api_request_logs",
+                            None,
+                        );
+                        finalize_req.deadline_ms = Some(deadline_ctx.remaining_ms());
+                        if let Err(re) = state.deps.finalize(&finalize_req).await {
+                            tracing::warn!(error = %re, "accounting finalize after mid-stream failure failed");
+                        }
+                    } else {
+                        let mut refund = prep.acct.refund_request(
+                            Some(&prep.hold_id),
+                            "fail",
+                            "api_request_logs",
+                            Some(&e.code_str()),
+                            Some(latency_ms),
+                        );
+                        refund.deadline_ms = Some(deadline_ctx.remaining_ms());
+                        if let Err(re) = state.deps.refund(&refund).await {
+                            tracing::warn!(error = %re, "accounting refund after mid-stream failure failed");
+                        }
+                    }
+                    accounting_guard.disarm();
                     if let Some((redis_key, _)) = &claim_key {
                         idempotency::fail(&state.cache, redis_key).await;
                     }
                     claim_guard.disarm();
-                    let failed_row = api_log_row(
-                        &prep,
-                        &request_id,
-                        "failed",
-                        Some(&e.code_str()),
-                        None,
-                        None,
-                        None,
-                        false,
-                        started.elapsed().as_secs_f64() * 1000.0,
-                        true,
-                    );
-                    let _ = state
-                        .deps
-                        .ledger_append(
-                            LedgerTarget::ApiRequestLogs,
-                            &request_id,
-                            &failed_row,
-                            Some(deadline_ctx.remaining_ms()),
-                        )
-                        .await;
                     promptlog_guard.disarm();
                     let payload = prompt_log_payload(
                         &PromptLogFacts::from_prepared(&prep),
                         &request_id,
                         PromptLogCapture {
                             status: PromptLogStatus::Failed,
-                            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            latency_ms,
                             input_text: Some(&history_text),
                             output_text: Some(&acc.text),
                             error_code: Some(&e.code_str()),
@@ -2570,57 +2576,29 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                 None => break,
             }
         }
-        // A stream that ends cleanly always settles the breaker as a
-        // success — including an empty stream (zero chunks, no error),
-        // which is still a healthy upstream interaction. Gating success on
-        // delivered text left a half-open probe slot occupied forever
-        // (half-open denies later callers until reset/restart). The unit
-        // test for this gate uses a closed-state counting proxy, not a
-        // literal half-open slot.
         state.breakers.on_success(Some(&provider_key));
-        // Finalize: costing (with estimate fallback) → ledger → settle.
         let (usage, estimated) = finalize_usage(&acc, &history_text);
         let breakdown = calculate(&usage, &prep.entry_prices);
         let total = usage.prompt + usage.completion;
         let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let priced_total = if prep.priced {
-            Some(breakdown.total_cost)
-        } else {
-            None
-        };
-        let row = api_log_row(
-            &prep,
-            &request_id,
+        let prompt_facts = PromptLogFacts::from_prepared(&prep);
+        let mut finalize_req = prep.acct.finalize_request(
+            Some(&prep.hold_id),
             "success",
-            None,
             Some(&usage),
             Some(total),
-            priced_total,
+            Some(&breakdown),
             estimated,
-            latency_ms,
+            None,
+            Some(latency_ms),
             true,
+            "api_request_logs",
+            None,
         );
-        // Built before the outcome JSON moves `prep.model_identifier`.
-        let prompt_facts = PromptLogFacts::from_prepared(&prep);
-        match state
-            .deps
-            .ledger_append(
-                LedgerTarget::ApiRequestLogs,
-                &request_id,
-                &row,
-                Some(deadline_ctx.remaining_ms()),
-            )
-            .await
-        {
-            Ok(()) => {
-                limits::record_usage(&state.cache, &prep.ctx, total,
-                    if prep.priced { &breakdown.total_cost } else { &Decimal::ZERO },
-                    &prep.provider_id, &prep.model_id, Some(&request_id), prep.org_cap.as_ref(),
-                    &chrono::Utc::now()).await;
-                reservation_guard.disarm();
-            ledger_guard.disarm();
-                // Prompt-log capture of the delivered stream (fail-open, after
-                // the ledger write): never changes the settle or the frames.
+        finalize_req.deadline_ms = Some(deadline_ctx.remaining_ms());
+        match state.deps.finalize(&finalize_req).await {
+            Ok(_) => {
+                accounting_guard.disarm();
                 promptlog_guard.disarm();
                 let payload = prompt_log_payload(
                     &prompt_facts,
@@ -2640,10 +2618,6 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                 );
                 prompt_log_append(&state, &request_id, &payload, Some(deadline_ctx.remaining_ms()))
                     .await;
-                // Guardrail post audit on the delivered stream: audit-only
-                // (`allow_block=false`), bytes already went out, a blocked verdict
-                // is never downgraded. Runs before the close frames, like
-                // `_shared.py:1525-1536`.
                 let _action = guardrail_post(
                     &state, &prep, &acc.text, &acc.tool_calls, false, &deadline_ctx,
                 ).await;
@@ -2654,9 +2628,6 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                                   "cache_read": usage.cache_read, "cache_write": usage.cache_write,
                                   "reasoning": usage.reasoning},
                         "total": total,
-                        // Same `_stored_chat_outcome` shape as the non-stream path
-                        // (idempotency.py:86-120): money as Decimal strings plus
-                        // the ledger labels, so either edge can rebuild a replay.
                         "cost": {"input": crate::costing::py_money_str(breakdown.input_cost),
                                  "output": crate::costing::py_money_str(breakdown.output_cost),
                                  "total": crate::costing::py_money_str(breakdown.total_cost),
@@ -2676,25 +2647,22 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                 claim_guard.disarm();
             }
             Err(e) => {
-                // Ledger failed: terminal error frames with NO settle and
-                // no failure recorded — the breaker keeps the success from
-                // above (a ledger outage must not trip the provider
-                // breaker). Release the
-                // reservation so the estimate is refunded, and fail the claim
-                // so a same-key retry executes instead of waiting then 409ing.
-                limits::record_usage(&state.cache, &prep.ctx, 0, &Decimal::ZERO,
-                    &prep.provider_id, &prep.model_id, Some(&request_id), prep.org_cap.as_ref(),
-                    &chrono::Utc::now()).await;
-                reservation_guard.disarm();
-            ledger_guard.disarm();
+                accounting_guard.disarm();
+                let mut refund = prep.acct.refund_request(
+                    Some(&prep.hold_id),
+                    "fail",
+                    "none",
+                    Some(&e.code_str()),
+                    Some(latency_ms),
+                );
+                refund.deadline_ms = Some(deadline_ctx.remaining_ms());
+                if let Err(re) = state.deps.refund(&refund).await {
+                    tracing::warn!(error = %re, "accounting refund after stream finalize failure failed");
+                }
                 if let Some((rk, _)) = &claim_key {
                     idempotency::fail(&state.cache, rk).await;
                 }
                 claim_guard.disarm();
-                // The failed ledger write is still captured (fail-open)
-                // before the terminal frames, mirroring the Python except path
-                // (`_shared.py:1580-1608`): failed status, attested error, the
-                // text the client already got. Never changes the outcome.
                 promptlog_guard.disarm();
                 let payload = prompt_log_payload(
                     &prompt_facts,
@@ -2711,11 +2679,6 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
                 );
                 prompt_log_append(&state, &request_id, &payload, Some(deadline_ctx.remaining_ms()))
                     .await;
-                // Accounting failed: the client must never see the success
-                // termination. Python's except path yields the interrupt
-                // envelope first when bytes were delivered, then the
-                // per-format error frame and stops (`_shared.py:1619-1624`);
-                // the OpenAI error frame ends with `[DONE]` (`_shared.py:1353`).
                 if !acc.text.is_empty() {
                     yield Ok(axum::body::Bytes::from(sse::interrupted_frame(Some(&request_id))));
                 }
@@ -2730,8 +2693,6 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
             yield Ok(axum::body::Bytes::from(f));
         }
     };
-    // Static status/headers are infallible; degrade to 500 if the builder
-    // ever rejects one (no unwrap on the request path).
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")
@@ -2739,124 +2700,6 @@ async fn stream_chat<C: Cache, D: ProviderPorts>(
         .header("x-accel-buffering", "no")
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-}
-
-/// Ledger identity snapshot for the disconnect cancel row: the scalar fields
-/// `api_log_row` needs, captured up front so the guard never clones the
-/// request messages (media base64) on a path that only writes NULL
-/// tokens/cost.
-#[derive(Debug, Clone)]
-struct LedgerIdentity {
-    api_key_id: String,
-    user_id: String,
-    org_id: Option<String>,
-    provider_label: String,
-    model_label: String,
-    endpoint: String,
-}
-
-impl LedgerIdentity {
-    fn from_prepared(prep: &Prepared) -> Self {
-        Self {
-            api_key_id: prep.bearer_key_id.clone(),
-            user_id: prep.ctx.user_id.clone(),
-            org_id: prep.ctx.org_id.clone(),
-            provider_label: prep.entry_provider_label.clone(),
-            model_label: prep.entry_model_id.clone(),
-            endpoint: prep.invoke.endpoint.clone(),
-        }
-    }
-}
-
-/// `api_request_logs` ledger row in the exact catalog contract shape
-/// (`ledger_append.schema.json` + `_append_api_log` readers): attribution
-/// (`api_key_id`, `user_id`), money (`cost`), and token breakdown. Python
-/// writes the same keys from `_log_request`; any renamed key lands as NULL
-/// downstream (spend/audit blind). `priced_total=None` ⇒ NULL cost.
-#[allow(clippy::too_many_arguments)]
-fn api_log_row(
-    prep: &Prepared,
-    request_id: &str,
-    status: &str,
-    error_code: Option<&str>,
-    usage: Option<&crate::costing::UsageTokens>,
-    total: Option<i64>,
-    priced_total: Option<rust_decimal::Decimal>,
-    estimated: bool,
-    latency_ms: f64,
-    is_streaming: bool,
-) -> serde_json::Value {
-    api_log_row_parts(
-        &LedgerIdentity::from_prepared(prep),
-        request_id,
-        status,
-        error_code,
-        usage,
-        total,
-        priced_total,
-        estimated,
-        latency_ms,
-        is_streaming,
-    )
-}
-
-/// Single key-set definition behind [`api_log_row`] and the disconnect
-/// cancel guard: cancel rows carry NULL tokens/cost like Python's
-/// best-effort `_log_request(status="cancelled")` (`_shared.py:1548-1555`).
-#[allow(clippy::too_many_arguments)]
-fn api_log_row_parts(
-    ident: &LedgerIdentity,
-    request_id: &str,
-    status: &str,
-    error_code: Option<&str>,
-    usage: Option<&crate::costing::UsageTokens>,
-    total: Option<i64>,
-    priced_total: Option<rust_decimal::Decimal>,
-    estimated: bool,
-    latency_ms: f64,
-    is_streaming: bool,
-) -> serde_json::Value {
-    let opt_uuid = |s: &str| {
-        if s.trim().is_empty() {
-            serde_json::Value::Null
-        } else {
-            serde_json::Value::String(s.into())
-        }
-    };
-    // Python `_log_request` parity: failed rows carry NULL tokens/cost
-    // (nothing billable, nothing measured) — never zeros.
-    let toks = |f: fn(&crate::costing::UsageTokens) -> i64| {
-        usage
-            .map(f)
-            .map_or(serde_json::Value::Null, serde_json::Value::from)
-    };
-    serde_json::json!({
-        "request_id": request_id,
-        "api_key_id": ident.api_key_id,
-        "user_id": opt_uuid(&ident.user_id),
-        "org_id": ident
-            .org_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map_or(serde_json::Value::Null, |s| {
-                serde_json::Value::String(s.into())
-            }),
-        "provider": ident.provider_label,
-        "model": ident.model_label,
-        "endpoint": ident.endpoint,
-        "status": status,
-        "error_code": error_code,
-        "latency_ms": latency_ms,
-        "cost": priced_total.map(crate::costing::py_money_str),
-        "input_tokens": toks(|u| u.prompt),
-        "output_tokens": toks(|u| u.completion),
-        "cache_read_tokens": toks(|u| u.cache_read),
-        "cache_write_tokens": toks(|u| u.cache_write),
-        "reasoning_tokens": toks(|u| u.reasoning),
-        "total_tokens": total.map_or(serde_json::Value::Null, serde_json::Value::from),
-        "is_streaming": is_streaming,
-        "usage_estimated": estimated,
-    })
 }
 
 /// `request_logs` terminal status (`models/request_log.py`):
@@ -2881,10 +2724,9 @@ impl RequestStatus {
     }
 }
 
-/// One `request_logs` ledger row (`RequestLogEntry`,
-/// `services/request_logs.py:24-50`). Plain data: the row builder and the
-/// `LedgerTarget::RequestLogs` envelope are the only wire concerns.
-/// `request_id` is deliberately not a field: it rides the envelope, and the
+/// One `request_logs` row (`RequestLogEntry`, `services/request_logs.py:24-50`).
+/// Plain data contract shape; canonical accounting finalize writes the
+/// projection transactionally. `request_id` is deliberately not a field: the
 /// row schema is `additionalProperties: false`
 /// (`docs/migration/contracts/ledger_append.schema.json:261-548`).
 #[derive(Debug, Clone, Default)]
@@ -3093,7 +2935,7 @@ async fn allowed_models<C: Cache, D: ProviderPorts>(
     let scope = ModelEntryScope::from_key_context(key_ctx);
     let mut rows = state
         .deps
-        .list_models(&scope, Some(rctx.remaining_ms()))
+        .list_models(&scope, &rctx.request_id, Some(rctx.remaining_ms()))
         .await?;
     rows.retain(|m| key_ctx.model_allowed(&m.provider_id, &m.model_row_id));
     rows.sort_by(|a, b| (&a.provider_name, &a.model_id).cmp(&(&b.provider_name, &b.model_id)));
@@ -3166,6 +3008,24 @@ async fn key_identity<C: Cache, D: ProviderPorts>(
             (None, None)
         }
     };
+    // Authoritative canonical snapshot (usage_ledger + open holds); DB
+    // failures propagate (fail-closed 503, never a fabricated zero).
+    let snapshot = match state
+        .deps
+        .snapshot(&AccountingSnapshotRequest {
+            scope_type: "key".into(),
+            scope_id: key_ctx.key_id.clone(),
+            since: None,
+            until: None,
+            include_holds: true,
+            request_id: rctx.request_id.clone(),
+            deadline_ms: Some(rctx.remaining_ms()),
+        })
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
     Json(KeyIdentityView {
         object: "api_key",
         id: key_ctx.key_prefix.clone(),
@@ -3173,9 +3033,7 @@ async fn key_identity<C: Cache, D: ProviderPorts>(
         enabled: key_ctx.enabled,
         models,
         model_count,
-        spend_usd: limits::current_spend(&state.cache, &key_ctx, &chrono::Utc::now())
-            .await
-            .to_string(),
+        spend_usd: snapshot.spent_usd,
         budget_usd: key_ctx.policy.max_budget_usd.map(|d| d.to_string()),
     })
     .into_response()
@@ -3450,7 +3308,7 @@ pub fn format_access_log(
 }
 
 /// Gateway access log (`middleware.py:90-108`, `emit_admin_events=False`):
-/// log-only, one structured line per request — short id, method, path,
+/// log-only, one structured line per request — request id, method, path,
 /// status, latency. No `user-agent` (monolith-only), no admin tracking, no
 /// query string, no headers or bodies. Outermost layer, so preflights and
 /// error responses are logged too.
@@ -3459,19 +3317,33 @@ async fn access_log_middleware<C: Cache, D: ProviderPorts>(
     req: Request<Body>,
     next: middleware::Next,
 ) -> Response {
-    // Python parity: a fresh short id per line (`uuid4().hex[:8]`),
-    // independent of the propagated `X-Request-ID`.
-    let id: String = uuid::Uuid::new_v4()
-        .simple()
-        .to_string()
-        .chars()
-        .take(8)
-        .collect();
+    // Fallback for responses that bypass request-context (e.g. CORS
+    // preflights): normalize the inbound id (or generate one) once so the
+    // log line and echoed header agree with downstream propagation.
+    let fallback_id = normalize_request_id(
+        req.headers()
+            .get(crate::request_context::HDR_REQUEST_ID)
+            .and_then(|v| v.to_str().ok()),
+    );
     let method = req.method().clone();
     // `path()` strips the query string: secrets in `?key=...` never reach logs.
     let path = req.uri().path().to_string();
     let start = Instant::now();
-    let resp = next.run(req).await;
+    let mut resp = next.run(req).await;
+    // Prefer the request-context middleware's validated/echoed id so logs,
+    // response headers, and downstream calls share one correlation id.
+    let id = resp
+        .headers()
+        .get(crate::request_context::HDR_REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or(fallback_id);
+    if let Ok(v) = HeaderValue::from_str(&id) {
+        resp.headers_mut().insert(
+            HeaderName::from_static(crate::request_context::HDR_REQUEST_ID),
+            v,
+        );
+    }
     let status = resp.status().as_u16();
     let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
     tracing::info!(
@@ -3547,16 +3419,6 @@ mod tests {
         }
     }
 
-    /// Poll a test-visible counter without a fixed sleep budget.
-    async fn wait_for(mut cond: impl FnMut() -> bool) {
-        for _ in 0..500 {
-            if cond() {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    }
-
     #[test]
     fn parse_bearer_matches_python_precedence_and_malformed_classes() {
         // `api_keys/keys.py::parse_bearer` verbatim cases.
@@ -3593,26 +3455,45 @@ mod tests {
     }
 
     #[test]
-    fn client_ip_honors_xff_only_behind_trusted_peers() {
-        // `core/sessions.py:144-162` parity: XFF only behind a trusted peer.
+    fn client_ip_honors_forwarding_headers_only_behind_explicit_trusted_proxies() {
+        // Hardening divergence from Python's implicit private-default trust:
+        // forwarding headers are honored only when the direct peer is listed
+        // in TRUSTED_PROXIES (exact IP or CIDR).
         let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let loopback6: IpAddr = "::1".parse().unwrap();
         let bridge: IpAddr = "172.17.0.2".parse().unwrap();
+        let private: IpAddr = "10.0.0.5".parse().unwrap();
         let public: IpAddr = "203.0.113.7".parse().unwrap();
-        // Trusted peers (loopback, docker bridge): leftmost XFF entry wins.
+
+        // No trusted proxies configured: loopback/private/public peers all
+        // ignore spoofed XFF/X-Real-IP and use the socket peer.
+        for peer in [loopback, loopback6, bridge, private, public] {
+            assert_eq!(
+                client_ip(&xff_headers("1.2.3.4, 5.6.7.8"), Some(peer), ""),
+                Some(peer.to_string()),
+                "spoofed XFF must be ignored for untrusted peer {peer}"
+            );
+            let mut both = xff_headers("1.2.3.4");
+            both.insert("x-real-ip", "9.9.9.9".parse().unwrap());
+            assert_eq!(
+                client_ip(&both, Some(peer), ""),
+                Some(peer.to_string()),
+                "spoofed X-Real-IP must be ignored for untrusted peer {peer}"
+            );
+        }
+        // Explicitly configured trusted proxy: leftmost XFF entry wins.
         assert_eq!(
-            client_ip(&xff_headers("1.2.3.4, 5.6.7.8"), Some(loopback), ""),
+            client_ip(
+                &xff_headers("1.2.3.4, 5.6.7.8"),
+                Some(loopback),
+                "127.0.0.1"
+            ),
             Some("1.2.3.4".into())
         );
         assert_eq!(
-            client_ip(&xff_headers("1.2.3.4"), Some(bridge), ""),
+            client_ip(&xff_headers("1.2.3.4"), Some(bridge), "172.17.0.0/16"),
             Some("1.2.3.4".into())
         );
-        // Forged XFF from an untrusted peer is ignored: the peer itself is used.
-        assert_eq!(
-            client_ip(&xff_headers("1.2.3.4"), Some(public), ""),
-            Some("203.0.113.7".into())
-        );
-        // ... unless the peer is listed in TRUSTED_PROXIES (IP or CIDR).
         assert_eq!(
             client_ip(&xff_headers("1.2.3.4"), Some(public), "203.0.113.0/24"),
             Some("1.2.3.4".into())
@@ -3625,29 +3506,35 @@ mod tests {
             ),
             Some("1.2.3.4".into())
         );
-        // No peer (tests/proxy misconfig): never elect XFF — fail closed.
-        assert_eq!(client_ip(&xff_headers("1.2.3.4"), None, ""), None);
+        // Trusted proxy with X-Real-IP only.
+        let mut xreal = HeaderMap::new();
+        xreal.insert("x-real-ip", " 198.51.100.10 ".parse().unwrap());
+        assert_eq!(
+            client_ip(&xreal, Some(bridge), "172.17.0.0/16"),
+            Some("198.51.100.10".into())
+        );
+        // No peer (tests/proxy misconfig): never elect forwarding headers.
+        assert_eq!(client_ip(&xff_headers("1.2.3.4"), None, "127.0.0.1"), None);
         assert_eq!(client_ip(&HeaderMap::new(), None, ""), None);
-        // No XFF: the peer itself (or nothing).
+        // No headers: the peer itself (or nothing).
         assert_eq!(
             client_ip(&HeaderMap::new(), Some(public), ""),
             Some("203.0.113.7".into())
         );
         // Blank/whitespace XFF never becomes an identity.
         assert_eq!(
-            client_ip(&xff_headers("   "), Some(loopback), ""),
+            client_ip(&xff_headers("   "), Some(loopback), "127.0.0.1"),
             Some("127.0.0.1".into())
         );
         // Identities clip at 64 code points like Python's `[:64]`.
         let long = format!("{}, 9.9.9.9", "a".repeat(100));
-        let got = client_ip(&xff_headers(&long), Some(loopback), "").unwrap();
+        let got = client_ip(&xff_headers(&long), Some(loopback), "127.0.0.1").unwrap();
         assert_eq!(got.chars().count(), 64);
     }
 
     #[test]
-    fn peer_trust_matches_python_oracle() {
-        // `core/sessions.py:124-141`: loopback/private default, configured
-        // nets, unparsable never trusted.
+    fn peer_trust_requires_explicit_allowlist_no_private_default() {
+        // Loopback/private/link-local peers are NOT trusted unless configured.
         for peer in [
             "127.0.0.1",
             "::1",
@@ -3655,203 +3542,35 @@ mod tests {
             "172.17.0.2",
             "192.168.1.10",
             "fd00::1",
+            "203.0.113.7",
+            "8.8.8.8",
+            "2001:db8::1",
         ] {
             let addr: IpAddr = peer.parse().unwrap();
-            assert!(peer_trusted(&addr, ""), "{peer} is trusted by default");
-        }
-        for peer in ["203.0.113.7", "8.8.8.8", "2001:db8::1"] {
-            let addr: IpAddr = peer.parse().unwrap();
-            assert!(!peer_trusted(&addr, ""), "{peer} is untrusted");
+            assert!(!peer_trusted(&addr, ""), "{peer} is untrusted by default");
             assert!(
-                peer_trusted(&addr, "203.0.113.0/24, 8.8.8.8, 2001:db8::/32"),
-                "{peer} is trusted when listed"
+                !peer_trusted(&addr, "   "),
+                "{peer} is untrusted with blank config"
             );
         }
-        // Unparsable TRUSTED_PROXIES entries never match (warn-free here;
-        // Python logs a warning — same fail-closed shape).
+        for (peer, rules) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("172.17.0.2", "172.17.0.0/16"),
+            ("203.0.113.7", "203.0.113.0/24, 8.8.8.8, 2001:db8::/32"),
+            ("8.8.8.8", "203.0.113.0/24, 8.8.8.8, 2001:db8::/32"),
+            ("2001:db8::1", "203.0.113.0/24, 8.8.8.8, 2001:db8::/32"),
+        ] {
+            let addr: IpAddr = peer.parse().unwrap();
+            assert!(
+                peer_trusted(&addr, rules),
+                "{peer} is trusted when explicitly listed in {rules:?}"
+            );
+        }
+        // Unparsable TRUSTED_PROXIES entries never match (fail closed).
         let addr: IpAddr = "203.0.113.7".parse().unwrap();
         assert!(!peer_trusted(&addr, "banana, 999.999.0.0/99"));
     }
 
-    #[tokio::test]
-    async fn reservation_guard_refunds_once_on_drop_and_never_another_requests() {
-        // Disconnect backstop: drop refunds exactly once, and the refund is
-        // scoped to this request's reservation slot.
-        use crate::store::MemoryCache;
-        use std::sync::atomic::Ordering;
-        let cache = MemoryCache::new();
-        let ctx = reservation_ctx();
-        let now = chrono::Utc::now();
-        for rid in ["req-1", "req-2"] {
-            let d = limits::check_request(
-                &cache,
-                &ctx,
-                "p",
-                "m",
-                0,
-                &Decimal::from(1),
-                Some(rid),
-                None,
-                &now,
-            )
-            .await;
-            assert!(d.allowed);
-        }
-        assert_eq!(
-            limits::current_spend(&cache, &ctx, &now).await,
-            Decimal::from(2)
-        );
-        let guard = ReservationGuard::new(
-            cache.clone(),
-            ctx.clone(),
-            "p".into(),
-            "m".into(),
-            "req-1".into(),
-            None,
-        );
-        let refunds = guard.refunds();
-        drop(guard);
-        wait_for(|| refunds.load(Ordering::SeqCst) == 1).await;
-        assert_eq!(
-            refunds.load(Ordering::SeqCst),
-            1,
-            "exactly one refund on drop"
-        );
-        // Only req-1 was released: req-2's slot and estimate stay untouched.
-        assert!(cache
-            .get(&limits::reservation_key("k1", "p", "m", Some("req-1")))
-            .await
-            .is_none());
-        assert!(cache
-            .get(&limits::reservation_key("k1", "p", "m", Some("req-2")))
-            .await
-            .is_some());
-        assert_eq!(
-            limits::current_spend(&cache, &ctx, &now).await,
-            Decimal::from(1)
-        );
-        // Replay of the same request: the slot is gone, so nothing refunds.
-        let guard = ReservationGuard::new(
-            cache.clone(),
-            ctx.clone(),
-            "p".into(),
-            "m".into(),
-            "req-1".into(),
-            None,
-        );
-        let replay = guard.refunds();
-        drop(guard);
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert_eq!(replay.load(Ordering::SeqCst), 0, "nothing left to refund");
-        assert_eq!(
-            limits::current_spend(&cache, &ctx, &now).await,
-            Decimal::from(1)
-        );
-    }
-
-    #[tokio::test]
-    async fn reservation_guard_disarmed_after_settle_refunds_nothing() {
-        use crate::store::MemoryCache;
-        use std::sync::atomic::Ordering;
-        let cache = MemoryCache::new();
-        let ctx = reservation_ctx();
-        let now = chrono::Utc::now();
-        let d = limits::check_request(
-            &cache,
-            &ctx,
-            "p",
-            "m",
-            0,
-            &Decimal::from(1),
-            Some("req-1"),
-            None,
-            &now,
-        )
-        .await;
-        assert!(d.allowed);
-        let settled = Decimal::from_str("0.4").unwrap();
-        limits::record_usage(
-            &cache,
-            &ctx,
-            0,
-            &settled,
-            "p",
-            "m",
-            Some("req-1"),
-            None,
-            &now,
-        )
-        .await;
-        let mut guard = ReservationGuard::new(
-            cache.clone(),
-            ctx.clone(),
-            "p".into(),
-            "m".into(),
-            "req-1".into(),
-            None,
-        );
-        let refunds = guard.refunds();
-        guard.disarm();
-        drop(guard);
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert_eq!(refunds.load(Ordering::SeqCst), 0, "settled: no refund");
-        assert_eq!(
-            limits::current_spend(&cache, &ctx, &now).await,
-            settled,
-            "a refund would have moved the settled counter"
-        );
-    }
-
-    #[tokio::test]
-    async fn disconnect_refunds_once_with_the_claim_guard() {
-        // Both disconnect guards drop together: the claim fails and the
-        // reservation refunds, exactly once.
-        use crate::store::MemoryCache;
-        use std::sync::atomic::Ordering;
-        let cache = MemoryCache::new();
-        let ctx = reservation_ctx();
-        let now = chrono::Utc::now();
-        let claim = idempotency::begin(&cache, "k1", Some("idem-disconnect"), "fp")
-            .await
-            .unwrap()
-            .unwrap();
-        let d = limits::check_request(
-            &cache,
-            &ctx,
-            "p",
-            "m",
-            0,
-            &Decimal::from(1),
-            Some("req-1"),
-            None,
-            &now,
-        )
-        .await;
-        assert!(d.allowed);
-        let refunds;
-        {
-            let _claim_guard = ClaimGuard::new(cache.clone(), Some(claim.redis_key.clone()));
-            let guard = ReservationGuard::new(
-                cache.clone(),
-                ctx.clone(),
-                "p".into(),
-                "m".into(),
-                "req-1".into(),
-                None,
-            );
-            refunds = guard.refunds();
-        }
-        wait_for(|| refunds.load(Ordering::SeqCst) == 1).await;
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert_eq!(refunds.load(Ordering::SeqCst), 1, "never a double refund");
-        assert_eq!(
-            limits::current_spend(&cache, &ctx, &now).await,
-            Decimal::ZERO
-        );
-        let rec: serde_json::Value =
-            serde_json::from_str(&cache.get(&claim.redis_key).await.unwrap()).unwrap();
-        assert_eq!(rec["status"], "failed");
-    }
     #[tokio::test]
     async fn claim_guard_fails_the_claim_on_drop() {
         // A stream dropped mid-flight (client disconnect) must fail the
@@ -4420,10 +4139,29 @@ mod tests {
             model_identifier: "openai/test".into(),
             entry_model_id: "test".into(),
             entry_provider_label: "openai".into(),
+            provider_family: "OPENAI",
             entry_prices: Default::default(),
             pricing_pin: None,
             priced: false,
-            org_cap: None,
+            acct: AccountingMeta {
+                request_id: "req-empty-stream".into(),
+                source: "public".into(),
+                request_fingerprint: "fp-empty".into(),
+                user_id: Some("u1".into()),
+                organization_id: None,
+                api_key_id: Some("k1".into()),
+                provider_id: Some("p".into()),
+                model_id: Some("m".into()),
+                endpoint: "/v1/chat/completions".into(),
+                provider_label: "openai".into(),
+                model_label: "test".into(),
+                priced: false,
+                pricing_version: None,
+                request_started_at: chrono::Utc::now(),
+                ip_address: None,
+                user_agent: None,
+            },
+            hold_id: "00000000-0000-4000-8000-000000000001".into(),
             invoke: crate::upstream::InvokeRequest {
                 endpoint: "/v1/chat/completions".into(),
                 model_identifier: "openai/test".into(),

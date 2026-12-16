@@ -1,45 +1,26 @@
-"""workspace internal summarize / compaction entry (same-process seam).
+"""In-process conversation compaction entry (platform-workspace).
 
-Contract §18 (generation lifecycle proposal): workspace owns message rows, so
-compaction — which appends a ``Role.SUMMARY`` node and advances the leaf —
-stays here. The gateway never compacts directly; in same-process the in-request
-``ensure_budget`` auto-compact still runs in-process (same deployable), and
-this endpoint covers explicit gateway-driven summarize calls (manual UI
-compact keeps using ``POST /api/v1/conversations/{id}/compact`` unchanged).
+Workspace owns message rows, so compaction — which appends a
+``Role.SUMMARY`` node and advances the leaf — stays in-process here.
+Platform-workspace owns session/app chat; the Rust gateway owns public LLM
+ingress. In-request ``ensure_budget`` auto-compact and manual UI compact
+(``POST /api/v1/conversations/{id}/compact``) both stay in-process.
 
-No logic changes: this module is a thin HTTP + in-process wrapper over
-``api.conversations.compaction.compact_request`` / ``compact_conversation``
-(two-phase: snapshot under the conv lock, lock-free summarizer LLM call via
-the selected model's own adapter — never a gateway round-trip, tripwire
-preserved). Thresholds, window fallback (registered model -> repository
-match -> 422), and 409 stale-race semantics are untouched.
+Thin wrapper over ``api.conversations.compaction.compact_request`` /
+``compact_conversation`` (two-phase: snapshot under the conv lock, lock-free
+summarizer LLM call via the selected model's own adapter). Thresholds, window
+fallback (registered model -> repository match -> 422), and 409 stale-race
+semantics are untouched.
 """
 
 from __future__ import annotations
 
-import logging
 import uuid
-from typing import Literal
 
-from fastapi import APIRouter, Depends, Header
-from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from tollms.api.conversations.schemas import CompactResponse
-from tollms.api.internal_auth import require_internal_auth
-from tollms.core.deps import get_db
 from tollms.core.exceptions import ValidationError
-
-logger = logging.getLogger(__name__)
-
-internal_router = APIRouter(prefix="/internal/v1", tags=["internal-compaction"])
-
-
-class SummarizeRequest(BaseModel):
-    conversation_id: uuid.UUID
-    trigger: Literal["manual", "auto"] = "manual"
-    system_for_estimate: str | None = None
-    pending_text: str | None = None
 
 
 async def summarize(
@@ -79,35 +60,3 @@ async def summarize(
         min_ratio=None, system_for_estimate=system_for_estimate,
         pending_text=pending_text,
     )
-
-
-@internal_router.post("/summarize", response_model=CompactResponse)
-async def post_summarize(
-    data: SummarizeRequest,
-    _: None = Depends(require_internal_auth),
-    db: Session = Depends(get_db),
-    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
-    x_user_id: str | None = Header(default=None, alias="X-User-ID"),
-) -> CompactResponse:
-    if not x_request_id or not x_request_id.strip():
-        raise ValidationError("X-Request-ID header is required")
-    # X-User-ID is service-asserted: the gateway forwards the key-context
-    # user_id resolved from the caller key, never raw client input. Missing
-    # identity fails closed — user_id=None would skip the ownership check in
-    # get_conversation/active_path (any-conversation IDOR).
-    if not x_user_id or not x_user_id.strip():
-        raise ValidationError("X-User-ID header is required")
-    try:
-        user_id = uuid.UUID(x_user_id.strip())
-    except (ValueError, TypeError):
-        raise ValidationError("invalid X-User-ID header") from None
-    result = await summarize(
-        db, conversation_id=data.conversation_id, user_id=user_id,
-        trigger=data.trigger, system_for_estimate=data.system_for_estimate,
-        pending_text=data.pending_text,
-    )
-    logger.info(
-        "internal summarize conv=%s trigger=%s summary=%s",
-        data.conversation_id, data.trigger, result.summary_message_id,
-    )
-    return result

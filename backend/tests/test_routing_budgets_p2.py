@@ -312,7 +312,7 @@ def test_pool_spend_excludes_settled_and_filters_window(
 ) -> None:
     """Spend = ledger actuals in-window + OPEN holds: settled holds never
     double-count, and calendar_month pools ignore out-of-window rows."""
-    from tollms.models.api_key import ApiRequestLog
+    from tollms.models.accounting import UsageLedger
 
     _uid, kid = _key_id(client, user_factory)
     pool = BudgetPool(scope_type="key", scope_id=kid, window="calendar_month",
@@ -327,9 +327,10 @@ def test_pool_spend_excludes_settled_and_filters_window(
     hold_engine.settle_hold(db, hold.id)
     # Settled: audit row retained, spend back to zero until ledger actuals land.
     assert pool_engine.pool_spent_micros(db, pool) == 0
-    # Ledger actuals count exactly once (no double-count with the settled hold).
-    db.add(ApiRequestLog(request_id="req-ledger-1", api_key_id=kid,
-                         endpoint="chat", status="success", cost=Decimal("2.00")))
+    # Canonical ledger actuals count exactly once (no double-count with the
+    # settled hold). Phase 3: pool spend reads usage_ledger, not projections.
+    db.add(UsageLedger(request_id="req-ledger-1", source="public", api_key_id=kid,
+                       endpoint="chat", status="success", total_cost=Decimal("2.00")))
     db.commit()
     assert pool_engine.pool_spent_micros(db, pool) == 2_000_000
 
@@ -339,9 +340,9 @@ def test_pool_spend_excludes_settled_and_filters_window(
         db, scope_type="key", scope_id=kid, amount_usd=Decimal("5.00"), api_key_id=kid,
     )
     stale_hold.created_at = last_month
-    db.add(ApiRequestLog(request_id="req-ledger-0", api_key_id=kid,
-                         endpoint="chat", status="success", cost=Decimal("7.00"),
-                         created_at=last_month))
+    db.add(UsageLedger(request_id="req-ledger-0", source="public", api_key_id=kid,
+                       endpoint="chat", status="success", total_cost=Decimal("7.00"),
+                       created_at=last_month))
     db.commit()
     assert pool_engine.pool_spent_micros(db, pool) == 2_000_000
     # ...but rolling pools sum all-time.

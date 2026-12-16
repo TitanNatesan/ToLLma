@@ -9,12 +9,12 @@ import uuid
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func, select, text
 
 from tollms.models.agents import Agent, AgentRun, AgentVersion
 from tollms.models.budgets import BudgetHold
 from tollms.models.user import User
+from tollms.core.exceptions import ServiceUnavailableError
 from tollms.services.budgets import holds as holds_engine
 
 
@@ -86,12 +86,16 @@ def test_delete_run_set_nulls_hold_money_preserved(db) -> None:
 
 
 def test_invalid_run_rejected(db) -> None:
-    with pytest.raises(IntegrityError):
+    # Phase 3: create_hold routes through canonical accounting.reserve, which
+    # wraps the FK IntegrityError into a fail-closed ServiceUnavailableError
+    # (503 DATABASE_ERROR) — the invalid run is still rejected, no row lands.
+    with pytest.raises(ServiceUnavailableError):
         holds_engine.create_hold(
             db, scope_type="user", scope_id=uuid.uuid4(),
             amount_usd=Decimal("1.00"), run_id=uuid.uuid4(),
         )
     db.rollback()
+    assert db.scalar(select(func.count()).select_from(BudgetHold)) == 0
 
 
 def test_run_id_index_exists(db) -> None:

@@ -126,11 +126,11 @@ class RetentionRead(BaseModel):
     default_days: int = 90
     effective_days: int | None = 90
     next_run: datetime
-    # Async capture queue health: depth gauge + last worker error.
+    # Legacy queue-health fields: synchronous capture has no queue, so
+    # these are always zero/None (kept for response compatibility).
     queue_depth: int = 0
     last_error: str | None = None
-    # Drop accounting: cumulative counters for dashboard alerts.
-    # Alert when dropped_full or dropped_error is positive.
+    # Legacy drop counters: synchronous capture never queues/drops.
     dropped_full: int = 0
     dropped_error: int = 0
     duplicates: int = 0

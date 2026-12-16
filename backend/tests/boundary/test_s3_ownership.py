@@ -24,11 +24,13 @@ import tollms.api
 
 # S3 (platform side, this task): the 15 packages in the S1-04 file set.
 S3 = frozenset({
+    "accounting",  # Phase 3 canonical accounting (platform-owned, like budgets)
     "auth", "orgs", "keys", "providers", "models", "budgets", "settings",
     "privacy", "legal", "governance", "incidents", "security", "admin",
     "analytics", "analytics_api",
 })
-# S1 (gateway side): served by gateway_app in Stage 1.
+# S1 (gateway side): gateway api surface served by platform_app since
+# Phase 1 deleted apps/gateway_app; public ingress is the Rust gateway.
 S1 = frozenset({"gateway", "public_gateway"})
 # S2 (runtime side): services-only in Stage 1 (adapters/factory/dispatch);
 # no api/ surface by design.

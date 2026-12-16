@@ -14,7 +14,7 @@ export default function DocsAnthropicPage() {
 import anthropic
 
 client = anthropic.Anthropic(
-    base_url="http://localhost:8000/v1", api_key="tma_sk_live_..."
+    base_url="http://localhost:8101/v1", api_key="tma_sk_live_..."
 )`}
         </DocCode>
       </DocSection>

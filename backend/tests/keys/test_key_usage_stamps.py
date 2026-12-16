@@ -319,30 +319,38 @@ def _seed_both_ledgers(db: Session, key: ApiKey, uid: uuid.UUID, now: datetime) 
     from tollms.models.registered_model import AIModel
 
     model_id = db.scalar(select(AIModel.id).limit(1))
-    db.add(ApiRequestLog(
-        request_id=f"gw-{uuid.uuid4().hex[:8]}", api_key_id=key.id, user_id=uid,
-        provider="openai", model="gpt-4o", endpoint="/v1/chat/completions",
-        status="success", latency_ms=100.0, cost=Decimal("0.02"),
-        input_tokens=50, output_tokens=50, total_tokens=100,
+    # Phase 3: canonical ledger rows (public gateway + internal chat).
+    from tollms.models.accounting import UsageLedger
+
+    db.add(UsageLedger(
+        request_id=f"gw-{uuid.uuid4().hex[:8]}", source="public",
+        api_key_id=key.id, user_id=uid,
+        provider_label="openai", model_label="gpt-4o", endpoint="/v1/chat/completions",
+        status="success", latency_ms=100.0, total_cost=Decimal("0.02"),
+        prompt_tokens=50, completion_tokens=50, total_tokens=100,
         created_at=now - timedelta(hours=1),
     ))
-    db.add(RequestLog(
+    db.add(UsageLedger(
+        request_id=f"chat-{uuid.uuid4().hex[:8]}", source="internal_chat",
+        endpoint="chat", provider_label="openai", model_label="gpt-4o",
         user_id=uid, api_key_id=key.id, provider_id=None, model_id=model_id,
         total_tokens=300, total_cost=Decimal("0.05"), latency_ms=200.0,
-        status=RequestStatus.SUCCESS.value, is_streaming=True,
+        status="success", is_streaming=True,
         created_at=now - timedelta(hours=2),
     ))
     # Outside the last_7d window: must not leak into the preset.
-    db.add(ApiRequestLog(
-        request_id=f"old-{uuid.uuid4().hex[:8]}", api_key_id=key.id, user_id=uid,
-        provider="openai", model="gpt-4o", endpoint="/v1/chat/completions",
-        status="success", latency_ms=50.0, cost=Decimal("9.99"),
-        input_tokens=10, output_tokens=10, total_tokens=20,
+    db.add(UsageLedger(
+        request_id=f"old-{uuid.uuid4().hex[:8]}", source="public",
+        api_key_id=key.id, user_id=uid,
+        provider_label="openai", model_label="gpt-4o", endpoint="/v1/chat/completions",
+        status="success", latency_ms=50.0, total_cost=Decimal("9.99"),
+        prompt_tokens=10, completion_tokens=10, total_tokens=20,
         created_at=now - timedelta(days=30),
     ))
-    db.add(RequestLog(
-        user_id=uid, api_key_id=key.id, total_tokens=9999,
-        total_cost=Decimal("9.99"), status=RequestStatus.SUCCESS.value,
+    db.add(UsageLedger(
+        request_id=f"oldchat-{uuid.uuid4().hex[:8]}", source="internal_chat",
+        endpoint="chat", user_id=uid, api_key_id=key.id, total_tokens=9999,
+        total_cost=Decimal("9.99"), status="success",
         created_at=now - timedelta(days=30),
     ))
     db.commit()

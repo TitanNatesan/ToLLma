@@ -21,6 +21,7 @@ class ToolIn(BaseModel):
     risk: str = Field(default="low", pattern="^(low|high)$")
     approval_required: bool = False
     mcp_server_id: uuid.UUID | None = None
+    endpoint: str | None = Field(default=None, max_length=2000)
     owner_org_id: uuid.UUID | None = None
 
 
@@ -30,6 +31,7 @@ class ToolPatch(BaseModel):
     max_concurrency: int | None = Field(default=None, ge=1, le=100)
     risk: str | None = Field(default=None, pattern="^(low|high)$")
     approval_required: bool | None = None
+    endpoint: str | None = Field(default=None, max_length=2000)
 
 
 class ToolRead(BaseModel):
@@ -44,6 +46,7 @@ class ToolRead(BaseModel):
     risk: str
     approval_required: bool
     has_credential: bool = False
+    endpoint: str | None = None
     mcp_server_id: uuid.UUID | None
     owner_org_id: uuid.UUID | None
     created_at: datetime

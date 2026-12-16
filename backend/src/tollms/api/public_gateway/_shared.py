@@ -1,10 +1,10 @@
 """Public gateway shared seam: preparation, idempotency, guardrails, dispatch.
 
-Split out of ``public_gateway.service`` (full-remediation import-boundary
-fix): service.py imports from here. This module depends only on models,
-core and services — never back on service — so the import direction
-stays acyclic.
-Same-package ONLY; cross-domain private imports stay banned.
+Shared seam for the public media gateway (router -> _shared -> accounting/
+idempotency). This module depends only on models, core and services, and the
+deferred same-package imports keep the import direction acyclic.
+Same-package ONLY; cross-domain private imports stay banned. Public LLM chat
+ingress is owned by the Rust gateway.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import json
 import logging
 import time
 import uuid
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
@@ -28,6 +29,7 @@ from tollms.core.exceptions import (
     ForbiddenError,
     NotFoundError,
     ProviderError,
+    TooManyRequestsError,
     ValidationError,
     classify_provider_failure,
 )
@@ -35,23 +37,11 @@ from tollms.core.sessions import client_meta as _request_client_meta
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
 from tollms.services.api_keys.keys import KeyContext
-from tollms.services.adapters.base import (
-    BaseProviderAdapter,
-    ChatResult,
-)
-from tollms.services.gateway.costing import (
-    CostBreakdown,
-    UsageTokens,
-    calculate,
-    finalize,
-    prices_for_model,
-)
 from tollms.services.gateway import key_policy
-from tollms.services.gateway import key_policy as key_policy_engine
 # Canonical key-auth home (PY-01); re-exported here so the media router
 # keeps one same-package import surface (same object, no behavior change).
 from tollms.services.gateway.auth import api_key_required as api_key_required
-from tollms.services.adapters.factory import build_adapter
+from tollms.services.adapters.factory import adapter_context, build_adapter
 from tollms.services.gateway.limits import LimitsDecision, check_request, record_usage as record_usage
 from tollms.services.gateway.model_resolution import ResolvedModel, resolve_model
 from tollms.services.adapters.unified import UnifiedRequest
@@ -100,8 +90,6 @@ _replay_stored = _idem_mod._replay_stored
 
 # --- accounting re-exports (canonical home: accounting.py) ---
 _media_rate_card_for = _accounting_mod._media_rate_card_for
-_record_usage = _accounting_mod._record_usage
-_release_reservation = _accounting_mod._release_reservation
 _promptlog_capture = _accounting_mod._promptlog_capture
 _log_request = _accounting_mod._log_request
 _media_cost = _accounting_mod._media_cost
@@ -270,22 +258,9 @@ def _estimated_cost(db: Session, provider: Provider, model: AIModel, unified: Un
             medium=card.image_medium,
             high=card.image_high,
         ).estimated_cost
-    tokens = UsageTokens(prompt=_prompt_tokens(unified))
-    # SEAM: workspace model-entry (GET /internal/v1/model-entry).
-    repo = find_for_model(db, provider.provider_type.value, model.model_id)
-    return calculate(tokens, prices_for_model(model, repo)).total_cost
-
-def _finalize_usage(
-    db: Session, provider: Provider, model: AIModel, history_text: str, text: str, usage: ChatResult
-) -> tuple[UsageTokens, int, CostBreakdown, bool, str | None, bool]:
-    """Deprecated shim over costing.finalize (kept for existing importers).
-
-    `text` was always `usage.text` at every call site; finalize reads
-    result.text directly. Delegation is byte-identical.
-    """
-    # SEAM: workspace model-entry (GET /internal/v1/model-entry).
-    repo = find_for_model(db, provider.provider_type.value, model.model_id)
-    return finalize(history_text, usage, model, repo)
+    # Non-media endpoints are not served here (the Rust gateway owns public
+    # LLM ingress); keep the pre-flight estimate neutral if one ever arrives.
+    return Decimal(0)
 
 
 
@@ -326,13 +301,14 @@ class _Prepared:
     unified: UnifiedRequest
     provider: Provider
     model: AIModel
-    adapter: BaseProviderAdapter
+    adapter: Any
     messages: list[Any]
     history_text: str
     started: float
     provider_label: str = field(init=False)
     model_label: str = field(init=False)
     org_cap: Decimal | None = None
+    media_usage: dict[str, Any] = field(default_factory=dict)
     # Idempotency claim for this request (None = no key / fail-open).
     idem: Any = None
     # Replay of a stored outcome: never touches limits or usage ledgers.
@@ -391,19 +367,46 @@ def _prepare(
     _guardrail_pre(db, ctx, unified, provider, model, meta)
     org_cap = _org_cap_usd(db, ctx)
     estimated_cost = _estimated_cost(db, provider, model, unified)
-    # Same stored-spend truth as the in-app gate: deny when Postgres already
-    # covers a cap even if the Valkey counters are cold (flush/restart) or
-    # behind. Identical rule on both planes — no bypass by switching surface.
-    pg_deny = key_policy_engine.postgres_deny(db, ctx, estimated_cost)
-    if pg_deny is not None:
-        reason, retry_after = pg_deny
-        # Same observability as a Valkey denial (`check_request` counts via
-        # `_count_denied`; this path never reaches it, so count here — the
-        # `_LimitsDenied` handler below emits the event but does not count).
-        incr_counter("gateway.denied", {"reason": reason})
-        raise _LimitsDenied(
-            _denied_result(LimitsDecision(allowed=False, reason=reason, status_code=403, retry_after=retry_after))
+    # Canonical money authority: reserve BEFORE provider I/O (caps + pools +
+    # durable hold). Valkey/limits below only enforce rate-limit windows.
+    from tollms.services import accounting
+
+    source = (
+        "public_media"
+        if unified.endpoint in ("images", "image_edits", "videos")
+        else "public"
+    )
+    try:
+        accounting.reserve(
+            db,
+            request_id=meta.request_id,
+            source=source,
+            user_id=ctx.user_id,
+            organization_id=getattr(ctx, "org_id", None),
+            api_key_id=ctx.key_id,
+            provider_id=provider.id,
+            model_id=model.id,
+            endpoint=unified.endpoint,
+            estimated_tokens=_prompt_tokens(unified),
+            estimated_cost=estimated_cost,
+            request_fingerprint=_idem_fingerprint(unified),
+            provider_label=provider.provider_type.value.lower(),
+            model_label=model.model_id,
         )
+    except (ForbiddenError, TooManyRequestsError) as exc:
+        reason = getattr(exc, "message", None) or str(exc)
+        retry_after = getattr(exc, "retry_after", None)
+        incr_counter("gateway.denied", {"reason": reason.split(":")[0]})
+        raise _LimitsDenied(
+            _denied_result(
+                LimitsDecision(
+                    allowed=False,
+                    reason=reason,
+                    retry_after=retry_after,
+                    status_code=getattr(exc, "status_code", 403),
+                )
+            )
+        ) from exc
     decision = check_request(
         ctx,
         provider_id=provider.id,
@@ -412,24 +415,21 @@ def _prepare(
         estimated_cost=estimated_cost,
         request_id=meta.request_id,
         org_max_spend_usd=org_cap,
+        include_money=False,
     )
     if not decision.allowed:
         raise _LimitsDenied(_denied_result(decision))
     try:
-        # SEAM: platform mints the credential and provider-runtime builds the adapter
-        # (POST /internal/v1/invoke with credential_ref); until the broker
-        # exists, decrypt + build in-process — unchanged semantics.
-        credentials = decrypted_credentials(provider)
-        adapter = build_adapter(provider, model, credentials)
+        # Offline/test hook builds the local adapter (module patch seam);
+        # production rides provider-runtime with a broker credential_ref.
+        if provider_runtime_client.offline():
+            credentials = decrypted_credentials(provider)
+            adapter = build_adapter(provider, model, credentials)
+        else:
+            adapter = adapter_context(
+                provider, model, model.primary_endpoint or unified.endpoint
+            )
     except Exception:
-        # Reservation is stashed but no provider call happens — refund so a
-        # credential/adapter failure leaves no phantom spend. Deny paths above
-        # roll back inside `check_request` and never reach here.
-        _record_usage(
-            ctx, provider, model,
-            tokens=0, cost=Decimal(0), request_id=meta.request_id,
-            org_cap=org_cap,
-        )
         raise
     adapter.max_output_tokens = model.max_output_tokens
     # Composer level, constrained exactly like the internal plane: the catalog
@@ -572,32 +572,6 @@ def _guardrail_pre(db: Session, ctx: KeyContext, unified: UnifiedRequest,
     except Exception:
         logger.warning("public gateway guardrail pre failed (fail-open)", exc_info=True)
 
-def _guardrail_post(db: Session, prepared: "_Prepared", text: str, *,
-                    allow_block: bool,
-                    tool_calls: list[dict[str, Any]] | None = None) -> str:
-    """Public-plane post hook: audit-first, never raises, never touches Valkey
-    usage counters. Streaming callers pass allow_block=False (delivery already
-    happened — a blocked verdict is still recorded as blocked, never
-    downgraded)."""
-    try:
-        # SEAM: workspace guardrail-eval (POST /internal/v1/guardrail-eval,
-        # stage=post); same-process fallback is record_post_sync verbatim.
-        return workspace_client.guardrail_post(
-            db, text=text or "",
-            action_text=_guardrail_post_action_text(text or "", tool_calls),
-            user_id=prepared.ctx.user_id,
-            org_id=getattr(prepared.ctx, "org_id", None),
-            provider_id=prepared.provider.id, model_id=prepared.model.id,
-            api_key_id=prepared.ctx.key_id, source="external",
-            endpoint=prepared.unified.endpoint,
-            request_id=prepared.meta.request_id, generation_id=None,
-            allow_block=allow_block)
-    except Exception:
-        logger.warning("public gateway guardrail post failed", exc_info=True)
-        return "allowed"
-
-
-
 # --- prompt logging (owned here) ---
 
 def _deterministic_generation_id(request_id: str) -> uuid.UUID:
@@ -697,21 +671,66 @@ def _pick_options(method: Any, options: dict[str, Any], keys: tuple[str, ...]) -
         if key in parameters and options.get(key) is not None
     }
 
+def _media_options_for(adapter: Any, method_name: str, options: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    method = getattr(adapter, method_name, None)
+    if method is None:
+        return {key: options[key] for key in keys if options.get(key) is not None}
+    try:
+        return _pick_options(method, options, keys)
+    except (TypeError, ValueError):
+        return {key: options[key] for key in keys if options.get(key) is not None}
+
+
+def _supports_image_edit(adapter: Any) -> bool:
+    method = getattr(adapter, "generate_image", None)
+    if method is None:
+        return True  # production descriptor: runtime adapter class owns support
+    return "image" in inspect.signature(method).parameters
+
+
+def _offline_media_factory(prepared: _Prepared):
+    def _factory(provider_type_value, endpoint, model_identifier, credentials, transport=None):
+        return build_adapter(prepared.provider, prepared.model, credentials)
+
+    return _factory
+
+
+def _offline_media_credentials(prepared: _Prepared):
+    return lambda: decrypted_credentials(prepared.provider)
+
+
 async def _execute_media(db: Session, prepared: _Prepared) -> MediaOutcome:
     started = prepared.started
     unified = prepared.unified
     options = dict(unified.media_options)
     adapter = prepared.adapter
+    offline = provider_runtime_client.offline()
+    provider_type = prepared.provider.provider_type.value
+    metadata = provider_runtime_client.model_metadata(prepared.model)
     try:
         if unified.endpoint == "videos":
-            # SEAM: provider-runtime invoke (media endpoint) via the client.
+            video_opts = _media_options_for(adapter, "generate_video", options, ("size", "seconds"))
+            runtime_req = UnifiedRequest(
+                endpoint="videos",
+                model_identifier=unified.model_identifier,
+                prompt=unified.prompt,
+                media_options=dict(video_opts),
+                provider_type=provider_type,
+                model_metadata=metadata,
+            )
+            # SEAM: provider-runtime invoke (media endpoint) via canonical client.
             payload = await provider_runtime_client.call_endpoint(
                 adapter,
                 "video/generations",
                 provider_key=str(prepared.provider.id),
                 request_id=prepared.meta.request_id,
-                prompt=unified.prompt,
-                options=_pick_options(adapter.generate_video, options, ("size", "seconds")),
+                unified=runtime_req,
+                provider_id=prepared.provider.id,
+                provider_type=provider_type,
+                model_metadata=metadata,
+                offline_adapter_factory=_offline_media_factory(prepared) if offline else None,
+                offline_credentials=_offline_media_credentials(prepared) if offline else None,
+                media_usage_out=prepared.media_usage,
             )
             payloads = [payload]
             is_video = True
@@ -719,7 +738,7 @@ async def _execute_media(db: Session, prepared: _Prepared) -> MediaOutcome:
             edit_image: bytes | None = None
             if unified.endpoint == "image_edits":
                 raw_image = options.get("image")
-                if "image" not in inspect.signature(adapter.generate_image).parameters:
+                if not _supports_image_edit(adapter):
                     raise ProviderError(
                         f"model {prepared.model_label} does not support image editing"
                     )
@@ -727,38 +746,65 @@ async def _execute_media(db: Session, prepared: _Prepared) -> MediaOutcome:
                     edit_image = base64.b64decode(str(raw_image or ""), validate=True)
                 except Exception:
                     raise ValidationError("image must be valid base64") from None
-            kwargs = _pick_options(adapter.generate_image, options, ("size", "quality"))
+            kwargs = _media_options_for(adapter, "generate_image", options, ("size", "quality"))
+            endpoint = "images/edits" if edit_image is not None else "images/generations"
+            media_options = dict(kwargs)
             if edit_image is not None:
-                kwargs["image_bytes"] = edit_image
+                media_options["image_bytes"] = edit_image
+            runtime_req = UnifiedRequest(
+                endpoint="image_edits" if edit_image is not None else "images",
+                model_identifier=unified.model_identifier,
+                prompt=unified.prompt,
+                media_options=media_options,
+                provider_type=provider_type,
+                model_metadata=metadata,
+            )
             count = max(1, int(options.get("n") or 1))
-            payloads = [
-                # SEAM: provider-runtime invoke (media endpoint) via the client.
-                await provider_runtime_client.call_endpoint(
-                    adapter, "images/generations", provider_key=str(prepared.provider.id),
-                    request_id=prepared.meta.request_id,
-                    prompt=unified.prompt, options=kwargs,
+            payloads = []
+            for _ in range(count):
+                payloads.append(
+                    # SEAM: provider-runtime invoke (media endpoint) via canonical client.
+                    await provider_runtime_client.call_endpoint(
+                        adapter, endpoint, provider_key=str(prepared.provider.id),
+                        request_id=prepared.meta.request_id,
+                        unified=runtime_req,
+                        provider_id=prepared.provider.id,
+                        provider_type=provider_type,
+                        model_metadata=metadata,
+                        offline_adapter_factory=_offline_media_factory(prepared) if offline else None,
+                        offline_credentials=_offline_media_credentials(prepared) if offline else None,
+                        media_usage_out=prepared.media_usage,
+                    )
                 )
-                for _ in range(count)
-            ]
             is_video = False
         cost, estimated = _media_cost(db, prepared, options, payloads)
         latency_ms = (time.monotonic() - started) * 1000
-        # Ledger-first (true 0/0 refund on ledger failure).
-        _log_request(
-            db, prepared.ctx, prepared.meta, unified,
+        # Canonical finalize: ledger + api_request_logs projection + outbox
+        # in one transaction (no post-commit best-effort accounting).
+        from tollms.services import accounting
+
+        completed_at = datetime.now(timezone.utc)
+        accounting.finalize(
+            db,
+            request_id=prepared.meta.request_id,
+            source="public_media",
             status="success",
+            request_fingerprint=_idem_fingerprint(unified),
+            user_id=prepared.ctx.user_id,
+            organization_id=getattr(prepared.ctx, "org_id", None),
+            api_key_id=prepared.ctx.key_id,
+            provider_id=prepared.provider.id,
+            model_id=prepared.model.id,
+            endpoint=unified.endpoint,
+            total_cost=cost,
+            usage_estimated=estimated,
+            latency_ms=latency_ms,
+            request_completed_at=completed_at,
             provider_label=prepared.provider_label,
             model_label=prepared.model_label,
-            latency_ms=latency_ms,
-            cost=cost,
-            usage_estimated=estimated,
-            require_persisted=True,
-        )
-        _record_usage(
-            prepared.ctx, prepared.provider, prepared.model,
-            tokens=0, cost=cost,
-            request_id=prepared.meta.request_id,
-            org_cap=prepared.org_cap,
+            ip_address=prepared.meta.ip_address,
+            user_agent=prepared.meta.user_agent,
+            projection="api_request_logs",
         )
         logger.info(
             "public gateway media: key=%s model=%s endpoint=%s cost=%s latency=%.0fms",
@@ -804,18 +850,32 @@ async def _execute_media(db: Session, prepared: _Prepared) -> MediaOutcome:
         latency_ms = (time.monotonic() - started) * 1000
         classified = classify_provider_failure(exc)
         await _idem_fail(prepared)
-        _release_reservation(prepared)
         _provider_error_event(
             code=classified.code.value, endpoint=unified.endpoint,
             key_prefix=prepared.ctx.key_prefix,
         )
-        _log_request(
-            db, prepared.ctx, prepared.meta, unified,
+        from tollms.services import accounting
+
+        accounting.finalize(
+            db,
+            request_id=prepared.meta.request_id,
+            source="public_media",
             status="failed",
-            provider_label=prepared.provider_label,
-            model_label=prepared.model_label,
+            request_fingerprint=_idem_fingerprint(unified),
+            user_id=prepared.ctx.user_id,
+            organization_id=getattr(prepared.ctx, "org_id", None),
+            api_key_id=prepared.ctx.key_id,
+            provider_id=prepared.provider.id,
+            model_id=prepared.model.id,
+            endpoint=unified.endpoint,
             error_code=classified.code.value,
             latency_ms=latency_ms,
+            request_completed_at=datetime.now(timezone.utc),
+            provider_label=prepared.provider_label,
+            model_label=prepared.model_label,
+            ip_address=prepared.meta.ip_address,
+            user_agent=prepared.meta.user_agent,
+            projection="api_request_logs",
         )
         await _promptlog_capture(db, prepared, input_text=prepared.unified.prompt or "",
                            output_text="", status="failed",

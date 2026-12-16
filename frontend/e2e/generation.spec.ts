@@ -13,7 +13,8 @@ async function setupSlowChat(page: Page, tag: string) {
   // NOTE: page.request (the page user's cookies), not the bare request fixture.
   const p = await apiCreateProvider(page.request, `pw-genprov-${stamp}`);
   // model_id becomes mock-<name>: contains "slow" so the mock paces chunks.
-  const m = await apiCreateModel(page.request, p.id, `slowpoke-${stamp}`);
+  // Tag is included so the mock can give the stop-midway test a wider window.
+  const m = await apiCreateModel(page.request, p.id, `slowpoke-${tag}-${stamp}`);
   await page.goto("/");
   await page.waitForLoadState("networkidle");
   await selectProviderModel(page, p.id, m.id);

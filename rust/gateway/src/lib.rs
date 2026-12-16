@@ -6,7 +6,7 @@
 //! - [`error`] — ErrorCode taxonomy + ProviderError normalization (`core/exceptions.py`)
 //! - [`breaker`] — circuit breaker + bounded retry (`services/reliability/breaker.py`)
 //! - [`idempotency`] — Valkey idempotency claims (`services/reliability/idempotency.py`)
-//! - [`limits`] — reservation protocol (`services/gateway/limits.py`)
+//! - [`limits`] — operational Valkey rate-limit windows only (no money authority)
 //! - [`live`] — cutover HTTP ports (`HttpPorts`: platform-workspace + provider-runtime + Valkey)
 //! - [`costing`] — pure billing math (`services/gateway/costing.py`)
 //! - [`guardrails`] — deterministic scans + resolution (`services/guardrails/`)

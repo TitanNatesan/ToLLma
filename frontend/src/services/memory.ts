@@ -10,8 +10,7 @@
  * Authz is server-owned (404-oracle); this client never gates on roles.
  */
 
-import { ApiError, apiRequest, apiUrl } from "@/services/api";
-import { getAccessToken, useAuthStore } from "@/store/auth";
+import { ApiError, apiFetch, apiRequest } from "@/services/api";
 
 export const MEMORY_BASE = "/api/v1/memory";
 
@@ -167,32 +166,15 @@ function pageQuery(params: Record<string, string | number | undefined>): string 
  * envelope and bare-array bodies.
  */
 export async function listMemoryFacts(params: MemoryListParams): Promise<MemoryPage> {
-  const headers = new Headers();
-  const token = getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(
-    apiUrl(
-      `${MEMORY_BASE}${pageQuery({
-        scope_type: params.scope_type,
-        scope_id: params.scope_id,
-        limit: params.limit ?? 50,
-        cursor: params.cursor,
-        status: params.status,
-      })}`,
-    ),
-    { cache: "no-store", credentials: "include", headers },
+  const res = await apiFetch(
+    `${MEMORY_BASE}${pageQuery({
+      scope_type: params.scope_type,
+      scope_id: params.scope_id,
+      limit: params.limit ?? 50,
+      cursor: params.cursor,
+      status: params.status,
+    })}`,
   );
-  if (res.status === 401) useAuthStore.getState().reset();
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let data: unknown = body;
-    try {
-      data = JSON.parse(body);
-    } catch {
-      /* not JSON */
-    }
-    throw new ApiError(res.status, res.statusText, data, `GET ${MEMORY_BASE} -> ${res.status}`);
-  }
   const payload: unknown = await res.json().catch(() => []);
   const envelope = asRecord(payload);
   const raw = Array.isArray(payload) ? payload : Array.isArray(envelope.items) ? envelope.items : [];

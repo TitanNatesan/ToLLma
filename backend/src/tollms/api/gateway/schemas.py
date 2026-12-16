@@ -1,4 +1,4 @@
-"""Gateway request/response models."""
+"""In-app gateway request/response models (platform-workspace)."""
 
 import uuid
 from datetime import datetime

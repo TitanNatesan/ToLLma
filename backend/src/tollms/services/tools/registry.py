@@ -264,7 +264,8 @@ def invoke(db: Session, tool_id: uuid.UUID, args: dict, *,
            auth_scheme: str = "bearer",
            pre_approved: bool = False,
            run_id: uuid.UUID | None = None,
-           step_id: uuid.UUID | None = None) -> InvocationResult:
+           step_id: uuid.UUID | None = None,
+           agent_version_id: uuid.UUID | None = None) -> InvocationResult:
     """Validate → approve-gate → resolve secret → guard → execute → audit.
 
     ``transport`` overrides the outbound call (tests inject fakes; production
@@ -295,13 +296,15 @@ def invoke(db: Session, tool_id: uuid.UUID, args: dict, *,
     started = time.monotonic()
     try:
         if tool.kind == "http":
-            if not endpoint:
+            effective_endpoint = endpoint or tool.endpoint
+            if not effective_endpoint:
                 raise ValidationError("http tools require an endpoint")
-            security_engine.assert_url_allowed(endpoint, allowlist=allowlist)
+            security_engine.assert_url_allowed(
+                effective_endpoint, allowlist=allowlist)
             credential = _credential_for(db, tool, invoked_by=invoked_by)
             headers = ({"Authorization": f"Bearer {credential}"}
                        if credential and auth_scheme == "bearer" else {})
-            request = TransportRequest(url=endpoint, payload=args,
+            request = TransportRequest(url=effective_endpoint, payload=args,
                                        headers=headers,
                                        timeout_s=float(tool.timeout_s))
             if transport is not None:
@@ -322,7 +325,8 @@ def invoke(db: Session, tool_id: uuid.UUID, args: dict, *,
             raise ValidationError(f"unknown tool kind: {tool.kind}")
         security_engine.pre_tool_guardrails(
             db, user_id=invoked_by, org_id=org_id or tool.owner_org_id,
-            text=json.dumps(args, default=str))
+            text=json.dumps(args, default=str),
+            agent_version_id=agent_version_id)
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(call, request)
             try:
@@ -337,7 +341,7 @@ def invoke(db: Session, tool_id: uuid.UUID, args: dict, *,
             if isinstance(response.body, dict) else response.body)
         security_engine.post_tool_guardrails(
             db, user_id=invoked_by, org_id=org_id or tool.owner_org_id,
-            text=output)
+            text=output, agent_version_id=agent_version_id)
     except ForbiddenError as exc:
         code = ("egress_blocked" if "egress_blocked" in str(exc)
                 else "guardrail_blocked")
@@ -373,19 +377,23 @@ def build_executor_tool_call(db: Session, invoked_by: uuid.UUID,
                              *, org_id: uuid.UUID | None = None,
                              endpoint_for: Callable[[uuid.UUID], str | None] | None = None,
                              transport: Transport | None = None,
+                             agent_version_id: uuid.UUID | None = None,
                              ) -> Callable[[uuid.UUID, dict], dict]:
     """``tool_call`` seam for ``services.agents.executor.run_loop``.
 
     The executor parks approval-required calls itself, so the seam invokes
-    pre-approved. Returns ``{"output": ...}``; any failure raises and the
-    executor records a failed step (never leaks args or material).
+    pre-approved. Resolves ``endpoint_for`` when supplied, else the stored
+    ``tools.endpoint`` inside ``invoke``. Returns ``{"output": ...}``; any
+    failure raises and the executor records a failed step (never leaks args
+    or material).
     """
 
     def _call(tool_id: uuid.UUID, args: dict) -> dict:
         endpoint = endpoint_for(tool_id) if endpoint_for is not None else None
-        result = invoke(db, tool_id, args, invoked_by=invoked_by,
-                        org_id=org_id, endpoint=endpoint, transport=transport,
-                        pre_approved=True)
+        result = invoke(
+            db, tool_id, args, invoked_by=invoked_by, org_id=org_id,
+            endpoint=endpoint, transport=transport, pre_approved=True,
+            agent_version_id=agent_version_id)
         if result.status != "succeeded":
             raise ValidationError(
                 f"tool did not succeed: {result.error_code}")
@@ -403,6 +411,7 @@ def tool_definition(tool: Tool) -> dict:
         "max_concurrency": tool.max_concurrency, "risk": tool.risk,
         "approval_required": tool.approval_required,
         "has_credential": credential_hint,
+        "endpoint": tool.endpoint,
         "mcp_server_id": tool.mcp_server_id,
     }
 

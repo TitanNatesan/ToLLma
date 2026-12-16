@@ -25,12 +25,13 @@ TEST_TOKEN = "contracts-pytest-token"
 
 def _auth(headers: dict | None = None) -> dict:
     """Valid internal credentials. Bearer, unless the caller already carries
-    a user key in Authorization (key-context GET) — then X-Internal-Token."""
+    a user key in Authorization — then X-Internal-Token."""
     base = dict(headers or {})
     if "Authorization" in base:
         base.setdefault("X-Internal-Token", TEST_TOKEN)
     else:
         base.setdefault("Authorization", f"Bearer {TEST_TOKEN}")
+    base.setdefault("X-Service-Name", "gateway")
     return base
 
 
@@ -41,16 +42,11 @@ def _key_headers(raw: str) -> dict:
     return {"X-Api-Key": raw}
 
 
-def test_key_context_get_and_404_oracle(iclient, live_key):
+def test_key_context_get_removed(iclient, live_key):
+    # Phase 1 removed GET /key-context (raw key on the wire); POST by hash
+    # below is the surviving seam and keeps the full oracle coverage.
     r = iclient.get("/internal/v1/key-context", headers=_auth(_key_headers(live_key["raw"])))
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["user_id"] == live_key["user_id"] and body["enabled"] is True
-    assert set(body) >= {"key_id", "user_id", "name", "key_prefix", "policy",
-                         "model_permissions", "allow_rules", "deny_rules"}
-    r = iclient.get("/internal/v1/key-context",
-                     headers=_auth(_key_headers("tollma_deadbeef")))
-    assert r.status_code == 404, r.text
+    assert r.status_code == 405, r.text  # POST-by-hash survives; GET form removed
 
 
 def test_key_context_post_by_hash(iclient, live_key):
@@ -116,14 +112,10 @@ def test_budget_reserve_settle_refund_replay(iclient, live_key):
     assert r.status_code == 404, r.text
 
 
-def test_provider_entry_found_and_oracle(iclient, live_provider):
+def test_provider_entry_removed_404(iclient, live_provider):
+    # Phase 1 deleted api/providers/internal.py + GET /provider-entry.
     r = iclient.get("/internal/v1/provider-entry",
                      params={"provider_id": live_provider["id"]},
-                     headers=_auth())
-    assert r.status_code == 200, r.text
-    assert set(r.json()) == {"provider_id", "name", "provider_type", "is_active"}
-    r = iclient.get("/internal/v1/provider-entry",
-                     params={"provider_id": str(uuid.uuid4())},
                      headers=_auth())
     assert r.status_code == 404, r.text
 
@@ -146,26 +138,23 @@ def _seed_model(db: Session, provider_id: str):
 
 def test_model_entry_and_pricing(iclient, db: Session, live_provider):
     _seed_model(db, live_provider["id"])
+    # Phase 1 removed GET /model-entry + GET /pricing-snapshot; the POST
+    # transport form below carries the same flat fields + nested pricing.
     r = iclient.get("/internal/v1/model-entry",
                      params={"model_id": "stub-model", "provider_type": "OPENAI"},
                      headers=_auth(HEADERS))
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["model_id"] == "stub-model" and body["priced"] is True
-    assert set(body) >= {"model_id", "name", "input_price", "output_price", "priced"}
-    r = iclient.get("/internal/v1/model-entry", params={"model_id": "stub-model"},
-                     headers=_auth())
-    assert r.status_code == 422, r.text
+    assert r.status_code == 405, r.text  # POST transport form survives; GET removed
     r = iclient.post("/internal/v1/model-entry",
                       json={"provider_type": "OPENAI", "model": "stub-model"},
                       headers=_auth(HEADERS))
     assert r.status_code == 200, r.text
     assert r.json()["pricing"]["input"] == r.json()["input_price"]
+    assert r.json()["model_id"] == "stub-model" and r.json()["priced"] is True
+    assert {"model_id", "name", "input_price", "output_price", "priced"} <= set(r.json())
+    assert r.json()["pricing_pin"] == "registered-model"
     r = iclient.get("/internal/v1/pricing-snapshot",
                      params={"model_id": "stub-model"}, headers=_auth(HEADERS))
-    assert r.status_code == 200, r.text
-    snap = r.json()
-    assert snap["priced"] is True and snap["pricing_pin"] == "registered-model"
+    assert r.status_code == 404, r.text
 
 
 def _seed_message(db: Session, user_id: str, running: bool = True):
@@ -186,7 +175,7 @@ def _seed_message(db: Session, user_id: str, running: bool = True):
     return conv, msg
 
 
-def test_ledger_append_three_targets_exactly_once(iclient, db: Session, live_key):
+def test_ledger_append_two_targets_exactly_once(iclient, db: Session, live_key):
     uid = live_key["user_id"]
     rid = f"{RID}-py-{uuid.uuid4().hex[:6]}"
     hdr = {"X-Request-ID": rid}
@@ -210,15 +199,16 @@ def test_ledger_append_three_targets_exactly_once(iclient, db: Session, live_key
             "target": "request_logs", "request_id": rid2, "row": row_req},
             headers=_auth({"X-Request-ID": rid2}))
         assert r.status_code == 200 and r.json()["deduped"] is deduped, r.text
+    # Phase 3: the "messages" ledger-append target is retired (canonical
+    # finalize owns message persistence); the shim rejects it with 422.
     rid3 = rid + "-m"
     triplet = {"generation_id": str(msg.id), "conversation_id": str(conv.id),
                "request_id": rid3, "status": "CANCELLED",
                "usage_estimated": True, "priced": False}
-    for deduped in (False, True):
-        r = iclient.post("/internal/v1/ledger-append", json={
-            "target": "messages", "request_id": rid3, "row": triplet},
-            headers=_auth({"X-Request-ID": rid3}))
-        assert r.status_code == 200 and r.json()["deduped"] is deduped, r.text
+    r = iclient.post("/internal/v1/ledger-append", json={
+        "target": "messages", "request_id": rid3, "row": triplet},
+        headers=_auth({"X-Request-ID": rid3}))
+    assert r.status_code == 422, r.text
     # header/envelope/row all disagree -> 422
     r = iclient.post("/internal/v1/ledger-append", json={
         "target": "api_request_logs", "request_id": "other",

@@ -52,6 +52,40 @@ fn openai_stream_matches_python_frames() {
 }
 
 #[test]
+fn openai_text_stream_emits_terminal_finish_before_usage_done() {
+    let v = frames();
+    let want: Vec<String> = serde_json::from_value(v["frames"]["openai_text"].clone()).unwrap();
+    let (sid, _iid, created, model) = meta();
+    let mut f = StreamFormatter::with_ids(StreamFormat::Openai, &sid, "unused", &model, created);
+    let mut got = vec![];
+    got.extend(f.open_frames());
+    got.extend(f.delta_frames("Hello"));
+    got.extend(f.delta_frames(" world"));
+    let usage = UsageTokens {
+        prompt: 10,
+        completion: 5,
+        ..Default::default()
+    };
+    got.extend(f.close_frames(&usage, 15, "Hello world", &[], Some("stop")));
+    got.extend(f.error_frames("PROVIDER_ERROR", "boom"));
+    assert_eq!(got, want);
+    // Finish chunk precedes the usage chunk and [DONE].
+    let finish_idx = got
+        .iter()
+        .position(|frame| frame.contains("\"finish_reason\":\"stop\""))
+        .expect("terminal finish frame present");
+    let usage_idx = got
+        .iter()
+        .position(|frame| frame.contains("\"usage\""))
+        .expect("usage frame present");
+    let done_idx = got
+        .iter()
+        .position(|frame| frame == "data: [DONE]\n\n")
+        .expect("[DONE] frame present");
+    assert!(finish_idx < usage_idx && usage_idx < done_idx);
+}
+
+#[test]
 fn anthropic_stream_matches_python_frames() {
     let v = frames();
     let want: Vec<String> = serde_json::from_value(v["frames"]["anthropic"].clone()).unwrap();

@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.models.message import Message
+from tollms.models.accounting import UsageLedger
 from tollms.services.admin import AdminWindow
 from tollms.services.admin import cache as cache_service
 from tollms.services.admin import models as models_service
@@ -44,14 +44,14 @@ def _series(db: Session, window: AdminWindow) -> list[dict[str, Any]]:
     rows = db.execute(
         select(
             bucket,
-            func.coalesce(func.sum(Message.total_cost), 0),
-            func.coalesce(func.sum(Message.input_cost), 0),
-            func.coalesce(func.sum(Message.output_cost), 0),
-            func.coalesce(func.sum(Message.cache_read_cost), 0),
-            func.coalesce(func.sum(Message.cache_write_cost), 0),
-            func.coalesce(func.sum(Message.reasoning_cost), 0),
+            func.coalesce(func.sum(UsageLedger.total_cost), 0),
+            func.coalesce(func.sum(UsageLedger.input_cost), 0),
+            func.coalesce(func.sum(UsageLedger.output_cost), 0),
+            func.coalesce(func.sum(UsageLedger.cache_read_cost), 0),
+            func.coalesce(func.sum(UsageLedger.cache_write_cost), 0),
+            func.coalesce(func.sum(UsageLedger.reasoning_cost), 0),
         )
-        .select_from(Message)
+        .select_from(UsageLedger)
         .where(*scope_conditions(window))
         .group_by(bucket)
         .order_by(bucket)
@@ -76,22 +76,22 @@ def costs(db: Session, window: AdminWindow, *, limit: int = 10) -> dict[str, Any
     requests, input_cost, output_cost, total_cost, read_cost, write_cost, reasoning, estimated = (
         db.execute(
             select(
-                func.count(Message.id),
-                func.coalesce(func.sum(Message.input_cost), 0),
-                func.coalesce(func.sum(Message.output_cost), 0),
-                func.coalesce(func.sum(Message.total_cost), 0),
-                func.coalesce(func.sum(Message.cache_read_cost), 0),
-                func.coalesce(func.sum(Message.cache_write_cost), 0),
-                func.coalesce(func.sum(Message.reasoning_cost), 0),
-                func.count(Message.id).filter(Message.usage_estimated.is_(True)),
+                func.count(UsageLedger.id),
+                func.coalesce(func.sum(UsageLedger.input_cost), 0),
+                func.coalesce(func.sum(UsageLedger.output_cost), 0),
+                func.coalesce(func.sum(UsageLedger.total_cost), 0),
+                func.coalesce(func.sum(UsageLedger.cache_read_cost), 0),
+                func.coalesce(func.sum(UsageLedger.cache_write_cost), 0),
+                func.coalesce(func.sum(UsageLedger.reasoning_cost), 0),
+                func.count(UsageLedger.id).filter(UsageLedger.usage_estimated.is_(True)),
             )
-            .select_from(Message)
+            .select_from(UsageLedger)
             .where(*scope_conditions(window))
         ).one()
     )
     previous = db.execute(
-        select(func.coalesce(func.sum(Message.total_cost), 0))
-        .select_from(Message)
+        select(func.coalesce(func.sum(UsageLedger.total_cost), 0))
+        .select_from(UsageLedger)
         .where(*scope_conditions(window, previous=True))
     ).scalar_one()
     requests = int(requests or 0)

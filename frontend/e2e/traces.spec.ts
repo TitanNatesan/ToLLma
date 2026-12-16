@@ -105,7 +105,8 @@ test("traces list renders root kinds and opens detail", async ({ page }) => {
   await expect(page.getByTestId("trace-row-trace-1")).toContainText("agent_run");
 
   await page.getByTestId("trace-row-trace-1").click();
-  await expect(page.getByTestId("trace-detail-page")).toBeVisible();
+  // Detail route chunk can load slowly under host load; same assertion, more headroom.
+  await expect(page.getByTestId("trace-detail-page")).toBeVisible({ timeout: 15000 });
   await expect(page.getByTestId("trace-summary")).toContainText("3 spans");
 
   // Nested span tree: parent, indented child with refs, orphan with error.

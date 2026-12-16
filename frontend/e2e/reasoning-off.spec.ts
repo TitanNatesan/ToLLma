@@ -2,7 +2,7 @@
 // toggle): the off switch is always offered, persists per model, and sends
 // reasoning_level="none" — never null. Route-stubbed (no provider/LLM/backend
 // egress for chat data): the page shell comes from the dev server; every
-// localhost:8000/:8103 call is fulfilled in-page. No live providers (tester covers
+// localhost:8000 call is fulfilled in-page. No live providers (tester covers
 // live).
 import { expect, test, type Page, type Route } from "@playwright/test";
 import { selectProviderModel, sendMessage } from "./helpers";
@@ -162,9 +162,8 @@ async function installStubs(page: Page): Promise<Array<Record<string, unknown>>>
     if (method === "GET") return route.fulfill({ json: [] });
     return route.fulfill({ json: {} });
   };
-  // Platform (:8000) + B2/media (:8103, Wave 2 moved routes) share this stub.
+  // Platform (:8000) stub (Phase 1: legacy gateway removed).
   await page.route("http://localhost:8000/**/*", handler);
-  await page.route("http://localhost:8103/**/*", handler);
   return streamPayloads;
 }
 

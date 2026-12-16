@@ -68,6 +68,22 @@ def _assistant(db: Session, *, user_id, conv_id, created_at, prompt=100,
         msg.deleted_at = datetime.now(timezone.utc)
     db.add(msg)
     db.flush()
+    # Phase 3+: admin aggregations read the canonical ledger. Mirror only
+    # in-scope rows (live assistant messages); deleted/user-role rows have
+    # no ledger equivalent and stay excluded by construction.
+    if role == Role.ASSISTANT and not deleted:
+        from tollms.models.accounting import UsageLedger
+
+        db.add(UsageLedger(
+            request_id=f"plat2-{msg.id}", source="internal_chat", endpoint="chat",
+            status="success" if status == MessageStatus.COMPLETED else status.value.lower(),
+            user_id=user_id, conversation_id=conv_id, message_id=msg.id,
+            prompt_tokens=prompt, completion_tokens=completion,
+            total_tokens=total, input_cost=msg.input_cost,
+            output_cost=msg.output_cost, total_cost=msg.total_cost,
+            latency_ms=100.0, created_at=created_at,
+            request_completed_at=created_at))
+        db.flush()
     return msg
 
 

@@ -31,10 +31,8 @@ from typing import Any
 from sqlalchemy import func, select, tuple_
 from sqlalchemy.orm import Session
 
-from tollms.models.api_key import ApiRequestLog
-from tollms.models.provider import Provider
+from tollms.models.accounting import UsageLedger
 from tollms.models.registered_model import AIModel
-from tollms.models.request_log import RequestLog
 from tollms.services.analytics.aggregations import (
     STATUS_CANCELLED,
     STATUS_FAILED,
@@ -81,55 +79,6 @@ def _row(row: Any) -> dict[str, Any]:
     }
 
 
-def _chat_dimension_rows(db: Session, window: Any, *, key_id: Any) -> list[dict[str, Any]]:
-    """Per (provider, model) aggregates from the in-app-chat ledger (one scan)."""
-    prices = price_subquery()
-    rows = db.execute(
-        select(
-            Provider.name,
-            AIModel.model_id,
-            func.count(RequestLog.id),
-            func.count(RequestLog.id).filter(RequestLog.status == STATUS_SUCCESS),
-            func.count(RequestLog.id).filter(RequestLog.status != STATUS_SUCCESS),
-            func.coalesce(func.sum(RequestLog.total_cost), 0),
-            func.coalesce(func.sum(RequestLog.total_tokens), 0),
-            func.coalesce(func.sum(RequestLog.latency_ms), 0),
-            func.count(RequestLog.latency_ms),
-            func.coalesce(func.sum(RequestLog.cache_read_tokens), 0),
-            func.max(prices.c.input_price),
-            func.max(prices.c.cache_read_price),
-        )
-        .select_from(RequestLog)
-        .outerjoin(AIModel, AIModel.id == RequestLog.model_id)
-        .outerjoin(Provider, Provider.id == RequestLog.provider_id)
-        .outerjoin(prices, prices.c.model_id == AIModel.model_id)
-        .where(
-            RequestLog.api_key_id == key_id,
-            RequestLog.created_at >= window.start,
-            RequestLog.created_at < window.end,
-        )
-        .group_by(Provider.name, AIModel.model_id)
-    ).all()
-    return [
-        {
-            "provider": row[0],
-            "model": row[1],
-            "endpoint": None,
-            "requests": int(row[2] or 0),
-            "success": int(row[3] or 0),
-            "errors": int(row[4] or 0),
-            "cost": Decimal(str(row[5] or 0)),
-            "tokens": int(row[6] or 0),
-            "latency_sum": float(row[7] or 0),
-            "latency_count": int(row[8] or 0),
-            "cache_read_tokens": int(row[9] or 0),
-            "input_price": row[10],
-            "cache_read_price": row[11],
-        }
-        for row in rows
-    ]
-
-
 def dimension_rows(
     db: Session,
     window: Any,
@@ -137,92 +86,50 @@ def dimension_rows(
     key_id: Any = None,
     user_id: Any = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """One grouped scan -> ``{"dimensions": [(provider, model) rows], "endpoints": [...]}``.
-
-    Key-scoped merges the in-app-chat ledger (appended rows + a ``"chat"``
-    endpoint row); platform/user scopes stay gateway-only.
-    """
+    """One grouped scan over the canonical usage_ledger -> dimensions + endpoints."""
     prices = price_subquery()
     rows = db.execute(
         select(
-            ApiRequestLog.provider,
-            ApiRequestLog.model,
-            ApiRequestLog.endpoint,
-            func.count(ApiRequestLog.id),
-            func.count(ApiRequestLog.id).filter(ApiRequestLog.status == STATUS_SUCCESS),
-            func.count(ApiRequestLog.id).filter(
-                ApiRequestLog.status.in_((STATUS_FAILED, STATUS_CANCELLED))
+            UsageLedger.provider,
+            UsageLedger.model,
+            UsageLedger.endpoint,
+            func.count(UsageLedger.id),
+            func.count(UsageLedger.id).filter(UsageLedger.status == STATUS_SUCCESS),
+            func.count(UsageLedger.id).filter(
+                UsageLedger.status.in_((STATUS_FAILED, STATUS_CANCELLED, "regenerated"))
             ),
-            func.coalesce(func.sum(ApiRequestLog.cost), 0),
-            func.coalesce(func.sum(ApiRequestLog.total_tokens), 0),
-            func.coalesce(func.sum(ApiRequestLog.latency_ms), 0),
-            func.count(ApiRequestLog.latency_ms),
-            func.coalesce(func.sum(ApiRequestLog.cache_read_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.cost), 0),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.latency_ms), 0),
+            func.count(UsageLedger.latency_ms),
+            func.coalesce(func.sum(UsageLedger.cache_read_tokens), 0),
             func.max(prices.c.input_price),
             func.max(prices.c.cache_read_price),
+            # GROUPING(endpoint) is 0 only in the endpoint grouping set; it
+            # distinguishes NULL-label dimension rows from NULL-endpoint rows.
+            func.grouping(UsageLedger.endpoint),
         )
-        .select_from(ApiRequestLog)
-        .outerjoin(prices, prices.c.model_id == ApiRequestLog.model)
+        .select_from(UsageLedger)
+        .outerjoin(prices, prices.c.model_id == UsageLedger.model)
         .where(*scope(window, key_id=key_id, user_id=user_id))
         .group_by(
             func.grouping_sets(
-                tuple_(ApiRequestLog.provider, ApiRequestLog.model),
-                tuple_(ApiRequestLog.endpoint),
+                tuple_(UsageLedger.provider, UsageLedger.model),
+                tuple_(UsageLedger.endpoint),
             )
         )
-        .order_by(func.count(ApiRequestLog.id).desc())
+        .order_by(func.count(UsageLedger.id).desc())
     ).all()
     dimensions: list[dict[str, Any]] = []
     endpoints: list[dict[str, Any]] = []
     for row in rows:
         shaped = _row(row)
-        if shaped["endpoint"] is None:
-            dimensions.append(shaped)
-        else:
+        if int(row[13] or 0) == 0:
+            if shaped["endpoint"] is None:
+                shaped["endpoint"] = "unknown"
             endpoints.append(shaped)
-    if key_id is not None:
-        # Disjoint writers: appended chat rows never double-count gateway rows.
-        # Same-model rows from both ledgers are folded downstream in
-        # `models_engine.model_rows` (per-model view); provider folding keeps
-        # each ledger's own provider labels untouched.
-        chat_dimensions = _chat_dimension_rows(db, window, key_id=key_id)
-        dimensions.extend(chat_dimensions)
-        chat_requests = sum(item["requests"] for item in chat_dimensions)
-        if chat_requests:
-            chat_cost = sum((item["cost"] for item in chat_dimensions), Decimal(0))
-            chat_tokens = sum(item["tokens"] for item in chat_dimensions)
-            chat_success = sum(item["success"] for item in chat_dimensions)
-            chat_errors = sum(item["errors"] for item in chat_dimensions)
-            merged = False
-            for item in endpoints:
-                if item["endpoint"] == CHAT_ENDPOINT:
-                    item["requests"] += chat_requests
-                    item["success"] += chat_success
-                    item["errors"] += chat_errors
-                    item["cost"] += chat_cost
-                    item["tokens"] += chat_tokens
-                    merged = True
-                    break
-            if not merged:
-                endpoints.append(
-                    {
-                        "provider": None,
-                        "model": None,
-                        "endpoint": CHAT_ENDPOINT,
-                        "requests": chat_requests,
-                        "success": chat_success,
-                        "errors": chat_errors,
-                        "cost": chat_cost,
-                        "tokens": chat_tokens,
-                        "latency_sum": sum(item["latency_sum"] for item in chat_dimensions),
-                        "latency_count": sum(item["latency_count"] for item in chat_dimensions),
-                        "cache_read_tokens": sum(
-                            item["cache_read_tokens"] for item in chat_dimensions
-                        ),
-                        "input_price": None,
-                        "cache_read_price": None,
-                    }
-                )
+        else:
+            dimensions.append(shaped)
     return {"dimensions": dimensions, "endpoints": endpoints}
 
 

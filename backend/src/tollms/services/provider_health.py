@@ -1,13 +1,16 @@
 """Provider health engine: validation probing + active-provider listing.
 
-Owns the cache/probe/scrub/persist cycle for credential validation so both
-the ``api.providers`` feature service and the operations scheduler compose
-one implementation. Takes resolved ORM rows (scoping and org permissions
-stay with the feature service); returns plain tuples. This package never
-imports from ``tollms.api``.
+Owns the cache/scrub/persist cycle for credential validation so both the
+``api.providers`` feature service and the operations scheduler compose one
+implementation. Takes resolved ORM rows (scoping and org permissions stay
+with the feature service); returns plain tuples. This package never imports
+from ``tollms.api``.
+
+Probe execution routes through the canonical provider-runtime client
+(``/internal/v1/probe`` with a broker credential_ref in production; embedded
+adapter hook offline/tests).
 """
 
-import json
 import logging
 import traceback
 import uuid
@@ -17,23 +20,23 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tollms.core.crypto import decrypt
 from tollms.core.sanitize import (
     VALIDATION_MESSAGE_MAX_LENGTH as VALIDATION_MESSAGE_MAX_LENGTH,
     sanitize_validation_message,
 )
+from tollms.models.provider import Provider
 from tollms.services.cache import constants as cache_ttl
 from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.manager import get_manager
-from tollms.services.adapters.factory import build_adapter
-from tollms.models.provider import Provider
 
 logger = logging.getLogger(__name__)
 
 
 def decrypted_credentials(provider: Provider) -> dict:
-    """Provider credentials plaintext (decrypt-only; scoping stays upstream)."""
-    return json.loads(decrypt(provider.credentials_encrypted))
+    """Compatibility shim delegating to the cached canonical decrypt helper."""
+    from tollms.services.provider_credentials import decrypted_credentials as canonical
+
+    return canonical(provider)
 
 
 def list_active_providers(db: Session) -> list[Provider]:
@@ -53,33 +56,55 @@ async def check_provider(
     *,
     adapter_factory=None,
 ) -> tuple[bool, str, float]:
-    """Validate via the adapter and persist the result on the provider.
+    """Validate through runtime probe and persist the result on the provider.
 
     Fresh validations are cached for cache_ttl.VALIDATION seconds; cache
     hits return the last result without re-probing or rewriting the DB.
     Calls with an explicit transport (tests) always probe live.
-    `adapter_factory` (same ``(provider, model, creds, transport)`` shape
-    as the gateway factory) is an injectable test seam — production callers
-    leave it None.
+    ``adapter_factory`` is an offline test seam (same shape as the canonical
+    factory); production callers leave it None.
     """
-    build = adapter_factory or build_adapter
+    from tollms.services.clients import provider_runtime as provider_runtime_client
+
     manager = get_manager()
     if transport is None:
         hit = await manager.get(cache_keys.provider_validation(provider.id))
         if isinstance(hit, dict) and "valid" in hit:
             logger.info("provider %s validation: cache hit", provider.id)
             return bool(hit["valid"]), str(hit.get("message", "")), float(hit.get("latency_ms", 0))
-    adapter = build(provider, None, decrypted_credentials(provider), transport)
+
+    request_id = uuid.uuid4().hex
     try:
-        valid, message, latency = await adapter.validate_credentials()
+        if provider_runtime_client.offline():
+            credentials = decrypted_credentials(provider)
+            factory = adapter_factory
+
+            def offline_factory(provider_type_value, endpoint, model_identifier, creds, t=None):
+                if factory is not None:
+                    return factory(provider, None, creds, t if t is not None else transport)
+                from tollms.services.adapters.factory import build_adapter
+
+                return build_adapter(provider, None, creds, transport)
+
+            result = await provider_runtime_client.probe(
+                provider.provider_type.value,
+                credentials=credentials,
+                request_id=request_id,
+                transport=transport,
+                offline_adapter_factory=offline_factory,
+            )
+        else:
+            result = await provider_runtime_client.probe(
+                provider.provider_type.value,
+                provider_id=provider.id,
+                request_id=request_id,
+            )
+        valid, message, latency = result.valid, result.message, result.latency_ms
     except Exception as e:
-        valid, message, latency = False, f"validation failed: {e}", 0
-        # logger.exception would echo the raw traceback - and any secret the
-        # exception carries - into logs. Format it, scrub it, log that.
+        valid, message, latency = False, f"validation failed: {e}", 0.0
         scrubbed_trace = sanitize_validation_message(traceback.format_exc()) or "validation crashed"
         logger.error("provider %s validation crashed: %s", provider.id, scrubbed_trace)
-    # Probe errors may echo secrets; scrub before persisting, caching,
-    # returning or logging so the admin `validation_message` never stores them.
+
     message = sanitize_validation_message(message) or ""
     checked_at = datetime.now(timezone.utc)
     provider.validation_status = "valid" if valid else "invalid"

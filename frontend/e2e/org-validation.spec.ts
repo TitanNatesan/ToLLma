@@ -62,10 +62,21 @@ async function mkIdentity(browser: Browser, request: APIRequestContext, email: s
   const page = await ctx.newPage();
   await page.goto("/login");
   // Settle guard (D2 class): the login shell is SSR HTML first — filling and
-  // clicking before React hydrates drops the submit with no error. networkidle
-  // means the bootstrap finished, so handlers are live.
-  await page.waitForLoadState("networkidle");
+  // clicking before React hydrates drops the submit with no error. Wait for
+  // React to attach to the SSR form instead of `networkidle`: the dev server's
+  // HMR WebSocket can open right before the idle window and keep networkidle
+  // pending indefinitely (worse under host load).
   await expect(page.getByTestId("login-page")).toBeVisible({ timeout: 30000 });
+  await page.waitForFunction(
+    () => {
+      const el = document.querySelector('[data-testid="login-submit"]');
+      return !!el && Object.keys(el).some(
+        (k) => k.startsWith("__reactProps$") || k.startsWith("__reactFiber$"),
+      );
+    },
+    undefined,
+    { timeout: 30000 },
+  );
   await page.getByTestId("login-email").fill(email);
   await page.getByTestId("login-password").fill(PW);
   await page.getByTestId("login-submit").click();
@@ -289,6 +300,10 @@ test.describe("org invitation & join validation", () => {
     await page.getByTestId("signup-submit").click();
     await page.waitForTimeout(2500);
     await verifyUiUser(page, T("newuser@test.tollma.ai"));
+    // Verification establishes a session; drop it so /login doesn't redirect a
+    // verified user back to "/" mid-click (race under load). Login below must
+    // still be exercised from a logged-out state.
+    await ctx.clearCookies();
     await page.goto("/login");
     await page.getByTestId("login-email").fill(T("newuser@test.tollma.ai"));
     await page.getByTestId("login-password").fill(PW);

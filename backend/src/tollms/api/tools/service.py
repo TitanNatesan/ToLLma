@@ -37,6 +37,22 @@ from tollms.models.tools import McpServer, Tool, ToolCredential
 logger = logging.getLogger(__name__)
 
 
+def _require_org_root(db: Session, org_id: uuid.UUID, user_id: uuid.UUID,
+                      not_found: str) -> None:
+    from tollms.services.orgs.membership import require_org_root
+
+    require_org_root(db, org_id, user_id, not_found=not_found)
+
+
+def _audit_org(db: Session, owner_org_id: uuid.UUID | None,
+               actor_user_id: uuid.UUID, action: str, **target) -> None:
+    if owner_org_id is None:
+        return
+    from tollms.services.orgs.audit import audit as _audit
+
+    _audit(db, owner_org_id, actor_user_id, action, **target)
+
+
 # --- scope + paging ----------------------------------------------------------
 
 def _scope_check_tool(db: Session, tool: Tool, user_id: uuid.UUID) -> None:
@@ -70,17 +86,23 @@ def _scope_check_server(db: Session, server: McpServer,
 
 def _require_tool_editor(db: Session, tool: Tool,
                          user_id: uuid.UUID) -> None:
-    """Owner/editor gate for sensitive tool ops (risk-lowering, credential
-    binding, test-invoke). Mirrors ``agents._require_role(..., "editor")``:
-    the personal owner passes, any ACTIVE org member passes, everyone else
-    gets the 404-oracle."""
+    """Owner gate for sensitive tool ops (risk-lowering, credential binding,
+    mutations, test-invoke). Personal rows require the owner; org rows require
+    organization-root authority (404-oracle for everyone else)."""
     if tool.owner_user_id is not None:
         if tool.owner_user_id != user_id:
             raise NotFoundError("tool not found")
         return
-    from tollms.api.orgs.common.guards import _member_org
+    _require_org_root(db, tool.owner_org_id, user_id, "tool not found")
 
-    _member_org(db, tool.owner_org_id, user_id)
+
+def _require_server_editor(db: Session, server: McpServer,
+                           user_id: uuid.UUID) -> None:
+    if server.owner_user_id is not None:
+        if server.owner_user_id != user_id:
+            raise NotFoundError("mcp server not found")
+        return
+    _require_org_root(db, server.owner_org_id, user_id, "mcp server not found")
 
 
 def _secret_scope_ok(secret, *, owner_user_id, owner_org_id) -> None:
@@ -144,10 +166,17 @@ def _owner(db: Session, owner_org_id: uuid.UUID | None,
                                         uuid.UUID | None]:
     if owner_org_id is None:
         return user_id, None
-    from tollms.api.orgs.common.guards import _member_org
-
-    _member_org(db, owner_org_id, user_id)
+    _require_org_root(db, owner_org_id, user_id, "organization not found")
     return None, owner_org_id
+
+
+def _same_owner_scope(owner_user_id: uuid.UUID | None,
+                      owner_org_id: uuid.UUID | None,
+                      *, other_user_id: uuid.UUID | None,
+                      other_org_id: uuid.UUID | None) -> bool:
+    if owner_user_id is not None:
+        return other_user_id == owner_user_id and other_org_id is None
+    return other_org_id == owner_org_id and other_user_id is None
 
 
 # --- tools --------------------------------------------------------------------
@@ -159,6 +188,7 @@ def _read_tool(tool: Tool) -> dict:
         "max_concurrency": tool.max_concurrency, "risk": tool.risk,
         "approval_required": tool.approval_required,
         "has_credential": tool.credential is not None,
+        "endpoint": tool.endpoint,
         "mcp_server_id": tool.mcp_server_id,
         "owner_org_id": tool.owner_org_id,
         "created_at": tool.created_at, "updated_at": tool.updated_at,
@@ -171,20 +201,34 @@ def create_tool(db: Session, data: ToolIn, user_id: uuid.UUID) -> dict:
     if data.kind == "mcp":
         if data.mcp_server_id is None:
             raise ValidationError("mcp tools require mcp_server_id")
-        get_server(db, data.mcp_server_id, user_id)
+        server = get_server(db, data.mcp_server_id, user_id)
+        if not _same_owner_scope(
+                owner_user_id, owner_org_id,
+                other_user_id=server.owner_user_id,
+                other_org_id=server.owner_org_id):
+            raise ValidationError("mcp server binding crosses owner scope")
         server_id = data.mcp_server_id
     elif data.mcp_server_id is not None:
         raise ValidationError("http tools must not set mcp_server_id")
     if not isinstance(data.schema_, dict):
         raise ValidationError("tool schema must be an object")
+    endpoint = (data.endpoint or "").strip() or None
+    if endpoint is not None:
+        from tollms.services.tools import security as security_engine
+
+        security_engine.assert_url_allowed(endpoint)
     tool = Tool(owner_user_id=owner_user_id, owner_org_id=owner_org_id,
-                kind=data.kind, name=data.name.strip(),
+                kind=data.kind, name=data.name.strip(), endpoint=endpoint,
                 mcp_server_id=server_id, schema_=data.schema_,
                 timeout_s=data.timeout_s,
                 max_concurrency=data.max_concurrency, risk=data.risk,
                 approval_required=data.approval_required)
     db.add(tool)
     try:
+        db.flush()
+        _audit_org(db, owner_org_id, user_id, "tool.created",
+                   tool_id=str(tool.id), name=tool.name, kind=tool.kind,
+                   risk=tool.risk)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -226,10 +270,7 @@ def list_tools(db: Session, user_id: uuid.UUID, *,
 def patch_tool(db: Session, tool_id: uuid.UUID, data: ToolPatch,
                user_id: uuid.UUID) -> dict:
     tool = get_tool(db, tool_id, user_id)
-    if ((data.risk == "low" and tool.risk == "high")
-            or (data.approval_required is False and tool.approval_required)):
-        # Risk-lowering weakens the approval gate: owner/editor only.
-        _require_tool_editor(db, tool, user_id)
+    _require_tool_editor(db, tool, user_id)
     if data.name is not None and data.name.strip() != tool.name:
         tool.name = data.name.strip()
     if data.timeout_s is not None:
@@ -240,7 +281,16 @@ def patch_tool(db: Session, tool_id: uuid.UUID, data: ToolPatch,
         tool.risk = data.risk
     if data.approval_required is not None:
         tool.approval_required = data.approval_required
+    if "endpoint" in data.model_fields_set:
+        endpoint = (data.endpoint or "").strip() or None
+        if endpoint is not None:
+            from tollms.services.tools import security as security_engine
+
+            security_engine.assert_url_allowed(endpoint)
+        tool.endpoint = endpoint
     try:
+        _audit_org(db, tool.owner_org_id, user_id, "tool.updated",
+                   tool_id=str(tool.id), name=tool.name, risk=tool.risk)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -252,11 +302,14 @@ def patch_tool(db: Session, tool_id: uuid.UUID, data: ToolPatch,
 
 def delete_tool(db: Session, tool_id: uuid.UUID, user_id: uuid.UUID) -> None:
     tool = get_tool(db, tool_id, user_id)
+    _require_tool_editor(db, tool, user_id)
     tool.is_deleted = True
     from datetime import timezone
 
     tool.deleted_at = datetime.now(timezone.utc)
     tool.deleted_by = user_id
+    _audit_org(db, tool.owner_org_id, user_id, "tool.deleted",
+               tool_id=str(tool.id), name=tool.name)
     db.commit()
 
 
@@ -276,6 +329,8 @@ def bind_credential(db: Session, tool_id: uuid.UUID, data: CredentialIn,
     else:
         db.add(ToolCredential(tool_id=tool.id, secret_id=data.secret_id))
     try:
+        _audit_org(db, tool.owner_org_id, user_id, "tool.credential_bound",
+                   tool_id=str(tool.id), secret_id=str(data.secret_id))
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -302,6 +357,10 @@ def test_invoke(db: Session, tool_id: uuid.UUID, data: TestInvokeIn,
         # endpoint (or DNS detail) back to the caller.
         logger.warning("tools: test-invoke failed", exc_info=True)
         raise ValidationError("tool invoke failed") from None
+    if tool.owner_org_id is not None:
+        _audit_org(db, tool.owner_org_id, user_id, "tool.test_invoked",
+                   tool_id=str(tool.id), status=result.status)
+        db.commit()
     return {
         "tool_id": tool.id, "status": result.status,
         "output": result.output, "approval_id": result.approval_id,
@@ -343,6 +402,9 @@ def create_server(db: Session, data: McpServerIn,
                        timeout_s=data.timeout_s)
     db.add(server)
     try:
+        db.flush()
+        _audit_org(db, owner_org_id, user_id, "mcp_server.created",
+                   server_id=str(server.id), name=server.name)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -386,6 +448,7 @@ def patch_server(db: Session, server_id: uuid.UUID, data: McpServerPatch,
     from tollms.services.tools import security as security_engine
 
     server = get_server(db, server_id, user_id)
+    _require_server_editor(db, server, user_id)
     if data.name is not None and data.name.strip() != server.name:
         server.name = data.name.strip()
     if data.base_url is not None and data.base_url != server.base_url:
@@ -394,6 +457,8 @@ def patch_server(db: Session, server_id: uuid.UUID, data: McpServerPatch,
     if data.timeout_s is not None:
         server.timeout_s = data.timeout_s
     try:
+        _audit_org(db, server.owner_org_id, user_id, "mcp_server.updated",
+                   server_id=str(server.id), name=server.name)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -408,6 +473,7 @@ def delete_server(db: Session, server_id: uuid.UUID,
     from datetime import timezone
 
     server = get_server(db, server_id, user_id)
+    _require_server_editor(db, server, user_id)
     live_tools = db.scalar(select(func.count(Tool.id)).where(
         Tool.mcp_server_id == server.id, Tool.is_deleted.is_(False))) or 0
     if live_tools:
@@ -415,6 +481,8 @@ def delete_server(db: Session, server_id: uuid.UUID,
     server.is_deleted = True
     server.deleted_at = datetime.now(timezone.utc)
     server.deleted_by = user_id
+    _audit_org(db, server.owner_org_id, user_id, "mcp_server.deleted",
+               server_id=str(server.id), name=server.name)
     db.commit()
 
 
@@ -424,6 +492,7 @@ def discover_server(db: Session, server_id: uuid.UUID, user_id: uuid.UUID,
     from tollms.services.tools import mcp as mcp_engine
 
     server = get_server(db, server_id, user_id)
+    _require_server_editor(db, server, user_id)
     secret: str | None = None
     if server.secret_id is not None:
         from tollms.services.secrets import resolution as secrets_engine
@@ -445,6 +514,10 @@ def discover_server(db: Session, server_id: uuid.UUID, user_id: uuid.UUID,
     candidates = mcp_engine.discover(transport)
     tools = mcp_engine.register_discovered(db, server=server,
                                            candidates=candidates)
+    if server.owner_org_id is not None:
+        _audit_org(db, server.owner_org_id, user_id, "mcp_server.discovered",
+                   server_id=str(server.id), tool_count=len(tools))
+        db.commit()
     return [{"tool_id": tool.id, "name": tool.name,
              "kind": tool.kind} for tool in tools]
 
@@ -462,7 +535,10 @@ def decide_approval(db: Session, approval_id: uuid.UUID, user_id: uuid.UUID,
     if approval is None:
         raise NotFoundError("approval not found")
     teams = runs_service.caller_team_ids(db, user_id)
-    runs_service.get_run_or_404(db, approval.run_id, user_id, teams)
+    run_scope = runs_service.get_run_or_404(
+        db, approval.run_id, user_id, teams)
+    runs_service.authorize_approval_decider(
+        db, run_scope, user_id, teams)
     run = approvals_engine.decide(
         db, approval_id=approval_id, decider_user_id=user_id,
         approved=approved, note=note,

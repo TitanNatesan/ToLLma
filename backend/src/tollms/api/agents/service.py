@@ -59,6 +59,22 @@ from tollms.models.tools import McpServer, Tool, ToolCredential
 logger = logging.getLogger(__name__)
 
 GRANT_RANK = {"viewer": 1, "runner": 1, "editor": 2}
+
+
+def _require_org_root(db: Session, org_id: uuid.UUID, user_id: uuid.UUID,
+                      not_found: str) -> None:
+    from tollms.services.orgs.membership import require_org_root
+
+    require_org_root(db, org_id, user_id, not_found=not_found)
+
+
+def _audit_org(db: Session, owner_org_id: uuid.UUID | None,
+               actor_user_id: uuid.UUID, action: str, **target) -> None:
+    if owner_org_id is None:
+        return
+    from tollms.services.orgs.audit import audit as _audit
+
+    _audit(db, owner_org_id, actor_user_id, action, **target)
 REQUIRED_LIMIT_KEYS = (
     "max_iterations", "max_tool_calls", "max_cost_usd", "max_duration_s")
 
@@ -124,23 +140,49 @@ def _user_grant(db: Session, agent: Agent, user_id: uuid.UUID) -> AgentGrant | N
                                  AgentGrant.grantee_team_id.in_(team_ids)))
 
 
+def _best_grant_role(db: Session, agent: Agent,
+                     user_id: uuid.UUID) -> str | None:
+    """Highest grant role across direct + active-team grants (None if none)."""
+    clauses = [AgentGrant.grantee_user_id == user_id]
+    team_ids = _user_team_ids(db, user_id)
+    if team_ids:
+        clauses.append(AgentGrant.grantee_team_id.in_(team_ids))
+    roles = list(db.scalars(
+        select(AgentGrant.role).where(
+            AgentGrant.agent_id == agent.id,
+            or_(*clauses),
+        )
+    ).all())
+    if not roles:
+        return None
+    return max(roles, key=lambda r: GRANT_RANK.get(r, 0))
+
+
 def _require_role(db: Session, agent: Agent, user_id: uuid.UUID,
                   minimum: str) -> None:
-    """Owner always passes; grants pass at rank (editor >= viewer/runner)."""
+    """Personal owner passes; org rows require org-root; grants pass at rank
+    (editor >= viewer/runner). Plain org membership is not an edit grant."""
     if agent.owner_user_id == user_id:
         return
     if agent.owner_org_id is not None:
-        from tollms.api.orgs.common.guards import _member_org
-
         try:
-            _member_org(db, agent.owner_org_id, user_id)
+            _require_org_root(db, agent.owner_org_id, user_id, "agent not found")
             return
         except NotFoundError:
             pass
-    grant = _user_grant(db, agent, user_id)
-    if grant is not None and GRANT_RANK[grant.role] >= GRANT_RANK[minimum]:
+    role = _best_grant_role(db, agent, user_id)
+    if role is not None and GRANT_RANK.get(role, 0) >= GRANT_RANK[minimum]:
         return
     raise NotFoundError("agent not found")
+
+
+def _require_agent_owner(db: Session, agent: Agent, user_id: uuid.UUID) -> None:
+    """Grant/delegation authority: personal owner or org root only."""
+    if agent.owner_user_id is not None:
+        if agent.owner_user_id == user_id:
+            return
+        raise NotFoundError("agent not found")
+    _require_org_root(db, agent.owner_org_id, user_id, "agent not found")
 
 
 def get_agent(db: Session, agent_id: uuid.UUID, user_id: uuid.UUID) -> Agent:
@@ -229,15 +271,16 @@ def _read_agent(db: Session, agent: Agent) -> dict:
 def create_agent(db: Session, data: AgentIn, user_id: uuid.UUID) -> dict:
     owner_user_id, owner_org_id = user_id, None
     if data.owner_org_id is not None:
-        from tollms.api.orgs.common.guards import _member_org
-
-        _member_org(db, data.owner_org_id, user_id)
+        _require_org_root(db, data.owner_org_id, user_id, "organization not found")
         owner_user_id, owner_org_id = None, data.owner_org_id
     agent = Agent(owner_user_id=owner_user_id, owner_org_id=owner_org_id,
                   name=data.name.strip(), description=data.description,
                   visibility=data.visibility)
     db.add(agent)
     try:
+        db.flush()
+        _audit_org(db, owner_org_id, user_id, "agent.created",
+                   agent_id=str(agent.id), name=agent.name)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -303,6 +346,8 @@ def patch_agent(db: Session, agent_id: uuid.UUID, data: AgentPatch,
     if data.visibility is not None:
         agent.visibility = data.visibility
     try:
+        _audit_org(db, agent.owner_org_id, user_id, "agent.updated",
+                   agent_id=str(agent.id), name=agent.name)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -315,15 +360,12 @@ def patch_agent(db: Session, agent_id: uuid.UUID, data: AgentPatch,
 def delete_agent(db: Session, agent_id: uuid.UUID,
                  user_id: uuid.UUID) -> None:
     agent = get_agent(db, agent_id, user_id)
-    if agent.owner_user_id != user_id:
-        if agent.owner_org_id is None:
-            raise NotFoundError("agent not found")
-        from tollms.api.orgs.common.guards import _member_org
-
-        _member_org(db, agent.owner_org_id, user_id)
+    _require_agent_owner(db, agent, user_id)
     agent.is_deleted = True
     agent.deleted_at = datetime.now(timezone.utc)
     agent.deleted_by = user_id
+    _audit_org(db, agent.owner_org_id, user_id, "agent.deleted",
+               agent_id=str(agent.id), name=agent.name)
     db.commit()  # versions/runs retained (immutable history survives)
 
 
@@ -451,6 +493,9 @@ def create_version(db: Session, agent_id: uuid.UUID, data: VersionIn,
     db.flush()
     _write_bindings(db, version, data.bindings)
     try:
+        _audit_org(db, agent.owner_org_id, user_id, "agent.version_created",
+                   agent_id=str(agent.id), version_id=str(version.id),
+                   version_no=version.version_no)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -485,6 +530,8 @@ def publish_version(db: Session, agent_id: uuid.UUID, version_no: int,
         version.status = PUBLISHED
         version.published_at = datetime.now(timezone.utc)
     agent.active_version_id = version.id
+    _audit_org(db, agent.owner_org_id, user_id, "agent.published",
+               agent_id=str(agent.id), version_no=version.version_no)
     db.commit()
     db.refresh(agent)
     return _read_agent(db, agent)
@@ -504,6 +551,8 @@ def rollback_version(db: Session, agent_id: uuid.UUID, version_no: int,
         policy_ids=[b.policy_id for b in version.guardrail_bindings]))
     _validate_prompt_slots(db, version.id)
     agent.active_version_id = version.id
+    _audit_org(db, agent.owner_org_id, user_id, "agent.rolled_back",
+               agent_id=str(agent.id), version_no=version.version_no)
     db.commit()
     db.refresh(agent)
     return _read_agent(db, agent)
@@ -520,6 +569,8 @@ def archive_version(db: Session, agent_id: uuid.UUID, version_no: int,
     version.status = ARCHIVED
     if agent.active_version_id == version.id:
         agent.active_version_id = None
+    _audit_org(db, agent.owner_org_id, user_id, "agent.archived",
+               agent_id=str(agent.id), version_no=version.version_no)
     db.commit()
     db.refresh(version)
     return _read_version(db, version)
@@ -543,12 +594,7 @@ def create_grant(db: Session, agent_id: uuid.UUID, data: GrantIn,
     from tollms.models.user import User
 
     agent = get_agent(db, agent_id, user_id)
-    if agent.owner_user_id != user_id:
-        if agent.owner_org_id is None:
-            raise NotFoundError("agent not found")
-        from tollms.api.orgs.common.guards import _member_org
-
-        _member_org(db, agent.owner_org_id, user_id)
+    _require_agent_owner(db, agent, user_id)
     if ((data.grantee_user_id is None) == (data.grantee_team_id is None)):
         raise ValidationError(
             "exactly one of grantee_user_id, grantee_team_id is required")
@@ -567,6 +613,10 @@ def create_grant(db: Session, agent_id: uuid.UUID, data: GrantIn,
                        grantee_team_id=data.grantee_team_id, role=data.role)
     db.add(grant)
     try:
+        db.flush()
+        _audit_org(db, agent.owner_org_id, user_id, "agent.grant_created",
+                   agent_id=str(agent.id), grant_id=str(grant.id),
+                   role=grant.role)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -592,15 +642,12 @@ def list_grants(db: Session, agent_id: uuid.UUID,
 def delete_grant(db: Session, agent_id: uuid.UUID, grant_id: uuid.UUID,
                  user_id: uuid.UUID) -> None:
     agent = get_agent(db, agent_id, user_id)
-    if agent.owner_user_id != user_id:
-        if agent.owner_org_id is None:
-            raise NotFoundError("agent not found")
-        from tollms.api.orgs.common.guards import _member_org
-
-        _member_org(db, agent.owner_org_id, user_id)
+    _require_agent_owner(db, agent, user_id)
     grant = db.get(AgentGrant, grant_id)
     if grant is None or grant.agent_id != agent.id:
         raise NotFoundError("grant not found")
+    _audit_org(db, agent.owner_org_id, user_id, "agent.grant_deleted",
+               agent_id=str(agent.id), grant_id=str(grant.id))
     db.delete(grant)
     db.commit()
 
@@ -619,6 +666,8 @@ def _read_run(run: AgentRun) -> dict:
         "total_cost_usd": float(run.total_cost_usd or 0),
         "latency_ms": run.latency_ms, "started_at": run.started_at,
         "finished_at": run.finished_at, "error_code": run.error_code,
+        "attempts": getattr(run, "attempts", 0) or 0,
+        "last_error": getattr(run, "last_error", None),
         "created_at": run.created_at,
     }
 
@@ -690,13 +739,21 @@ def _read_secret(secret: Secret) -> dict:
     }
 
 
+def _require_secret_mutator(db: Session, secret: Secret,
+                            user_id: uuid.UUID) -> None:
+    if secret.owner_user_id is not None:
+        if secret.owner_user_id != user_id:
+            raise NotFoundError("secret not found")
+        return
+    _require_org_root(db, secret.owner_org_id, user_id, "secret not found")
+
+
 def create_secret(db: Session, data: SecretIn,
                   user_id: uuid.UUID) -> dict:
     owner_user_id, owner_org_id = user_id, None
     if data.owner_org_id is not None:
-        from tollms.api.orgs.common.guards import _member_org
-
-        _member_org(db, data.owner_org_id, user_id)
+        _require_org_root(db, data.owner_org_id, user_id,
+                          "organization not found")
         owner_user_id, owner_org_id = None, data.owner_org_id
     secret = Secret(owner_user_id=owner_user_id, owner_org_id=owner_org_id,
                     name=data.name.strip(), kind=data.kind,
@@ -710,6 +767,8 @@ def create_secret(db: Session, data: SecretIn,
                           kek_id=crypto.current_kid(),
                           created_by=user_id)
     try:
+        _audit_org(db, owner_org_id, user_id, "secret.created",
+                   secret_id=str(secret.id), name=secret.name, kind=secret.kind)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -749,11 +808,14 @@ def list_secrets(db: Session, user_id: uuid.UUID, *,
 def patch_secret(db: Session, secret_id: uuid.UUID, data: SecretPatch,
                  user_id: uuid.UUID) -> dict:
     secret = get_secret(db, secret_id, user_id)
+    _require_secret_mutator(db, secret, user_id)
     if data.name is not None and data.name.strip() != secret.name:
         secret.name = data.name.strip()
     if data.expires_at is not None:
         secret.expires_at = data.expires_at
     try:
+        _audit_org(db, secret.owner_org_id, user_id, "secret.updated",
+                   secret_id=str(secret.id), name=secret.name)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -766,6 +828,7 @@ def patch_secret(db: Session, secret_id: uuid.UUID, data: SecretPatch,
 def delete_secret(db: Session, secret_id: uuid.UUID,
                   user_id: uuid.UUID) -> None:
     secret = get_secret(db, secret_id, user_id)
+    _require_secret_mutator(db, secret, user_id)
     cred_refs = db.scalar(select(func.count(ToolCredential.id)).where(
         ToolCredential.secret_id == secret.id)) or 0
     server_refs = db.scalar(select(func.count(McpServer.id)).where(
@@ -779,12 +842,15 @@ def delete_secret(db: Session, secret_id: uuid.UUID,
     secret.is_deleted = True
     secret.deleted_at = datetime.now(timezone.utc)
     secret.deleted_by = user_id
+    _audit_org(db, secret.owner_org_id, user_id, "secret.deleted",
+               secret_id=str(secret.id), name=secret.name)
     db.commit()  # versions retained for audit
 
 
 def rotate_secret(db: Session, secret_id: uuid.UUID, data: RotateIn,
                   user_id: uuid.UUID) -> dict:
     secret = get_secret(db, secret_id, user_id)
+    _require_secret_mutator(db, secret, user_id)
     max_no = db.scalar(select(func.max(SecretVersion.version_no)).where(
         SecretVersion.secret_id == secret.id)) or 0
     from tollms.services.secrets.resolution import append_secret_version
@@ -797,6 +863,9 @@ def rotate_secret(db: Session, secret_id: uuid.UUID, data: RotateIn,
     db.flush()
     _log_access(db, secret, actor_user_id=user_id,
                 purpose={"action": "rotate"})
+    _audit_org(db, secret.owner_org_id, user_id, "secret.rotated",
+               secret_id=str(secret.id), name=secret.name,
+               version_no=secret.current_version_no)
     db.commit()
     db.refresh(secret)
     return _read_secret(secret)

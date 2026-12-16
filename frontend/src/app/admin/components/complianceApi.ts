@@ -7,8 +7,7 @@
  * reads only, behind the page's isAdmin gate.
  */
 
-import { ApiError, apiUrl } from "@/services/api";
-import { getAccessToken } from "@/store/auth";
+import { apiRequest } from "@/services/api";
 import type {
   AbuseReviewItem,
   ComplianceCasePage,
@@ -18,26 +17,10 @@ import type {
 import { adminComplianceFetch, getComplianceCase, patchComplianceCase } from "@/services/trust";
 
 async function adminWrite<T>(method: "POST" | "PATCH", path: string, body: unknown): Promise<T> {
-  const headers = new Headers({ "Content-Type": "application/json" });
-  const token = getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(apiUrl(path), {
+  return apiRequest<T>(path, {
     method,
-    headers,
-    credentials: "include",
-    cache: "no-store",
     body: JSON.stringify(body),
   });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    let data: unknown = text;
-    try {
-      data = JSON.parse(text);
-    } catch {
-    }
-    throw new ApiError(res.status, res.statusText, data, `${method} ${path} -> ${res.status}`);
-  }
-  return res.json() as Promise<T>;
 }
 
 const BASE = "/api/admin/compliance";

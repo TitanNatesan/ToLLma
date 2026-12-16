@@ -1,4 +1,7 @@
-"""Gateway non-streaming chat: run_chat + adoption helpers.
+"""In-app non-streaming chat: run_chat + adoption helpers (platform-workspace).
+
+Ownership: platform-workspace owns session/app chat, in-app streaming,
+media/attachments, and pickers; the Rust gateway owns public LLM ingress.
 
 Split out of tollms.api.gateway.service (PY-02 split 5: GW-CHAT +
 GW-IDEM). run_chat (non-streaming orchestrator: policy gate, provider
@@ -67,15 +70,13 @@ from tollms.core.exceptions import (
 from tollms.models.message import MessageStatus, Role, TERMINAL_STATUSES
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
-from tollms.models.request_log import RequestStatus
-from tollms.services import request_logs as request_log_engine
 from tollms.services.api_keys import keys as key_engine
 from tollms.services.clients import provider_runtime as provider_runtime_client
 from tollms.services.clients import workspace as workspace_client
-from tollms.services.gateway import key_policy
 from tollms.services.adapters.base import ChatMessage, ChatResult
+from tollms.services import accounting as accounting_service
 from tollms.services.gateway.costing import CostBreakdown, UsageTokens, finalize
-from tollms.services.adapters.factory import build_adapter
+from tollms.services.adapters.factory import adapter_context, build_adapter
 from tollms.services.adapters.unified import UnifiedRequest
 from tollms.services.generation.runs import make_generation_run
 from tollms.services.observability.events import emit, incr_counter
@@ -157,7 +158,7 @@ async def _promptlog_capture(
         # SEAM: workspace prompt-log-append (POST /internal/v1/prompt-log-append,
         # adopt on (request_id, generation_id)); same-process runs the seam
         # in-process (committed by the seam, fail-open); the verbatim
-        # queue.enqueue_post engine stays as the fallback.
+        # synchronous capture is the only path (no in-memory queue).
         workspace_client.enqueue_promptlog(
             db, input_text=input_text, output_text=output_text, user_id=user_id,
             org_id=org_id, api_key_id=getattr(api_key, "id", None),
@@ -190,12 +191,34 @@ def _reconcile_chat_usage(
     request_id: str | None,
     org_cap: Decimal | None,
 ) -> None:
-    """Swap the reservation for actual usage after the request-log row commits."""
-    del db  # reconciliation is Valkey-only; the DB row is the caller's commit
-    key_policy.reconcile_chat_usage(
-        ctx, provider_id=provider.id, model_id=model.id,
-        tokens=tokens.prompt + tokens.completion, cost=breakdown.total_cost,
-        request_id=request_id, org_cap=org_cap,
+    """Legacy helper delegating to canonical accounting.finalize (success)."""
+    del org_cap
+    if ctx is None or request_id is None:
+        return
+    accounting_service.finalize(
+        db,
+        request_id=request_id,
+        source="internal_chat",
+        status="success",
+        user_id=getattr(ctx, "user_id", None),
+        organization_id=getattr(ctx, "org_id", None),
+        api_key_id=getattr(ctx, "key_id", None),
+        provider_id=provider.id,
+        model_id=model.id,
+        total_tokens=tokens.prompt + tokens.completion,
+        prompt_tokens=tokens.prompt,
+        completion_tokens=tokens.completion,
+        cache_read_tokens=tokens.cache_read,
+        cache_write_tokens=tokens.cache_write,
+        reasoning_tokens=tokens.reasoning,
+        input_cost=breakdown.input_cost,
+        output_cost=breakdown.output_cost,
+        total_cost=breakdown.total_cost,
+        cache_read_cost=breakdown.cache_read_cost,
+        cache_write_cost=breakdown.cache_write_cost,
+        reasoning_cost=breakdown.reasoning_cost,
+        usage_estimated=False,
+        projection="none",
     )
 
 
@@ -206,7 +229,7 @@ def _finalize_usage(
 
     New code calls finalize() directly; delegation is byte-identical.
     """
-    # SEAM: workspace model-entry (GET /internal/v1/model-entry).
+    # SEAM: workspace model-entry (POST /internal/v1/model-entry).
     repo = find_for_model(db, provider.provider_type.value, model.model_id)
     return finalize(history_text, result, model, repo)
 
@@ -266,30 +289,41 @@ async def run_chat(
             return _adopted_response(db, prior, user_id)
     start = time.monotonic()
     started_at = datetime.now(timezone.utc)
-    # Pre-flight reservation id: the client idempotency key when present, else
-    # the conversation under test, else a fresh id (reconciled with actuals below).
-    request_id = data.client_key or (
-        str(data.conversation_id) if data.conversation_id is not None else uuid.uuid4().hex
-    )
+    # Pre-flight reservation id: the client idempotency key when present
+    # (same-key retries/adoption stay idempotent); otherwise a fresh id per
+    # request/generation. Never reuse a conversation id — its settled ledger
+    # row would conflict on a second send in the same conversation.
+    request_id = data.client_key or uuid.uuid4().hex
     _audit_live_route(
         db, api_key_id=api_key_id, user_id=user_id,
         provider_id=provider.id, model_id=model.id, request_id=request_id,
     )
     ctx: key_engine.KeyContext | None = None
     org_cap: Decimal | None = None
+    accounting_recorded = False
     try:
-        # SEAM: platform mints the credential and provider-runtime builds the adapter
-        # (POST /internal/v1/invoke with credential_ref); until the broker
-        # exists, decrypt + build in-process — unchanged semantics.
-        credentials = decrypted_credentials(provider)
-        adapter = build_adapter(provider, model, credentials, transport)
-        adapter.reasoning_level = _adapter_reasoning_level(provider, model, data.reasoning_level)
-        adapter.image_output = bool(model.supports_image_generation)
-        adapter.max_output_tokens = model.max_output_tokens
-        transcriber = _transcriber(provider, credentials)
+        # Offline/test hook builds the local adapter; production rides the
+        # canonical provider-runtime client over HTTP with a broker ref.
+        offline = provider_runtime_client.offline()
+        credentials = decrypted_credentials(provider) if offline else None
+        if offline:
+            adapter = build_adapter(provider, model, credentials, transport)
+            adapter.reasoning_level = _adapter_reasoning_level(provider, model, data.reasoning_level)
+            adapter.image_output = bool(model.supports_image_generation)
+            adapter.max_output_tokens = model.max_output_tokens
+            call_context = adapter
+        else:
+            adapter = None
+            call_context = adapter_context(provider, model, model.primary_endpoint or "chat_completions")
+            call_context.reasoning_level = _adapter_reasoning_level(provider, model, data.reasoning_level)
+            call_context.image_output = bool(model.supports_image_generation)
+            call_context.max_output_tokens = model.max_output_tokens
+        transcriber = _transcriber(
+            provider, credentials, adapter_factory=build_adapter, transport=transport,
+        )
         rows = attachment_service.get_many(db, data.attachment_ids, user_id)
         texts, media = await _assemble_attachments(
-            db, rows=rows, model=model, adapter=adapter,
+            db, rows=rows, model=model, adapter=call_context,
             transcriber=transcriber, transport=transport, strict=True,
         )
         content = "\n\n".join([data.message, *texts]) if (data.message or texts) else ""
@@ -297,7 +331,7 @@ async def run_chat(
         # at >=80% of the model's window this compacts inline (once) first.
         ensured = await compaction_service.ensure_budget(
             db, conv_id=data.conversation_id, user_id=user_id,
-            provider=provider, model=model, adapter=adapter,
+            provider=provider, model=model, adapter=call_context,
             system=data.system,
             pending=ChatMessage(role="user", content=content, media=media),
         )
@@ -338,30 +372,41 @@ async def run_chat(
         else:
             conv = get_conversation(db, data.conversation_id, user_id)
             conv_id = conv.id
-        adapter.prompt_cache = caching_for_model(db, provider, model, conv_id)
+        prompt_cache = caching_for_model(db, provider, model, conv_id)
+        call_context.prompt_cache = prompt_cache
         logger.info(
             "gateway chat: provider=%s model=%s conv=%s attachments=%d media=%d",
             provider.provider_type, model.model_id, conv_id, len(rows), len(media),
         )
-        # SEAM: provider execution runs through the provider-runtime client (POST
-        # /internal/v1/invoke in HTTP-cut); same-process fallback below is
-        # today's breaker-guarded adapter call verbatim.
+        # SEAM: provider execution runs through the canonical provider-runtime
+        # client; offline/test transport uses the injected local adapter hook.
+        metadata = provider_runtime_client.model_metadata(model)
+        cache_payload = provider_runtime_client.caching_payload(prompt_cache)
         unified = UnifiedRequest(
             endpoint=model.primary_endpoint or "chat_completions",
             model_identifier=f"{provider.provider_type.value.lower()}/{model.model_id}",
             messages=list(history),
+            reasoning_level=getattr(call_context, "reasoning_level", None),
+            provider_type=provider.provider_type.value,
+            model_metadata=metadata,
+            prompt_cache=cache_payload,
         )
         result = await provider_runtime_client.chat(
             adapter, history,
             provider_key=str(provider.id),
             request_id=request_id,
             unified=unified,
-            credential_ref=await provider_runtime_client.mint_invoke_ref(
-                provider.id, request_id,
-            ),
+            provider_id=provider.id,
+            provider_type=provider.provider_type.value,
+            model_metadata=metadata,
+            prompt_cache=cache_payload,
+            offline_adapter_factory=(
+                lambda pt, ep, mid, creds, t=None: build_adapter(provider, model, creds, t)
+            ) if offline else None,
+            offline_credentials=(lambda: credentials) if offline else None,
         )
         latency_ms = (time.monotonic() - start) * 1000
-        # SEAM: workspace model-entry (GET /internal/v1/model-entry).
+        # SEAM: workspace model-entry (POST /internal/v1/model-entry).
         repo = find_for_model(db, provider.provider_type.value, model.model_id)
         tokens, total, breakdown, estimated, price_pin, priced = finalize(
             "".join(m.content for m in history), result, model, repo
@@ -427,37 +472,43 @@ async def run_chat(
         # Inline touch: `touch()` owns a commit in the conversations cell, so
         # stage the stamp here and let the single commit below persist it.
         conv.updated_at = datetime.now(timezone.utc)
-        # SEAM: workspace request_logs (POST /internal/v1/ledger-append,
-        # target=request_logs); same-process runs the ledger seam in-process
-        # (adopt-on-message_id + same-txn usage.recorded outbox, committed by
-        # the seam); the verbatim request_logs.record engine stays as fallback.
-        workspace_client.append_request_log(
+        # Canonical accounting finalize (ledger + projection + outbox same tx).
+        accounting_service.finalize(
             db,
-            request_log_engine.RequestLogEntry(
-                user_id=user_id,
-                org_id=org_attribution(db, provider, user_id),
-                api_key_id=api_key_id,
-                conversation_id=conv_id,
-                message_id=assistant.id,
-                provider_id=provider.id,
-                model_id=model.id,
-                request_started_at=started_at,
-                request_completed_at=datetime.now(timezone.utc),
-                latency_ms=latency_ms,
-                prompt_tokens=tokens.prompt,
-                completion_tokens=tokens.completion,
-                total_tokens=tokens.prompt + tokens.completion,
-                cache_read_tokens=tokens.cache_read,
-                cache_write_tokens=tokens.cache_write,
-                reasoning_tokens=tokens.reasoning,
-                input_cost=cost[0],
-                output_cost=cost[1],
-                total_cost=cost[2],
-                status=RequestStatus.SUCCESS,
-                is_streaming=False,
-                usage_estimated=estimated,
-            ),
+            request_id=request_id,
+            source="internal_chat",
+            status="success",
+            user_id=user_id,
+            organization_id=org_attribution(db, provider, user_id),
+            api_key_id=api_key_id,
+            provider_id=provider.id,
+            model_id=model.id,
+            conversation_id=conv_id,
+            message_id=assistant.id,
+            endpoint="chat",
+            prompt_tokens=tokens.prompt,
+            completion_tokens=tokens.completion,
+            cache_read_tokens=tokens.cache_read,
+            cache_write_tokens=tokens.cache_write,
+            reasoning_tokens=tokens.reasoning,
+            total_tokens=tokens.prompt + tokens.completion,
+            input_cost=cost[0] if priced else None,
+            output_cost=cost[1] if priced else None,
+            total_cost=cost[2] if priced else None,
+            cache_read_cost=breakdown.cache_read_cost if priced else None,
+            cache_write_cost=breakdown.cache_write_cost if priced else None,
+            reasoning_cost=breakdown.reasoning_cost if priced else None,
+            usage_estimated=estimated,
+            pricing_version=price_pin if priced else None,
+            latency_ms=latency_ms,
+            request_started_at=started_at,
+            request_completed_at=datetime.now(timezone.utc),
+            provider_label=provider.provider_type.value.lower(),
+            model_label=model.model_id,
+            is_streaming=False,
+            projection="request_logs",
         )
+        accounting_recorded = True
         db.commit()
         image_rows = attachment_service.persist_inline_images(
             db,
@@ -482,10 +533,6 @@ async def run_chat(
                          "cache_write": tokens.cache_write, "reasoning": tokens.reasoning},
             cost=breakdown, priced=priced, pricing_version=price_pin,
             finish_reason=result.finish_reason)
-        _reconcile_chat_usage(
-            db, ctx, provider, model, tokens, breakdown,
-            request_id=request_id, org_cap=org_cap,
-        )
         logger.info(
             "gateway chat done: conv=%s tokens=%s/%s cost=%s latency=%.0fms",
             conv_id, usage[0], usage[1], cost[2], latency_ms,
@@ -504,13 +551,12 @@ async def run_chat(
         )
     except ConflictError:
         # Sibling-version race lost after the gate: refund, keep the 409.
-        _release_chat_reservation(ctx, provider, model, request_id, org_cap)
+        _release_chat_reservation(ctx, provider, model, request_id, org_cap, db=db)
         raise
     except (NotFoundError, ValidationError, ForbiddenError, TooManyRequestsError):
         raise
     except Exception as e:
         logger.exception("gateway chat failed")
-        _release_chat_reservation(ctx, provider, model, request_id, org_cap)
         incr_counter("gateway.request", {"plane": "ui", "status": "failed"})
         classified = classify_provider_failure(e)
         # Prompt-log failure record: input captured when the policy allows
@@ -525,40 +571,29 @@ async def run_chat(
             request_id=request_id, generation_id=None, status="failed",
             latency_ms=(time.monotonic() - start) * 1000,
             error_code=classified.code.value, status_message=str(e))
-        # Durable failure record: no message row exists on this path, so log
-        # the attempt itself (unknown usage stays NULL — never fabricated).
-        # Never breaks error propagation.
-        try:
-            try:
-                failed_org_id = org_attribution(db, provider, user_id)
-            except Exception:
-                failed_org_id = None
-            # SEAM: workspace request_logs (POST /internal/v1/ledger-append,
-            # target=request_logs); same-process runs the ledger seam in-process
-            # (adopt-on-message_id + same-txn usage.recorded outbox, committed by
-            # the seam); the verbatim request_logs.record engine stays as fallback.
-            workspace_client.append_request_log(
+        # Durable failure record through canonical accounting (ledger + projection).
+        if not accounting_recorded:
+            accounting_service.finalize(
                 db,
-                request_log_engine.RequestLogEntry(
-                    user_id=user_id,
-                    org_id=failed_org_id,
-                    api_key_id=api_key_id,
-                    conversation_id=locals().get("conv_id"),
-                    message_id=None,
-                    provider_id=getattr(provider, "id", None),
-                    model_id=getattr(model, "id", None),
-                    request_started_at=started_at,
-                    request_completed_at=datetime.now(timezone.utc),
-                    latency_ms=(time.monotonic() - start) * 1000,
-                    status=RequestStatus.FAILED,
-                    error_code=classified.code.value,
-                    is_streaming=False,
-                ),
+                request_id=request_id,
+                source="internal_chat",
+                status="failed",
+                user_id=user_id,
+                organization_id=org_attribution(db, provider, user_id),
+                api_key_id=api_key_id,
+                provider_id=getattr(provider, "id", None),
+                model_id=getattr(model, "id", None),
+                conversation_id=locals().get("conv_id"),
+                endpoint="chat",
+                error_code=classified.code.value,
+                latency_ms=(time.monotonic() - start) * 1000,
+                request_started_at=started_at,
+                request_completed_at=datetime.now(timezone.utc),
+                provider_label=provider.provider_type.value.lower(),
+                model_label=model.model_id,
+                is_streaming=False,
+                projection="request_logs",
             )
-            db.commit()
-        except Exception:
-            db.rollback()
-            logger.warning("gateway chat failure logging failed", exc_info=True)
         emit(
             "gateway.provider_error",
             code=classified.code.value,

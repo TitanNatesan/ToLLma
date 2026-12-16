@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from tollms.api.agent_runs.schemas import RunOut
 from tollms.api.tools import service
+from tollms.api import rate_limits
 from tollms.api.tools.schemas import (
     ApprovalDecisionIn,
     CredentialIn,
@@ -40,6 +41,7 @@ mcp_router = APIRouter(prefix="/api/v1/mcp-servers", tags=["mcp-servers"])
 def create_tool(
     data: ToolIn, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.mutation("tools:create")),
 ) -> ToolRead:
     row = service.create_tool(db, data, user.id)
     return ToolRead(**row)
@@ -73,6 +75,7 @@ def patch_tool(
     tool_id: uuid.UUID, data: ToolPatch,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.mutation("tools:update")),
 ) -> ToolRead:
     row = service.patch_tool(db, tool_id, data, user.id)
     return ToolRead(**row)
@@ -82,6 +85,7 @@ def patch_tool(
 def delete_tool(
     tool_id: uuid.UUID, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("tools:delete")),
 ) -> None:
     service.delete_tool(db, tool_id, user.id)
 
@@ -91,6 +95,7 @@ def bind_credential(
     tool_id: uuid.UUID, data: CredentialIn,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("tools:credential")),
 ) -> ToolRead:
     row = service.bind_credential(db, tool_id, data, user.id)
     return ToolRead(**row)
@@ -101,6 +106,7 @@ def test_invoke(
     tool_id: uuid.UUID, data: TestInvokeIn,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("tools:test-invoke")),
 ) -> InvocationRead:
     return InvocationRead(**service.test_invoke(db, tool_id, data, user.id))
 
@@ -109,7 +115,8 @@ def test_invoke(
              summary="Approve a parked tool call (no self-approval)")
 def approve_gate(approval_id: uuid.UUID, data: ApprovalDecisionIn,
                  db: Session = Depends(get_db),
-                 user: User = Depends(require_active_user)) -> RunOut:
+                 user: User = Depends(require_active_user),
+                 _: None = Depends(rate_limits.high_risk("tools:approval"))) -> RunOut:
     return RunOut(**service.decide_approval(
         db, approval_id, user.id, approved=True, note=data.comment))
 
@@ -118,7 +125,8 @@ def approve_gate(approval_id: uuid.UUID, data: ApprovalDecisionIn,
              summary="Reject a parked tool call (no self-approval)")
 def reject_gate(approval_id: uuid.UUID, data: ApprovalDecisionIn,
                 db: Session = Depends(get_db),
-                user: User = Depends(require_active_user)) -> RunOut:
+                user: User = Depends(require_active_user),
+                _: None = Depends(rate_limits.high_risk("tools:approval"))) -> RunOut:
     return RunOut(**service.decide_approval(
         db, approval_id, user.id, approved=False, note=data.comment))
 
@@ -129,6 +137,7 @@ def reject_gate(approval_id: uuid.UUID, data: ApprovalDecisionIn,
 def create_server(
     data: McpServerIn, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.mutation("mcp:create")),
 ) -> McpServerRead:
     return McpServerRead(**service.create_server(db, data, user.id))
 
@@ -161,6 +170,7 @@ def patch_server(
     server_id: uuid.UUID, data: McpServerPatch,
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.mutation("mcp:update")),
 ) -> McpServerRead:
     return McpServerRead(**service.patch_server(db, server_id, data, user.id))
 
@@ -169,6 +179,7 @@ def patch_server(
 def delete_server(
     server_id: uuid.UUID, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("mcp:delete")),
 ) -> None:
     service.delete_server(db, server_id, user.id)
 
@@ -178,6 +189,7 @@ def delete_server(
 def discover_server(
     server_id: uuid.UUID, db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
+    _: None = Depends(rate_limits.high_risk("mcp:discover")),
 ) -> list[DiscoveredToolRead]:
     return [DiscoveredToolRead(**row)
             for row in service.discover_server(db, server_id, user.id)]

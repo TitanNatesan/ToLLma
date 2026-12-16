@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from tollms.api.analytics_api import service as analytics_service
 from tollms.api.keys import routing as key_routing
 from tollms.api.keys import service
+from tollms.api import rate_limits
 from tollms.api.keys.schemas import (
     ApiKeyCreate,
     ApiKeyUpdate,
@@ -69,6 +70,7 @@ def create(
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
     _: None = Depends(rate_limit.limit("keys:create")),
+    _principal: None = Depends(rate_limits.high_risk("keys:principal-create")),
 ) -> KeyCreated:
     """Create a key. `raw_key` in the response is shown exactly once."""
     key, raw_key = service.create_key(db, data, user.id)
@@ -107,6 +109,7 @@ def delete(
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
     _: None = Depends(rate_limit.limit("keys:delete")),
+    _principal: None = Depends(rate_limits.high_risk("keys:principal-delete")),
 ) -> None:
     service.delete_key(db, key_id, user.id)
 
@@ -117,6 +120,7 @@ def rotate(
     db: Session = Depends(get_db),
     user: User = Depends(require_active_user),
     _: None = Depends(rate_limit.limit("keys:rotate")),
+    _principal: None = Depends(rate_limits.high_risk("keys:principal-rotate")),
 ) -> KeyCreated:
     """Replace the stored hash: the old raw key stops working immediately."""
     key, raw_key = service.rotate_key(db, key_id, user.id)

@@ -19,8 +19,12 @@ export async function startMockLLM(port = 4899): Promise<string> {
         if (parsed.stream) {
           res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
           // Slow mode (model id contains "slow"): 20 paced chunks so tests can
-          // stop mid-stream and refresh mid-generation. Production-only path.
+          // stop mid-stream and refresh mid-generation. The stop-midway model
+          // ("genstop") paces at 400ms (~8s) so loaded hosts can still cancel
+          // mid-stream; all other slow tests keep the original 150ms cadence.
+          // Production-only path.
           if (typeof parsed.model === "string" && parsed.model.includes("slow")) {
+            const chunkMs = parsed.model.includes("genstop") ? 400 : 150;
             let i = 0;
             const timer = setInterval(() => {
               i += 1;
@@ -34,7 +38,7 @@ export async function startMockLLM(port = 4899): Promise<string> {
                 res.write("data: [DONE]\n\n");
                 res.end();
               }
-            }, 150);
+            }, chunkMs);
             return;
           }
           // Thinking mode (model id contains "think"): paced reasoning_content

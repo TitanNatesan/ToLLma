@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import AsyncIterator
 
+from tollms.core.exceptions import ProviderError, ProviderHTTPError, ProviderTimeoutError
 from tollms.services.adapters.caching import bedrock_messages, bedrock_system
 from tollms.services.adapters.base import (
     THINK_CLOSE,
@@ -15,6 +16,7 @@ from tollms.services.adapters.base import (
     ChatMessage,
     DiscoveredModel,
     StreamChunk,
+    provider_http_error,
     reasoning_effort,
     thinking_params,
     usage_extras,
@@ -28,6 +30,27 @@ def _scrub_log(value: str) -> str:
     from tollms.core.sanitize import sanitize_validation_message
 
     return sanitize_validation_message(value) or ""
+
+
+def _bedrock_error(exc: BaseException, context: str) -> Exception:
+    """Map a botocore/boto3 failure to a sanitized typed provider error."""
+    if isinstance(exc, (ProviderHTTPError, ProviderError)):
+        return exc
+    response = getattr(exc, "response", None)
+    status = None
+    code = None
+    if isinstance(response, dict):
+        meta = response.get("ResponseMetadata") or {}
+        status = meta.get("HTTPStatusCode")
+        err = response.get("Error") or {}
+        code = err.get("Code")
+    if isinstance(status, int) and status >= 400:
+        return provider_http_error(status, str(exc)[:500], provider_code=str(code) if code else None)
+    low = str(exc).lower()
+    if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower() or "timed out" in low:
+        return ProviderTimeoutError(_scrub_log(f"{context} timed out") or f"{context} timed out")
+    detail = _scrub_log(str(exc)) or type(exc).__name__
+    return ProviderError(f"{context} failed: {detail}")
 
 
 # Blast radius: boto3 builds only bedrock.{region}.amazonaws.com endpoints
@@ -330,7 +353,8 @@ class BedrockAdapter(BaseProviderAdapter):
             return True, "credentials valid", (time.monotonic() - start) * 1000
         except Exception as e:
             logger.exception("bedrock validation failed")
-            return False, f"bedrock rejected credentials: {e}", (time.monotonic() - start) * 1000
+            detail = _scrub_log(str(e)) or type(e).__name__
+            return False, f"bedrock rejected credentials: {detail}", (time.monotonic() - start) * 1000
 
     async def discover_models(self) -> list[DiscoveredModel]:
         if self._check_config() is not None:
@@ -394,8 +418,19 @@ class BedrockAdapter(BaseProviderAdapter):
             raise
 
     async def chat_stream(
-        self, messages: list[ChatMessage], tools: list[dict] | None = None, tool_choice: dict | str | None = None
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict] | None = None,
+        tool_choice: dict | str | None = None,
+        *,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        stop: list[str] | None = None,
     ) -> AsyncIterator[StreamChunk]:
+        max_tokens, temperature, top_p, stop = self.sampling_params(
+            max_tokens, temperature, top_p, stop
+        )
         system = [{"text": m.content} for m in messages if m.role == "system"]
         rest = [self._request_message(m) for m in messages if m.role != "system"]
         resolved_model_id = resolve_bedrock_model_id(self.model_id, self.credentials.get("region", "us-east-1"))
@@ -422,18 +457,29 @@ class BedrockAdapter(BaseProviderAdapter):
                 }
         if tool_config is not None:
             payload["toolConfig"] = tool_config
+        inference_config: dict = {}
+        if max_tokens is not None:
+            inference_config["maxTokens"] = max_tokens
+        if temperature is not None:
+            inference_config["temperature"] = temperature
+        if top_p is not None:
+            inference_config["topP"] = top_p
+        if stop:
+            inference_config["stopSequences"] = stop
         thinking = bedrock_thinking_fields(
             resolved_model_id, self.reasoning_level, self.max_output_tokens
         )
         if thinking is not None:
             # Claude only streams reasoningContent when thinking is requested.
-            fields, max_tokens = thinking
+            fields, thinking_max_tokens = thinking
             payload["additionalModelRequestFields"] = fields
-            if max_tokens is not None:
-                payload["inferenceConfig"] = {"maxTokens": max_tokens}
+            if thinking_max_tokens is not None:
+                inference_config["maxTokens"] = thinking_max_tokens
             logger.info(
                 "bedrock thinking enabled for %s: %s", resolved_model_id, fields.get("thinking"),
             )
+        if inference_config:
+            payload["inferenceConfig"] = inference_config
         try:
             stream = await asyncio.to_thread(self._stream_events, payload)
             in_reasoning = False
@@ -505,11 +551,11 @@ class BedrockAdapter(BaseProviderAdapter):
                                       "This can happen with extended thinking models. Please try regenerating your message.)*"
                             )
                         return
-                    raise RuntimeError(f"stream error from Bedrock: {err_detail}")
+                    raise ProviderError(_scrub_log(f"stream error from Bedrock: {err_detail}") or "stream error from Bedrock")
                 elif "internalServerException" in event:
                     err_detail = event["internalServerException"].get("message", "")
                     logger.error("bedrock internalServerException for %s: %s", resolved_model_id, _scrub_log(err_detail))
-                    raise RuntimeError(f"Bedrock internal error: {err_detail}")
+                    raise ProviderError(_scrub_log(f"Bedrock internal error: {err_detail}") or "Bedrock internal error")
                 elif "metadata" in event:
                     usage = event["metadata"].get("usage") or {}
                     if usage.get("totalTokens"):
@@ -536,12 +582,12 @@ class BedrockAdapter(BaseProviderAdapter):
                 logger.warning(
                     "bedrock model %s returned empty output (reasoning-only): %s",
                     resolved_model_id,
-                    err_msg,
+                    _scrub_log(err_msg),
                 )
                 yield StreamChunk(
                     delta="*(The model completed its reasoning phase but produced no final answer text. "
                           "This can happen with extended thinking models. Please try regenerating your message.)*"
                 )
                 return
-            logger.exception("bedrock stream failed")
-            raise RuntimeError(f"streaming failed: {e}") from e
+            logger.warning("bedrock stream failed: %s", _scrub_log(err_msg))
+            raise _bedrock_error(e, "streaming") from e

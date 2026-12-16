@@ -43,7 +43,10 @@ from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from tollms.api.internal_auth import require_internal_auth
+from tollms.api.internal_auth import (
+    normalize_request_id,
+    require_gateway_service,
+)
 from tollms.core.deps import get_db
 from tollms.core.exceptions import NotFoundError, ValidationError
 from tollms.services.ledger.seams import ledger_append, prompt_log_append
@@ -54,9 +57,7 @@ internal_router = APIRouter(prefix="/internal/v1", tags=["internal-ledger"])
 
 
 def _require_request_id(x_request_id: str | None) -> str:
-    if not x_request_id or not x_request_id.strip():
-        raise ValidationError("X-Request-ID header is required")
-    return x_request_id.strip()
+    return normalize_request_id(x_request_id, required=True)
 
 
 def _check_idempotency_shape(idempotency_key: str | None) -> str | None:
@@ -68,7 +69,7 @@ def _check_idempotency_shape(idempotency_key: str | None) -> str | None:
 
 
 class LedgerAppendRequest(BaseModel):
-    target: Literal["api_request_logs", "request_logs", "messages"]
+    target: Literal["api_request_logs", "request_logs"]
     request_id: str = Field(min_length=1, max_length=128)
     idempotency_key: str | None = Field(default=None, max_length=128)
     row: dict[str, Any]
@@ -85,7 +86,7 @@ class LedgerAppendResponse(BaseModel):
 @internal_router.post("/ledger-append", response_model=LedgerAppendResponse)
 def post_ledger_append(
     data: LedgerAppendRequest,
-    _: None = Depends(require_internal_auth),
+    _: None = Depends(require_gateway_service),
     db: Session = Depends(get_db),
     x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
@@ -190,7 +191,7 @@ class PromptLogAppendResponse(BaseModel):
 @internal_router.post("/prompt-log-append", response_model=PromptLogAppendResponse)
 def post_prompt_log_append(
     data: PromptLogAppendRequest,
-    _: None = Depends(require_internal_auth),
+    _: None = Depends(require_gateway_service),
     db: Session = Depends(get_db),
 ) -> PromptLogAppendResponse:
     from tollms.models.prompt_logging import SOURCES, STATUSES

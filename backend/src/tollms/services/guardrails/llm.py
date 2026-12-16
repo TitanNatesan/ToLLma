@@ -8,18 +8,27 @@ attempt (single retry on transport failure only).
 
 import logging
 import time
+import uuid
 from typing import Any
 
 from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from tollms.core.crypto import decrypt
 from tollms.core.exceptions import NotFoundError
 from tollms.models.organization import Membership, MembershipState
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
 
 logger = logging.getLogger(__name__)
+
+
+class GuardrailEvaluationError(ValueError):
+    """Invalid or unparseable LLM judge output.
+
+    Raised by ``_parse`` so the policy's ``failure_action`` (allow fallback vs
+    fail-closed block) owns the outcome instead of silently fabricating an
+    allow verdict.
+    """
 
 
 def _active_org_ids(db, user_id) -> set:
@@ -85,13 +94,6 @@ def _resolve_model(db, model_id, user_id):
     return model
 
 
-def _decrypted_credentials(provider) -> dict:
-    """Decrypt + parse the provider's stored credential blob. Raises on
-    undecryptable/malformed material (callers treat it as evaluation failure)."""
-    import json
-
-    return json.loads(decrypt(provider.credentials_encrypted))
-
 _PROMPT = (
     "You are a content safety judge. Reply with exactly one line of JSON: "
     '{"verdict": "allow"|"warn"|"block", "confidence": 0.0-1.0, '
@@ -112,7 +114,8 @@ async def evaluate(text: str, *, provider_id, model_ref: str | None,
     """
     # Local imports: engines stay below the feature-service layer.
     from tollms.db.session import SessionLocal
-    from tollms.services.adapters.factory import build_adapter
+    from tollms.services.adapters.unified import UnifiedRequest
+    from tollms.services.clients import provider_runtime as provider_runtime_client
 
     started = time.monotonic()
     db = SessionLocal()
@@ -161,23 +164,48 @@ async def evaluate(text: str, *, provider_id, model_ref: str | None,
             ).first()
         if model is None:
             raise NotFoundError(f"model for provider {provider.id} not found")
-        credentials = _decrypted_credentials(provider)
-        adapter = build_adapter(provider, model, credentials)
         prompt = (_PROMPT + (text or "")[:8000])
+        offline = provider_runtime_client.offline()
+        provider_id = getattr(provider, "id", None)
+        provider_type = provider.provider_type.value
+        request_id = str(ctx.get("request_id") or uuid.uuid4().hex)
+        metadata = provider_runtime_client.model_metadata(model)
+
+        def _offline_factory(_pt, _ep, _mid, creds, transport=None):
+            from tollms.services.adapters import factory as factory_mod
+
+            return factory_mod.build_adapter(provider, model, creds)
+
+        def _offline_credentials():
+            from tollms.services.provider_credentials import decrypted_credentials
+
+            return decrypted_credentials(provider)
+
+        from tollms.services.adapters.base import ChatMessage
+
+        unified = UnifiedRequest(
+            endpoint=getattr(model, "primary_endpoint", None) or "chat_completions",
+            model_identifier=f"{provider_type.lower()}/{model.model_id}",
+            messages=[ChatMessage(role="user", content=prompt)],
+            provider_type=provider_type,
+            model_metadata=metadata,
+        )
         # Recursion guard: the judge prompt must never re-enter guardrails.
         _prev_skip, ctx["skip_guardrails"] = ctx.get("skip_guardrails"), True
         try:
-            last: Exception | None = None
-            for _ in range(2):  # one attempt + one bounded retry
-                try:
-                    from tollms.services.adapters.base import ChatMessage
-
-                    result = await adapter.chat([ChatMessage(role="user", content=prompt)])
-                    return _parse(result.text, (time.monotonic() - started) * 1000)
-                except Exception as exc:  # transport failure: single retry, then raise
-                    last = exc
-                    logger.warning("llm evaluator attempt failed", exc_info=True)
-            raise last if last else RuntimeError("llm evaluation failed")
+            result = await provider_runtime_client.chat(
+                None, unified.messages,
+                provider_key=str(provider_id) if provider_id is not None else None,
+                request_id=request_id,
+                unified=unified,
+                deadline_ms=timeout_ms,
+                provider_id=provider_id,
+                provider_type=provider_type,
+                model_metadata=metadata,
+                offline_adapter_factory=_offline_factory if offline else None,
+                offline_credentials=_offline_credentials if offline else None,
+            )
+            return _parse(result.text, (time.monotonic() - started) * 1000)
         finally:
             if _prev_skip is None:
                 ctx.pop("skip_guardrails", None)
@@ -188,24 +216,50 @@ async def evaluate(text: str, *, provider_id, model_ref: str | None,
 
 
 def _parse(raw: str, latency_ms: float) -> dict[str, Any]:
-    """Parse the judge's one-line JSON verdict. Unparseable output coerces
-    to allow/0.5 with no categories — the orchestrator's failure_action,
-    not the judge text, decides what an unusable verdict means downstream."""
+    """Parse the judge's one-line JSON verdict strictly.
+
+    Invalid/unparseable judge output raises ``GuardrailEvaluationError`` so the
+    orchestrator's ``failure_action`` (allow fallback vs fail-closed block), not
+    a fabricated verdict, decides what an unusable response means downstream.
+    """
     import json
 
+    if not isinstance(raw, str):
+        raise GuardrailEvaluationError("LLM guardrail judge returned no text")
+    start, end = raw.find("{"), raw.rfind("}")
+    if start < 0 or end <= start:
+        raise GuardrailEvaluationError("LLM guardrail judge output is not JSON")
     try:
-        start, end = raw.find("{"), raw.rfind("}")
-        data = json.loads(raw[start:end + 1]) if start >= 0 and end > start else {}
-    except (ValueError, TypeError):
-        data = {}
-    verdict = str(data.get("verdict", "allow")).lower()
+        data = json.loads(raw[start:end + 1])
+    except (ValueError, TypeError) as exc:
+        raise GuardrailEvaluationError(
+            "LLM guardrail judge output is not valid JSON"
+        ) from exc
+    if not isinstance(data, dict):
+        raise GuardrailEvaluationError("LLM guardrail judge output is not a JSON object")
+    raw_verdict = data.get("verdict")
+    verdict = raw_verdict.lower() if isinstance(raw_verdict, str) else ""
     if verdict not in ("allow", "warn", "block"):
-        verdict = "allow"
-    try:
-        confidence = float(data.get("confidence", 0.5))
-    except (TypeError, ValueError):
-        confidence = 0.5
-    cats = data.get("categories") or []
+        raise GuardrailEvaluationError("LLM guardrail judge output has an invalid verdict")
+    confidence = 0.5
+    if data.get("confidence") is not None:
+        try:
+            confidence = float(data["confidence"])
+        except (TypeError, ValueError) as exc:
+            raise GuardrailEvaluationError(
+                "LLM guardrail judge output has an invalid confidence"
+            ) from exc
+        if not 0.0 <= confidence <= 1.0:
+            raise GuardrailEvaluationError(
+                "LLM guardrail judge output confidence is out of range"
+            )
+    cats = data.get("categories")
+    if cats is None:
+        cats = []
+    if not isinstance(cats, (list, tuple)):
+        raise GuardrailEvaluationError(
+            "LLM guardrail judge output has invalid categories"
+        )
     return {
         "verdict": verdict,
         "confidence": confidence,

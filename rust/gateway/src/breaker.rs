@@ -71,15 +71,33 @@ pub fn is_retryable_error(err: &AppError, stream_started: bool) -> bool {
     is_retryable_code(err.code)
 }
 
+/// Canonical breaker/provider family name for a catalog `provider_type`
+/// spelling, identifier prefix, or alias. Unknown/ambiguous labels return
+/// `None` so callers can fall back rather than guess.
+pub fn normalize_provider_family(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openai" => Some("OPENAI"),
+        "anthropic" | "anthropic_messages" | "anthropic-messages" => Some("ANTHROPIC_MESSAGES"),
+        "gemini" => Some("GEMINI"),
+        "vertex" | "vertex_ai" | "vertex-ai" => Some("VERTEX_AI"),
+        "bedrock" | "bedrock_converse" | "bedrock-converse" => Some("BEDROCK_CONVERSE"),
+        "custom" => Some("CUSTOM"),
+        _ => None,
+    }
+}
+
 /// Per-family request timeouts (seconds). Unknown families get 120s.
 pub fn provider_timeout(provider_type: Option<&str>) -> f64 {
-    match provider_type.map(|s| s.to_ascii_uppercase()).as_deref() {
-        Some("OPENAI") => 120.0,
-        Some("ANTHROPIC_MESSAGES") => 120.0,
-        Some("GEMINI") => 180.0,
-        Some("VERTEX_AI") => 180.0,
-        Some("BEDROCK_CONVERSE") => 300.0,
-        Some("CUSTOM") => 120.0,
+    match provider_type
+        .and_then(normalize_provider_family)
+        .unwrap_or("OPENAI")
+    {
+        "OPENAI" => 120.0,
+        "ANTHROPIC_MESSAGES" => 120.0,
+        "GEMINI" => 180.0,
+        "VERTEX_AI" => 180.0,
+        "BEDROCK_CONVERSE" => 300.0,
+        "CUSTOM" => 120.0,
         _ => 120.0,
     }
 }
@@ -226,6 +244,9 @@ impl Breakers {
     /// once per guarded call: success resets the entry, and only the
     /// terminal failure (attempts exhausted or non-retryable) reaches
     /// `on_failure` — intermediate retryable failures do not trip it.
+    /// Provider-runtime owns provider retries in production; the gateway's
+    /// provider invoke path always passes `max_attempts = 1`, using this
+    /// breaker only for fast-fail/record.
     pub async fn guarded_call<F, Fut, T>(
         &self,
         key: Option<&str>,
@@ -292,6 +313,12 @@ mod tests {
         assert_eq!(provider_timeout(Some("vertex_ai")), 180.0);
         assert_eq!(provider_timeout(Some("whatever")), 120.0);
         assert_eq!(provider_timeout(None), 120.0);
+        assert_eq!(normalize_provider_family("Vertex_AI"), Some("VERTEX_AI"));
+        assert_eq!(
+            normalize_provider_family("bedrock"),
+            Some("BEDROCK_CONVERSE")
+        );
+        assert_eq!(normalize_provider_family("google"), None);
     }
     #[test]
     fn retry_polarity() {

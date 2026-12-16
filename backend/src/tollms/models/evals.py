@@ -10,8 +10,17 @@ the run lifecycle — no UPDATE/DELETE routes here).
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 
-from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, Text, text
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Text,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -101,6 +110,7 @@ class EvalRun(TimestampedModel):
         ),
         Index("ix_eval_runs_dataset_created", "dataset_id", "created_at"),
         Index("ix_eval_runs_target", "target_type", "target_id"),
+        Index("ix_eval_runs_model_id", "model_id"),
     )
 
     dataset_id: Mapped[uuid.UUID] = mapped_column(
@@ -114,5 +124,14 @@ class EvalRun(TimestampedModel):
     aggregate: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    model_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("models.id", ondelete="SET NULL",
+                   name="fk_eval_runs_model_id_models"),
+        nullable=True,
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     dataset: Mapped["EvalDataset"] = relationship(back_populates="runs")

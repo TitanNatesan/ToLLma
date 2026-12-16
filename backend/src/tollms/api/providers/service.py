@@ -20,6 +20,7 @@ from tollms.services.cache import keys as cache_keys
 from tollms.services.cache.locks import locked
 from tollms.services.cache.manager import cache_invalidate_sync, get_manager
 from tollms.services.adapters.factory import build_adapter
+from tollms.services.clients import provider_runtime as provider_runtime_client
 from tollms.services.provider_health import (
     VALIDATION_MESSAGE_MAX_LENGTH as VALIDATION_MESSAGE_MAX_LENGTH,
     check_provider,
@@ -40,17 +41,55 @@ logger = logging.getLogger(__name__)
 
 
 
+def _redact_url_display(value: str) -> str:
+    """Redact secrets embedded in a URL shown to clients/operators.
+
+    Clean URLs pass through byte-identical. Userinfo, query strings and
+    fragments are replaced with ``[redacted]`` (signed URLs carry secrets in
+    query parameters; credentials are sometimes embedded in userinfo).
+    """
+    from urllib.parse import urlsplit, urlunsplit
+
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return value
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return value
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = "[redacted]@" + netloc.rsplit("@", 1)[1]
+    query = "[redacted]" if parts.query else ""
+    fragment = "[redacted]" if parts.fragment else ""
+    if netloc == parts.netloc and query == parts.query and fragment == parts.fragment:
+        return value
+    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+
+
 def masked_credentials(provider: Provider) -> dict[str, str]:
-    """Masked credential view for API responses: a decrypt/parse
-    ValueError masks to ``{}`` (logged) instead of raising; every value
-    is masked except keys containing ``url``, which pass through
-    verbatim (``base_url`` is routing config, not a secret)."""
+    """Masked credential view for API responses.
+
+    Every value is masked (``****last4``) except the routing field
+    ``base_url``, whose display form still redacts URL-embedded secrets
+    (userinfo/query/fragment). URL-like credential keys (``webhook_url``,
+    ``endpoint``, etc.) are masked like every other non-``base_url`` value.
+    A decrypt/parse error masks to ``{}`` (logged) instead of raising.
+    """
     try:
         creds = json.loads(decrypt(provider.credentials_encrypted))
     except ValueError:
         logger.exception("stored credentials undecryptable for provider %s", provider.id)
         return {}
-    return {k: (mask(str(v)) if k != "base_url" and "url" not in k else str(v)) for k, v in creds.items()}
+    if not isinstance(creds, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in creds.items():
+        text = str(value)
+        if str(key).lower() == "base_url":
+            out[str(key)] = _redact_url_display(text)
+        else:
+            out[str(key)] = mask(text)
+    return out
 
 
 def reencrypt_provider_credentials(db: Session, provider: Provider) -> bool:
@@ -322,9 +361,30 @@ async def discover_provider_models(
                 return _discovery_from_cache(provider, hit, registered)
             logger.warning("provider %s discovery: refresh busy, fetching live", provider.id)
         try:
-            creds = decrypted_credentials(provider)
-            adapter = build_adapter(provider, None, creds, transport)
-            discovered = await adapter.discover_models()
+            offline = provider_runtime_client.offline()
+            creds = decrypted_credentials(provider) if offline else None
+            request_id = uuid.uuid4().hex
+            if offline:
+                def offline_factory(provider_type_value, endpoint, model_identifier, credentials, t=None):
+                    return build_adapter(provider, None, credentials, transport)
+
+                result = await provider_runtime_client.probe(
+                    provider.provider_type.value,
+                    credentials=creds,
+                    request_id=request_id,
+                    transport=transport,
+                    offline_adapter_factory=offline_factory,
+                )
+            else:
+                result = await provider_runtime_client.probe(
+                    provider.provider_type.value,
+                    provider_id=provider.id,
+                    request_id=request_id,
+                )
+            discovered = list(result.models or [])
+            if not result.valid:
+                message = sanitize_validation_message(result.message) or "discovery failed"
+                return DiscoveryResult(provider_id=provider.id, message=message)
         except Exception as e:
             # logger.exception would echo the raw traceback - and any secret the
             # exception carries - into logs. Format it, scrub it, log that
@@ -339,7 +399,10 @@ async def discover_provider_models(
             db,
             [d.model_id for d in discovered],
             provider_type=provider.provider_type.value,
-            base_url=(creds.get("base_url") if isinstance(creds, dict) else None),
+            base_url=(
+            creds.get("base_url") if isinstance(creds, dict)
+            else (provider.metadata_ or {}).get("base_url")
+        ),
         )
     }
     infos = []
@@ -510,20 +573,24 @@ async def draft_validate(
 
     if isinstance(credentials, dict):
         _guard_base_url(credentials)
-    probe = Provider(name="draft", provider_type=provider_type, credentials_encrypted="")
-    adapter = build_adapter(probe, None, credentials, transport)
-    try:
-        valid, message, latency = await adapter.validate_credentials()
-    except Exception as e:
-        logger.exception("draft validation crashed")
-        return False, sanitize_validation_message(f"validation failed: {e}") or "", 0, []
-    discovered: list[DiscoveredModel] = []
-    if valid:
-        try:
-            discovered = await adapter.discover_models()
-        except Exception as e:
-            logger.exception("draft discovery crashed")
-            message = f"{message} (model listing failed: {e})"
+    offline = provider_runtime_client.offline()
+    probe_provider = Provider(name="draft", provider_type=provider_type, credentials_encrypted="")
+
+    def offline_factory(provider_type_value, endpoint, model_identifier, creds, t=None):
+        # Module-global build_adapter stays the offline/test patch seam.
+        return build_adapter(probe_provider, None, creds, transport)
+
+    result = await provider_runtime_client.probe(
+        provider_type,
+        credentials=credentials,
+        request_id=uuid.uuid4().hex,
+        transport=transport,
+        offline_adapter_factory=offline_factory if offline else None,
+    )
+    valid = bool(result.valid)
+    message = result.message
+    latency = result.latency_ms
+    discovered: list[DiscoveredModel] = list(result.models or [])
     if db is not None and discovered:
         try:
             from tollms.services.model_repository.mapping import map_models

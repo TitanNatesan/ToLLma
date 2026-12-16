@@ -50,6 +50,7 @@ def _post(pclient: TestClient, label: str, provider_type: str | None = "CUSTOM")
         headers={
             "X-Request-ID": f"tail-fb-{uuid.uuid4().hex[:8]}",
             "Authorization": f"Bearer {TEST_TOKEN}",
+            "X-Service-Name": "gateway",
         },
     )
 

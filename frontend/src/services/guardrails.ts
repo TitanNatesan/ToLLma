@@ -7,8 +7,7 @@
  * rides in the POST body per `PolicyCreate`); personal scope omits it.
  */
 
-import { ApiError, apiUrl, withRefresh } from "@/services/api";
-import { getAccessToken, useAuthStore } from "@/store/auth";
+import { ApiError, apiFetch, withRefresh } from "@/services/api";
 
 export const GUARDRAILS_BASE = "/api/v1/guardrails";
 
@@ -383,24 +382,8 @@ export interface TriggerFilters {
 }
 
 export async function listTriggers(filters: TriggerFilters = {}): Promise<TriggerPage> {
-  const headers = new Headers();
-  const token = getAccessToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(apiUrl(`${GUARDRAILS_BASE}/triggers${qs(filters as Record<string, string | undefined>)}`), {
-    cache: "no-store",
-    credentials: "include",
-    headers,
-  });
+  const res = await apiFetch(`${GUARDRAILS_BASE}/triggers${qs(filters as Record<string, string | undefined>)}`);
   const nextCursor = res.headers.get("X-Next-Cursor");
-  if (res.status === 401) {
-    useAuthStore.getState().reset();
-  }
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let data: unknown = body;
-    try { data = JSON.parse(body); } catch { /* not JSON */ }
-    throw new ApiError(res.status, res.statusText, data, `GET ${GUARDRAILS_BASE}/triggers -> ${res.status}`);
-  }
   const items = (await res.json()) as TriggerEvent[];
   return { items, next_cursor: nextCursor };
 }

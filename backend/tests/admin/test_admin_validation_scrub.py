@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from tollms.api.providers import service as provider_service
+from tollms.models.accounting import UsageLedger
 from tollms.models.conversation import Conversation
 from tollms.models.message import Message, MessageStatus, Role
 from tollms.models.provider import Provider
@@ -173,6 +174,15 @@ def test_admin_row_inherits_scrubbed_message(
             total_cost=Decimal("0.02"),
         )
     )
+    # Phase 3: admin provider rows are windowed by canonical ledger usage.
+    db.add(UsageLedger(
+        request_id="scrub-row-1", source="internal_chat", endpoint="chat",
+        user_id=uuid.UUID(user["id"]), conversation_id=conversation.id,
+        provider_id=uuid.UUID(provider["id"]), model_id=uuid.UUID(model["id"]),
+        status="success", prompt_tokens=5, completion_tokens=5, total_tokens=10,
+        input_cost=Decimal("0.01"), output_cost=Decimal("0.01"),
+        total_cost=Decimal("0.02"), created_at=now, request_completed_at=now,
+    ))
     db.commit()
     _promote(db, user["id"])
 

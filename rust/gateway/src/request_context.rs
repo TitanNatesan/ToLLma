@@ -21,12 +21,34 @@ use uuid::Uuid;
 
 pub const HDR_REQUEST_ID: &str = "x-request-id";
 pub const HDR_DEADLINE_MS: &str = "x-deadline-ms";
+/// Maximum accepted inbound `X-Request-ID` length (characters/bytes: the
+/// accepted set is ASCII-only).
+pub const MAX_REQUEST_ID_LEN: usize = 128;
+
+/// Validate and normalize an inbound request id: accept 1..=128 ASCII chars
+/// from `[A-Za-z0-9._:-]`; missing, empty, overlong, or control/non-allowed
+/// values are replaced with a fresh UUID-v4 hex id so logs, echoes, and
+/// downstream headers never carry injected or unbounded text.
+pub fn normalize_request_id(raw: Option<&str>) -> String {
+    raw.filter(|s| {
+        !s.is_empty()
+            && s.len() <= MAX_REQUEST_ID_LEN
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    })
+    .map(str::to_string)
+    .unwrap_or_else(|| Uuid::new_v4().simple().to_string())
+}
 
 #[derive(Debug, Clone)]
 pub struct RequestContext {
     pub request_id: String,
     /// Remaining budget (ms) as received at ingress.
     pub deadline_ms: u64,
+    /// Whether `deadline_ms` came from a valid inbound `X-Deadline-Ms`
+    /// header rather than `default_deadline_ms`. Provider family timeouts
+    /// only clamp against a caller-explicit deadline.
+    deadline_explicit: bool,
     pub service_identity: String,
     pub idempotency_key: Option<String>,
     pub session_key: Option<String>,
@@ -45,6 +67,13 @@ impl RequestContext {
     /// zero deadline.
     pub fn outgoing_deadline_ms(&self) -> u64 {
         self.remaining_ms().max(1)
+    }
+
+    /// True when ingress supplied a valid `X-Deadline-Ms` (not the
+    /// configured default budget). Callers can distinguish a real request
+    /// deadline from the fallback default.
+    pub fn has_explicit_deadline(&self) -> bool {
+        self.deadline_explicit
     }
 
     /// Headers to attach to an internal downstream call: request id,
@@ -73,18 +102,15 @@ pub fn from_headers(
     service_identity: &str,
     default_deadline_ms: u64,
 ) -> RequestContext {
-    let request_id = headers
-        .get(HDR_REQUEST_ID)
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
-    let deadline_ms = headers
+    let request_id =
+        normalize_request_id(headers.get(HDR_REQUEST_ID).and_then(|v| v.to_str().ok()));
+    let header_deadline = headers
         .get(HDR_DEADLINE_MS)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&ms| ms >= 1)
-        .unwrap_or(default_deadline_ms);
+        .filter(|&ms| ms >= 1);
+    let deadline_explicit = header_deadline.is_some();
+    let deadline_ms = header_deadline.unwrap_or(default_deadline_ms);
     let idempotency_key = headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
@@ -96,6 +122,7 @@ pub fn from_headers(
     RequestContext {
         request_id,
         deadline_ms,
+        deadline_explicit,
         service_identity: service_identity.into(),
         idempotency_key,
         session_key,
@@ -179,10 +206,61 @@ mod tests {
         assert!(clone.remaining_ms() <= later);
     }
     #[test]
+    fn request_id_validation_preserves_allowed_and_regenerates_bad() {
+        for ok in ["abc", "req-1", "trace.dot:1_2-AZ", &"a".repeat(128)] {
+            let mut h = HeaderMap::new();
+            h.insert(HDR_REQUEST_ID, HeaderValue::from_str(ok).unwrap());
+            let ctx = from_headers(&h, "gateway/0.1.0", 120_000);
+            assert_eq!(ctx.request_id, ok, "valid id preserved: {ok}");
+        }
+        // Control characters, spaces, non-ASCII, empty, and overlong values
+        // are rejected and replaced with a fresh 32-hex id.
+        let overlong = "a".repeat(129);
+        for bad in [
+            "",
+            "has space",
+            "evil\tline",
+            "evil\nline",
+            "café",
+            overlong.as_str(),
+        ] {
+            let mut h = HeaderMap::new();
+            if let Ok(v) = HeaderValue::from_str(bad) {
+                h.insert(HDR_REQUEST_ID, v);
+            }
+            let ctx = from_headers(&h, "gateway/0.1.0", 120_000);
+            assert_eq!(ctx.request_id.len(), 32, "bad id {bad:?} regenerated");
+            assert!(
+                ctx.request_id.bytes().all(|b| b.is_ascii_hexdigit()),
+                "regenerated id is uuid hex: {}",
+                ctx.request_id
+            );
+        }
+    }
+    #[test]
     fn bad_deadline_falls_back_to_default() {
         let mut h = HeaderMap::new();
         h.insert(HDR_DEADLINE_MS, HeaderValue::from_static("0"));
         let ctx = from_headers(&h, "gateway/0.1.0", 120_000);
+        assert_eq!(ctx.deadline_ms, 120_000);
+        assert!(!ctx.has_explicit_deadline());
+    }
+    #[test]
+    fn explicit_deadline_is_tracked_separately_from_default() {
+        let ctx = from_headers(&HeaderMap::new(), "gateway/0.1.0", 120_000);
+        assert!(!ctx.has_explicit_deadline());
+        assert_eq!(ctx.deadline_ms, 120_000);
+        let mut h = HeaderMap::new();
+        h.insert(HDR_DEADLINE_MS, HeaderValue::from_static("5000"));
+        let ctx = from_headers(&h, "gateway/0.1.0", 120_000);
+        assert!(ctx.has_explicit_deadline());
+        assert_eq!(ctx.deadline_ms, 5_000);
+        // An explicit deadline equal to the configured default is still
+        // caller-explicit (it must clamp a longer provider family timeout).
+        let mut h = HeaderMap::new();
+        h.insert(HDR_DEADLINE_MS, HeaderValue::from_static("120000"));
+        let ctx = from_headers(&h, "gateway/0.1.0", 120_000);
+        assert!(ctx.has_explicit_deadline());
         assert_eq!(ctx.deadline_ms, 120_000);
     }
 }

@@ -151,6 +151,9 @@ class ProviderError(ApplicationException):
     retryable = True
 
 
+_PAYMENT_REQUIRED_MESSAGE = "provider payment required"
+
+
 class InvalidCredentialsError(ProviderError):
     code = ErrorCode.INVALID_CREDENTIALS
     retryable = False
@@ -187,6 +190,34 @@ class ProviderTimeoutError(ProviderError):
     code = ErrorCode.TIMEOUT
 
 
+class ProviderHTTPError(ProviderError):
+    """Typed upstream HTTP failure (status + provider code + sanitized text).
+
+    Never carries request bodies or raw provider payloads; ``classify_provider_failure``
+    maps it onto the public provider error taxonomy using ``provider_status``.
+    """
+
+    def __init__(
+        self,
+        provider_status: int,
+        *,
+        provider_code: str | None = None,
+        message: str | None = None,
+    ):
+        self.provider_status = int(provider_status)
+        self.status_code = self.provider_status
+        self.http_status = self.provider_status
+        self.provider_code = provider_code[:120] if isinstance(provider_code, str) and provider_code else None
+        raw = message or f"provider error {self.provider_status}"
+        try:
+            from tollms.core.sanitize import sanitize_validation_message
+
+            raw = sanitize_validation_message(raw) or raw
+        except Exception:
+            pass
+        super().__init__(raw)
+
+
 class StreamInterruptedError(ProviderError):
     code = ErrorCode.STREAM_INTERRUPTED
 
@@ -215,20 +246,58 @@ def _scrub_provider_text(text: str) -> str:
     return sanitize_validation_message(text) or ""
 
 
+def _with_provider_signals(target: ApplicationException, source: BaseException) -> ApplicationException:
+    """Carry typed upstream signals forward onto the public classification."""
+    for attr in ("provider_status", "provider_code"):
+        value = getattr(source, attr, None)
+        if value is not None:
+            setattr(target, attr, value)
+    return target
+
+
 def classify_provider_failure(exc: BaseException) -> ApplicationException:
     """Map an adapter/transport failure onto the provider error taxonomy."""
+    if isinstance(exc, ProviderHTTPError):
+        message = _scrub_provider_text(exc.message or str(exc)) or f"provider error {exc.provider_status}"
+        status = exc.provider_status
+        if status in (401, 403):
+            target = InvalidCredentialsError(message)
+        elif status == 404:
+            target = ModelNotFoundError(message)
+        elif status == 402:
+            # Billing/payment-required is terminal, not retryable; drop the
+            # upstream body from the wire and use a fixed safe message.
+            target = ProviderError(_PAYMENT_REQUIRED_MESSAGE, retryable=False)
+        elif status == 429:
+            target = RateLimitedError(message)
+        elif 500 <= status < 600 or status == 503:
+            target = ModelUnavailableError(message)
+        else:
+            target = ProviderError(message)
+        return _with_provider_signals(target, exc)
     if isinstance(exc, ApplicationException):
         return exc  # already classified
 
     text = str(exc).lower()
     status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status is None:
+        status = getattr(exc, "provider_status", None)
+    if status is None:
+        status = getattr(exc, "status_code", None)
+        if isinstance(status, int) and status < 400:
+            status = None
 
     if status in (401, 403) or "invalid api key" in text or "unauthorized" in text or "authentication" in text:
-        return InvalidCredentialsError(_scrub_provider_text(str(exc)))
+        return _with_provider_signals(InvalidCredentialsError(_scrub_provider_text(str(exc))), exc)
     if status == 404 or "model not found" in text or "does not exist" in text:
-        return ModelNotFoundError(_scrub_provider_text(str(exc)))
+        return _with_provider_signals(ModelNotFoundError(_scrub_provider_text(str(exc))), exc)
+    if status == 402 or "payment required" in text or "payment_required" in text:
+        target = ProviderError(_PAYMENT_REQUIRED_MESSAGE, retryable=False)
+        if status is not None and not hasattr(target, "provider_status"):
+            target.provider_status = int(status)
+        return _with_provider_signals(target, exc)
     if status == 429 or "rate limit" in text or "too many requests" in text:
-        return RateLimitedError(_scrub_provider_text(str(exc)))
+        return _with_provider_signals(RateLimitedError(_scrub_provider_text(str(exc))), exc)
     # Transport timeouts do not always carry "timeout" in their message
     # (e.g. httpx.TimeoutException raised with an empty message), so match the
     # exception class name too. asyncio.TimeoutError is already a TimeoutError.
@@ -240,8 +309,8 @@ def classify_provider_failure(exc: BaseException) -> ApplicationException:
     ):
         return ProviderTimeoutError(_scrub_provider_text(str(exc) or type(exc).__name__))
     if status is not None and 500 <= int(status) < 600:
-        return ModelUnavailableError(_scrub_provider_text(str(exc)))
-    return ProviderError(_scrub_provider_text(str(exc)))
+        return _with_provider_signals(ModelUnavailableError(_scrub_provider_text(str(exc))), exc)
+    return _with_provider_signals(ProviderError(_scrub_provider_text(str(exc))), exc)
 
 
 def register_handlers(app: FastAPI) -> None:

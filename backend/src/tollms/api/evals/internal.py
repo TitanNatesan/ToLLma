@@ -31,7 +31,10 @@ from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from tollms.api.internal_auth import require_internal_auth
+from tollms.api.internal_auth import (
+    normalize_request_id,
+    require_gateway_service,
+)
 from tollms.core.deps import get_db
 from tollms.core.exceptions import NotFoundError, ValidationError
 
@@ -155,7 +158,7 @@ async def guardrail_eval(
 @internal_router.post("/guardrail-eval", response_model=GuardrailEvalResponse)
 async def post_guardrail_eval(
     data: GuardrailEvalRequest,
-    _: None = Depends(require_internal_auth),
+    _: None = Depends(require_gateway_service),
     db: Session = Depends(get_db),
     x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> GuardrailEvalResponse:
@@ -171,11 +174,10 @@ async def post_guardrail_eval(
     from tollms.core.exceptions import ForbiddenError
     from tollms.services.guardrails import enforcement as _enforcement
 
-    if not x_request_id or not x_request_id.strip():
-        raise ValidationError("X-Request-ID header is required")
+    normalized_header = normalize_request_id(x_request_id, required=True)
     if data.stage not in ("pre", "post"):
         raise ValidationError(f"unknown guardrail stage: {data.stage!r}")
-    rid = data.request_id or x_request_id.strip()
+    rid = data.request_id or normalized_header
     common = dict(
         user_id=data.user_id, org_id=data.org_id, provider_id=data.provider_id,
         model_id=data.model_id, api_key_id=data.api_key_id, source=data.source,

@@ -35,6 +35,9 @@ class RunOut(BaseModel):
     finished_at: datetime | None = None
     error_code: str | None = None
     cancelled_by: uuid.UUID | None = None
+    attempts: int = 0
+    heartbeat_at: datetime | None = None
+    last_error: str | None = None
     replayed: bool = False
 
 

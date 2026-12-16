@@ -9,9 +9,8 @@ from decimal import Decimal
 from fastapi.testclient import TestClient
 
 from apps.platform_app.main import app
-from tollms.models.api_key import ApiRequestLog
+from tollms.models.accounting import UsageLedger
 from tollms.models.organization import AuditLog, Invitation
-from tollms.models.request_log import RequestLog
 from tollms.models.user import User
 
 ORG = "/api/v1/orgs"
@@ -219,14 +218,14 @@ def test_keys_spend_search_pagination(client: TestClient, db, user_factory) -> N
     rich = _issue(client, oid, root_id, name="rich-key")
     _issue(client, oid, root_id, name="poor-key")
     kid = uuid.UUID(rich["key"]["id"])
-    db.add(ApiRequestLog(request_id=f"req-{uuid.uuid4().hex[:8]}",
-                         api_key_id=kid, user_id=uuid.UUID(root_id), org_id=uuid.UUID(oid),
-                         endpoint="chat_completions", status="success",
-                         total_tokens=10, cost=Decimal("1.25")))
-    db.add(ApiRequestLog(request_id=f"req-{uuid.uuid4().hex[:8]}",
-                         api_key_id=kid, user_id=uuid.UUID(root_id), org_id=uuid.UUID(oid),
-                         endpoint="chat_completions", status="failed",
-                         total_tokens=99, cost=Decimal("9.99")))
+    db.add(UsageLedger(request_id=f"req-{uuid.uuid4().hex[:8]}", source="public",
+                       api_key_id=kid, user_id=uuid.UUID(root_id), organization_id=uuid.UUID(oid),
+                       endpoint="chat_completions", status="success",
+                       total_tokens=10, total_cost=Decimal("1.25")))
+    db.add(UsageLedger(request_id=f"req-{uuid.uuid4().hex[:8]}", source="public",
+                       api_key_id=kid, user_id=uuid.UUID(root_id), organization_id=uuid.UUID(oid),
+                       endpoint="chat_completions", status="failed",
+                       total_tokens=99, total_cost=Decimal("9.99")))
     db.commit()
 
     keys = {k["name"]: k for k in client.get(f"{ORG}/{oid}/keys").json()}
@@ -353,13 +352,13 @@ def test_audit_filters_enrichment_pagination(client: TestClient, db, user_factor
 
 def _seed_gateway(db, oid: str, uid: str, kid: str | None, cost: str,
                   tokens: int, when: datetime) -> None:
-    db.add(ApiRequestLog(request_id=f"req-{uuid.uuid4().hex[:8]}",
-                         api_key_id=uuid.UUID(kid) if kid else None,
-                         user_id=uuid.UUID(uid), org_id=uuid.UUID(oid),
-                         endpoint="chat_completions", status="success",
-                         model="m", provider="p",
-                         total_tokens=tokens, cost=Decimal(cost),
-                         created_at=when))
+    db.add(UsageLedger(request_id=f"req-{uuid.uuid4().hex[:8]}", source="public",
+                       api_key_id=uuid.UUID(kid) if kid else None,
+                       user_id=uuid.UUID(uid), organization_id=uuid.UUID(oid),
+                       endpoint="chat_completions", status="success",
+                       model_label="m", provider_label="p",
+                       total_tokens=tokens, total_cost=Decimal(cost),
+                       created_at=when))
     db.commit()
 
 
@@ -489,17 +488,21 @@ def test_analytics_reliability_fields(client: TestClient, db, user_factory) -> N
     key = _issue(client, oid, root_id)
     kid = key["key"]["id"]
 
-    db.add(RequestLog(user_id=uuid.UUID(root_id), org_id=uuid.UUID(oid),
-                      status="success", prompt_tokens=100, cache_read_tokens=40,
-                      total_tokens=100, total_cost=Decimal("1.00")))
-    db.add(ApiRequestLog(request_id=f"req-{uuid.uuid4().hex[:8]}",
-                         api_key_id=uuid.UUID(kid), user_id=uuid.UUID(root_id),
-                         org_id=uuid.UUID(oid), endpoint="chat_completions",
-                         status="success", model="m", provider="p",
-                         input_tokens=160, cache_read_tokens=40,
-                         total_tokens=200, cost=Decimal("2.00")))
-    db.add(RequestLog(user_id=uuid.UUID(root_id), org_id=uuid.UUID(oid),
-                      status="failed", error_code="boom"))
+    db.add(UsageLedger(request_id=f"req-{uuid.uuid4().hex[:8]}", source="internal_chat",
+                       endpoint="chat",
+                       user_id=uuid.UUID(root_id), organization_id=uuid.UUID(oid),
+                       status="success", prompt_tokens=100, cache_read_tokens=40,
+                       total_tokens=100, total_cost=Decimal("1.00")))
+    db.add(UsageLedger(request_id=f"req-{uuid.uuid4().hex[:8]}", source="public",
+                       api_key_id=uuid.UUID(kid), user_id=uuid.UUID(root_id),
+                       organization_id=uuid.UUID(oid), endpoint="chat_completions",
+                       status="success", model_label="m", provider_label="p",
+                       prompt_tokens=160, cache_read_tokens=40,
+                       total_tokens=200, total_cost=Decimal("2.00")))
+    db.add(UsageLedger(request_id=f"req-{uuid.uuid4().hex[:8]}", source="internal_chat",
+                       endpoint="chat",
+                       user_id=uuid.UUID(root_id), organization_id=uuid.UUID(oid),
+                       status="failed", error_code="boom"))
     db.commit()
 
     body = client.get(f"{ORG}/{oid}/analytics/overview").json()

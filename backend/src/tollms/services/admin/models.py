@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from tollms.models.message import Message, MessageStatus, Role
+from tollms.models.accounting import UsageLedger
 from tollms.models.provider import Provider
 from tollms.models.registered_model import AIModel
 from tollms.services.admin import AdminWindow
@@ -37,12 +37,10 @@ def _window_range(window: AdminWindow) -> dict[str, Any]:
 
 
 def _scope(window: AdminWindow) -> list[Any]:
-    """Fact-table filters: live assistant generations in the window."""
+    """Canonical usage_ledger window filters."""
     return [
-        Message.is_deleted.is_(False),
-        Message.role == Role.ASSISTANT,
-        Message.created_at >= window.start,
-        Message.created_at < window.end,
+        UsageLedger.created_at >= window.start,
+        UsageLedger.created_at < window.end,
     ]
 
 
@@ -85,26 +83,30 @@ def models(
                 AIModel.name.ilike(pattern, escape="\\"),
                 AIModel.model_id.ilike(pattern, escape="\\"),
                 Provider.name.ilike(pattern, escape="\\"),
+                UsageLedger.model_label.ilike(pattern, escape="\\"),
+                UsageLedger.provider_label.ilike(pattern, escape="\\"),
             )
         )
+    model_name = func.coalesce(AIModel.name, UsageLedger.model_label, "Unknown")
+    provider_name = func.coalesce(Provider.name, UsageLedger.provider_label)
     rows = db.execute(
         select(
-            Message.model_id,
-            AIModel.name,
-            Provider.name,
-            func.count(Message.id),
-            func.coalesce(func.sum(Message.total_tokens), 0),
-            func.coalesce(func.sum(Message.total_cost), 0),
-            func.coalesce(func.sum(Message.cache_read_tokens), 0),
-            func.count(Message.id).filter(Message.status == MessageStatus.FAILED),
-            func.avg(Message.latency_ms),
+            UsageLedger.model_id,
+            model_name,
+            provider_name,
+            func.count(UsageLedger.id),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.total_cost), 0),
+            func.coalesce(func.sum(UsageLedger.cache_read_tokens), 0),
+            func.count(UsageLedger.id).filter(UsageLedger.status == "failed"),
+            func.avg(UsageLedger.latency_ms),
         )
-        .select_from(Message)
-        .outerjoin(AIModel, AIModel.id == Message.model_id)
-        .outerjoin(Provider, Provider.id == AIModel.provider_id)
+        .select_from(UsageLedger)
+        .outerjoin(AIModel, AIModel.id == UsageLedger.model_id)
+        .outerjoin(Provider, Provider.id == UsageLedger.provider_id)
         .where(*scope)
-        .group_by(Message.model_id, AIModel.name, Provider.name)
-        .order_by(func.coalesce(func.sum(Message.total_cost), 0).desc())
+        .group_by(UsageLedger.model_id, model_name, provider_name)
+        .order_by(func.coalesce(func.sum(UsageLedger.total_cost), 0).desc())
         .limit(limit)
     ).all()
     return {"range": _window_range(window), "rows": [_row(row) for row in rows]}

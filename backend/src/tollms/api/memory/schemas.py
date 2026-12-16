@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class MemoryCreate(BaseModel):
@@ -62,3 +62,42 @@ class RecallHit(BaseModel):
 class RecallPreviewOut(BaseModel):
     hits: list[RecallHit]
     refs_only: bool = False
+
+
+class MemoryReembedIn(BaseModel):
+    to_model_id: uuid.UUID
+
+    @model_validator(mode="before")
+    @classmethod
+    def _alias_model_field(cls, data):
+        if isinstance(data, dict) and "to_model_id" not in data:
+            for alt in ("embedding_model_id", "model_id"):
+                if data.get(alt) is not None:
+                    return {**data, "to_model_id": data[alt]}
+        return data
+
+
+class MemoryRollbackIn(BaseModel):
+    to_model_id: uuid.UUID
+
+    @model_validator(mode="before")
+    @classmethod
+    def _alias_model_field(cls, data):
+        if isinstance(data, dict) and "to_model_id" not in data:
+            for alt in ("embedding_model_id", "model_id"):
+                if data.get(alt) is not None:
+                    return {**data, "to_model_id": data[alt]}
+        return data
+
+
+class MemoryReembedRead(BaseModel):
+    fact_id: uuid.UUID
+    embedding_model_id: uuid.UUID
+    collection_name: str
+    indexing_status: str
+
+
+class MemoryRollbackRead(BaseModel):
+    fact_id: uuid.UUID
+    embedding_model_id: uuid.UUID
+    stale_rows: int

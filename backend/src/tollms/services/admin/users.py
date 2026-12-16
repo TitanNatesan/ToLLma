@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from tollms.models.message import Message
+from tollms.models.accounting import UsageLedger
 from tollms.models.user import User
 from tollms.services.admin import AdminWindow
 from tollms.services.admin.usage import scope_conditions, window_range
@@ -62,8 +62,8 @@ def users(
     ).one()
     scope = scope_conditions(window)
     active_users = db.execute(
-        select(func.count(func.distinct(Message.user_id)))
-        .select_from(Message)
+        select(func.count(func.distinct(UsageLedger.user_id)))
+        .select_from(UsageLedger)
         .where(*scope)
     ).scalar_one()
     term = (search or "").strip()
@@ -71,20 +71,20 @@ def users(
         scope.append(User.email.ilike(_like(term), escape="\\"))
     rows = db.execute(
         select(
-            Message.user_id,
+            UsageLedger.user_id,
             User.email,
-            func.count(Message.id),
-            func.coalesce(func.sum(Message.total_tokens), 0),
-            func.coalesce(func.sum(Message.total_cost), 0),
-            func.count(func.distinct(Message.conversation_id)),
-            func.coalesce(func.sum(Message.cache_read_tokens), 0),
-            func.max(Message.created_at),
+            func.count(UsageLedger.id),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.total_cost), 0),
+            func.count(func.distinct(UsageLedger.conversation_id)),
+            func.coalesce(func.sum(UsageLedger.cache_read_tokens), 0),
+            func.max(UsageLedger.created_at),
         )
-        .select_from(Message)
-        .outerjoin(User, User.id == Message.user_id)
+        .select_from(UsageLedger)
+        .outerjoin(User, User.id == UsageLedger.user_id)
         .where(*scope)
-        .group_by(Message.user_id, User.email)
-        .order_by(func.coalesce(func.sum(Message.total_cost), 0).desc())
+        .group_by(UsageLedger.user_id, User.email)
+        .order_by(func.coalesce(func.sum(UsageLedger.total_cost), 0).desc())
         .limit(limit)
     ).all()
     return {

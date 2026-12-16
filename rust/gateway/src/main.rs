@@ -218,6 +218,7 @@ async fn main() -> anyhow::Result<()> {
         service_secret,
         internal_token: settings.internal_service_token.clone(),
         internal_timeout_ms: settings.internal_timeout_ms,
+        evaluator_timeout_ms: settings.evaluator_timeout_ms,
     });
     let state = Arc::new(AppState {
         cache,

@@ -5,6 +5,8 @@ Gemini, Vertex, Bedrock), the model's `primary_endpoint` decides the adapter.
 Endpoint strings are wire paths (see models.registered_model.ENDPOINT_WIRE).
 """
 
+from types import SimpleNamespace
+
 import httpx
 
 from tollms.core.exceptions import ProviderError
@@ -72,6 +74,8 @@ def resolve_endpoint(provider: Provider, model) -> str:
 def adapter_class(provider: Provider, endpoint: str) -> type[BaseProviderAdapter]:
     if provider.provider_type in (ProviderType.OPENAI, ProviderType.CUSTOM):
         cls = _OPENAI_ENDPOINT_ADAPTERS.get(endpoint)
+        if cls is None and endpoint == "images/edits":
+            cls = OpenAIImagesAdapter  # edit call rides the images adapter
         if cls is None:
             raise ProviderError(
                 f"{provider.provider_type.value} does not support endpoint '{endpoint}'"
@@ -106,3 +110,41 @@ def build_adapter(
     except Exception:
         pass
     return adapter
+
+
+def adapter_context(provider: Provider, model, endpoint: str | None = None) -> SimpleNamespace:
+    """Credential-free adapter descriptor for production runtime calls.
+
+    Carries the same capability flags as a built adapter class (used by
+    attachment/compaction gates and the migration summarizer) without touching
+    provider credentials. Execution itself rides provider-runtime.
+    """
+    resolved = endpoint or resolve_endpoint(provider, model)
+    # images/edits rides the same adapter class as images/generations.
+    cls_endpoint = "images/generations" if resolved == "images/edits" else resolved
+    try:
+        cls = adapter_class(provider, cls_endpoint)
+    except Exception:
+        cls = BaseProviderAdapter
+    try:
+        from tollms.services.reliability.breaker import provider_timeout
+
+        timeout = provider_timeout(provider.provider_type.value)
+    except Exception:
+        timeout = 120.0
+    return SimpleNamespace(
+        endpoint=resolved,
+        supports_vision=cls.supports_vision,
+        supports_audio=cls.supports_audio,
+        supports_video=cls.supports_video,
+        provider=provider,
+        model=model,
+        provider_type=provider.provider_type.value,
+        model_id=getattr(model, "model_id", ""),
+        reasoning_level=None,
+        max_output_tokens=getattr(model, "max_output_tokens", None),
+        image_output=bool(getattr(model, "supports_image_generation", False)),
+        prompt_cache=None,
+        timeout=timeout,
+        last_media_usage=None,
+    )

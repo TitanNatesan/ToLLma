@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from sqlalchemy.orm import Session
 
+from tollms.models.accounting import UsageLedger
 from tollms.models.conversation import Conversation
 from tollms.models.message import Message, MessageStatus, Role
 from tollms.models.usage_aggregate import UsageDailyAggregate
@@ -76,6 +77,27 @@ def _message(
         total_cost=total,
     )
     db.add(message)
+    db.flush()
+    # Phase 3: rollup rebuild aggregates the canonical ledger.
+    db.add(UsageLedger(
+        request_id=f"rollup-{message.id}",
+        source="internal_chat",
+        status="success" if status == MessageStatus.COMPLETED else status.value.lower(),
+        user_id=user_id,
+        conversation_id=conversation_id,
+        message_id=message.id,
+        provider_id=provider_id,
+        model_id=model_id,
+        endpoint="chat",
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=prompt + completion,
+        input_cost=total / 2,
+        output_cost=total / 2,
+        total_cost=total,
+        created_at=at,
+        request_completed_at=at,
+    ))
     db.flush()
     return message
 

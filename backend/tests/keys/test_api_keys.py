@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from tollms.models.api_key import ApiKey, ApiRequestLog
+from tollms.models.api_key import ApiKey
 from tollms.models.user import User
 from tollms.services.api_keys import keys as key_engine
 
@@ -258,23 +258,29 @@ def test_analytics_aggregates_request_logs(client: TestClient, db, user_factory)
     created = _create(client, name="Usage")
     key_id = uuid.UUID(created["key"]["id"])
     user_id = uuid.UUID(user["id"])
+    # Phase 3: per-key analytics reads the canonical usage_ledger.
+    from tollms.models.accounting import UsageLedger
+
     db.add_all(
         [
-            ApiRequestLog(
-                request_id="req-1", api_key_id=key_id, user_id=user_id, provider="openai",
-                model="gpt-4o", endpoint="/v1/chat/completions", status="success",
-                latency_ms=100.0, cost=Decimal("0.01"), total_tokens=100, country="US",
+            UsageLedger(
+                request_id="req-1", source="public", api_key_id=key_id, user_id=user_id,
+                provider_label="openai", model_label="gpt-4o",
+                endpoint="/v1/chat/completions", status="success",
+                latency_ms=100.0, total_cost=Decimal("0.01"), total_tokens=100, country="US",
             ),
-            ApiRequestLog(
-                request_id="req-2", api_key_id=key_id, user_id=user_id, provider="openai",
-                model="gpt-4o", endpoint="/v1/chat/completions", status="error",
-                error_code="RATE_LIMITED", latency_ms=300.0, cost=Decimal("0.02"),
+            UsageLedger(
+                request_id="req-2", source="public", api_key_id=key_id, user_id=user_id,
+                provider_label="openai", model_label="gpt-4o",
+                endpoint="/v1/chat/completions", status="failed",
+                error_code="RATE_LIMITED", latency_ms=300.0, total_cost=Decimal("0.02"),
                 total_tokens=200, country="DE", created_at=datetime.now(timezone.utc),
             ),
-            ApiRequestLog(
-                request_id="req-3", api_key_id=key_id, user_id=user_id, provider="anthropic",
-                model="claude", endpoint="/v1/messages", status="success",
-                latency_ms=200.0, cost=Decimal("0.05"), total_tokens=300,
+            UsageLedger(
+                request_id="req-3", source="public", api_key_id=key_id, user_id=user_id,
+                provider_label="anthropic", model_label="claude",
+                endpoint="/v1/messages", status="success",
+                latency_ms=200.0, total_cost=Decimal("0.05"), total_tokens=300,
             ),
         ]
     )

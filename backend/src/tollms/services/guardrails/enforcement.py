@@ -53,6 +53,8 @@ async def check_pre(
     generation_id: uuid.UUID | None = None,
     ctx: dict[str, Any] | None = None,
     action_text: str | None = None,
+    agent_version_id: uuid.UUID | None = None,
+    policy_ids: list[uuid.UUID] | tuple[uuid.UUID, ...] | None = None,
 ) -> str | None:
     """Returns a warning notice when any applicable policy warns, else None.
     Raises ForbiddenError on the highest-severity blocking verdict (org
@@ -60,6 +62,7 @@ async def check_pre(
     resolved = resolution_engine.resolve_applicable(
         db, user_id=user_id, org_id=org_id, provider_id=provider_id,
         model_id=model_id, api_key_id=api_key_id, source=source,
+        agent_version_id=agent_version_id, policy_ids=policy_ids,
     )
     blocked: list[tuple[Any, dict[str, Any]]] = []
     notices: list[str] = []
@@ -113,6 +116,8 @@ async def record_post(
     allow_block: bool = False,
     ctx: dict[str, Any] | None = None,
     action_text: str | None = None,
+    agent_version_id: uuid.UUID | None = None,
+    policy_ids: list[uuid.UUID] | tuple[uuid.UUID, ...] | None = None,
 ) -> str:
     """Audit one output. Never raises. Returns the worst action so a
     non-streaming buffer_then_inspect caller can withhold delivery."""
@@ -123,6 +128,7 @@ async def record_post(
     resolved = resolution_engine.resolve_applicable(
         db, user_id=user_id, org_id=org_id, provider_id=provider_id,
         model_id=model_id, api_key_id=api_key_id, source=source,
+        agent_version_id=agent_version_id, policy_ids=policy_ids,
     )
     worst = "allowed"
     for policy in resolved.applied:
@@ -377,6 +383,8 @@ def _bridge_fail_closed(db: Session, kw: dict[str, Any]) -> None:
             db, user_id=kw.get("user_id"), org_id=kw.get("org_id"),
             provider_id=kw.get("provider_id"), model_id=kw.get("model_id"),
             api_key_id=kw.get("api_key_id"), source=kw.get("source", "internal"),
+            agent_version_id=kw.get("agent_version_id"),
+            policy_ids=kw.get("policy_ids"),
         )
     except Exception:
         logger.warning("guardrail fail-closed resolve failed", exc_info=True)

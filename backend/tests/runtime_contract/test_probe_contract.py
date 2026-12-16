@@ -16,7 +16,9 @@ from .conftest import (  # noqa: F401
 
 
 def _probe_body(**overrides):
-    body = {"provider_type": "OPENAI", "credentials": {"api_key": "fake"}}
+    # Phase 2: /probe always requires service_identity (gateway caller).
+    body = {"provider_type": "OPENAI", "credentials": {"api_key": "fake"},
+            "service_identity": "gateway/0.1.0"}
     body.update(overrides)
     return body
 
@@ -44,7 +46,7 @@ def test_probe_valid_returns_models_and_caches(runtime_client, auth_headers):
                             json=_probe_body(credentials={"api_key": "count-1"}),
                             headers=auth_headers)
         # different fingerprint => fresh probe, then cached on repeat
-        other = {"provider_type": "OPENAI", "credentials": {"api_key": "other"}}
+        other = _probe_body(credentials={"api_key": "other"})
         second = client.post("/internal/v1/probe", json=other, headers=auth_headers)
         third = client.post("/internal/v1/probe", json=other, headers=auth_headers)
     assert first.status_code == 200 and second.status_code == 200 and third.status_code == 200
@@ -67,7 +69,7 @@ def test_probe_invalid_is_502_with_envelope(runtime_client, auth_headers):
 
 
 def test_probe_requires_exactly_one_carrier(runtime_client, auth_headers):
-    neither = {"provider_type": "OPENAI"}
+    neither = {"provider_type": "OPENAI", "service_identity": "gateway/0.1.0"}
     assert runtime_client.post("/internal/v1/probe", json=neither,
                            headers=auth_headers).status_code == 422
     both = _probe_body(credential_ref=future_ref())
@@ -76,14 +78,21 @@ def test_probe_requires_exactly_one_carrier(runtime_client, auth_headers):
 
 
 def test_probe_credential_ref_resolves_through_seam(runtime_client, auth_headers):
-    body = {"provider_type": "OPENAI", "credential_ref": future_ref()}
-    resp = runtime_client.post("/internal/v1/probe", json=body, headers=auth_headers)
+    body = {"provider_type": "OPENAI", "credential_ref": future_ref(),
+            "service_identity": "gateway/0.1.0"}
+    resp = runtime_client.post("/internal/v1/probe", json=body,
+                               headers={**auth_headers, "X-Request-ID": "probe-req-1"})
     assert resp.status_code == 200, resp.text
     assert resp.json()["valid"] is True
+    # Phase 2: the real X-Request-ID header propagates into credential resolve.
+    calls = runtime_client.app.state.credential_provider.calls
+    assert calls and calls[-1]["request_id"] == "probe-req-1"
+    assert calls[-1]["purpose"] == "probe"
 
 
 def test_probe_credential_ref_family_mismatch_is_422(runtime_client, auth_headers):
-    body = {"provider_type": "ANTHROPIC_MESSAGES", "credential_ref": future_ref()}
+    body = {"provider_type": "ANTHROPIC_MESSAGES", "credential_ref": future_ref(),
+            "service_identity": "gateway/0.1.0"}
     resp = runtime_client.post("/internal/v1/probe", json=body, headers=auth_headers)
     assert resp.status_code == 422, resp.text
 
@@ -123,3 +132,20 @@ def test_probe_valid_still_200_cached_and_fresh(runtime_client, auth_headers):
     cached = runtime_client.post("/internal/v1/probe", json=body, headers=auth_headers)
     assert fresh.status_code == 200 and cached.status_code == 200, (fresh.text, cached.text)
     assert fresh.json()["valid"] is True and cached.json()["valid"] is True
+
+
+def test_probe_service_identity_required(runtime_client, auth_headers):
+    """Phase 2: omission/blank/legacy identity is denied (403) even authed.
+
+    require_service_identity runs before provider parsing/resolution, so a
+    missing identity can never ride the inline-credentials path.
+    """
+    base = {"provider_type": "OPENAI", "credentials": {"api_key": "fake"}}
+    omitted = runtime_client.post("/internal/v1/probe", json=base, headers=auth_headers)
+    assert omitted.status_code == 403, omitted.text
+    assert omitted.json()["error"]["code"] == "FORBIDDEN"
+    for bad in ("", "   ", "s1-gateway/0.1.0", "evil/9.9"):
+        resp = runtime_client.post(
+            "/internal/v1/probe", json={**base, "service_identity": bad},
+            headers=auth_headers)
+        assert resp.status_code == 403, (bad, resp.text)

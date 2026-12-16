@@ -98,6 +98,20 @@ pub fn clamp_internal_timeout(
     )
 }
 
+/// Clamp the remote guardrail-evaluator call timeout to the tightest of
+/// `EVALUATOR_TIMEOUT_MS`, the internal-call default, and the request deadline
+/// (`min`, never below 1ms).
+pub fn clamp_evaluator_timeout(
+    evaluator_timeout_ms: u64,
+    internal_timeout_ms: u64,
+    request_deadline_ms: Option<u64>,
+) -> std::time::Duration {
+    let call_ms = clamp_internal_timeout(internal_timeout_ms, request_deadline_ms)
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    std::time::Duration::from_millis(evaluator_timeout_ms.min(call_ms).max(1))
+}
+
 /// Known `ENVIRONMENT` values (SEC-05): a prod deploy left at the wrong
 /// environment widens trust (local CORS extras), so unknown values refuse
 /// boot with an actionable message. `prod*` (any case) is prod, like Python
@@ -335,6 +349,21 @@ impl Settings {
         (deadline_remaining_ms as f64 / 1000.0)
             .min(family_timeout_secs)
             .max(0.001)
+    }
+
+    /// Effective provider invoke timeout. An explicit inbound `X-Deadline-Ms`
+    /// clamps the provider family timeout; with no inbound deadline the
+    /// family timeout governs, so `DEFAULT_DEADLINE_MS` (120s) never
+    /// truncates Gemini/Vertex (180s) or Bedrock (300s). Never below 1ms.
+    pub fn provider_invoke_timeout_secs(
+        &self,
+        explicit_remaining_ms: Option<u64>,
+        family_timeout_secs: f64,
+    ) -> f64 {
+        match explicit_remaining_ms {
+            Some(ms) => self.call_timeout_secs(ms, family_timeout_secs),
+            None => family_timeout_secs.max(0.001),
+        }
     }
 }
 
@@ -634,6 +663,35 @@ pub(crate) mod tests {
         assert!(s.validate("").is_ok());
     }
     #[test]
+    fn evaluator_timeout_clamps_to_evaluator_internal_and_deadline() {
+        use std::time::Duration;
+        // Evaluator cap wins over a longer internal default with no deadline.
+        assert_eq!(
+            clamp_evaluator_timeout(5_000, 50_000, None),
+            Duration::from_millis(5_000)
+        );
+        // Internal default is tighter than the evaluator cap.
+        assert_eq!(
+            clamp_evaluator_timeout(5_000, 2_000, None),
+            Duration::from_millis(2_000)
+        );
+        // Request deadline is tighter than either configured value.
+        assert_eq!(
+            clamp_evaluator_timeout(5_000, 50_000, Some(100)),
+            Duration::from_millis(100)
+        );
+        // A longer deadline never raises the evaluator or internal cap.
+        assert_eq!(
+            clamp_evaluator_timeout(5_000, 50_000, Some(120_000)),
+            Duration::from_millis(5_000)
+        );
+        // Degenerate zero deadline floors at 1ms.
+        assert_eq!(
+            clamp_evaluator_timeout(5_000, 50_000, Some(0)),
+            Duration::from_millis(1)
+        );
+    }
+    #[test]
     fn call_timeout_takes_minimum() {
         let s = Settings {
             default_deadline_ms: 120_000,
@@ -641,6 +699,16 @@ pub(crate) mod tests {
         };
         assert!((s.call_timeout_secs(5_000, 120.0) - 5.0).abs() < 1e-9);
         assert!((s.call_timeout_secs(300_000, 120.0) - 120.0).abs() < 1e-9);
+        // No explicit inbound deadline: the family timeout governs, never the
+        // 120s default (Gemini/Vertex 180s, Bedrock 300s).
+        assert!((s.provider_invoke_timeout_secs(None, 180.0) - 180.0).abs() < 1e-9);
+        assert!((s.provider_invoke_timeout_secs(None, 300.0) - 300.0).abs() < 1e-9);
+        // Explicit deadline clamps the family, longer or shorter.
+        assert!((s.provider_invoke_timeout_secs(Some(5_000), 180.0) - 5.0).abs() < 1e-9);
+        assert!((s.provider_invoke_timeout_secs(Some(120_000), 180.0) - 120.0).abs() < 1e-9);
+        assert!((s.provider_invoke_timeout_secs(Some(600_000), 300.0) - 300.0).abs() < 1e-9);
+        // Zero/degenerate remaining budget floors at 1ms, never zero.
+        assert!((s.provider_invoke_timeout_secs(Some(0), 180.0) - 0.001).abs() < 1e-9);
     }
     #[test]
     fn origins_policy_matches_python() {

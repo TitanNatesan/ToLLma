@@ -41,12 +41,11 @@ from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select, union_all
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from tollms.core.exceptions import ValidationError
-from tollms.models.api_key import ApiRequestLog
-from tollms.models.request_log import RequestLog
+from tollms.models.accounting import UsageLedger
 from tollms.services.analytics import AnalyticsWindow
 from tollms.services.analytics import presets as preset_vocab
 from tollms.services.analytics.costs import cost_columns, cost_from_row
@@ -251,7 +250,7 @@ def sql_timezone(db: Session, name: str, *, canonicalize: bool = False) -> str:
 
 def bucket_expr(db: Session, window: AnalyticsWindow, column: Any = None) -> Any:
     """``date_trunc`` bucket for the window granularity in its timezone."""
-    target = ApiRequestLog.created_at if column is None else column
+    target = UsageLedger.created_at if column is None else column
     return func.date_trunc(window.granularity, func.timezone(sql_timezone(db, window.timezone), target))
 
 
@@ -264,30 +263,30 @@ def scope(
 ) -> list[Any]:
     """Fact-table conditions: time window + optional key/user filter."""
     start, end = (window.prev_start, window.prev_end) if previous else (window.start, window.end)
-    conditions: list[Any] = [ApiRequestLog.created_at >= start, ApiRequestLog.created_at < end]
+    conditions: list[Any] = [UsageLedger.created_at >= start, UsageLedger.created_at < end]
     if key_id is not None:
-        conditions.append(ApiRequestLog.api_key_id == key_id)
+        conditions.append(UsageLedger.api_key_id == key_id)
     if user_id is not None:
-        conditions.append(ApiRequestLog.user_id == user_id)
+        conditions.append(UsageLedger.user_id == user_id)
     return conditions
 
 
 def _totals_select(conditions: list[Any]):
     return (
         select(
-            func.count(ApiRequestLog.id),
-            func.count(ApiRequestLog.id).filter(ApiRequestLog.status == STATUS_SUCCESS),
-            func.count(ApiRequestLog.id).filter(ApiRequestLog.status == STATUS_FAILED),
-            func.count(ApiRequestLog.id).filter(ApiRequestLog.status == STATUS_CANCELLED),
-            func.count(ApiRequestLog.id).filter(
-                func.lower(func.coalesce(ApiRequestLog.error_code, "")).like("%timeout%")
+            func.count(UsageLedger.id),
+            func.count(UsageLedger.id).filter(UsageLedger.status == STATUS_SUCCESS),
+            func.count(UsageLedger.id).filter(UsageLedger.status == STATUS_FAILED),
+            func.count(UsageLedger.id).filter(UsageLedger.status.in_(CHAT_CANCELLED_STATUSES)),
+            func.count(UsageLedger.id).filter(
+                func.lower(func.coalesce(UsageLedger.error_code, "")).like("%timeout%")
             ),
-            func.count(ApiRequestLog.id) - func.count(func.distinct(ApiRequestLog.request_id)),
+            func.count(UsageLedger.id) - func.count(func.distinct(UsageLedger.request_id)),
             *cost_columns(),
             *token_columns(),
             *latency_columns(),
         )
-        .select_from(ApiRequestLog)
+        .select_from(UsageLedger)
         .where(*conditions)
     )
 
@@ -308,129 +307,15 @@ def _shape(row: Any) -> dict[str, Any]:
     }
 
 
-def _chat_scope(window: AnalyticsWindow, *, previous: bool = False, key_id: Any) -> list[Any]:
-    """In-app-chat conditions: same UTC half-open window on ``created_at``."""
-    start, end = (window.prev_start, window.prev_end) if previous else (window.start, window.end)
-    return [RequestLog.api_key_id == key_id, RequestLog.created_at >= start, RequestLog.created_at < end]
-
-
-def _chat_totals_select(conditions: list[Any]):
-    """Chat counts/costs/tokens (no latency percentiles here — merged exactly below)."""
-    return (
-        select(
-            func.count(RequestLog.id),
-            func.count(RequestLog.id).filter(RequestLog.status == STATUS_SUCCESS),
-            func.count(RequestLog.id).filter(RequestLog.status == STATUS_FAILED),
-            func.count(RequestLog.id).filter(RequestLog.status.in_(CHAT_CANCELLED_STATUSES)),
-            func.coalesce(func.sum(RequestLog.total_cost), 0),
-            func.max(RequestLog.total_cost),
-            func.coalesce(func.sum(RequestLog.prompt_tokens), 0),
-            func.coalesce(func.sum(RequestLog.completion_tokens), 0),
-            func.coalesce(func.sum(RequestLog.reasoning_tokens), 0),
-            func.coalesce(func.sum(RequestLog.cache_read_tokens), 0),
-            func.coalesce(func.sum(RequestLog.cache_write_tokens), 0),
-            func.coalesce(func.sum(RequestLog.total_tokens), 0),
-        )
-        .select_from(RequestLog)
-        .where(*conditions)
-    )
-
-
-def _combined_performance(
-    db: Session, window: AnalyticsWindow, *, key_id: Any, previous: bool = False
-) -> dict[str, float | None]:
-    """Exact latency over the UNION ALL of gateway + chat latencies (one scan)."""
-    start, end = (window.prev_start, window.prev_end) if previous else (window.start, window.end)
-    union = union_all(
-        select(ApiRequestLog.latency_ms.label("lat")).where(
-            ApiRequestLog.api_key_id == key_id,
-            ApiRequestLog.created_at >= start,
-            ApiRequestLog.created_at < end,
-            ApiRequestLog.latency_ms.is_not(None),
-        ),
-        select(RequestLog.latency_ms.label("lat")).where(
-            RequestLog.api_key_id == key_id,
-            RequestLog.created_at >= start,
-            RequestLog.created_at < end,
-            RequestLog.latency_ms.is_not(None),
-        ),
-    ).subquery()
-    row = db.execute(
-        select(
-            func.avg(union.c.lat),
-            func.percentile_cont(0.5).within_group(union.c.lat),
-            func.percentile_cont(0.9).within_group(union.c.lat),
-            func.percentile_cont(0.95).within_group(union.c.lat),
-            func.percentile_cont(0.99).within_group(union.c.lat),
-            func.max(union.c.lat),
-            func.min(union.c.lat),
-        )
-    ).one()
-    return performance_from_row(row, 0)
-
-
-def _merge_key_totals(gw_row: Any, chat_row: Any, performance: dict[str, Any]) -> dict[str, Any]:
-    """Sum gateway + chat aggregates; ``timeout``/``retry`` stay gateway-only."""
-    gw_total, gw_max = cost_from_row(gw_row, _COST_START)
-    gw_tokens = tokens_from_row(gw_row, _TOKEN_START)
-    chat_cost = Decimal(str(chat_row[4] or 0))
-    chat_max = chat_row[5]
-    merged_max = gw_max
-    if chat_max is not None and (merged_max is None or Decimal(str(chat_max)) > merged_max):
-        merged_max = Decimal(str(chat_max))
-    tokens = {
-        "prompt": int(gw_tokens["prompt"] or 0) + int(chat_row[6] or 0),
-        "completion": int(gw_tokens["completion"] or 0) + int(chat_row[7] or 0),
-        "reasoning": int(gw_tokens["reasoning"] or 0) + int(chat_row[8] or 0),
-        "cache_read": int(gw_tokens["cache_read"] or 0) + int(chat_row[9] or 0),
-        "cache_write": int(gw_tokens["cache_write"] or 0) + int(chat_row[10] or 0),
-        "total": int(gw_tokens["total"] or 0) + int(chat_row[11] or 0),
-    }
-    return {
-        "total": int(gw_row[0] or 0) + int(chat_row[0] or 0),
-        "success": int(gw_row[1] or 0) + int(chat_row[1] or 0),
-        "failed": int(gw_row[2] or 0) + int(chat_row[2] or 0),
-        "cancelled": int(gw_row[3] or 0) + int(chat_row[3] or 0),
-        "timeout": int(gw_row[4] or 0),
-        "retry": max(int(gw_row[5] or 0), 0),
-        "cost": gw_total + chat_cost,
-        "max_cost": merged_max,
-        "tokens": tokens,
-        "performance": performance,
-    }
-
-
 def totals(db: Session, window: AnalyticsWindow, *, key_id: Any = None, user_id: Any = None) -> dict[str, Any]:
-    """Current + previous request/token/cost/latency aggregates.
-
-    Gateway-only in one round-trip; key-scoped merges the in-app-chat ledger
-    (gateway UNION ALL + chat UNION ALL + exact latency unions).
-    """
-    if key_id is None:
-        rows = db.execute(
-            _totals_select(scope(window, key_id=key_id, user_id=user_id)).union_all(
-                _totals_select(scope(window, previous=True, key_id=key_id, user_id=user_id))
-            )
-        ).all()
-        return {"current": _shape(rows[0]), "previous": _shape(rows[1])}
-    gw_rows = db.execute(
+    """Current + previous request/token/cost/latency aggregates over the
+    canonical usage_ledger (single fact table; one round-trip)."""
+    rows = db.execute(
         _totals_select(scope(window, key_id=key_id, user_id=user_id)).union_all(
             _totals_select(scope(window, previous=True, key_id=key_id, user_id=user_id))
         )
     ).all()
-    chat_rows = db.execute(
-        _chat_totals_select(_chat_scope(window, key_id=key_id)).union_all(
-            _chat_totals_select(_chat_scope(window, previous=True, key_id=key_id))
-        )
-    ).all()
-    return {
-        "current": _merge_key_totals(
-            gw_rows[0], chat_rows[0], _combined_performance(db, window, key_id=key_id)
-        ),
-        "previous": _merge_key_totals(
-            gw_rows[1], chat_rows[1], _combined_performance(db, window, key_id=key_id, previous=True)
-        ),
-    }
+    return {"current": _shape(rows[0]), "previous": _shape(rows[1])}
 
 
 def requests_payload(current: dict[str, Any], previous: dict[str, Any] | None = None) -> dict[str, Any]:

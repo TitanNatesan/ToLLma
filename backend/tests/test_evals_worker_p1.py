@@ -192,16 +192,25 @@ def test_worker_exhausted_stalled_fails(db, user_factory) -> None:
 
 
 def test_worker_default_executor_fails_closed(db, user_factory) -> None:
+    """Phase 4/5: the real eval executor is wired by default (NO_EXECUTOR
+    gone). With no resolvable gateway model behind the prompt version the
+    cases fail with a real executor/provider error and the run still lands
+    terminally (finished_at set) — never stuck, never NO_EXECUTOR."""
     uid = uuid.UUID(user_factory("w-noexec@tollma.ai")["id"])
     store, ds = _dataset(db, uid)
     pv = _prompt_version(db, uid)
     run = store.create_run(ds["id"], "prompt_version", str(pv.id))
 
-    report = worker_engine.run_worker_pass(db)  # no live backend wired
-    assert report["failed"] == 1
+    report = worker_engine.run_worker_pass(db)  # real default executor
+    assert report["claimed"] == 1
     row = _run_row(db, run["id"])
-    assert row["status"] == "failed"
-    assert all(c["error_code"] == "NO_EXECUTOR"
+    assert row["status"] in ("failed", "partial")
+    finished_at = db.execute(text(
+        "SELECT finished_at FROM eval_runs WHERE id = :id"),
+        {"id": run["id"]}).scalar()
+    assert finished_at is not None
+    assert row["aggregate"]["cases"]
+    assert all(c["error_code"] != "NO_EXECUTOR"
                for c in row["aggregate"]["cases"])
 
 

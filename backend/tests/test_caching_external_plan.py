@@ -92,9 +92,11 @@ def _bind_prepare(
     monkeypatch.setattr(pg_shared, "_guardrail_pre", lambda *a, **k: None)
     monkeypatch.setattr(pg_shared, "_org_cap_usd", lambda db, c: None)
     monkeypatch.setattr(pg_shared, "_estimated_cost", lambda db, p, m, u: Decimal(0))
-    monkeypatch.setattr(
-        pg_service.key_policy_engine, "postgres_deny", lambda db, c, cost: None
-    )
+    # Phase 3+: _prepare enforces via canonical accounting.reserve (the
+    # key_policy_engine/postgres_deny seam in _shared is gone).
+    from tollms.services import accounting as _acct
+
+    monkeypatch.setattr(_acct, "reserve", lambda *a, **k: None)
     monkeypatch.setattr(
         pg_shared, "check_request",
         lambda c, **kw: SimpleNamespace(allowed=True, reason=None, status_code=200, retry_after=None),

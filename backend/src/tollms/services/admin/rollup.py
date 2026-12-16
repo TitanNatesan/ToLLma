@@ -15,12 +15,13 @@ import logging
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from tollms.models.accounting import UsageLedger
 from tollms.models.attachment import Attachment
-from tollms.models.message import Message, MessageStatus, Role
+from tollms.models.message import Message, Role
 from tollms.models.usage_aggregate import UsageDailyAggregate
 
 logger = logging.getLogger(__name__)
@@ -56,9 +57,21 @@ def _day_bounds(day: date) -> tuple[datetime, datetime]:
 
 
 def _daily_rows(db: Session, day: date) -> list[dict[str, Any]]:
-    """One grouped aggregate row per (user, provider, model) for the day."""
+    """One grouped aggregate row per (user, provider, model) from usage_ledger.
+
+    Media dimensions (generation kind, attachment bytes) are joined from the
+    linked assistant message/attachments when present; ledger rows without a
+    message link still count in requests/tokens/costs.
+    """
     start, end = _day_bounds(day)
-    kind = Message.metadata_["generation_type"].astext
+    kind = func.coalesce(
+        Message.metadata_["generation_type"].astext,
+        case(
+            (UsageLedger.endpoint.in_(("images", "image_edits")), "image"),
+            (UsageLedger.endpoint == "videos", "video"),
+            else_=None,
+        ),
+    )
     sizes = (
         select(
             Attachment.message_id.label("message_id"),
@@ -74,41 +87,45 @@ def _daily_rows(db: Session, day: date) -> list[dict[str, Any]]:
     )
     rows = db.execute(
         select(
-            Message.user_id,
-            Message.provider_id,
-            Message.model_id,
-            func.count(Message.id).label("requests"),
-            func.count(Message.id)
-            .filter(Message.status == MessageStatus.FAILED)
+            UsageLedger.user_id,
+            UsageLedger.provider_id,
+            UsageLedger.model_id,
+            func.count(UsageLedger.id).label("requests"),
+            func.count(UsageLedger.id)
+            .filter(UsageLedger.status == "failed")
             .label("failed_requests"),
-            func.count(Message.id)
-            .filter(Message.status == MessageStatus.CANCELLED)
+            func.count(UsageLedger.id)
+            .filter(UsageLedger.status == "cancelled")
             .label("cancelled_requests"),
-            func.coalesce(func.sum(Message.prompt_tokens), 0).label("prompt_tokens"),
-            func.coalesce(func.sum(Message.completion_tokens), 0).label("completion_tokens"),
-            func.coalesce(func.sum(Message.total_tokens), 0).label("total_tokens"),
-            func.coalesce(func.sum(Message.cache_read_tokens), 0).label("cache_read_tokens"),
-            func.coalesce(func.sum(Message.cache_write_tokens), 0).label("cache_write_tokens"),
-            func.coalesce(func.sum(Message.reasoning_tokens), 0).label("reasoning_tokens"),
-            func.count(Message.id).filter(kind == "image").label("images"),
-            func.count(Message.id).filter(kind == "video").label("videos"),
+            func.coalesce(func.sum(UsageLedger.prompt_tokens), 0).label("prompt_tokens"),
+            func.coalesce(func.sum(UsageLedger.completion_tokens), 0).label("completion_tokens"),
+            func.coalesce(func.sum(UsageLedger.total_tokens), 0).label("total_tokens"),
+            func.coalesce(func.sum(UsageLedger.cache_read_tokens), 0).label("cache_read_tokens"),
+            func.coalesce(func.sum(UsageLedger.cache_write_tokens), 0).label("cache_write_tokens"),
+            func.coalesce(func.sum(UsageLedger.reasoning_tokens), 0).label("reasoning_tokens"),
+            func.count(UsageLedger.id).filter(kind == "image").label("images"),
+            func.count(UsageLedger.id).filter(kind == "video").label("videos"),
             func.coalesce(func.sum(sizes.c.bytes), 0).label("media_bytes"),
-            func.coalesce(func.sum(Message.input_cost), 0).label("input_cost"),
-            func.coalesce(func.sum(Message.output_cost), 0).label("output_cost"),
-            func.coalesce(func.sum(Message.total_cost), 0).label("total_cost"),
-            func.coalesce(func.sum(Message.cache_read_cost), 0).label("cache_read_cost"),
-            func.coalesce(func.sum(Message.cache_write_cost), 0).label("cache_write_cost"),
-            func.coalesce(func.sum(Message.reasoning_cost), 0).label("reasoning_cost"),
+            func.coalesce(func.sum(UsageLedger.input_cost), 0).label("input_cost"),
+            func.coalesce(func.sum(UsageLedger.output_cost), 0).label("output_cost"),
+            func.coalesce(func.sum(UsageLedger.total_cost), 0).label("total_cost"),
+            func.coalesce(func.sum(UsageLedger.cache_read_cost), 0).label("cache_read_cost"),
+            func.coalesce(func.sum(UsageLedger.cache_write_cost), 0).label("cache_write_cost"),
+            func.coalesce(func.sum(UsageLedger.reasoning_cost), 0).label("reasoning_cost"),
         )
-        .select_from(Message)
-        .outerjoin(sizes, sizes.c.message_id == Message.id)
+        .select_from(UsageLedger)
+        .outerjoin(
+            Message,
+            (Message.id == UsageLedger.message_id)
+            & Message.is_deleted.is_(False)
+            & (Message.role == Role.ASSISTANT),
+        )
+        .outerjoin(sizes, sizes.c.message_id == UsageLedger.message_id)
         .where(
-            Message.is_deleted.is_(False),
-            Message.role == Role.ASSISTANT,
-            Message.created_at >= start,
-            Message.created_at < end,
+            UsageLedger.created_at >= start,
+            UsageLedger.created_at < end,
         )
-        .group_by(Message.user_id, Message.provider_id, Message.model_id)
+        .group_by(UsageLedger.user_id, UsageLedger.provider_id, UsageLedger.model_id)
     ).all()
     payload = []
     for row in rows:

@@ -1,4 +1,7 @@
-"""Gateway media surface: intent parsing, reference resolution, estimates.
+"""In-app media surface: intent parsing, reference resolution, estimates.
+
+Ownership: platform-workspace owns session/app chat, in-app streaming,
+media/attachments, and pickers; the Rust gateway owns public LLM ingress.
 
 PY-02 split 8 (GW-MEDIA). The implementations below are canonical in
 tollms.api.gateway._shared (moved there by prior splits; frozen — this

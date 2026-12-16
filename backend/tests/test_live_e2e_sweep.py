@@ -585,14 +585,26 @@ def test_w6_budget_breach_and_holds(client, db, user_factory,
     assert len(events) == 1 and events[0].kind == "threshold_exceeded"
     print(f"\nW6 breach 429 + event kind={events[0].kind}")
 
-    hold = hold_engine.create_hold(
-        db, scope_type="key", scope_id=kid, amount_usd=Decimal("1.50"), api_key_id=kid)
+    # Direct held-row seeds: canonical reserve would reject these amounts
+    # against the breached 0.01 pool at creation time (by design).
+    from datetime import datetime, timedelta, timezone
+
+    def _seed_hold(amount_micros: int, rid: str) -> BudgetHold:
+        row = BudgetHold(scope_type="key", scope_id=kid, api_key_id=kid,
+                         amount_micros=amount_micros, request_id=rid,
+                         status="held",
+                         expires_at=datetime.now(timezone.utc) + timedelta(hours=1))
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return row
+
+    hold = _seed_hold(1_500_000, f"w6-hold-{uuid.uuid4().hex[:8]}")
     assert hold.status == "held" and hold.amount_micros == 1_500_000
     assert hold_engine.settle_hold(db, hold.id).status == "settled"
     assert pool_engine.holds_spent_micros(db, "key", kid) == 0
     assert db.get(BudgetHold, hold.id) is not None  # audit row retained
-    hold2 = hold_engine.create_hold(
-        db, scope_type="key", scope_id=kid, amount_usd=Decimal("0.50"), api_key_id=kid)
+    hold2 = _seed_hold(500_000, f"w6-hold2-{uuid.uuid4().hex[:8]}")
     assert hold_engine.refund_hold(db, hold2.id).status == "refunded"
     assert pool_engine.holds_spent_micros(db, "key", kid) == 0
     print("W6 VERIFIED live: hold settle + refund, audit rows retained")
