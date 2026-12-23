@@ -12,18 +12,22 @@
 // overflow-hidden clipping). Stats count up 0→value (1.2s ease-out) at 50%
 // visibility, once per activation; stacked cards enter staggered and drift
 // at 0.9/1.0/1.1/1.0 parallax; a mint gradient shifts behind at 0.1. Each
-// card carries an abstract mini-visual (aria-hidden, NOT a count — 6 dots /
-// 10 ticks / endpoint pulse) that runs once on entry then idles; cards lift
-// + stat weight shifts on hover. Slide 0 keeps verified site.ts-adjacent
-// copy; slides 1–3 carry DRAFT copy (see marks) with 200+/9000+ flagged
-// unverified below — never presented as verified facts.
+// card carries an abstract mini-visual (aria-hidden, NOT a count — endpoint
+// pulse / provider dots / tick row) that runs once on entry then idles; cards
+// lift on hover only when motion is allowed. The four slides carry the
+// Outcomes figures: 1 Gateway, 200+ Providers, 10000+ AI Models, and
+// ∞ Infinite Integrations.
+// After hydration only ONE responsive branch is rendered (desktop sticky
+// scroll stage OR mobile stacked list) so there is a single H2/DOM tree.
+// The polite live region updates only on explicit arrow/keyboard activation.
 // Reduced-motion / no-JS: static slide 0, no sticky, final numbers.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Container } from "@/components/ui/layout";
 import { Parallax } from "@/components/ui/parallax";
 import { Reveal } from "@/components/ui/reveal";
-import { GUARDRAIL_CATEGORIES, PROVIDERS } from "@/lib/site";
+import { PROVIDERS } from "@/lib/site";
 import {
+  IOS_EASE,
   animate,
   stagger,
   useInViewOnce,
@@ -41,54 +45,47 @@ export type OutcomeStat = {
   label: string;
   quote: string;
   attr: string;
-  verified: boolean;
 };
 
-/* Four ordered outcomes. `verified:false` on the two unconfirmed draft
-   figures (200+, 9000+) — flagged in UI + report, never stated as fact. */
+/* Four Outcomes stats: one OpenAI-compatible gateway, 200+ providers,
+   10000+ models, and infinite integrations. Values are the editorial
+   Outcomes data; visuals are abstract and aria-hidden. */
 export const OUTCOME_STATS: OutcomeStat[] = [
   {
     display: "1",
     countTo: 1,
     suffix: "",
-    label: "One Proxy",
+    label: "Gateway",
     quote:
       "One OpenAI-compatible endpoint for every provider — Chat Completions plus Responses.",
-    attr: "ToLLma · Providers",
-    verified: true,
+    attr: "ToLLma · Gateway",
   },
-  /* DRAFT copy — unverified */
   {
     display: "200+",
     countTo: 200,
     suffix: "+",
-    label: "API Providers",
+    label: "Providers",
     quote:
       "Every provider behind one OpenAI-compatible shape — swap APIs without rewriting calls.",
     attr: "ToLLma · Providers",
-    verified: false,
   },
-  /* DRAFT copy — unverified */
   {
-    display: "9000+",
-    countTo: 9000,
+    display: "10000+",
+    countTo: 10000,
     suffix: "+",
-    label: "Models",
+    label: "AI Models",
     quote:
       "Every model behind the same gateway — switch by name, never by SDK.",
     attr: "ToLLma · Models",
-    verified: false,
   },
-  /* DRAFT copy — unverified */
   {
     display: "∞",
     countTo: null,
     suffix: "",
-    label: "Endless Integrations",
+    label: "Infinite Integrations",
     quote:
       "Wire agents, tools, and pipelines once — every integration speaks the same protocol.",
     attr: "ToLLma · Integrations",
-    verified: true,
   },
 ];
 
@@ -113,7 +110,7 @@ function CountStat({ value, suffix = "" }: { value: number; suffix?: string }) {
     const a = animate(state, {
       v: value,
       duration: 1200,
-      ease: "outQuad",
+      ease: IOS_EASE,
       onUpdate: () => {
         el.textContent = `${Math.round(state.v)}${suffix}`;
       },
@@ -134,9 +131,9 @@ function CountStat({ value, suffix = "" }: { value: number; suffix?: string }) {
 
 /* Per-card mini-visual: runs once on entry, then idles on CSS. Abstract and
    aria-hidden — dot/tick counts illustrate, they are NOT the card figures.
-   1 → provider dots light in sequence (PROVIDERS.length, verified);
-   2 → generic ticks fill; 0 + 3 → endpoint pulse (CSS-only).
-   Static finals under reduced-motion. */
+   0 → endpoint pulse (one gateway); 1 → provider dots (PROVIDERS); 2 → ticks
+   (models); 3 → endpoint pulse (infinite integrations). Static finals under
+   reduced-motion. */
 function SlideVisual({ n }: { n: number }) {
   const [ref, seen] = useInViewOnce<HTMLDivElement>(0.4);
 
@@ -151,7 +148,7 @@ function SlideVisual({ n }: { n: number }) {
       scale: [0.4, 1],
       duration: 400,
       delay: stagger(90),
-      ease: "outExpo",
+      ease: IOS_EASE,
     });
     return () => {
       a.revert();
@@ -164,7 +161,6 @@ function SlideVisual({ n }: { n: number }) {
         {PROVIDERS.map((p, i) => (
           <span
             key={p.id}
-            title={p.name}
             className="viz-bit viz-dot"
             style={{ animationDelay: `${(i * 0.35).toFixed(2)}s` }}
           />
@@ -175,8 +171,8 @@ function SlideVisual({ n }: { n: number }) {
   if (n === 2) {
     return (
       <div ref={ref} className="mt-5 flex items-center gap-1" aria-hidden="true">
-        {GUARDRAIL_CATEGORIES.map((c) => (
-          <span key={c} className="viz-bit viz-tick" />
+        {Array.from({ length: 10 }, (_, i) => (
+          <span key={i} className="viz-bit viz-tick" />
         ))}
       </div>
     );
@@ -198,7 +194,7 @@ function StaticSlide({ n }: { n: number }) {
     <div className="outcome-card grid min-w-0 bg-white md:grid-cols-2">
       <div className="flex min-w-0 min-h-[200px] flex-col justify-center px-6 py-8">
         <p className="outcome-stat font-serif text-6xl font-medium tracking-tight text-coal">
-          {s.countTo == null ? <span>∞</span> : <CountStat value={s.countTo} suffix={s.suffix} />}
+          {s.countTo == null ? <span>{s.display}</span> : <CountStat value={s.countTo} suffix={s.suffix} />}
         </p>
         <p className="mt-3 text-[1.05rem] font-medium text-coal/70">{s.label}</p>
         <SlideVisual n={n} />
@@ -206,7 +202,7 @@ function StaticSlide({ n }: { n: number }) {
           {OUTCOME_STATS.map((_, i) => (
             <span
               key={i}
-              className={`h-[3px] min-w-0 flex-1 sm:w-16 sm:flex-none ${i === n ? "bg-[#2f9e6e]" : "bg-coal/15"}`}
+              className={`h-[3px] min-w-0 flex-1 sm:w-16 sm:flex-none ${i === n ? "bg-mint" : "bg-coal/15"}`}
             />
           ))}
         </div>
@@ -234,18 +230,9 @@ function OutcomeHeading() {
         data-reveal
         className="mx-auto mt-4 max-w-3xl text-center font-serif text-4xl font-medium tracking-tight text-coal md:text-5xl"
       >
-        One gateway. Every model. Fully governed.
+        One gateway. Every request governed.
       </h2>
     </>
-  );
-}
-
-/* Subtle unverified-figures flag — keeps draft 200+/9000+ from reading as fact. */
-function DraftNote() {
-  return (
-    <p className="mt-6 text-center text-xs text-coal/45">
-      Draft figures — 200+ providers and 9000+ models are placeholders pending verification.
-    </p>
   );
 }
 
@@ -254,12 +241,14 @@ const CARD_SPEEDS = [0.9, 1.0, 1.1, 1.0];
 export default function Outcomes() {
   const [index, setIndex] = useState(0);
   const [phase, setPhase] = useState<Phase>("idle");
+  const [announcement, setAnnouncement] = useState("");
   const timers = useRef<number[]>([]);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   // While a button-initiated smooth scroll is in flight, the scroll driver
   // stays out of the way so it can't hard-cut the switch mid-transition.
   const suppressRef = useRef<{ until: number; y: number } | null>(null);
   const [jsReady, setJsReady] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(false);
   const reduced = useReducedMotion();
   const revealRef = useRevealOnScroll({ staggerMs: 80 });
   // Infinite viz loops idle unless the section is in view (enter/exit).
@@ -272,6 +261,16 @@ export default function Outcomes() {
 
   useEffect(() => {
     setJsReady(true);
+  }, []);
+
+  // Track the md breakpoint so only ONE responsive branch (pinned desktop
+  // stage OR stacked mobile list) is in the DOM after hydration.
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 768px)");
+    const apply = () => setIsDesktop(mq.matches);
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
   }, []);
 
   useEffect(() => () => {
@@ -303,14 +302,15 @@ export default function Outcomes() {
     [reduced, jsReady]
   );
 
-  // Scroll progress through the tall region selects the slide.
+  // Scroll progress through the tall region selects the slide (desktop
+  // pinned branch only; the mobile stacked branch renders all four cards).
   useEffect(() => {
-    if (static_) return;
+    if (static_ || !isDesktop) return;
     let raf = 0;
     const update = () => {
       raf = 0;
       const el = wrapRef.current;
-      // Hidden below md (stacked list owns the content there) — nothing to drive.
+      // Branch not mounted (mobile owns the content there) — nothing to drive.
       if (!el || el.offsetParent === null) return;
       const sup = suppressRef.current;
       if (sup) {
@@ -322,7 +322,7 @@ export default function Outcomes() {
       const total = el.offsetHeight - window.innerHeight;
       const rect = el.getBoundingClientRect();
       const v = total > 0 ? Math.min(1, Math.max(0, -rect.top / total)) : 0;
-      const next = v < 1 / 4 ? 0 : v < 2 / 4 ? 1 : v < 3 / 4 ? 2 : 3;
+      const next = Math.min(OUTCOME_STATS.length - 1, Math.floor(v * OUTCOME_STATS.length));
       if (next === indexRef.current) return;
       if (phaseRef.current === "idle") {
         transitionTo(next);
@@ -346,7 +346,7 @@ export default function Outcomes() {
       window.removeEventListener("resize", onScroll);
       if (raf) cancelAnimationFrame(raf);
     };
-  }, [static_, transitionTo]);
+  }, [static_, isDesktop, transitionTo]);
 
   // Buttons scroll to that slide's position; the index is set immediately so
   // the switch feels instant, and the suppress flag stops the scroll driver
@@ -366,24 +366,34 @@ export default function Outcomes() {
   };
 
   // Arrows stay focusable mid-transition (aria-disabled, presses ignored)
-  // instead of `disabled`, so keyboard focus is never lost.
+  // instead of `disabled`, so keyboard focus is never lost. Announce only
+  // explicit user navigation (the scroll driver updates slides silently).
   const go = (dir: 1 | -1) => {
     if (phaseRef.current !== "idle") return;
-    scrollToSlide((index + dir + OUTCOME_STATS.length) % OUTCOME_STATS.length);
+    const target = (index + dir + OUTCOME_STATS.length) % OUTCOME_STATS.length;
+    const next = OUTCOME_STATS[target];
+    setAnnouncement(`Slide ${target + 1} of ${OUTCOME_STATS.length}: ${next.display} ${next.label}`);
+    scrollToSlide(target);
+  };
+  const onCarouselKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const t = e.target as HTMLElement | null;
+    if (t && t.closest("input, textarea, select, [contenteditable='true']")) return;
+    e.preventDefault();
+    go(e.key === "ArrowLeft" ? -1 : 1);
   };
   const busy = phase !== "idle";
 
   const card = (
-    <div data-reveal className="relative mx-auto w-full max-w-5xl">
+    <div data-reveal onKeyDown={onCarouselKey} className="relative mx-auto w-full max-w-5xl">
       <div className="outcome-card grid bg-white md:grid-cols-2">
-        {/* Left: stat wipes first */}
         <div className="flex min-h-[240px] flex-col justify-center overflow-hidden px-6 py-8 md:px-10">
           <p
             key={`stat-${index}`}
             className={`outcome-stat font-serif text-7xl font-medium tracking-tight text-coal md:text-8xl ${phase === "out" ? "stat-wipe-out" : phase !== "idle" ? "stat-wipe-enter" : ""}`}
           >
             {slide.countTo == null ? (
-              <span>∞</span>
+              <span>{slide.display}</span>
             ) : (
               <CountStat value={slide.countTo} suffix={slide.suffix} />
             )}
@@ -399,15 +409,11 @@ export default function Outcomes() {
             {OUTCOME_STATS.map((_, i) => (
               <span
                 key={i}
-                className={`h-[3px] min-w-0 flex-1 transition-colors duration-300 md:w-16 md:flex-none ${i === index ? "bg-[#2f9e6e]" : "bg-coal/15"}`}
+                className={`h-[3px] min-w-0 flex-1 transition-colors duration-300 md:w-16 md:flex-none ${i === index ? "bg-mint" : "bg-coal/15"}`}
               />
             ))}
           </div>
-          <p className="sr-only" aria-live="polite">
-            Slide {index + 1} of {OUTCOME_STATS.length}: {slide.display} {slide.label}
-          </p>
         </div>
-        {/* Right: quote crossfades after the stat */}
         <div className="flex min-w-0 flex-col justify-center border-t border-cream-line px-6 py-8 md:border-l md:border-t-0 md:px-10">
           <div
             key={`quote-${index}`}
@@ -422,7 +428,6 @@ export default function Outcomes() {
         </div>
       </div>
 
-      {/* Arrows: bottom-right, overlapping the card edge */}
       <div className="absolute -bottom-6 right-6 flex md:right-10">
         <button
           type="button"
@@ -468,48 +473,47 @@ export default function Outcomes() {
         <Container width="wide" className="relative pb-20 pt-20 md:pt-28">
           <OutcomeHeading />
           <div className="pt-12">{card}</div>
-          <DraftNote />
         </Container>
+      ) : isDesktop ? (
+        /* Sticky scroll-stage (desktop only — it would trap touch scroll on
+           phones). Heading rides inside the sticky viewport: pinned the whole
+           time cards show, released when the tall region ends. */
+        <div ref={wrapRef} className="relative" style={{ height: `${REGION_VH}vh` }}>
+          <div className="sticky top-0 flex h-screen flex-col items-center justify-center overflow-hidden px-6">
+            <Container width="wide" className="relative">
+              <OutcomeHeading />
+            </Container>
+            <div className="relative mt-8 w-full">
+              {card}
+            </div>
+          </div>
+        </div>
       ) : (
-        <>
-          {/* Sticky scroll-stage: md+ only — it would trap touch scroll on phones.
-              Heading rides inside the sticky viewport: pinned the whole time
-              cards show, released when the tall region ends. */}
-          <div ref={wrapRef} className="relative hidden md:block" style={{ height: `${REGION_VH}vh` }}>
-            <div className="sticky top-0 flex h-screen flex-col items-center justify-center overflow-hidden px-6">
-              <Container width="wide" className="relative">
-                <OutcomeHeading />
-              </Container>
-              <div className="relative mt-8 w-full">
-                {card}
-                <DraftNote />
-              </div>
-            </div>
+        /* Mobile: heading + the same slides as a static stacked list. */
+        <div className="relative px-6 pb-20 pt-20">
+          <OutcomeHeading />
+          <div className="mx-auto flex w-full max-w-5xl flex-col gap-10 pt-12">
+            {OUTCOME_STATS.map((s, n) => (
+              <Parallax key={s.label} speed={CARD_SPEEDS[n]}>
+                <Reveal y={n === 1 || n === 2 ? 36 : 20} delay={n * 110}>
+                  <StaticSlide n={n} />
+                </Reveal>
+              </Parallax>
+            ))}
           </div>
-          {/* Mobile: heading + the same slides as a static stacked list. */}
-          <div className="relative px-6 pb-20 pt-20 md:hidden">
-            <OutcomeHeading />
-            <div className="mx-auto flex w-full max-w-5xl flex-col gap-10 pt-12">
-              {OUTCOME_STATS.map((s, n) => (
-                <Parallax key={s.label} speed={CARD_SPEEDS[n]}>
-                  <Reveal y={n === 1 || n === 2 ? 36 : 20} delay={n * 110}>
-                    <StaticSlide n={n} />
-                  </Reveal>
-                </Parallax>
-              ))}
-            </div>
-            <DraftNote />
-          </div>
-        </>
+        </div>
       )}
+      <p className="sr-only" aria-live="polite" aria-atomic="true">
+        {announcement}
+      </p>
       <style>{`
         .outcome-glow {
           background: linear-gradient(180deg, color-mix(in srgb, var(--color-mint) 26%, transparent), transparent 65%);
         }
         .outcome-card { transition: transform 300ms var(--ease-out-expo); }
-        .outcome-card:hover { transform: translateY(-4px); }
-        .outcome-stat { transition: font-weight 200ms ease; }
-        .outcome-card:hover .outcome-stat { font-weight: 600; }
+        @media (prefers-reduced-motion: no-preference) {
+          .outcome-card:hover { transform: translateY(-4px); }
+        }
         .viz-dot, .viz-tick, .viz-pulse-ring { animation-play-state: paused; }
         #outcomes[data-playing="true"] .viz-dot,
         #outcomes[data-playing="true"] .viz-tick,
@@ -518,23 +522,61 @@ export default function Outcomes() {
           width: 8px; height: 8px; border-radius: 999px;
           background: var(--color-mint);
           border: 1px solid color-mix(in srgb, var(--color-coal) 25%, transparent);
-          animation: viz-breathe 3s ease-in-out infinite;
+          animation: viz-breathe 3s var(--ease-ios-in-out) infinite;
         }
         .viz-tick {
           width: 14px; height: 6px; border-radius: 3px;
           background: var(--color-mint);
           transform-origin: 0 50%;
-          animation: viz-breathe 3.4s ease-in-out infinite;
+          animation: viz-breathe 3.4s var(--ease-ios-in-out) infinite;
         }
         .viz-pulse { position: relative; display: grid; place-items: center; width: 28px; height: 28px; }
         .viz-pulse-dot { width: 8px; height: 8px; border-radius: 999px; background: var(--color-coal); }
         .viz-pulse-ring {
           position: absolute; inset: 0; border-radius: 999px;
           border: 2px solid var(--color-mint);
-          animation: viz-ring 2.2s ease-out infinite;
+          animation: viz-ring 2.2s var(--ease-ios) infinite;
         }
         @keyframes viz-ring { from { transform: scale(0.4); opacity: 0.9; } to { transform: scale(1.15); opacity: 0; } }
         @keyframes viz-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+        @media (prefers-reduced-motion: no-preference) {
+          #outcomes .stat-wipe-enter {
+            animation: outcome-stat-in 560ms var(--ease-ios) both;
+          }
+          #outcomes .stat-wipe-out {
+            animation: outcome-stat-out 180ms var(--ease-ios-in) both;
+          }
+          #outcomes .quote-fade-enter {
+            animation: outcome-quote-in 520ms var(--ease-ios) 120ms both;
+          }
+          #outcomes .outcome-card [aria-hidden="true"] .bg-mint {
+            animation: outcome-tick-in 460ms var(--ease-ios);
+          }
+        }
+        @keyframes outcome-stat-in {
+          0% { opacity: 0; transform: translateY(18px) scale(0.96); filter: blur(5px); }
+          55% { opacity: 1; filter: blur(0); }
+          100% { opacity: 1; transform: none; filter: none; }
+        }
+        @keyframes outcome-stat-out {
+          to { opacity: 0; transform: translateY(-10px) scale(0.985); filter: blur(3px); }
+        }
+        @keyframes outcome-quote-in {
+          from { opacity: 0; transform: translateY(14px); }
+          to { opacity: 1; transform: none; }
+        }
+        @keyframes outcome-tick-in {
+          from { transform: scaleX(0.25); opacity: 0.45; }
+          to { transform: scaleX(1); opacity: 1; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          #outcomes .stat-wipe-enter,
+          #outcomes .stat-wipe-out,
+          #outcomes .quote-fade-enter,
+          #outcomes .outcome-card [aria-hidden="true"] .bg-mint {
+            animation: none !important;
+          }
+        }
         @media (prefers-reduced-motion: reduce) {
           .viz-dot, .viz-tick, .viz-pulse-ring { animation: none; }
         }

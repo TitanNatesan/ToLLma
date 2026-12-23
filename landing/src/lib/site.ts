@@ -4,15 +4,24 @@
 // not invent capabilities, counts, benchmarks, or customer logos.
 // ============================================================
 
-// --- Outbound links (placeholders until the public repo exists) ---
-export const GITHUB_URL = "https://github.com/TitanNatesan/tollma";
-export const DOCS_URL = "https://github.com/TitanNatesan/tollma#readme";
-export const ROADMAP_URL = "https://github.com/TitanNatesan/tollma#roadmap";
-export const COMMUNITY_URL = "https://github.com/TitanNatesan/tollma/discussions";
-export const LICENSE_URL = "https://github.com/TitanNatesan/tollma/blob/main/LICENSE";
-export const GET_STARTED_URL = "https://github.com/TitanNatesan/tollma#quickstart";
-
-export const IS_PLACEHOLDER_LINKS = true;
+// --- Outbound links (canonical repository, verified 200) ---
+// Docs, quick start, roadmap, security, and legal docs are pinned to the
+// active `rust-dev` branch until default `main` is updated/merged.
+export const GITHUB_URL = "https://github.com/TitanNatesan/ToLLms";
+export const DOCS_URL = "https://github.com/TitanNatesan/ToLLms/tree/rust-dev/docs";
+export const ROADMAP_URL =
+  "https://github.com/TitanNatesan/ToLLms/blob/rust-dev/docs/reference/roadmap.md";
+export const ISSUES_URL = "https://github.com/TitanNatesan/ToLLms/issues";
+export const LICENSE_URL = "https://github.com/TitanNatesan/ToLLms/blob/main/LICENSE";
+export const GET_STARTED_URL =
+  "https://github.com/TitanNatesan/ToLLms/blob/rust-dev/README.md#prerequisites-and-quick-start";
+export const SECURITY_URL = "https://github.com/TitanNatesan/ToLLms/blob/rust-dev/docs/SECURITY.md";
+// Legal docs currently live on the rust-dev branch.
+export const PRIVACY_URL =
+  "https://github.com/TitanNatesan/ToLLms/blob/rust-dev/docs/legal/02-privacy-notice.md";
+export const TERMS_URL =
+  "https://github.com/TitanNatesan/ToLLms/blob/rust-dev/docs/legal/01-terms-of-service.md";
+export const LEGAL_URL = "https://github.com/TitanNatesan/ToLLms/tree/rust-dev/docs/legal";
 
 export const BRAND = {
   positioning: "The Open Source AI Gateway for Models and Agents",
@@ -20,12 +29,9 @@ export const BRAND = {
   license: "Apache 2.0",
 } as const;
 
-// --- Public gateway base (used by code examples) ---
-export const GATEWAY_BASE = "https://gateway.tollma.dev/v1";
+// --- VERIFIED product facts (source-verified implementation audit) ---
 
-// --- VERIFIED product facts (from backend/ source of truth) ---
-
-/** Provider adapters implemented in services/gateway/adapters/. */
+/** Six provider types implemented behind one provider execution layer. */
 export const PROVIDERS = [
   {
     id: "openai",
@@ -34,52 +40,52 @@ export const PROVIDERS = [
     endpoints: ["/v1/chat/completions", "/v1/responses"],
     tools: true,
     streaming: true,
-    note: "Full tool_calls, streaming, embeddings, images, audio.",
+    note: "Chat Completions + Responses; tools, streaming, vision, and images via the platform media API.",
   },
   {
     id: "anthropic",
     name: "Anthropic",
     api: "Messages",
-    endpoints: ["/v1/messages"],
+    endpoints: ["/v1/messages", "/v1/chat/completions", "/v1/responses"],
     tools: true,
     streaming: true,
-    note: "Native tool_use / tool_result and extended thinking.",
+    note: "Messages: tool_use / tool_result, extended thinking, streaming, and vision.",
   },
   {
     id: "gemini",
     name: "Google Gemini",
     api: "generateContent",
-    endpoints: ["/v1/chat/completions"],
-    tools: false,
+    endpoints: ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
+    tools: true,
     streaming: true,
-    note: "Text + streaming today; function calling not yet mapped.",
+    note: "generateContent: tools, streaming, vision, audio, and video input.",
   },
   {
     id: "vertex",
     name: "Vertex AI",
     api: "generateContent",
-    endpoints: ["/v1/chat/completions"],
-    tools: false,
+    endpoints: ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
+    tools: true,
     streaming: true,
-    note: "Google-cloud hosted Gemini endpoint.",
+    note: "generateContent with service-account auth; tools and streaming. API-supported; setup wizard card not currently exposed.",
   },
   {
     id: "bedrock",
     name: "AWS Bedrock",
     api: "Converse",
-    endpoints: ["/v1/chat/completions"],
+    endpoints: ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
     tools: true,
     streaming: true,
-    note: "Converse API with toolConfig support.",
+    note: "Converse: tools, streaming, vision, and video input.",
   },
   {
     id: "custom",
     name: "Custom / OpenAI-compatible",
     api: "Chat Completions",
-    endpoints: ["/v1/chat/completions"],
+    endpoints: ["/v1/chat/completions", "/v1/responses"],
     tools: true,
     streaming: true,
-    note: "Any OpenAI-compatible endpoint (vLLM, Ollama, LiteLLM...).",
+    note: "Any OpenAI-compatible base URL with optional key, tools, streaming, and egress validation.",
   },
 ] as const;
 
@@ -97,19 +103,14 @@ export const GUARDRAIL_CATEGORIES = [
   "tool_action",
 ] as const;
 
-/** Guardrail evaluator engines. */
-export const EVALUATORS = ["internal", "laya", "openai_moderation", "jev", "llm"] as const;
+/** Guardrail evaluator types (models/guardrail.py EvaluatorType). */
+export const EVALUATORS = ["deterministic", "laya", "openai_moderation", "jev", "llm"] as const;
 
-/** Enforcement modes + policy scope. */
-export const ENFORCEMENT = ["monitor", "block"] as const;
-export const POLICY_SCOPE = ["global", "api_key"] as const;
+/** Policy assignment scope (monitor/warn/block is the enforcement mode). */
+export const POLICY_SCOPE = ["global", "provider", "key"] as const;
 
-/** Top-level backend services/modules (for the "how it works" + features). */
-export const MODULES = [
-  "providers", "models", "keys", "orgs", "guardrails", "prompt_logging",
-  "analytics", "conversations", "request_logs", "repository", "exports",
-  "shares", "notifications", "admin",
-] as const;
-
-/** Compose services for the self-host story. */
-export const STACK = ["postgres", "backend", "frontend", "valkey", "laya"] as const;
+// Derived counts so sections never hard-code product numbers.
+export const PROVIDER_COUNT = PROVIDERS.length;
+export const RUNTIME_ENDPOINT_COUNT = 10;
+export const GUARDRAIL_CATEGORY_COUNT = GUARDRAIL_CATEGORIES.length;
+export const EVALUATOR_COUNT = EVALUATORS.length;

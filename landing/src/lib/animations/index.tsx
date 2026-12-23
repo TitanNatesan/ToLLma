@@ -13,7 +13,10 @@
 // ============================================================
 
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { animate, createTimeline, createScope, stagger, utils } from "animejs";
+import { animate, createTimeline, createScope, cubicBezier, stagger, utils } from "animejs";
+
+/* iOS-style decelerating settle shared by every JS animation */
+export const IOS_EASE = cubicBezier(0.32, 0.72, 0, 1);
 import { prefersReducedMotion } from "./motion-preference";
 
 export { prefersReducedMotion };
@@ -68,8 +71,6 @@ export function useInViewOnce<T extends Element>(
  * Animates every `[data-reveal]` descendant once the container scrolls
  * into view. Elements start hidden ONLY when motion is allowed (set in
  * JS), so reduced-motion users and no-JS crawlers see content immediately.
- *
- * options.animateTo: raw anime targets object (default fade + 24px rise).
  */
 export function useRevealOnScroll(
   options: { threshold?: number; staggerMs?: number; y?: number } = {}
@@ -108,7 +109,7 @@ export function useRevealOnScroll(
         y: [y, 0],
         duration: 700,
         delay: stagger(staggerMs, { start: 0 }),
-        ease: "outExpo",
+        ease: IOS_EASE,
       });
     };
 
@@ -173,7 +174,7 @@ export function useStaggerReveal(threshold = 0.2, staggerMs = 80) {
       y: [18, 0],
       duration: 600,
       delay: stagger(staggerMs),
-      ease: "outExpo",
+      ease: IOS_EASE,
     });
   }, [ref, seen, motionAllowed, staggerMs]);
   return [ref, seen] as const;
@@ -250,7 +251,7 @@ export function countUp(
   const a = animate(state, {
     v: to,
     duration,
-    ease: "outExpo",
+    ease: IOS_EASE,
     onUpdate: () => {
       el.textContent = `${prefix}${state.v.toFixed(decimals)}${suffix}`;
     },

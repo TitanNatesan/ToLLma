@@ -1,5 +1,16 @@
 # ToLLma Mark — Design Rationale
 
+> **Current runtime assets:** the landing page does not currently render the
+> `public/brand/*.svg` files below at runtime — they and `src/app/icon.svg`
+> are legacy brand assets kept for history. Active runtime marks live under
+> `landing/src/components/sections/brand/` (`tollma-mark-ink.png`,
+> `tollma-mark-white.png`, `tollma-light-256.png`) and the provider marks.
+> Active design tokens are the Nominal editorial palette in
+> `landing/src/app/tokens.css` (cream, night, coal, mint, periwinkle, warm,
+> butter, sage) — the blue/gold colors documented in the historical notes
+> below are legacy references. This document is a historical rationale, not
+> current asset instructions.
+
 ## Concept: the Confluence Gate
 
 Completely original mark, no letterforms, no stock shapes. Three ideas fused:

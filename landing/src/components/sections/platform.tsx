@@ -13,8 +13,8 @@
 //
 // Desktop (>=1200px, "wide"): setup lane (L01–L02) + request lane
 // (L03–L08) left-to-right; providers fan out below L06/L07 on a bus and
-// return into L07's bottom edge; ledgers strip along the bottom; response
-// returns along a reserved top slot. Below 1200px ("tall"): same config,
+// return into L07's bottom edge; ledger/holds/logs strip along the bottom;
+// response returns along a reserved top slot. Below 1200px ("tall"): same config,
 // vertical position strategy (L01→L08 top-to-bottom, providers inline
 // between L06 and L07, side annotation chips). ONE stepper instance, ONE
 // eyebrow+title+tagline heading (never duplicated).
@@ -35,8 +35,6 @@
 // Screen-space layer (no giant focused text/arrows): connectors use
 // vector-effect="non-scaling-stroke" (constant screen width at any zoom);
 // arrowheads live in [data-arrows] OUTSIDE the camera at a fixed 11u size,
-// Diagram text lives in diagram space and scales with the box/camera;
-// arrowheads live in [data-arrows] OUTSIDE the camera at a fixed 11u size,
 // positioned per frame from connector geometry; packets counter-scale to a
 // constant screen size. All pure functions of progress.
 //
@@ -46,9 +44,9 @@
 import { useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
-import { animate } from "animejs";
+import { animate, cubicBezier } from "animejs";
 import { Container } from "@/components/ui/layout";
-import { GET_STARTED_URL } from "@/lib/site";
+import { DOCS_URL } from "@/lib/site";
 import { useReducedMotion } from "@/lib/animations";
 
 gsap.registerPlugin(ScrollTrigger);
@@ -80,88 +78,92 @@ type Layer = {
 
 /**
  * SINGLE layout config. Product truth (backend-audited; never claim beyond):
- * L01 workspaces = personal + org with permission-sets/membership (no
- * "roles" word). L02 personal vs org-scoped keys, per-model allow-lists,
- * per-key + org max_spend caps (never "global/per-key scope" wording).
- * L03 unknown→401, disabled/expired/policy→403, resolves workspace +
- * budget pre-call. L04 rpm/rph/rpd + token caps, over-limit DENY with
- * Retry-After (429/403), NO queue. L05 10 categories, monitor/warn/block
- * (default warn), scope global/key. L06 provider/model hint resolution, 6
- * families, wire→native, Gemini stream-only (no tools). L07 normalized to
- * unified result, re-emitted in requested wire shape. L08 metadata/cost/
- * token ledgers + encrypted bounded prompt/response captures, analytics
- * reads ledgers. Prompt logging is a SEPARATE workspace setting (global vs
- * keys allow-list) — its tap leaves L01, never L05.
+ * L01 workspaces = personal and org workspaces with membership, teams, and
+ * permission sets (no "roles" word). L02 personal or org-scoped keys with
+ * model allow-lists, IP rules, expiry, rate limits, and budget caps. L03
+ * unknown/revoked → 401, disabled/expired/policy-denied → 403, resolves
+ * workspace + budget pre-call. L04 per-key rpm/rph/rpd + token caps deny
+ * with 429 and Retry-After — nothing waits in a queue. L05 10 categories,
+ * 5 evaluator types, monitor/warn/block, scope global/provider/key, pre and
+ * post hooks. L06 provider/model hint resolution, 6 provider types,
+ * wire→native; all six support tools + streaming on chat endpoints. L07
+ * normalized to unified result, re-emitted in the requested OpenAI Chat
+ * Completions, Responses, or Anthropic wire shape. L08 canonical
+ * usage_ledger + durable budget holds record spend; request logs,
+ * refs-only traces, and opt-in encrypted prompt capture feed analytics.
+ * Prompt logging is a SEPARATE opt-in workspace/org setting (per-key
+ * overrides) — its capture tap leaves L01, never L05.
  *
- * Node copy is sized to fit: titles + subs + two <=15-char detail lines.
- * Route (348u) and normalize (288u) are widened past the 252u standard so
+ * Node copy is sized to fit: titles + subs + two detail lines.
+ * Route (364u) and normalize (288u) are widened past the 252u standard so
  * their full titles + the "WIRE → UNIFIED → NATIVE" sub sit in-box.
  */
 const LAYERS: Layer[] = [
   {
     id: "register", n: "01", lane: "setup", title: "Register",
     sub: "WORKSPACES",
-    desc: "Personal + organization workspaces with permission-sets and membership.",
-    lines: ["Personal + org", "Permission-sets"],
+    desc: "Personal and organization workspaces with membership, teams, and permission sets.",
+    lines: ["Personal + org", "Permission sets"],
   },
   {
     id: "keys", n: "02", lane: "setup", title: "Issue keys",
     sub: "API KEYS",
-    desc: "Personal vs org-scoped keys, per-model allow-lists, budget caps.",
+    desc: "Personal or org-scoped keys with model allow-lists, IP rules, expiry, rate limits, and budget caps.",
     lines: ["Scoped keys", "Allow-lists"],
   },
   {
     id: "auth", n: "03", lane: "request", title: "Authenticate",
     sub: "401 · 403",
-    desc: "Unknown key → 401; disabled, expired, or policy-denied → 403.",
+    desc: "Unknown or revoked keys return 401; disabled, expired, or policy-denied keys return 403.",
     lines: ["Unknown → 401", "Denied → 403"],
   },
   {
     id: "ratelimit", n: "04", lane: "request", title: "Rate limit",
     sub: "RPM·RPH·RPD",
-    desc: "RPM/RPH/RPD plus token caps. Over-limit is DENY with Retry-After — nothing waits.",
-    lines: ["Over-limit DENY", "Retry-After"],
+    desc: "Per-key RPM/RPH/RPD and token caps deny with 429 and Retry-After — nothing waits in a queue.",
+    lines: ["Over-limit 429", "Retry-After"],
   },
   {
     id: "guardrails", n: "05", lane: "request", title: "Guardrails",
     sub: "10 CATEGORIES",
-    desc: "Ten categories; monitor / warn / block enforcement, default warn.",
-    lines: ["Warn by default", "Global/key scope"],
+    desc: "Ten categories with five evaluator types; monitor, warn, or block at global, provider, or key scope.",
+    lines: ["5 evaluator types", "Pre & post hooks"],
   },
   {
     id: "route", n: "06", lane: "request", title: "Route / translate",
     sub: "WIRE \u2192 UNIFIED \u2192 NATIVE",
-    desc: "Provider/model hint resolution; unified shape translated to native.",
-    lines: ["Hint resolution", "6 families"],
+    desc: "Provider and model hint resolution; six provider types translated to native requests with tools and streaming.",
+    lines: ["Hint resolution", "6 provider types"],
   },
   {
     id: "normalize", n: "07", lane: "request", title: "Provider / normalize",
     sub: "UNIFIED RESULT",
-    desc: "Normalized to unified result, re-emitted in the requested wire shape.",
+    desc: "Canonical result normalized from the provider and re-emitted in the requested OpenAI, Responses, or Anthropic wire shape.",
     lines: ["Unified result", "Requested wire"],
   },
   {
     id: "observe", n: "08", lane: "request", title: "Observe",
-    sub: "LEDGERS",
-    desc: "Metadata, cost, and token ledgers; analytics reads the ledgers.",
-    lines: ["Cost + tokens", "Analytics reads"],
+    sub: "LEDGER",
+    desc: "Canonical usage_ledger and budget holds record spend; request logs, refs-only traces, and opt-in prompt capture feed analytics.",
+    lines: ["Ledger + holds", "Logs · traces"],
   },
 ];
 
-/** Provider families (text names only). Gemini is stream-only (no tools). */
+/** Provider types (text names only). All six support tools + streaming. */
 const PROVIDERS: { id: string; name: string; note: string }[] = [
-  { id: "openai", name: "OpenAI", note: "+7 ADAPTERS" },
+  { id: "openai", name: "OpenAI", note: "TOOLS · STREAM" },
   { id: "anthropic", name: "Anthropic", note: "TOOLS · STREAM" },
-  { id: "gemini", name: "Google Gemini", note: "STREAM-ONLY" },
-  { id: "vertex", name: "Vertex AI", note: "STREAM-ONLY" },
+  { id: "gemini", name: "Google Gemini", note: "TOOLS · STREAM" },
+  { id: "vertex", name: "Vertex AI", note: "TOOLS · STREAM" },
   { id: "bedrock", name: "AWS Bedrock", note: "TOOLS · STREAM" },
   { id: "custom", name: "Custom", note: "OPENAI-COMPAT" },
 ];
 
+/** Bottom row: canonical ledger + holds + request logs (ids pinned to geometry). */
 const LEDGERS = [
-  { id: "meta", label: "METADATA LEDGER" },
-  { id: "cost", label: "COST LEDGER" },
-  { id: "tokens", label: "TOKENS LEDGER" },
+  { id: "meta", label: "USAGE LEDGER" },
+  { id: "cost", label: "BUDGET HOLDS" },
+  { id: "tokens", label: "REQUEST LOGS" },
 ];
 
 const VIEW: Record<Mode, { x: number; y: number; w: number; h: number }> = {
@@ -172,7 +174,7 @@ const VIEW: Record<Mode, { x: number; y: number; w: number; h: number }> = {
   // at 1440/1920 (19u at k~0.64); 1280 renders ~10.8px (accepted: wider
   // lane gaps were explicitly requested over the old 12px floor).
   wide: { x: -179, y: -20, w: 2260, h: 1000 },
-  tall: { x: 0, y: 0, w: 660, h: 2440 },
+  tall: { x: 0, y: 0, w: 660, h: 2508 },
 };
 
 /**
@@ -221,8 +223,8 @@ function layoutNodes(mode: Mode): { layers: Record<string, Rect>; providers: Rec
     const providers = slots.map((s) => ({
       x: s.c === 0 ? PX0 : PX0 + CHIP_W + GAP, y: PY0 + s.r * PP, w: CHIP_W, h: CHIP_H,
     }));
-    // Ledger row on the GUT pitch.
-    const LED_Y = 768; const LX0 = 40 + 272 + GUT; // captures-to-ledger gap = GUT
+    // Ledger / holds / logs row on the GUT pitch.
+    const LED_Y = 768; const LX0 = 40 + 272 + GUT; // capture-to-ledger gap = GUT
     const ledgers: Record<string, Rect> = {
       meta: { x: LX0, y: LED_Y, w: LED_W, h: LED_H },
       cost: { x: LX0 + LED_W + GUT, y: LED_Y, w: LED_W, h: LED_H },
@@ -243,7 +245,7 @@ function layoutNodes(mode: Mode): { layers: Record<string, Rect>; providers: Rec
     if (id === "__prov__") {
       y += 58 - (STEP - H);
       for (let i = 0; i < 6; i++) { provY.push(y); y += 80; } // pinned (was 64+GUT at 16)
-      y += 58 - 8;
+      y += 58 - 8 + 24; // extra gap keeps the RETURN pill clear of the provider caption
       return;
     }
     layers[id] = { x: X, y, w: W, h: H };
@@ -256,7 +258,7 @@ function layoutNodes(mode: Mode): { layers: Record<string, Rect>; providers: Rec
     cost: { x: X, y: y + 58 - (STEP - H) + 64, w: W, h: 48 },
     tokens: { x: X, y: y + 58 - (STEP - H) + 2 * (64), w: W, h: 48 },
   };
-  const captures: Rect = { x: X, y: y + 58 - (STEP - H) + 2 * (64) + 64, w: W, h: 60 };
+  const captures: Rect = { x: X, y: y + 58 - (STEP - H) + 2 * (64) + 64 + 44, w: W, h: 60 };
   // Blocked terminus: side chip off guardrails' right edge (stops at L05).
   const blocked: Rect = { x: 440 + GUT, y: layers.guardrails.y + 33, w: 150, h: 66 };
   return { layers, providers, ledgers, captures, blocked };
@@ -322,22 +324,22 @@ function buildConns(L: Layout, mode: Mode): Conn[] {
     // Coral blocked branch: guardrails bottom -> terminus top (stops at L05).
     const blockX = R.guardrails.x + 16;
     c.push({ name: "blocked", coral: true, d: `M${blockX},${R.guardrails.y + R.guardrails.h} L${blockX},${L.blocked.y}`, x1: blockX, y1: R.guardrails.y + R.guardrails.h, x2: blockX, y2: L.blocked.y });
-    // Dashed workspace tap: register bottom -> captures top via the
+    // Dashed workspace tap: register bottom -> opt-in capture top via the
     // request-lane gap corridor (never through a node).
-    c.push({ name: "tap-captures", dashed: true, d: `M200,${R.register.y + R.register.h} L200,246 L314,246 L314,730 L200,730 L200,${L.captures.y}`, x1: 200, y1: R.register.y + R.register.h, x2: 200, y2: L.captures.y, label: "PROMPT LOG TAP", lx: 172, ly: 858 });
+    c.push({ name: "tap-captures", dashed: true, d: `M200,${R.register.y + R.register.h} L200,246 L314,246 L314,730 L200,730 L200,${L.captures.y}`, x1: 200, y1: R.register.y + R.register.h, x2: 200, y2: L.captures.y, label: "OPT-IN LOG TAP", lx: 172, ly: 858 });
     // Per-layer taps join the shared feed lane (T-joints, never nodes).
-    // Auth runs south then east into the meta ledger top.
+    // Auth runs south then east into the usage ledger top.
     c.push({ name: "tap-auth", dashed: true, d: `M90,${R.auth.y + R.auth.h} L90,746 L472,746 L472,${L.ledgers.meta.y}`, x1: 90, y1: R.auth.y + R.auth.h, x2: 472, y2: L.ledgers.meta.y });
     c.push({ name: "tap-r", dashed: true, d: `M470,${R.ratelimit.y + R.ratelimit.h} L470,${FEED_Y} L1400,${FEED_Y}`, x1: 470, y1: R.ratelimit.y + R.ratelimit.h, x2: 1400, y2: FEED_Y, label: "LOG TAPS", lx: 202, ly: 418 });
     c.push({ name: "tap-g", dashed: true, d: `M880,${R.guardrails.y + R.guardrails.h} L880,${FEED_Y}`, x1: 880, y1: R.guardrails.y + R.guardrails.h, x2: 880, y2: FEED_Y });
     // Normalize tap joins from the right edge; the shared feed lane runs
-    // west below the providers and branches down into cost/tokens tops.
+    // west below the providers and branches down into holds/logs tops.
     const tapNx = R.normalize.x + R.normalize.w + 28;
     c.push({ name: "tap-n", dashed: true, d: `M${R.normalize.x + R.normalize.w},355 L${tapNx},355 L${tapNx},${FEED_Y} L1400,${FEED_Y}`, x1: R.normalize.x + R.normalize.w, y1: 355, x2: 1400, y2: FEED_Y });
     c.push({ name: "tap-f0", dashed: true, d: `M768,${FEED_Y} L768,${L.ledgers.cost.y}`, x1: 768, y1: FEED_Y, x2: 768, y2: L.ledgers.cost.y });
     c.push({ name: "tap-f1", dashed: true, d: `M1064,${FEED_Y} L1064,${L.ledgers.tokens.y}`, x1: 1064, y1: FEED_Y, x2: 1064, y2: L.ledgers.tokens.y });
-    // Analytics reads the ledgers: observe bottom exits south and enters
-    // the tokens ledger's right edge at mid-height.
+    // Analytics reads the canonical ledger + logs: observe bottom exits
+    // south and enters the request-logs box's right edge at mid-height.
     const obsX = cx(R.observe);
     c.push({ name: "analytics", dashed: true, d: `M${obsX},${R.observe.y + R.observe.h} L${obsX},794 L${L.ledgers.tokens.x + L.ledgers.tokens.w},794`, x1: obsX, y1: R.observe.y + R.observe.h, x2: L.ledgers.tokens.x + L.ledgers.tokens.w, y2: 794, label: "ANALYTICS", lx: 1250, ly: 858 });
     return c;
@@ -353,15 +355,15 @@ function buildConns(L: Layout, mode: Mode): Conn[] {
     c.push({ name: `prov-${i}`, d: `M${cx(a)},${a.y + a.h} L${cx(b)},${b.y}`, x1: cx(a), y1: a.y + a.h, x2: cx(b), y2: b.y });
   }
   const last = L.providers[L.providers.length - 1];
-  c.push({ name: "prov-norm", d: `M${cx(last)},${last.y + last.h} L${cx(R.normalize)},${R.normalize.y}`, x1: cx(last), y1: last.y + last.h, x2: cx(R.normalize), y2: R.normalize.y, label: "RETURN", lx: 260, ly: last.y + last.h + 29 });
+  c.push({ name: "prov-norm", d: `M${cx(last)},${last.y + last.h} L${cx(R.normalize)},${R.normalize.y}`, x1: cx(last), y1: last.y + last.h, x2: cx(R.normalize), y2: R.normalize.y, label: "RETURN", lx: 260, ly: last.y + last.h + 23 });
   c.push({ name: "normalize-observe", d: `M${cx(R.normalize)},${R.normalize.y + R.normalize.h} L${cx(R.observe)},${R.observe.y}`, x1: cx(R.normalize), y1: R.normalize.y + R.normalize.h, x2: cx(R.observe), y2: R.observe.y });
   // Response bus down the left side into keys.
   c.push({ name: "response", d: `M${R.normalize.x},${R.normalize.y + 40} L20,${R.normalize.y + 40} L20,${R.keys.y + 40} L${R.keys.x},${R.keys.y + 40}`, x1: R.normalize.x, y1: R.normalize.y + 40, x2: R.keys.x, y2: R.keys.y + 40, label: "RESPONSE", lx: 100, ly: R.keys.y + R.keys.h + 29 });
   // Coral blocked branch exits guardrails right edge (stops at L05).
   c.push({ name: "blocked", coral: true, d: `M${R.guardrails.x + R.guardrails.w},${R.guardrails.y + 66} L${L.blocked.x},${L.blocked.y + 33}`, x1: R.guardrails.x + R.guardrails.w, y1: R.guardrails.y + 66, x2: L.blocked.x, y2: L.blocked.y + 33 });
-  // Workspace tap (L01) feeds captures only — never the guardrail node.
-  c.push({ name: "tap-captures", dashed: true, d: `M${R.register.x + R.register.w},${R.register.y + 66} L630,${R.register.y + 66} L630,${L.captures.y} L300,${L.captures.y}`, x1: R.register.x + R.register.w, y1: R.register.y + 66, x2: 300, y2: L.captures.y, label: "PROMPT LOG TAP", lx: 550, ly: 661 });
-  // Dashed tap bus on the right into ledger stack.
+  // Workspace tap (L01) feeds opt-in prompt captures only — never L05.
+  c.push({ name: "tap-captures", dashed: true, d: `M${R.register.x + R.register.w},${R.register.y + 66} L630,${R.register.y + 66} L630,${L.captures.y} L300,${L.captures.y}`, x1: R.register.x + R.register.w, y1: R.register.y + 66, x2: 300, y2: L.captures.y, label: "OPT-IN LOG TAP", lx: 525, ly: 661 });
+  // Dashed tap bus on the right into the ledger/holds/logs stack.
   const busX = 610;
   const tapY = (r: Rect) => r.y + r.h / 2 - 40;
   [R.auth, R.ratelimit, R.normalize].forEach((r) => {
@@ -375,7 +377,8 @@ function buildConns(L: Layout, mode: Mode): Conn[] {
 
 /**
  * R9 scripted camera. Pin progress splits into five phases —
- * A entry [0, .06] full diagram fades+scales .92→1 · B first pass
+ * A entry [0, .06] full diagram reveals from readable .6→1 opacity while
+ * scaling .92→1 · B first pass
  * [.06, .18] full emphasis, packets make one pass · C layer steps
  * [.18, .82] equal eighths (hold then 40%-glide-out per eighth, i=0
  * glides in from ident; camera zooms to each layer's bbox + one gutter
@@ -386,8 +389,7 @@ function buildConns(L: Layout, mode: Mode): Conn[] {
  * Camera = one transform on a single inner <g> (transform/opacity only),
  * a pure function of progress → scroll-up reverses exactly. L05+injection
  * unions the blocked badge so the coral branch stays in frame (zoom reads
- * smaller there — logged in R9_LOG.md — while every layer still fills
- * >=55% width in safe mode).
+ * smaller there, while every layer still fills >=55% width in safe mode).
  */
 const PH = { A: 0.06, B: 0.18, C: 0.82, D: 0.92 };
 const power2inOut = (t: number) => (t < 0.5 ? 2 * t * t : 1 - ((-2 * t + 2) * (-2 * t + 2)) / 2);
@@ -399,11 +401,17 @@ const DOWNSTREAM_TALL = new Set(["prov-0", "prov-1", "prov-2", "prov-3", "prov-4
 /** Lead-packet pass route: existing connector names forming one visual pass. */
 const PASS_WIDE = ["setup", "drop", "auth-ratelimit", "ratelimit-guardrails", "guardrails-route", "route-normalize", "normalize-observe", "response"];
 const PASS_TALL = ["register-keys", "keys-auth", "auth-ratelimit", "ratelimit-guardrails", "guardrails-route", "route-prov", "prov-0", "prov-1", "prov-2", "prov-3", "prov-4", "prov-norm", "normalize-observe", "response"];
-/** Pill labels: opaque pills in gutter slots. Headers + ANALYTICS stay plain. */
-const PILL_LABELS = new Set(["REQUEST", "RESPONSE", "RETURN", "FAN-OUT", "LOG TAPS", "PROMPT LOG TAP", "ANALYTICS"]);
-/** Stage envelope (entry fade/scale, exit scale/fade) — pure function of p. */
+/** Pill labels: opaque pills in gutter slots. Headers stay plain captions. */
+const PILL_LABELS = new Set(["REQUEST", "RESPONSE", "RETURN", "FAN-OUT", "LOG TAPS", "OPT-IN LOG TAP", "ANALYTICS"]);
+/** Stage envelope (readable-overview entry reveal/scale, exit scale/fade) — pure function of p. */
 function stageAt(p: number): { op: number; sc: number } {
-  if (p < PH.A) { const t = p / PH.A; return { op: t, sc: 0.92 + 0.08 * t }; }
+  if (p < PH.A) {
+    // Start at a readable overview opacity (never an empty pinned stage on
+    // anchor landing), easing to full opacity across the entry window.
+    const t = p / PH.A;
+    const e = t * (2 - t);
+    return { op: 0.6 + 0.4 * e, sc: 0.92 + 0.08 * t };
+  }
   if (p < PH.D) return { op: 1, sc: 1 };
   const q = (p - PH.D) / (1 - PH.D); return { op: 1 - q, sc: 1 - 0.1 * q };
 }
@@ -463,6 +471,7 @@ export default function Platform() {
   const [traffic, setTraffic] = useState<"safe" | "injection">("safe");
   const [activeIdx, setActiveIdx] = useState(-1);
   const [staticSel, setStaticSel] = useState(-1);
+  const [announcement, setAnnouncement] = useState("");
   const reduced = useReducedMotion();
   const stateRef = useRef({ p: 0, active: -1, traffic: "safe" as "safe" | "injection" });
   const staticSelRef = useRef(-1);
@@ -663,12 +672,12 @@ export default function Platform() {
         if (lay && !reduced) {
           const g = svg.querySelector(`[data-layer="${lay.id}"]`);
           if (g && prev !== act) {
-            try { animate(g as unknown as Element, { scale: [1, 1.045, 1], duration: 420, ease: "outQuad" }); } catch { /* static */ }
+            try { animate(g as unknown as Element, { scale: [1, 1.045, 1], duration: 420, ease: cubicBezier(0.32, 0.72, 0, 1) }); } catch { /* static */ }
           }
         }
         if (inj && act === 4 && !reduced) {
           const b = svg.querySelector("[data-blocked-badge]");
-          if (b) try { animate(b as unknown as Element, { x: [0, -5, 5, -3, 3, 0], duration: 450, ease: "outQuad" }); } catch { /* static */ }
+          if (b) try { animate(b as unknown as Element, { x: [0, -5, 5, -3, 3, 0], duration: 450, ease: cubicBezier(0.32, 0.72, 0, 1) }); } catch { /* static */ }
         }
       }
       const inC = act >= 0;
@@ -742,9 +751,10 @@ export default function Platform() {
       if (railRef.current) railRef.current.style.transform = `scaleX(${Math.min(1, Math.max(0, p)).toFixed(4)})`;
       // Parallax: background grid/glow ONLY.
       const bg = svg.querySelector("[data-bg]");
-      if (bg) (bg as SVGElement).style.transform = `translateY(${(p * 26).toFixed(1)}px)`;
-      // Screen-space normalization every frame: titles scale as S^0.3,
-      // body/labels stay constant, arrowheads stay fixed-size.
+      if (bg) (bg as SVGElement).style.transform = `translateY(${(p * 44).toFixed(1)}px)`;
+      // Text stays in diagram space with no counter-scale (kT = kS = 1),
+      // so glyphs scale with the camera; packets counter-scale via pktK
+      // and arrowheads stay fixed-size in the screen-space overlay.
       applyTextScale(kT, kS);
       updateOverlay(S, cam.x, cam.y);
     };
@@ -811,7 +821,7 @@ export default function Platform() {
       document.getElementById(`hiw-layer-${LAYERS[i].id}`)?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "nearest" });
       if (!reduced) {
         const g = svgRef.current?.querySelector(`[data-layer="${LAYERS[i].id}"]`);
-        if (g) try { animate(g as unknown as Element, { scale: [1, 1.05, 1], duration: 420, ease: "outQuad" }); } catch { /* static */ }
+        if (g) try { animate(g as unknown as Element, { scale: [1, 1.05, 1], duration: 420, ease: cubicBezier(0.32, 0.72, 0, 1) }); } catch { /* static */ }
       }
     }
   };
@@ -840,7 +850,10 @@ export default function Platform() {
               type="button"
               data-traffic={m}
               aria-pressed={traffic === m}
-              onClick={() => setTraffic(m)}
+              onClick={() => {
+                setTraffic(m);
+                setAnnouncement(m === "safe" ? "Traffic mode: safe traffic." : "Traffic mode: injection attempt.");
+              }}
               className="min-h-[44px] flex-1 border px-3 py-1.5 font-mono text-xs uppercase tracking-widest transition-colors"
               style={traffic === m
                 ? { borderColor: "transparent", background: m === "safe" ? MINT : CORAL, color: "#10130f", fontWeight: 700 }
@@ -861,7 +874,7 @@ export default function Platform() {
                 data-zoomfade="0"
                 className={pinned ? "absolute inset-0 h-full w-full select-none" : "h-auto w-full select-none"}
                 role="img"
-                aria-label="ToLLma gateway: eight layers from register to observe"
+                aria-label="ToLLma gateway: eight layers from workspace setup to observability"
               >
                 <defs>
                   <pattern id="hiw-grid" width="40" height="40" patternUnits="userSpaceOnUse">
@@ -957,21 +970,21 @@ export default function Platform() {
                   })}
                   {mode === "wide" ? (
                     <>
-                      <text data-caption="providers" data-dim x={1260} y={842} fill={SUB} fontSize={FU} fontFamily={SANS} letterSpacing="0.1em">
-                        PROVIDERS · 6 FAMILIES
+                      <text data-caption="providers" data-dim x={1380} y={842} fill={SUB} fontSize={FU} fontFamily={SANS} letterSpacing="0.1em">
+                        PROVIDERS · 6 PROVIDER TYPES
                       </text>
-                      <line x1={1260} y1={874} x2={1560} y2={874} stroke={LINE} strokeWidth={1.5} />
-                      <text data-caption="analytics-cap" data-dim x={1260} y={928} fill={SUB} fontSize={FU} fontFamily={SANS} letterSpacing="0.1em">
-                        ANALYTICS READS LEDGERS
+                      <line x1={1380} y1={874} x2={1680} y2={874} stroke={LINE} strokeWidth={1.5} />
+                      <text data-caption="analytics-cap" data-dim x={1380} y={928} fill={SUB} fontSize={FU} fontFamily={SANS} letterSpacing="0.1em">
+                        ANALYTICS READS LEDGER + LOGS
                       </text>
                     </>
                   ) : (
-                    <text data-caption="providers" data-dim x={120} y={L.providers[5].y + 88} fill={SUB} fontSize={FU} fontFamily={SANS} letterSpacing="0.1em">
-                      6 FAMILIES · GEMINI STREAM-ONLY
+                    <text data-caption="providers" data-dim x={120} y={L.providers[5].y + 126} fill={SUB} stroke={CARD} strokeWidth={8} strokeLinejoin="round" paintOrder="stroke" fontSize={17} fontFamily={SANS} letterSpacing="0.08em">
+                      6 PROVIDER TYPES · TOOLS + STREAM
                     </text>
                   )}
 
-                  {/* Ledgers + captures */}
+                  {/* Ledger / holds / request logs + opt-in prompt capture */}
                   {LEDGERS.map((lg) => {
                     const r = L.ledgers[lg.id];
                     return (
@@ -983,11 +996,11 @@ export default function Platform() {
                   })}
                   <g data-captures data-dim opacity={0.9}>
                     <rect x={L.captures.x} y={L.captures.y} width={L.captures.w} height={L.captures.h} fill={FILL} stroke={BLUE} strokeWidth={1.5} strokeDasharray="7 6" vectorEffect="non-scaling-stroke" />
-                    <text data-tk="t" x={L.captures.x + L.captures.w / 2} y={L.captures.y + 26} textAnchor="middle" fill={SUB} fontSize={FU} fontFamily={SANS} letterSpacing="0.08em">
-                      {mode === "wide" ? "CAPTURES" : "PROMPT / RESPONSE CAPTURES"}
+                    <text data-tk="t" x={L.captures.x + L.captures.w / 2} y={L.captures.y + 25} textAnchor="middle" fill={SUB} fontSize={mode === "wide" ? 14 : 17} fontFamily={SANS} letterSpacing="0.06em">
+                      OPT-IN PROMPT CAPTURE
                     </text>
-                    <text x={L.captures.x + L.captures.w / 2} y={L.captures.y + 45} textAnchor="middle" fill={SUB} fontSize={FU} fontFamily={MONO}>
-                      {mode === "wide" ? "ENCRYPTED·BOUNDED" : "ENCRYPTED · BOUNDED"}
+                    <text x={L.captures.x + L.captures.w / 2} y={L.captures.y + 44} textAnchor="middle" fill={SUB} fontSize={mode === "wide" ? 12 : 15} fontFamily={MONO}>
+                      ENCRYPTED · BOUNDED
                     </text>
                   </g>
                   {/* Coral blocked terminus (stops at L05, never reaches providers). */}
@@ -1036,7 +1049,7 @@ export default function Platform() {
                 <span className="relative h-[3px] flex-1 bg-white/10" aria-hidden="true">
                   <span ref={railRef} data-rail className="absolute inset-0 origin-left bg-gradient-to-r from-[#a9bdf4] to-[#72ddb1]" style={{ transform: "scaleX(0)" }} />
                 </span>
-                <span data-counter className="tnum font-mono text-xs text-white/60" aria-live="polite">{stepLabel}</span>
+                <span data-counter className="tnum font-mono text-xs text-white/60">{stepLabel}</span>
               </div>
               <ol className="mt-3 grid grid-cols-2 gap-1.5 sm:grid-cols-4 xl:grid-cols-8" aria-label="Gateway layers">
                 {LAYERS.map((l, i) => {
@@ -1045,7 +1058,10 @@ export default function Platform() {
                     <li key={l.id}>
                       <button
                         type="button"
-                        onClick={() => jumpTo(i)}
+                        onClick={() => {
+                          jumpTo(i);
+                          setAnnouncement(`Step ${l.n} of 08: ${l.title}.`);
+                        }}
                         aria-current={on ? "step" : undefined}
                         data-stepper={l.id}
                         data-on={on || undefined}
@@ -1075,17 +1091,27 @@ export default function Platform() {
           <span><span aria-hidden="true" className="mr-2 inline-block h-0 w-6 border-t-2 align-middle" style={{ borderColor: CORAL }} />CORAL · BLOCKED (STOPS AT 05)</span>
         </div>
 
+        <ol className="sr-only" aria-label="Gateway layers — full descriptions">
+          {LAYERS.map((l) => (
+            <li key={l.id}>
+              {l.n} {l.title} ({l.sub}). {l.desc}
+            </li>
+          ))}
+        </ol>
+
         <div className="mx-auto mt-8">
           <a
-            href={GET_STARTED_URL}
+            href={DOCS_URL}
+            target="_blank"
+            rel="noopener noreferrer"
             className="inline-flex min-h-[44px] items-center gap-2 border border-white/40 px-6 py-3 text-[0.95rem] font-medium text-white transition-colors hover:border-white hover:bg-white/10"
           >
-            Explore <span aria-hidden="true">→</span>
+            Read the docs <span aria-hidden="true">→</span>
           </a>
         </div>
       </Container>
-      <span className="sr-only" aria-live="polite">
-        {activeIdx >= 0 ? `Step ${LAYERS[activeIdx].n} of 08: ${LAYERS[activeIdx].title}.` : "Overview."}
+      <span className="sr-only" aria-live="polite" aria-atomic="true">
+        {announcement}
       </span>
     </section>
   );
@@ -1198,7 +1224,8 @@ function runSelfTest(
   const html = (section as HTMLElement)?.innerText ?? "";
   const bad: string[] = [];
   if (/\broles?\b/i.test(html)) bad.push("roles-word");
-  if (/queue/i.test(html)) bad.push("queue");
+  if (/stream-only/i.test(html)) bad.push("stream-only");
+  if (/6 families/i.test(html)) bad.push("families");
   if (/global\/per-key/i.test(html) || /per-key scope/i.test(html)) bad.push("scope-wording");
   out.push(`${bad.length === 0 ? "PASS" : "FAIL"} T6 vocabulary ${bad.join(",") || "clean"}`);
   const el = svg.closest("div")?.parentElement?.querySelector("[data-selftest-results]");
@@ -1207,7 +1234,7 @@ function runSelfTest(
 
 const SCOPED_CSS = `
 #platform .tnum { font-variant-numeric: tabular-nums; }
-#platform [data-layer] { transition: opacity 0.4s ease; transform-box: fill-box; transform-origin: 50% 50%; }
+#platform [data-layer] { transition: opacity 0.4s var(--ease-ios); transform-box: fill-box; transform-origin: 50% 50%; }
 #platform [data-stepper][data-on] { border-color: var(--color-mint); }
 #platform svg text { user-select: none; }
 #platform svg[data-zoomfade="1"] {

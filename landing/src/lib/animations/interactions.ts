@@ -40,13 +40,25 @@ export function usePointerTilt<T extends HTMLElement>(maxDeg = 6) {
       // light smoothing so tilt feels weighty, not jittery
       curX += (targetX - curX) * 0.18;
       curY += (targetY - curY) * 0.18;
-      child.style.transform = `perspective(var(--perspective)) rotateX(${curX.toFixed(3)}deg) rotateY(${curY.toFixed(3)}deg)`;
-      if (
-        active &&
-        (Math.abs(targetX - curX) > 0.01 || Math.abs(targetY - curY) > 0.01)
-      ) {
-        raf = requestAnimationFrame(render);
+      const settled =
+        Math.abs(targetX - curX) <= 0.01 && Math.abs(targetY - curY) <= 0.01;
+      if (settled) {
+        curX = targetX;
+        curY = targetY;
+        if (!active && targetX === 0 && targetY === 0) {
+          // Fully back at rest: drop the inline transform so hover/other
+          // transitions own the element again.
+          child.style.transform = "";
+          child.style.transition = "";
+        } else {
+          child.style.transform = `perspective(var(--perspective)) rotateX(${curX.toFixed(3)}deg) rotateY(${curY.toFixed(3)}deg)`;
+        }
+        return;
       }
+      child.style.transform = `perspective(var(--perspective)) rotateX(${curX.toFixed(3)}deg) rotateY(${curY.toFixed(3)}deg)`;
+      // Keep animating until BOTH active tilt and the leave-return have
+      // settled (previously the leave return stopped while still tilted).
+      raf = requestAnimationFrame(render);
     };
 
     const onMove = (e: PointerEvent) => {
@@ -66,7 +78,7 @@ export function usePointerTilt<T extends HTMLElement>(maxDeg = 6) {
       active = false;
       targetX = 0;
       targetY = 0;
-      child.style.transition = "transform 600ms var(--ease-out-expo)";
+      child.style.transition = "none";
       if (!raf) raf = requestAnimationFrame(render);
     };
 

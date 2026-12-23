@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
-import { Inter, Newsreader } from "next/font/google";
+import { Inter, JetBrains_Mono, Jersey_10, Newsreader } from "next/font/google";
+import { GITHUB_URL } from "@/lib/site";
 import "./globals.css";
 
 const inter = Inter({
@@ -16,37 +17,80 @@ const newsreader = Newsreader({
   display: "optional",
 });
 
-const mono = {
+const mono = JetBrains_Mono({
+  subsets: ["latin"],
   variable: "--font-mono-code",
-};
+  display: "optional",
+});
+
+// Pixel display face for the footer wordmark, self-hosted at build time
+// (replaces the runtime Google Fonts @import).
+const jersey = Jersey_10({
+  weight: "400",
+  subsets: ["latin"],
+  variable: "--font-jersey",
+  display: "swap",
+});
+
+const SITE_DESCRIPTION =
+  "Self-hosted, open-source AI gateway for models and agents. OpenAI Chat Completions and Responses across six provider types; Anthropic Messages for Anthropic, Gemini, Vertex, and Bedrock. Virtual keys, hard budgets, guardrails, evals, and a workspace. Apache 2.0.";
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://tollma.dev"),
+  applicationName: "ToLLma",
   title: "ToLLma — One Gateway for All Your AI Models & Agents",
-  description:
-    "The open-source AI gateway for models and agents. One OpenAI-compatible endpoint for every provider, with API keys, usage & cost tracking, guardrails, prompt logging, and org management. Apache 2.0.",
+  description: SITE_DESCRIPTION,
   keywords: [
     "AI gateway",
     "LLM gateway",
-    "OpenAI-compatible",
+    "self-hosted AI gateway",
+    "OpenAI-compatible API",
+    "Anthropic Messages API",
     "Anthropic",
-    "Gemini",
-    "Bedrock",
-    "guardrails",
+    "Google Gemini",
+    "Vertex AI",
+    "AWS Bedrock",
+    "virtual API keys",
+    "LLM budgets",
+    "LLM guardrails",
+    "AI agents",
+    "RAG",
+    "MCP tools",
+    "evals",
     "open source",
+    "Apache 2.0",
   ],
+  alternates: {
+    canonical: "/",
+  },
   openGraph: {
     type: "website",
+    url: "/",
+    locale: "en_US",
     title: "ToLLma — One Gateway for All Your AI Models & Agents",
-    description:
-      "One OpenAI-compatible endpoint for every provider, with keys, usage & cost tracking, guardrails, and org management. Apache 2.0.",
+    description: SITE_DESCRIPTION,
     siteName: "ToLLma",
+    images: [
+      {
+        url: "/og-image.png",
+        width: 1200,
+        height: 630,
+        alt: "ToLLma — One Gateway for All Your AI Models & Agents",
+      },
+    ],
   },
   twitter: {
     card: "summary_large_image",
     title: "ToLLma — One Gateway for All Your AI Models & Agents",
-    description:
-      "The open-source AI gateway for models and agents. Apache 2.0.",
+    description: SITE_DESCRIPTION,
+    images: [
+      {
+        url: "/og-image.png",
+        width: 1200,
+        height: 630,
+        alt: "ToLLma — One Gateway for All Your AI Models & Agents",
+      },
+    ],
   },
   icons: {
     icon: [
@@ -74,7 +118,6 @@ export const metadata: Metadata = {
         type: "image/png",
         media: "(prefers-color-scheme: dark)",
       },
-      { url: "/icon.svg?v=2", type: "image/svg+xml" },
     ],
     shortcut: "/favicon.ico?v=2",
     apple: [
@@ -94,14 +137,36 @@ export const viewport: Viewport = {
   initialScale: 1,
 };
 
+const STRUCTURED_DATA = {
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  name: "ToLLma",
+  description: SITE_DESCRIPTION,
+  url: "https://tollma.dev",
+  applicationCategory: "DeveloperApplication",
+  operatingSystem: "Linux",
+  license: "https://www.apache.org/licenses/LICENSE-2.0",
+  sameAs: [GITHUB_URL],
+};
+
 export default function RootLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" className={`${inter.variable} ${newsreader.variable} ${mono.variable} bg-black`}>
+    <html
+      lang="en"
+      className={`${inter.variable} ${newsreader.variable} ${mono.variable} ${jersey.variable} bg-black`}
+    >
       <body className="antialiased">
+        <script
+          type="application/ld+json"
+          // Static, first-party structured data; escape "<" to stay safe in HTML.
+          dangerouslySetInnerHTML={{
+            __html: JSON.stringify(STRUCTURED_DATA).replace(/</g, "\\u003c"),
+          }}
+        />
         {/* Page frame: black bars top + bottom that scroll with the page
             (nothing is fixed); body black shows through the margin as
             the surround, full-bleed on the sides. Bottom radius mirrors

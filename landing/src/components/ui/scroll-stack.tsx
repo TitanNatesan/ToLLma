@@ -226,6 +226,25 @@ const ScrollStack = ({
       }
 
       const dimStep = Math.min(Math.max(settings.dimAmount, 0), 1);
+      // Overall stack progress (0 at first pin, 1 at last pin) and the
+      // index of the window currently on top. Written as CSS custom
+      // properties / data attributes so window chrome can respond
+      // without extra React renders.
+      const overall =
+        points.length > 1
+          ? Math.min(
+              1,
+              Math.max(
+                0,
+                (readScroll() - points[0]) /
+                  Math.max(1, points[points.length - 1] - points[0])
+              )
+            )
+          : 0;
+      let topIndex = 0;
+      for (let i = 0; i < slots.length; i++) {
+        if (tops[i] <= viewTop + stackTop + i * offset + 4) topIndex = i;
+      }
       slots.forEach((slot, i) => {
         const card = slot.firstElementChild;
         if (!(card instanceof HTMLElement)) return;
@@ -248,6 +267,17 @@ const ScrollStack = ({
         });
         write(`dim${i}`, dim.toFixed(3), (value) => {
           card.style.setProperty("--scroll-stack-dim", value as string);
+        });
+        const active = i === topIndex;
+        write(`active${i}`, active ? "true" : "false", (value) => {
+          slot.dataset.stackActive = value as string;
+          card.dataset.stackActive = value as string;
+        });
+        write(`depth${i}`, lean.toFixed(3), (value) => {
+          card.style.setProperty("--scroll-stack-depth", value as string);
+        });
+        write(`progress`, overall.toFixed(3), (value) => {
+          card.style.setProperty("--scroll-stack-progress", value as string);
         });
       });
 

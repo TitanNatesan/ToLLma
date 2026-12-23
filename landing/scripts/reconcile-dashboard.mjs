@@ -32,7 +32,7 @@ eq("kpis.allowed", L.filter((l) => l.status === "Allowed").length, d.KPIS.allowe
 eq("kpis.allowedRate", L.filter((l) => l.status === "Allowed").length / L.length, d.KPIS.allowedRate);
 eq("kpis.blocked", L.filter((l) => l.status === "Blocked").length, d.KPIS.blockedCount);
 eq("kpis.spend", sum((l) => l.costUsd), d.KPIS.spendToday, 1e-12);
-eq("pages.order", d.PAGES.join("|"), "Overview|Providers|API Keys|Guardrails|Request Logs|Analytics");
+eq("pages.order", d.PAGES.join("|"), "Overview|Providers|API Keys");
 eq("providers.rows", d.PROVIDER_ROWS.map((p) => p.id).join("|"), "openai|anthropic|gemini|bedrock|vertex|custom");
 for (const p of d.PROVIDER_ROWS) {
   const rows = L.filter((l) => l.provider === p.id);

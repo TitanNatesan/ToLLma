@@ -1,18 +1,14 @@
-@import url("https://fonts.googleapis.com/css2?family=Jersey+10&display=swap");
 @import "tailwindcss";
 @import "./tokens.css";
-
-/* Design tokens live in ./tokens.css (single source of truth). */
-
-/* Layout rhythm + type scale live in ./tokens.css. */
 
 html {
   scroll-behavior: smooth;
   -webkit-text-size-adjust: 100%;
 }
 
-/* Anchored sections must clear the fixed header (h-16 + breathing room). */
-section[id] {
+/* Anchored sections/cards must clear the fixed header (h-16 + breathing room). */
+section[id],
+article[id] {
   scroll-margin-top: 5rem;
 }
 
@@ -25,15 +21,20 @@ body {
 }
 
 ::selection {
-  background: var(--color-brand-soft);
-  color: var(--color-brand-strong);
+  background: var(--color-mint);
+  color: var(--color-coal);
 }
 
-/* Visible focus ring everywhere (a11y baseline) */
+/* Visible focus ring everywhere (a11y baseline): coal on light bands,
+   mint on the dark bands so the ring stays visible on both. */
 :focus-visible {
-  outline: 2px solid var(--color-brand);
+  outline: 2px solid var(--color-coal);
   outline-offset: 2px;
   border-radius: 4px;
+}
+#platform :focus-visible,
+#knowledge :focus-visible {
+  outline-color: var(--color-mint);
 }
 
 /* Layout helpers shared by every section */
@@ -58,7 +59,7 @@ body {
   font-weight: 600;
   letter-spacing: 0.14em;
   text-transform: uppercase;
-  color: var(--color-brand);
+  color: var(--color-coal);
 }
 
 /* Primary CTA shine: a single sweep on hover/focus. CSS-only, no JS. */
@@ -106,8 +107,6 @@ body {
   }
 }
 
-/* Nominal editorial palette lives in ./tokens.css. */
-
 body {
   background: var(--color-cream);
   color: var(--color-coal);
@@ -125,7 +124,7 @@ body {
   }
 }
 .pill-float {
-  animation: pill-float 7s ease-in-out infinite;
+  animation: pill-float 7s var(--ease-ios-in-out) infinite;
   animation-play-state: paused;
 }
 .hero-pills[data-playing="true"] .pill-float {
@@ -142,9 +141,11 @@ body {
 .guide-card {
   transition: transform 300ms var(--ease-out-expo), border-color 300ms;
 }
-.guide-card:hover,
-.guide-card:focus-within {
-  transform: translateY(-4px);
+@media (prefers-reduced-motion: no-preference) {
+  .guide-card:hover,
+  .guide-card:focus-within {
+    transform: translateY(-4px);
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .guide-card {
@@ -171,6 +172,9 @@ body {
 .marquee[data-playing="true"]:hover .marquee-track {
   animation-play-state: paused;
 }
+.marquee[data-paused="true"] .marquee-track {
+  animation-play-state: paused;
+}
 
 /* Outcomes carousel: stat wipe (clip-path) then quote crossfade. */
 .stat-wipe-enter {
@@ -189,7 +193,7 @@ body {
   }
 }
 .stat-wipe-out {
-  animation: stat-wipe-out 200ms ease-in both;
+  animation: stat-wipe-out 200ms var(--ease-ios-in) both;
 }
 @keyframes stat-wipe-out {
   from {
@@ -204,7 +208,7 @@ body {
   }
 }
 .quote-fade-enter {
-  animation: quote-fade-in 320ms ease-out both;
+  animation: quote-fade-in 320ms var(--ease-ios) both;
 }
 
 /* Outcomes mini-visual loops idle only while the section is in view
@@ -256,29 +260,29 @@ body {
 .target-tl {
   left: 8px;
   top: 8px;
-  border-left: 2px solid var(--color-teal-ink);
-  border-top: 2px solid var(--color-teal-ink);
+  border-left: 2px solid var(--color-coal);
+  border-top: 2px solid var(--color-coal);
   transform-origin: top left;
 }
 .target-tr {
   right: 8px;
   top: 8px;
-  border-right: 2px solid var(--color-teal-ink);
-  border-top: 2px solid var(--color-teal-ink);
+  border-right: 2px solid var(--color-coal);
+  border-top: 2px solid var(--color-coal);
   transform-origin: top right;
 }
 .target-bl {
   left: 8px;
   bottom: 8px;
-  border-left: 2px solid var(--color-teal-ink);
-  border-bottom: 2px solid var(--color-teal-ink);
+  border-left: 2px solid var(--color-coal);
+  border-bottom: 2px solid var(--color-coal);
   transform-origin: bottom left;
 }
 .target-br {
   right: 8px;
   bottom: 8px;
-  border-right: 2px solid var(--color-teal-ink);
-  border-bottom: 2px solid var(--color-teal-ink);
+  border-right: 2px solid var(--color-coal);
+  border-bottom: 2px solid var(--color-coal);
   transform-origin: bottom right;
 }
 .group:hover .target-corner,
@@ -286,6 +290,14 @@ body {
 .group:focus-visible .target-corner {
   opacity: 1;
   transform: scale(1);
+}
+/* Catch-all card fills dark on hover, so its corners switch to cream to
+   stay visible; standard provider-card corners remain coal. */
+.catchall-card:hover .target-corner,
+.catchall-card:focus-visible .target-corner,
+.group:hover .catchall-card .target-corner,
+.group:focus-within .catchall-card .target-corner {
+  border-color: var(--color-cream);
 }
 
 /* Pixel block wipe columns scale from the band edge (transform-only). */
@@ -309,7 +321,7 @@ body {
    (opacity only); bars grow from their base (transform only). */
 .arch-node,
 .arch-pkts {
-  transition: opacity 0.4s ease;
+  transition: opacity 0.4s var(--ease-ios);
 }
 .arch-bar {
   transform-box: fill-box;
@@ -330,7 +342,7 @@ body {
   animation: panel-in 400ms var(--ease-out-expo) both;
 }
 .panel-exit {
-  animation: panel-out 400ms ease-in both;
+  animation: panel-out 400ms var(--ease-ios-in) both;
 }
 @keyframes panel-in {
   from {
@@ -411,7 +423,7 @@ body {
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  transition: opacity 0.26s ease-out;
+  transition: opacity 0.26s var(--ease-ios);
 }
 .glass-surface__filter {
   width: 100%;
@@ -550,12 +562,9 @@ body {
   }
 }
 .glass-surface:focus-visible {
-  outline: 2px solid #007aff;
+  outline: 2px solid var(--color-coal);
   outline-offset: 2px;
 }
-
-/* Island nav link underline is defined on .nav-link; the -light variant
-   keeps the same currentColor rule on the glass island. */
 
 /* Glass nav links: soft hover/active capsule behind the label. Padding
    lives here so the pill wraps the text; the row gap absorbs it. */
@@ -563,7 +572,7 @@ body {
   border-radius: 999px;
   padding: 0.3rem 0.8rem;
   margin: -0.3rem -0.35rem;
-  transition: background-color 200ms ease, color 200ms ease;
+  transition: background-color 200ms var(--ease-ios), color 200ms var(--ease-ios);
 }
 .nav-link-glass:hover {
   background: rgba(23, 25, 20, 0.06);
@@ -572,7 +581,7 @@ body {
   background: rgba(23, 25, 20, 0.08);
 }
 .nav-link-glass:focus-visible {
-  outline: 2px solid rgba(23, 25, 20, 0.45);
+  outline: 2px solid var(--color-coal);
   outline-offset: 1px;
   background: rgba(23, 25, 20, 0.06);
 }
@@ -682,14 +691,14 @@ body {
   padding: 1px;
   background: linear-gradient(
     135deg,
-    color-mix(in srgb, var(--color-brand) 55%, transparent),
-    color-mix(in srgb, var(--color-teal) 45%, transparent)
+    color-mix(in srgb, var(--color-mint) 75%, transparent),
+    color-mix(in srgb, var(--color-periwinkle) 65%, transparent)
   );
   -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
   -webkit-mask-composite: xor;
   mask-composite: exclude;
   opacity: 0;
-  transition: opacity 220ms ease;
+  transition: opacity 220ms var(--ease-ios);
   pointer-events: none;
 }
 .spotlight::after {
@@ -700,11 +709,11 @@ body {
   pointer-events: none;
   background: radial-gradient(
     220px circle at var(--mx, 50%) var(--my, 50%),
-    color-mix(in srgb, var(--spot, var(--color-brand)) 20%, transparent),
+    color-mix(in srgb, var(--spot, var(--color-mint)) 20%, transparent),
     transparent 70%
   );
   opacity: 0;
-  transition: opacity 220ms ease;
+  transition: opacity 220ms var(--ease-ios);
 }
 .spotlight:hover::before,
 .spotlight:focus-within::before {
@@ -734,7 +743,7 @@ body {
    back to full color (artwork itself untouched). Logo never moves. */
 .provider-mark {
   filter: grayscale(1);
-  transition: filter 250ms ease;
+  transition: filter 250ms var(--ease-ios);
 }
 .group:hover .provider-mark,
 .group:focus-within .provider-mark {
@@ -745,16 +754,6 @@ body {
    provider cells in place.) */
 .spotlight.provider-card:hover {
   transform: none;
-}
-
-/* Guide cards: illustration zoom on card hover (parallax lives on the
-   wrapper div, so the two transforms never fight). */
-.guide-zoom {
-  transition: transform 300ms var(--ease-out-expo);
-}
-.guide-card:hover .guide-zoom,
-.guide-card:focus-within .guide-zoom {
-  transform: scale(1.04);
 }
 
 /* Read-more underline: draws in left → right on card or link hover. */
@@ -772,81 +771,12 @@ body {
   background-size: 100% 1.5px;
 }
 
-/* Guide SVG scenes: ~6s slow loops, transforms/opacity only. Animations run
-   only while the scene is in view (data-playing from an IO latch); base
-   markup is the composed static state for reduced-motion / no-JS. */
-.guide-scene .scene-dot,
-.guide-scene .scene-packet,
-.guide-scene .scene-drop,
-.guide-scene .scene-row,
-.guide-scene .scene-pulse {
-  animation-play-state: paused;
-}
-.guide-scene[data-playing="true"] .scene-dot,
-.guide-scene[data-playing="true"] .scene-packet,
-.guide-scene[data-playing="true"] .scene-drop,
-.guide-scene[data-playing="true"] .scene-row,
-.guide-scene[data-playing="true"] .scene-pulse {
-  animation-play-state: running;
-}
-.guide-scene .scene-dot {
-  animation: scene-drift 6s ease-in-out infinite;
-}
-@keyframes scene-drift {
-  0% { transform: translateX(0); opacity: 0; }
-  12% { opacity: 1; }
-  80% { transform: translateX(84px); opacity: 1; }
-  94%, 100% { transform: translateX(96px); opacity: 0; }
-}
-.guide-scene .scene-packet {
-  animation: scene-run 6s linear infinite;
-}
-@keyframes scene-run {
-  0% { transform: translateX(0); opacity: 0; }
-  10% { opacity: 1; }
-  72% { transform: translateX(118px); opacity: 1; }
-  88%, 100% { transform: translateX(132px); opacity: 0; }
-}
-.guide-scene .scene-drop {
-  animation: scene-drop 6s ease-in infinite;
-}
-@keyframes scene-drop {
-  0% { transform: translateY(0); opacity: 0; }
-  12% { opacity: 1; }
-  45% { transform: translateY(56px); opacity: 1; }
-  60%, 100% { transform: translateY(64px); opacity: 0; }
-}
-.guide-scene .scene-row {
-  animation: scene-row 6s ease-in-out infinite;
-}
-@keyframes scene-row {
-  0%, 100% { opacity: 0.35; }
-  12% { opacity: 1; }
-  30% { opacity: 0.35; }
-}
-.guide-scene .scene-pulse {
-  animation: scene-breathe 6s ease-in-out infinite;
-}
-@keyframes scene-breathe {
-  0%, 100% { opacity: 0.18; }
-  50% { opacity: 0.55; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .guide-scene .scene-dot,
-  .guide-scene .scene-packet,
-  .guide-scene .scene-drop,
-  .guide-scene .scene-row,
-  .guide-scene .scene-pulse {
-    animation: none;
-  }
-}
-
 /* Closing CTA: faint brand glow drifting behind the heading (0.1 parallax
    via [data-parallax]; the gradient itself is static). */
 .cta-glow {
   background: radial-gradient(
     closest-side,
-    color-mix(in srgb, var(--color-brand) 12%, transparent),
+    color-mix(in srgb, var(--color-mint) 22%, transparent),
     transparent 72%
   );
   pointer-events: none;
@@ -877,8 +807,10 @@ body {
 .foot-logo img {
   transition: transform 500ms var(--ease-out-expo);
 }
-.foot-logo:hover img {
-  transform: rotate(-14deg);
+@media (prefers-reduced-motion: no-preference) {
+  .foot-logo:hover img {
+    transform: rotate(-14deg);
+  }
 }
 
 /* Footer top glow: radial light from top-center in the cream family,
@@ -893,7 +825,7 @@ body {
   );
 }
 
-/* Footer wordmark: plain Jersey 10, static. Flex spreads the line edge
+/* Footer wordmark: self-hosted Jersey 10 (--font-jersey, CSS fallback), static. Flex spreads the line edge
    to edge; clamp() sizes it (deterministic, no measuring), so it can
    never overflow. Parallax dips clip at the box edge instead of
    crossing the divider below. */
@@ -908,7 +840,7 @@ body {
   display: flex;
   justify-content: center;
   column-gap: 0.1em;
-  font-family: "Jersey 10", "Arial Black", sans-serif;
+  font-family: var(--font-jersey, "Jersey 10"), "Arial Black", sans-serif;
   color: var(--color-coal);
   font-size: clamp(88px, 28vw, 480px);
   line-height: 1;
@@ -1003,9 +935,9 @@ body {
   transform: translateZ(0);
   pointer-events: none;
   transition:
-    transform 0.42s cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 0.42s cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+    transform 0.42s var(--ease-ios),
+    opacity 0.42s var(--ease-ios),
+    box-shadow 0.42s var(--ease-ios);
 }
 .drift-wall__inner > img {
   width: 100%;
@@ -1013,7 +945,7 @@ body {
   object-fit: cover;
   display: block;
   filter: grayscale(var(--dw-gray)) saturate(0.92);
-  transition: filter 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: filter 0.42s var(--ease-ios);
   user-select: none;
   -webkit-user-touch-callout: none;
 }
@@ -1024,7 +956,7 @@ body {
   height: 100%;
   display: flex;
   filter: grayscale(var(--dw-gray)) saturate(0.92);
-  transition: filter 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: filter 0.42s var(--ease-ios);
   user-select: none;
 }
 .wall-brand {
@@ -1073,7 +1005,7 @@ body {
   background: var(--dw-overlay);
   opacity: 0.42;
   pointer-events: none;
-  transition: opacity 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity 0.42s var(--ease-ios);
 }
 .drift-wall__tile.is-active .drift-wall__inner,
 .drift-wall__tile:focus-visible .drift-wall__inner {
@@ -1234,5 +1166,425 @@ body {
 @media print {
   body {
     background: #fff;
+  }
+}
+
+/* ===== Hairline foundation (ported @lucasmarkes/hairline geometry) =====
+   Scoped to .hl-scene / .hl-* only. Declarative SVG primitives live in
+   src/components/hairline/. No background fill on the scene itself; palettes
+   set opaque plate + stroke tokens, and the silhouette is the only filled
+   shape. Transparent uses the paper palette. */
+.hl-scene {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+  touch-action: pan-y;
+  --hl-stroke: 1.25;
+  --hl-crease: 0.85;
+  --hl-plate: #f4f6ec;
+  --hl-hi: #171914;
+  --hl-edge: #4f574b;
+  --hl-mid: #8f978a;
+  --hl-lo: #c7cdc0;
+  --hl-coral: #c5604f;
+  --hl-amber: #b7791f;
+  --hl-mint: #167a58;
+  --hl-peri: #4f6fd0;
+}
+.hl-scene.hl-theme-paper {
+  --hl-plate: #f4f6ec;
+  --hl-hi: #171914;
+  --hl-edge: #4f574b;
+  --hl-mid: #8f978a;
+  --hl-lo: #c7cdc0;
+  --hl-coral: #c5604f;
+  --hl-amber: #b7791f;
+  --hl-mint: #167a58;
+  --hl-peri: #4f6fd0;
+}
+.hl-scene.hl-theme-night {
+  --hl-plate: #10130f;
+  --hl-hi: #f5f4ea;
+  --hl-edge: #72ddb1;
+  --hl-mid: #5c6a61;
+  --hl-lo: #343b36;
+  --hl-coral: #e8b1a2;
+  --hl-amber: #f5e6a3;
+  --hl-mint: #72ddb1;
+  --hl-peri: #a9bdf4;
+}
+.hl-scene.hl-theme-butter {
+  --hl-plate: #f5e6a3;
+  --hl-hi: #171914;
+  --hl-edge: #4a4a34;
+  --hl-mid: #8c8456;
+  --hl-lo: #d8c77f;
+  --hl-coral: #b85c4a;
+  --hl-amber: #9a6416;
+  --hl-mint: #1a7a58;
+  --hl-peri: #405eb8;
+}
+.hl-scene.hl-theme-warm {
+  --hl-plate: #e8b1a2;
+  --hl-hi: #171914;
+  --hl-edge: #55403a;
+  --hl-mid: #9c7468;
+  --hl-lo: #d99a88;
+  --hl-coral: #8f3d32;
+  --hl-amber: #93601a;
+  --hl-mint: #1b765c;
+  --hl-peri: #465fb5;
+}
+.hl-scene.hl-theme-neutral {
+  --hl-plate: #c9c9c2;
+  --hl-hi: #171914;
+  --hl-edge: #4d4d46;
+  --hl-mid: #8d8d85;
+  --hl-lo: #b1b1a8;
+  --hl-coral: #b85c4a;
+  --hl-amber: #8e5c16;
+  --hl-mint: #1d745d;
+  --hl-peri: #4058aa;
+}
+.hl-scene.hl-theme-transparent {
+  /* Paper palette on an unpainted scene background. */
+  --hl-plate: #f4f6ec;
+  --hl-hi: #171914;
+  --hl-edge: #4f574b;
+  --hl-mid: #8f978a;
+  --hl-lo: #c7cdc0;
+  --hl-coral: #c5604f;
+  --hl-amber: #b7791f;
+  --hl-mint: #167a58;
+  --hl-peri: #4f6fd0;
+}
+.hl-scene path,
+.hl-scene ellipse,
+.hl-scene line,
+.hl-scene polyline,
+.hl-scene polygon,
+.hl-scene circle {
+  fill: none;
+  stroke: var(--hl-mid);
+  stroke-width: var(--hl-stroke);
+  vector-effect: non-scaling-stroke;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  transition:
+    stroke 240ms var(--ease-out-expo),
+    fill 240ms var(--ease-out-expo);
+}
+.hl-scene .nf {
+  fill: none;
+}
+.hl-scene .sil {
+  stroke: var(--hl-edge);
+}
+.hl-scene .hi {
+  stroke: var(--hl-hi);
+}
+.hl-scene .lo {
+  stroke: var(--hl-lo);
+}
+.hl-scene .mid {
+  stroke: var(--hl-mid);
+}
+.hl-scene .dash {
+  stroke-dasharray: 1 3;
+}
+.hl-scene .coral,
+.hl-scene .hl-coral {
+  stroke: var(--hl-coral);
+}
+.hl-scene .amber,
+.hl-scene .hl-amber {
+  stroke: var(--hl-amber);
+}
+.hl-scene .mint,
+.hl-scene .hl-mint {
+  stroke: var(--hl-mint);
+}
+.hl-scene .peri,
+.hl-scene .hl-peri {
+  stroke: var(--hl-peri);
+}
+.hl-scene .fo {
+  fill: var(--hl-plate);
+  stroke: none;
+}
+.hl-scene .fo.hl-coral,
+.hl-scene .fo.coral {
+  fill: var(--hl-coral);
+}
+.hl-scene .fo.hl-amber,
+.hl-scene .fo.amber {
+  fill: var(--hl-amber);
+}
+.hl-scene .fo.hl-mint,
+.hl-scene .fo.mint {
+  fill: var(--hl-mint);
+}
+.hl-scene .fo.hl-peri,
+.hl-scene .fo.peri {
+  fill: var(--hl-peri);
+}
+.hl-scene .dot {
+  fill: var(--hl-hi);
+  stroke: none;
+  transition: fill 240ms var(--ease-out-expo);
+}
+.hl-scene .dot.m {
+  fill: var(--hl-edge);
+}
+.hl-scene .dot.off {
+  fill: var(--hl-lo);
+}
+.hl-scene .dot.hl-coral {
+  fill: var(--hl-coral);
+}
+.hl-scene .dot.hl-amber {
+  fill: var(--hl-amber);
+}
+.hl-scene .dot.hl-mint {
+  fill: var(--hl-mint);
+}
+.hl-scene .dot.hl-peri {
+  fill: var(--hl-peri);
+}
+.hl-scene .hl-solid .sil {
+  fill: var(--hl-plate);
+  stroke: var(--hl-edge);
+}
+.hl-scene .hl-solid .sil.hi {
+  stroke: var(--hl-hi);
+}
+.hl-scene .hl-solid .nf {
+  fill: none;
+}
+.hl-scene .hl-solid .lo {
+  stroke-width: var(--hl-crease);
+}
+.hl-scene .hl-solid.hl-dim .sil {
+  stroke: var(--hl-lo);
+}
+.hl-scene .hl-solid.hl-raise {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+}
+.hl-scene .dot {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+}
+
+/* Ambient life at rest (no interaction required). Every animation is
+   stroke/opacity/transform only: no filters, layout, or fill changes, so
+   opaque plates stay opaque and hit targets never move. */
+@keyframes hl-dash-flow {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: var(--hl-dash-shift, -4);
+  }
+}
+@keyframes hl-dot-breathe {
+  0%,
+  100% {
+    opacity: 0.76;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+}
+@keyframes hl-dot-accent {
+  0%,
+  100% {
+    opacity: 0.84;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.22);
+  }
+}
+@keyframes hl-dot-mid {
+  0%,
+  100% {
+    opacity: 0.62;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 0.95;
+    transform: scale(1.06);
+  }
+}
+@keyframes hl-dot-off {
+  0%,
+  100% {
+    opacity: 0.5;
+    transform: scale(0.97);
+  }
+  50% {
+    opacity: 0.85;
+    transform: scale(1.03);
+  }
+}
+@keyframes hl-solid-breathe {
+  0%,
+  100% {
+    stroke-opacity: 0.72;
+  }
+  45% {
+    stroke-opacity: 1;
+  }
+}
+@keyframes hl-crease-breathe {
+  0%,
+  100% {
+    stroke-opacity: 0.45;
+  }
+  50% {
+    stroke-opacity: 0.92;
+  }
+}
+@keyframes hl-bright-breathe {
+  0%,
+  100% {
+    stroke-opacity: 0.9;
+  }
+  50% {
+    stroke-opacity: 1;
+  }
+}
+@keyframes hl-path-breathe {
+  0%,
+  100% {
+    stroke-opacity: 0.62;
+  }
+  50% {
+    stroke-opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .hl-scene .hl-solid.hl-raise {
+    transition: transform 240ms var(--ease-out-expo);
+  }
+  .hl-scene .hl-solid.hl-raise:hover,
+  .hl-scene .hl-solid.hl-raise:focus-visible,
+  .hl-scene .hl-solid.hl-raise.hl-active {
+    transform: translateY(-3px);
+  }
+
+  /* Dashed guides march continuously; one dash period keeps the loop
+     seamless (1+3 for .dash, 3+4 for guide classes). */
+  .hl-scene .dash,
+  .hl-scene .gi-guide,
+  .hl-scene .ww-guide {
+    --hl-dash-shift: -4;
+    animation: hl-dash-flow 8s linear infinite;
+  }
+  .hl-scene .gi-guide,
+  .hl-scene .ww-guide {
+    --hl-dash-shift: -7;
+  }
+  .hl-scene .gi-route {
+    animation-duration: 3.2s;
+  }
+
+  /* Dots breathe; bright and semantic accents are livelier, dim marks calm. */
+  .hl-scene .dot {
+    animation: hl-dot-breathe 5.8s var(--ease-reveal) infinite;
+  }
+  .hl-scene .dot:nth-of-type(3n + 2) {
+    animation-delay: -1.9s;
+  }
+  .hl-scene .dot:nth-of-type(3n + 3) {
+    animation-delay: -3.7s;
+  }
+  .hl-scene .dot.m {
+    animation-name: hl-dot-mid;
+    animation-duration: 6.8s;
+  }
+  .hl-scene .dot.off {
+    animation-name: hl-dot-off;
+    animation-duration: 7.8s;
+  }
+  .hl-scene .dot.hl-coral,
+  .hl-scene .dot.hl-amber,
+  .hl-scene .dot.hl-mint,
+  .hl-scene .dot.hl-peri {
+    animation-name: hl-dot-accent;
+    animation-duration: 4.8s;
+  }
+
+  /* Solids and creases breathe out of phase: a slow light wave across
+     parts. Active strokes stay near full opacity so they remain brightest. */
+  .hl-scene .hl-solid .sil,
+  .hl-scene .hl-solid .lo {
+    animation: hl-solid-breathe 8.4s var(--ease-reveal) infinite;
+  }
+  .hl-scene .hl-solid .lo {
+    animation-name: hl-crease-breathe;
+    animation-duration: 9.6s;
+  }
+  .hl-scene .hl-solid:nth-of-type(4n + 1) .sil,
+  .hl-scene .hl-solid:nth-of-type(4n + 1) .lo {
+    animation-delay: -1.6s;
+  }
+  .hl-scene .hl-solid:nth-of-type(4n + 2) .sil,
+  .hl-scene .hl-solid:nth-of-type(4n + 2) .lo {
+    animation-delay: -3.8s;
+  }
+  .hl-scene .hl-solid:nth-of-type(4n + 3) .sil,
+  .hl-scene .hl-solid:nth-of-type(4n + 3) .lo {
+    animation-delay: -5.7s;
+  }
+  .hl-scene .hl-solid:nth-of-type(4n + 4) .sil,
+  .hl-scene .hl-solid:nth-of-type(4n + 4) .lo {
+    animation-delay: -0.7s;
+  }
+  .hl-scene .hl-solid .sil.hi {
+    animation-name: hl-bright-breathe;
+    animation-duration: 5.4s;
+  }
+
+  /* Remaining rings/seams breathe softly; active ones hold full brightness. */
+  .hl-scene .hl-path:not(.dash):not(.gi-guide):not(.ww-guide):not(.lo) {
+    animation: hl-path-breathe 7.4s var(--ease-reveal) infinite;
+  }
+  .hl-scene .hl-path.hi:not(.dash):not(.gi-guide):not(.ww-guide) {
+    animation-name: hl-bright-breathe;
+    animation-duration: 5.2s;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hl-scene,
+  .hl-scene *,
+  .hl-scene *::before,
+  .hl-scene *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+  .hl-scene .hl-solid,
+  .hl-scene .hl-solid.hl-raise,
+  .hl-scene .hl-solid.hl-raise:hover,
+  .hl-scene .hl-solid.hl-raise:focus-visible,
+  .hl-scene .hl-solid.hl-raise.hl-active,
+  .hl-scene .hl-raise {
+    transform: none !important;
+  }
+  .hl-scene .hl-solid,
+  .hl-scene .hl-path,
+  .hl-scene .dot,
+  .hl-scene path,
+  .hl-scene ellipse,
+  .hl-scene line,
+  .hl-scene polyline,
+  .hl-scene polygon,
+  .hl-scene circle {
+    transition: none !important;
   }
 }

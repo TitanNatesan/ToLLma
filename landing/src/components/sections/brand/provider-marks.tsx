@@ -1,8 +1,8 @@
 // Official provider marks, copied verbatim from the vendors' own brand kits
-// (user-supplied zips of openai.com / anthropic.com / google.com assets).
+// (user-supplied zips of openai.com / anthropic.com assets).
 // Only presentation attributes were adapted for JSX (fill-rule → fillRule …);
 // path data is untouched. OpenAI uses currentColor so it follows surrounding
-// text color; Anthropic and Google keep their official fills.
+// text color; Anthropic keeps its official fill.
 type P = { className?: string };
 
 export function OpenAIMark({ className }: P) {

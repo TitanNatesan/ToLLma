@@ -15,7 +15,7 @@ import { MagneticButton } from "@/components/ui/magnetic-button";
 import { Reveal } from "@/components/ui/reveal";
 import { useDataParallax } from "@/components/ui/parallax";
 import { prefersReducedMotion, usePointerTilt } from "@/lib/animations";
-import { GET_STARTED_URL } from "@/lib/site";
+import { DOCS_URL, GET_STARTED_URL } from "@/lib/site";
 
 // Per-square parallax strengths across the collage — each square drifts at
 // its own speed (and the small chip drifts against scroll) so the cluster
@@ -122,10 +122,23 @@ export function CTA() {
         <div className="relative">
           <div aria-hidden="true" data-parallax="0.1" className="cta-glow absolute -inset-10" />
           <h2 className="relative max-w-md font-serif text-4xl font-medium tracking-tight text-coal md:text-5xl">
-            Move from juggling keys to running the business.
+            Run your own gateway.
           </h2>
           <p className="relative mt-5 max-w-md text-[1.05rem] leading-relaxed text-coal/70">
-            One gateway for all your AI models and agents. Open source, Apache 2.0.
+            One gateway for models and agents — with a workspace for keys, budgets, guardrails,
+            knowledge, tools, and evals. Open source, Apache 2.0: your infra, your keys.
+          </p>
+          <p className="relative mt-4">
+            <a
+              href={DOCS_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex min-h-[44px] items-center py-1 text-[0.95rem] font-semibold text-coal"
+            >
+              <span className="foot-link inline-flex items-center gap-1.5">
+                Read the docs <span aria-hidden="true">→</span>
+              </span>
+            </a>
           </p>
         </div>
         <div className="relative">
@@ -137,11 +150,16 @@ export function CTA() {
               </div>
             </Reveal>
           </div>
-          <MagneticButton strength={6} shine className="absolute bottom-[8%] right-[14%]">
-            <BlackButton href={GET_STARTED_URL} ariaLabel="Get started with ToLLma" className="px-8 py-4">
-              Get Started <span aria-hidden="true">→</span>
-            </BlackButton>
-          </MagneticButton>
+          {/* Keep the CTA in flow below the collage (centered in the column):
+              absolute right/bottom offsets clipped it off the left edge on
+              narrow phones and collided with the black pixel block. */}
+          <div className="mt-4 flex justify-center">
+            <MagneticButton strength={6} shine>
+              <BlackButton href={GET_STARTED_URL} ariaLabel="Get started with ToLLma" className="px-8 py-4">
+                Get Started <span aria-hidden="true">→</span>
+              </BlackButton>
+            </MagneticButton>
+          </div>
         </div>
       </Container>
     </section>

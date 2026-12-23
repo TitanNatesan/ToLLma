@@ -3,6 +3,7 @@ import Hero from "@/components/sections/hero";
 import Marquee from "@/components/sections/marquee";
 import PixelWipe from "@/components/sections/pixel-wipe";
 import WhatWeDo from "@/components/sections/what-we-do";
+import Workspace from "@/components/sections/workspace";
 import Outcomes from "@/components/sections/outcomes";
 import Platform from "@/components/sections/platform";
 import Solutions from "@/components/sections/solutions";
@@ -20,13 +21,14 @@ export default function Page() {
         Skip to content
       </a>
       <Nav />
-      <main id="top">
+      <main id="top" tabIndex={-1}>
         <Hero />
         {/* R8 dividers (inverted): PREV-section field + NEXT-section teeth,
             rise-on-enter only — no parallax, no hairlines. */}
         <PixelWipe tone="light" />
         <Marquee />
         <WhatWeDo />
+        <Workspace />
         <Outcomes />
         <PixelWipe tone="dark" field="bg-sage" block="bg-night" />
         <Platform />

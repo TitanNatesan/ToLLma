@@ -1,4 +1,4 @@
-// Consistent icon system — inline SVG, 1.6 stroke, currentColor.
+// Consistent icon system — inline SVG, 1.7 stroke, currentColor.
 // No emoji, no external icon deps beyond what's installed. Each icon is a
 // small functional component so sections share one visual language.
 

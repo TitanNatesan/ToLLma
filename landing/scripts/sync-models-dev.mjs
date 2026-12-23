@@ -1,6 +1,6 @@
 // Syncs the provider roster + logos from models.dev.
 // API catalog:  https://models.dev/api.json  (keyed by provider id)
-// Logo per provider: https://raw.githubusercontent.com/sst/models.dev/main/providers/<id>/logo.svg
+// Logo per provider: https://raw.githubusercontent.com/sst/models.dev/dev/providers/<id>/logo.svg
 //
 // Writes:
 //   src/data/models-dev.json      — [{ mdId, tollmaId, name, models, api, logo }]
@@ -19,7 +19,9 @@ const API_URL = process.env.MODELS_DEV_URL || "https://models.dev/api.json";
 const LOGO_URL = (id) =>
   `https://raw.githubusercontent.com/sst/models.dev/dev/providers/${id}/logo.svg`;
 // models.dev provider id -> our gateway adapter id (site.ts PROVIDERS).
-// Mapped adapters show our API-surface label in the wall ("as like now").
+// Mapped providers render with the adapter's name/API surface in the
+// wall; unmapped providers get tollmaId null and fall back to the
+// models.dev name and endpoint.
 const MAP = {
   openai: "openai",
   anthropic: "anthropic",

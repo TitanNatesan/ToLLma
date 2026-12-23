@@ -17,6 +17,10 @@ export const PARALLAX_BANDS = {
   fg: 1.0,
 } as const;
 
+/** Global drift gain: every band moves further at the same scroll distance.
+ *  One knob so the whole page's parallax strength stays consistent. */
+const PARALLAX_GAIN = 1.7;
+
 function attachParallax(el: HTMLElement, speed: number): () => void {
   if (prefersReducedMotion()) return () => {};
   let raf = 0;
@@ -29,7 +33,7 @@ function attachParallax(el: HTMLElement, speed: number): () => void {
     const rect = el.getBoundingClientRect();
     const vh = window.innerHeight || 1;
     const progress = (vh - rect.top) / (vh + rect.height) - 0.5;
-    el.style.transform = `translate3d(0, ${(progress * speed * 100).toFixed(2)}px, 0)`;
+    el.style.transform = `translate3d(0, ${(progress * speed * PARALLAX_GAIN * 100).toFixed(2)}px, 0)`;
   };
   const schedule = () => {
     if (!raf) raf = requestAnimationFrame(update);

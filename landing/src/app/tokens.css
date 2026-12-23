@@ -61,10 +61,17 @@
   --radius-lg: 1.25rem;
   --radius-xl: 1.75rem;
 
-  /* Motion tokens (JS primitives read the same values) */
-  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-reveal: cubic-bezier(0.2, 0.7, 0.2, 1);
-  --ease-out-back: cubic-bezier(0.34, 1.56, 0.64, 1);
+  /* Motion tokens (JS primitives read the same values).
+     Every curve is an iOS-style cubic-bezier: a smooth decelerating
+     settle for entrances/reveals, a symmetric in-out for state swaps,
+     and an accelerating exit. Continuous loops (marquee, packet travel,
+     dash flow) stay linear by design. */
+  --ease-ios: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-ios-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-ios-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-out-expo: var(--ease-ios);
+  --ease-reveal: var(--ease-ios);
+  --ease-out-back: cubic-bezier(0.34, 1.2, 0.64, 1);
   --dur-fast: 180ms;
   --dur-base: 320ms;
   --dur-slow: 700ms;
@@ -140,7 +147,9 @@
   --color-blush: #e8b1a2;
   --color-butter: #f5e6a3;
   --color-sage: #dde8d0;
-  --font-serif: "Newsreader", Georgia, "Times New Roman", serif;
+  --color-coral: #d96a5b;
+  --color-amber: #d9a441;
+  --font-serif: var(--font-newsreader, "Newsreader"), Georgia, "Times New Roman", serif;
 
   /* Preview glass system (dashboard-stack windows): translucent ivory
      hierarchy — window 5px blur, panels 3px, cards 2px. Content inherits

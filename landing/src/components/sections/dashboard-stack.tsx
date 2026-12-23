@@ -6,9 +6,10 @@
 // the previous hand-rolled scrub region but driven by native scroll.
 // All three windows share one fixed size (w × h per breakpoint) with
 // content condensed to fit — no scrollable content inside. The sidebar
-// in each window highlights that window's page; an IntersectionObserver
-// mirrors the topmost card into data-active-page + the aria-live line
-// (refs only, zero re-renders on scroll). Reduced-motion / no-JS: all
+// in each window highlights that window's page; a rAF-throttled
+// scroll/resize listener mirrors the topmost card into
+// data-active-page + the aria-live line (refs only, zero re-renders
+// on scroll). Reduced-motion / no-JS: all
 // three windows render as a plain static list (complete final state,
 // no transforms). Native page scroll is preserved (smoothScroll off —
 // the upstream default would hijack the wheel and fight GSAP pins).
@@ -20,15 +21,8 @@ import {
   KPIS,
   PAGES,
   PROVIDER_ROWS,
-  REQUEST_LOGS,
-  dailyCost,
-  guardrailRows,
-  keyUsage,
-  providerStats,
-  recentBlocked,
-  spendByProvider,
-  tokensByModel,
-  topProviders,
+  REQUEST_LOGS,  keyUsage,
+  providerStats,  spendByProvider,  topProviders,
   throughputByHour,
   type LogStatus,
   type PageId,
@@ -40,7 +34,7 @@ const STATUS_STYLE: Record<LogStatus, string> = {
   Allowed: "bg-mint/60 text-coal",
   Warned: "bg-butter/70 text-coal",
   Blocked: "bg-warm text-coal",
-  Pending: "bg-coal/10 text-coal/60",
+  Pending: "bg-coal/10 text-coal/70",
   Throttled: "bg-peri/60 text-coal",
   "401": "bg-warm text-coal",
   "403": "bg-warm text-coal",
@@ -74,7 +68,7 @@ function Sidebar({ page }: { page: PageId }) {
       {SIDEBAR.map((s) => (
         <li
           key={s}
-          className={`border-l-2 px-5 py-2 text-sm ${s === page ? "border-mint bg-white/50 font-semibold text-coal" : "border-transparent text-coal/55"}`}
+          className={`border-l-2 px-5 py-2 text-sm ${s === page ? "border-mint bg-white/50 font-semibold text-coal" : "border-transparent text-coal/70"}`}
           aria-current={s === page ? "page" : undefined}
         >
           {s}
@@ -85,7 +79,10 @@ function Sidebar({ page }: { page: PageId }) {
 }
 
 /* One macOS-chrome window. data-allow-overlap marks the intentional
-   stacking so overlap detectors skip these windows. */
+   stacking so overlap detectors skip these windows. Chrome carries a page
+   tab rail, a stack-progress hairline and a status footer driven by the
+   --scroll-stack-progress / data-stack-active values the ScrollStack
+   engine writes. */
 function Window({
   page,
   heading,
@@ -95,13 +92,15 @@ function Window({
   heading: string;
   children: React.ReactNode;
 }) {
+  const pageIndex = PAGES.indexOf(page);
   return (
     <div
       data-page={page}
       data-allow-overlap=""
+      data-stack-window=""
       className="dash-window dash-glass-window relative flex h-[740px] w-[min(70rem,92vw)] flex-col overflow-hidden md:h-[600px] shadow-[0_80px_140px_-40px_rgba(23,25,20,0.5),0_36px_70px_-28px_rgba(23,25,20,0.28),0_2px_8px_rgba(23,25,20,0.12)]"
     >
-      <div className="dash-glass-title relative flex shrink-0 items-center border-b border-cream-line/60 px-5 py-3">
+      <div className="dash-glass-title relative flex shrink-0 items-center border-b border-cream-line/60 px-5 py-2.5">
         <div className="flex items-center gap-2" aria-hidden="true">
           <span className="size-3 rounded-full" style={{ backgroundColor: "#FF5F57" }} />
           <span className="size-3 rounded-full" style={{ backgroundColor: "#FEBC2E" }} />
@@ -110,16 +109,35 @@ function Window({
         <p className="pointer-events-none absolute inset-0 flex items-center justify-center text-[0.83rem] font-medium text-coal/70">
           ToLLma &mdash; {page}
         </p>
+        <span aria-hidden="true" className="ml-auto flex items-center gap-1">
+          {PAGES.map((p, i) => (
+            <span key={p} className={`dash-tab ${i === pageIndex ? "dash-tab--on" : ""}`} />
+          ))}
+        </span>
       </div>
-      <div className="flex shrink-0 items-center justify-between gap-4 border-b border-cream-line px-6 py-4">
+      <div className="flex shrink-0 items-center justify-between gap-4 border-b border-cream-line px-6 py-2.5">
         <p className="font-serif text-lg text-coal">{heading}</p>
-        <p className="rounded-full border border-white/70 bg-white/60 px-2.5 py-0.5 text-xs font-medium text-coal/55">
+        <p className="rounded-full border border-white/70 bg-white/60 px-2.5 py-0.5 text-xs font-medium text-coal/70">
           Sample data for illustration
         </p>
       </div>
+      <span aria-hidden="true" className="dash-progress">
+        <span />
+      </span>
       <div className="grid min-h-0 flex-1 md:grid-cols-[180px_minmax(0,1fr)]">
         <Sidebar page={page} />
         <div className="min-w-0 min-h-0 overflow-hidden">{children}</div>
+      </div>
+      <div className="flex shrink-0 items-center justify-between gap-3 border-t border-cream-line/70 px-5 py-1.5 font-mono text-[10px] leading-none text-coal/60">
+        <span>{page}</span>
+        <span aria-hidden="true" className="flex items-center gap-1">
+          {PAGES.map((p, i) => (
+            <span key={p} className={`dash-tick ${i === pageIndex ? "dash-tick--on" : ""}`} />
+          ))}
+        </span>
+        <span>
+          {KPIS.requestsToday} req · {money(KPIS.spendToday)}
+        </span>
       </div>
     </div>
   );
@@ -129,6 +147,29 @@ function money(n: number) {
   return `$${n.toFixed(2)}`;
 }
 
+/** Thin proportional meter shared by lists, tables and key budgets. */
+function Meter({
+  value,
+  accent = "bg-mint",
+  className = "",
+}: {
+  value: number;
+  accent?: string;
+  className?: string;
+}) {
+  return (
+    <span
+      aria-hidden="true"
+      className={`flex h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-coal/10 ${className}`}
+    >
+      <span
+        className={`block h-full rounded-full ${accent}`}
+        style={{ width: `${Math.max(2, Math.min(100, Math.round(value)))}%` }}
+      />
+    </span>
+  );
+}
+
 /* ---------------- window bodies (all derived from dashboard.ts) ---------------- */
 
 function OverviewBody() {
@@ -136,285 +177,277 @@ function OverviewBody() {
   const max = Math.max(1, ...hours);
   const top = topProviders().slice(0, 4);
   const topMax = Math.max(1, ...top.map((t) => t.req24h));
-  const blocked = recentBlocked(3);
-  const kpis = [
-    { label: "Requests today", value: String(KPIS.requestsToday) },
-    { label: "Allowed rate", value: `${(KPIS.allowedRate * 100).toFixed(1)}%` },
-    { label: "Blocked", value: String(KPIS.blockedCount) },
-    { label: "Spend today", value: money(KPIS.spendToday) },
-  ];
+  const throttled = REQUEST_LOGS.filter((l) => l.status === "Throttled").length;
+  const p50s = PROVIDER_ROWS.map((p) => providerStats(p.id).p50Ms);
+  const maxP50 = Math.max(1, ...p50s);
+  const medianP50 = [...p50s].sort((a, b) => a - b)[Math.floor(p50s.length / 2)];
+  const feed = [...REQUEST_LOGS]
+    .sort((a, b) => (a.time < b.time ? 1 : -1))
+    .slice(0, 4);
   return (
-    <div className="px-5 py-4">
-      <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
-        {kpis.map((k) => (
-          <div key={k.label} className="dash-glass-card px-3.5 py-2.5">
-            <p className="font-mono text-xl font-semibold text-coal">{k.value}</p>
-            <p className="mt-0.5 text-xs font-medium text-coal/55">{k.label}</p>
-          </div>
-        ))}
-      </div>
-      <p className="mt-4 text-sm font-semibold text-coal">Throughput · requests per hour</p>
-      <div className="mt-1.5 flex h-16 items-end gap-[3px]" role="img" aria-label={`Hourly requests, peak ${max}`}>
-        {hours.map((h, i) => (
+    <div className="px-4 py-3 md:px-5">
+      <div className="grid gap-2 min-[560px]:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)]">
+        <div className="dash-glass-card flex items-center gap-3 px-3 py-2.5">
           <span
-            key={i}
-            className="min-w-0 flex-1 rounded-sm bg-mint"
-            style={{ height: `${Math.max(4, Math.round((h / max) * 100))}%`, opacity: h === 0 ? 0.25 : 1 }}
-          />
-        ))}
-      </div>
-      <div className="mt-4 grid gap-4 lg:grid-cols-2">
-        <div>
-          <p className="text-sm font-semibold text-coal">Top providers by volume</p>
-          <ul className="mt-1.5 space-y-1.5">
-            {top.map((t) => (
-              <li key={t.id} className="flex items-center gap-2 text-sm">
-                <span className="w-28 shrink-0 truncate font-medium text-coal">{t.name}</span>
-                <span className="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-coal/10">
-                  <span className="block h-full rounded-full bg-peri" style={{ width: `${Math.round((t.req24h / topMax) * 100)}%` }} />
-                </span>
-                <span className="w-8 shrink-0 text-right font-mono text-xs text-coal/55">{t.req24h}</span>
-              </li>
+            className="dash-rate-ring"
+            style={{ "--rate": KPIS.allowedRate * 100 } as React.CSSProperties}
+            aria-hidden="true"
+          >
+            <span>{(KPIS.allowedRate * 100).toFixed(1)}%</span>
+          </span>
+          <div className="min-w-0">
+            <p className="dash-sub">Allowed rate</p>
+            <p className="mt-0.5 text-[11px] leading-tight text-coal/70">
+              {KPIS.allowed} of {KPIS.requestsToday} requests
+            </p>
+            <p className="dash-note mt-1">
+              Blocked {KPIS.blockedCount} · Throttled {throttled}
+            </p>
+          </div>
+        </div>
+        <div className="dash-glass-card px-3 py-2.5">
+          <p className="dash-sub">Spend today</p>
+          <p className="mt-1 font-mono text-xl font-semibold leading-none text-coal">
+            {money(KPIS.spendToday)}
+          </p>
+          <Meter value={72} className="mt-2 h-1" />
+          <p className="dash-note mt-1.5">reserved before provider call</p>
+        </div>
+        <div className="dash-glass-card px-3 py-2.5">
+          <p className="dash-sub">Median p50</p>
+          <p className="mt-1 font-mono text-xl font-semibold leading-none text-coal">
+            {medianP50} ms
+          </p>
+          <div className="mt-2 flex h-4 items-end gap-1" aria-hidden="true">
+            {p50s.map((v, i) => (
+              <span
+                key={i}
+                className="min-w-0 flex-1 rounded-sm bg-peri/70"
+                style={{ height: `${Math.max(12, Math.round((v / maxP50) * 100))}%` }}
+              />
             ))}
+          </div>
+          <p className="dash-note mt-1.5">{PROVIDER_ROWS.length} provider types</p>
+        </div>
+      </div>
+
+      <div className="mt-3 flex items-baseline justify-between gap-2">
+        <p className="dash-sub">Throughput · requests per hour</p>
+        <span className="dash-note">peak {max}/h</span>
+      </div>
+      <div className="dash-chart mt-1.5">
+        <div aria-hidden="true" className="dash-gridlines">
+          {[0, 1, 2].map((i) => (
+            <span key={i} />
+          ))}
+        </div>
+        <div
+          className="relative flex h-14 items-end gap-[3px]"
+          role="img"
+          aria-label={`Hourly requests, peak ${max}`}
+        >
+          {hours.map((h, i) => (
+            <span
+              key={i}
+              className="min-w-0 flex-1 rounded-sm bg-mint"
+              style={{ height: `${Math.max(4, Math.round((h / max) * 100))}%`, opacity: h === 0 ? 0.25 : 1 }}
+            />
+          ))}
+        </div>
+        <div aria-hidden="true" className="mt-1 flex justify-between font-mono text-[9px] leading-none text-coal/50">
+          <span>00</span>
+          <span>06</span>
+          <span>12</span>
+          <span>18</span>
+          <span>23</span>
+        </div>
+      </div>
+
+      <div className="mt-3 grid gap-x-4 gap-y-3 min-[520px]:grid-cols-2">
+        <div>
+          <p className="dash-sub">Provider load</p>
+          <ul className="mt-1.5 space-y-1.5">
+            {top.map((t) => {
+              const s = providerStats(t.id);
+              return (
+                <li key={t.id} className="flex items-center gap-2 text-xs">
+                  <span className="w-24 shrink-0 truncate font-medium text-coal">{t.name}</span>
+                  <Meter value={(t.req24h / topMax) * 100} accent="bg-mint" />
+                  <span className="w-16 shrink-0 text-right font-mono text-[10px] text-coal/70">
+                    {t.req24h} · {s.p50Ms}ms
+                  </span>
+                </li>
+              );
+            })}
           </ul>
         </div>
         <div>
-          <p className="text-sm font-semibold text-coal">Recent blocked events</p>
+          <p className="dash-sub">Latest activity</p>
           <ul className="mt-1.5 space-y-1.5">
-            {blocked.map((l) => (
-              <li key={l.id} className="dash-glass-card flex items-center justify-between gap-2 px-3 py-1 text-xs">
-                <span className="font-mono text-coal/55">{l.time}</span>
+            {feed.map((l) => (
+              <li key={l.id} className="dash-glass-card flex items-center gap-2 px-2.5 py-1 text-xs">
+                <span className="font-mono text-[10px] text-coal/60">{l.time}</span>
                 <span className="min-w-0 flex-1 truncate font-medium text-coal">{l.model}</span>
-                <span className="hidden shrink-0 text-coal/55 sm:inline">{l.category?.replace(/_/g, " ")}</span>
-                <StatusPill status={l.status} />
+                <StatusPill status={l.status} retryAfterS={l.retryAfterS} />
               </li>
             ))}
           </ul>
         </div>
       </div>
-      <p className="mt-3 border-t border-cream-line/70 pt-2 font-mono text-xs text-coal/45">
+
+      <p className="mt-2.5 flex items-center gap-2 border-t border-cream-line/70 pt-1.5 font-mono text-[10px] text-coal/60">
+        <span className="size-1.5 rounded-full bg-mint" aria-hidden="true" />
         {KPIS.requestsToday} requests today · {(KPIS.allowedRate * 100).toFixed(1)}% allowed · {money(KPIS.spendToday)} spend
       </p>
     </div>
   );
 }
 
-function ProvidersBody() {
+/** Compact labelled figure used in the window summary strips. */
+function MiniFact({ value, label }: { value: string; label: string }) {
   return (
-    <div className="dash-glass-panel mx-3 mb-3 mt-1 overflow-x-auto px-2 py-1.5">
-      <table className="w-full border-collapse text-left text-sm md:min-w-[600px]">
-        <thead>
-          <tr className="text-xs font-semibold uppercase tracking-wider text-coal/50">
-            {[
-              { l: "Provider", c: "" },
-              { l: "API surface", c: "hidden md:table-cell" },
-              { l: "Status", c: "" },
-              { l: "p50 latency", c: "" },
-              { l: "Req 24h", c: "hidden sm:table-cell" },
-              { l: "Error rate", c: "hidden sm:table-cell" },
-            ].map((h) => (
-              <th key={h.l} scope="col" className={`px-2 py-2 font-semibold md:px-3 ${h.c}`}>{h.l}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {PROVIDER_ROWS.map((p) => {
-            const s = providerStats(p.id);
-            return (
-              <tr key={p.id} className="dash-row border-t border-cream-line/70">
-                <td className="px-2 py-1.5 font-medium text-coal md:px-3">{p.name}</td>
-                <td className="hidden px-2 py-1.5 font-mono text-[0.8rem] text-coal/70 md:table-cell md:px-3">{p.api}<span className="block text-[0.7rem] text-coal/45">{p.note}</span></td>
-                <td className="px-2 py-1.5 md:px-3">
-                  <span className={`dash-badge inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold ${s.status === "Operational" ? "bg-mint/60 text-coal" : "bg-butter text-coal"}`}>
-                    <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
-                    {s.status}
-                  </span>
-                </td>
-                <td className="px-2 py-1.5 font-mono text-[0.8rem] text-coal md:px-3">{s.p50Ms} ms</td>
-                <td className="hidden px-2 py-1.5 font-mono text-[0.8rem] text-coal sm:table-cell md:px-3">{s.req24h}</td>
-                <td className="hidden px-2 py-1.5 font-mono text-[0.8rem] text-coal sm:table-cell md:px-3">{(s.errorRate * 100).toFixed(1)}%</td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-      <p className="px-4 pb-3 pt-1 font-mono text-xs text-coal/45">6 adapters · one OpenAI-compatible endpoint</p>
+    <div className="dash-glass-card min-w-0 px-2.5 py-1.5">
+      <p className="truncate font-mono text-sm font-semibold leading-none text-coal">{value}</p>
+      <p className="mt-1 truncate text-[10px] font-medium uppercase tracking-[0.06em] text-coal/60">{label}</p>
+    </div>
+  );
+}
+
+function ProvidersBody() {
+  const totalReq = PROVIDER_ROWS.reduce((n, p) => n + providerStats(p.id).req24h, 0);
+  const avgP50 = Math.round(
+    PROVIDER_ROWS.reduce((n, p) => n + providerStats(p.id).p50Ms, 0) / PROVIDER_ROWS.length,
+  );
+  const degraded = PROVIDER_ROWS.filter((p) => providerStats(p.id).status !== "Operational").length;
+  return (
+    <div className="mx-3 mb-2 mt-1 flex min-h-0 flex-col">
+      <div className="grid grid-cols-3 gap-1.5 px-1">
+        <MiniFact value={String(PROVIDER_ROWS.length)} label="provider types" />
+        <MiniFact value={String(totalReq)} label="requests 24h" />
+        <MiniFact value={`${avgP50} ms`} label="median p50" />
+      </div>
+      <div
+        role="region"
+        aria-label="Providers table"
+        tabIndex={0}
+        className="dash-glass-panel mt-2 min-h-0 flex-1 overflow-auto px-2 py-1.5"
+      >
+        <table className="w-full border-collapse text-left text-xs md:min-w-[600px]">
+          <thead>
+            <tr className="text-[10px] font-semibold uppercase tracking-wider text-coal/70">
+              {[
+                { l: "Provider", c: "" },
+                { l: "API surface", c: "hidden md:table-cell" },
+                { l: "Status", c: "" },
+                { l: "p50 latency", c: "" },
+                { l: "Req 24h", c: "hidden sm:table-cell" },
+                { l: "Denial rate", c: "hidden sm:table-cell" },
+              ].map((h) => (
+                <th key={h.l} scope="col" className={`px-2 py-1.5 font-semibold md:px-3 ${h.c}`}>
+                  {h.l}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {PROVIDER_ROWS.map((p) => {
+              const s = providerStats(p.id);
+              const share = totalReq === 0 ? 0 : (s.req24h / totalReq) * 100;
+              return (
+                <tr key={p.id} className="dash-row border-t border-cream-line/70">
+                  <td className="px-2 py-2 md:px-3">
+                    <span className="block font-medium text-coal">{p.name}</span>
+                    <span className="block text-[10px] text-coal/60">{p.note}</span>
+                  </td>
+                  <td className="hidden px-2 py-2 font-mono text-[0.75rem] text-coal/70 md:table-cell md:px-3">
+                    {p.api}
+                  </td>
+                  <td className="px-2 py-2 md:px-3">
+                    <span
+                      className={`dash-badge inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                        s.status === "Operational" ? "bg-mint/60 text-coal" : "bg-butter text-coal"
+                      }`}
+                    >
+                      <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
+                      {s.status}
+                    </span>
+                  </td>
+                  <td className="px-2 py-2 md:px-3">
+                    <span className="flex items-center gap-2">
+                      <span className="w-12 shrink-0 font-mono text-[10px] text-coal">{s.p50Ms} ms</span>
+                      <Meter value={(s.p50Ms / 1300) * 100} accent="bg-peri" className="hidden w-16 min-[420px]:block" />
+                    </span>
+                  </td>
+                  <td className="hidden px-2 py-2 sm:table-cell md:px-3">
+                    <span className="flex items-center gap-2">
+                      <span className="w-5 shrink-0 text-right font-mono text-[10px] text-coal">{s.req24h}</span>
+                      <Meter value={share} accent="bg-mint" className="w-12" />
+                    </span>
+                  </td>
+                  <td className="hidden px-2 py-2 font-mono text-[10px] text-coal sm:table-cell md:px-3">
+                    {(s.errorRate * 100).toFixed(1)}%
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p className="flex items-center justify-between gap-2 px-1 pt-1.5 font-mono text-[10px] text-coal/60">
+        <span>{PROVIDER_ROWS.length} provider types · unified gateway</span>
+        <span>{degraded === 0 ? "all operational" : `${degraded} degraded`}</span>
+      </p>
     </div>
   );
 }
 
 function KeysBody() {
+  const totalLimit = API_KEYS.reduce((n, k) => n + keyUsage(k.id).limit, 0);
+  const totalUsed = API_KEYS.reduce((n, k) => n + keyUsage(k.id).used, 0);
+  const active = API_KEYS.filter((k) => k.status === "active").length;
   return (
-    <div className="dash-glass-panel mx-3 mb-3 mt-1 overflow-x-auto px-2 py-1.5">
-      <table className="w-full min-w-[540px] border-collapse text-left text-sm">
-        <thead>
-          <tr className="text-xs font-semibold uppercase tracking-wider text-coal/50">
-            {["Key", "Scope", "Budget", "Last used", "Status"].map((h) => (
-              <th key={h} scope="col" className="px-4 py-2 font-semibold">{h}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {API_KEYS.map((k) => {
-            const u = keyUsage(k.id);
-            const pct = Math.min(100, Math.round((u.used / u.limit) * 100));
-            return (
-              <tr key={k.id} className="dash-row border-t border-cream-line/70">
-                <td className="px-4 py-2">
-                  <span className="block font-medium text-coal">{k.id}</span>
-                  <span className="block font-mono text-[0.75rem] text-coal/55">{k.masked}</span>
-                </td>
-                <td className="px-4 py-2 text-xs font-semibold text-coal/60">{k.scope}</td>
-                <td className="px-4 py-2">
-                  <span className="font-mono text-[0.8rem] text-coal">{money(u.used)} / {money(u.limit)}</span>
-                  <span className="mt-1 block h-1.5 w-32 overflow-hidden rounded-full bg-coal/10">
-                    <span className="block h-full rounded-full bg-mint" style={{ width: `${pct}%` }} />
-                  </span>
-                </td>
-                <td className="px-4 py-2 font-mono text-[0.8rem] text-coal/70">{u.lastUsed}</td>
-                <td className="px-4 py-2">
-                  <span className={`dash-badge inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold ${k.status === "active" ? "bg-mint/60 text-coal" : "bg-coal/10 text-coal/60"}`}>
-                    <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
-                    {k.status}
-                  </span>
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-      <p className="px-4 pb-3 pt-1 font-mono text-xs text-coal/45">3 keys · budgets capped per key</p>
-    </div>
-  );
-}
-
-function GuardrailsBody() {
-  const rows = guardrailRows();
-  return (
-    <div className="dash-glass-panel mx-3 mb-3 mt-1 overflow-x-auto px-2 py-1.5">
-      <table className="w-full min-w-[500px] border-collapse text-left text-sm">
-        <thead>
-          <tr className="text-xs font-semibold uppercase tracking-wider text-coal/50">
-            {["Category", "Mode", "Scope", "Hits 24h"].map((h) => (
-              <th key={h} scope="col" className="px-4 py-2 font-semibold">{h}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((g) => (
-            <tr key={g.category} className="dash-row border-t border-cream-line/70">
-              <td className="px-4 py-[5px] font-mono text-[0.8rem] text-coal">{g.category}</td>
-              <td className="px-4 py-[5px] text-xs font-semibold text-coal/60">{g.mode}</td>
-              <td className="px-4 py-[5px] text-xs font-semibold text-coal/60">{g.scope}</td>
-              <td className="px-4 py-[5px] font-mono text-[0.8rem] text-coal">{g.hits24h}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      <p className="px-4 pb-3 pt-1 font-mono text-xs text-coal/45">10 categories · monitor / warn / block enforcement</p>
-    </div>
-  );
-}
-
-function LogsBody() {
-  // Fixed-height window: show the 9 most recent requests; the full 28-row
-  // dataset still lives in dashboard.ts and feeds every KPI + the
-  // reconcile script — this view is a window onto it, not the store.
-  const rows = [...REQUEST_LOGS].reverse().slice(0, 9).reverse();
-  return (
-    <div className="dash-glass-panel mx-2 mb-2 mt-1 overflow-hidden px-1 py-1.5 md:mx-3 md:mb-3 md:px-2">
-      <table className="w-full border-collapse text-left text-xs md:text-sm">
-        <thead>
-          <tr className="text-xs font-semibold uppercase tracking-wider text-coal/50">
-            {[
-              { l: "Time", c: "" },
-              { l: "Key", c: "" },
-              { l: "Model", c: "" },
-              { l: "Provider", c: "hidden md:table-cell" },
-              { l: "Status", c: "" },
-              { l: "Latency", c: "hidden sm:table-cell" },
-              { l: "Tokens", c: "hidden sm:table-cell" },
-            ].map((h) => (
-              <th key={h.l} scope="col" className={`px-2 py-2 font-semibold md:px-3 ${h.c}`}>{h.l}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((l) => (
-            <tr key={l.id} className="dash-row border-t border-cream-line/70">
-              <td className="px-2 py-1 font-mono text-[0.8rem] text-coal/70 md:px-3 md:py-[7px]">{l.time}</td>
-              <td className="max-w-[92px] truncate px-2 py-1 font-mono text-[0.8rem] text-coal md:max-w-none md:px-3 md:py-[7px]">{l.keyId}</td>
-              <td className="max-w-[110px] truncate px-2 py-1 font-mono text-[0.8rem] text-coal md:max-w-none md:px-3 md:py-[7px]">{l.model}</td>
-              <td className="hidden truncate px-2 py-[7px] text-[0.8rem] font-medium text-coal/70 md:table-cell md:px-3">{PROVIDER_ROWS.find((p) => p.id === l.provider)?.name}</td>
-              <td className="px-2 py-1 md:px-3 md:py-[7px]"><StatusPill status={l.status} retryAfterS={l.retryAfterS} /></td>
-              <td className="hidden px-2 py-[7px] font-mono text-[0.8rem] text-coal/70 sm:table-cell md:px-3">{l.latencyMs === 0 ? "—" : `${l.latencyMs} ms`}</td>
-              <td className="hidden px-2 py-[7px] font-mono text-[0.8rem] text-coal/70 sm:table-cell md:px-3">{l.tokens === 0 ? "—" : l.tokens.toLocaleString("en-US")}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      <p className="px-4 pb-2 pt-1 font-mono text-xs text-coal/45">Latest 9 of {REQUEST_LOGS.length} requests today · full log in the app</p>
-    </div>
-  );
-}
-
-function AnalyticsBody() {
-  const spend = spendByProvider();
-  const spendMax = Math.max(0.0001, ...spend.map((s) => s.spend));
-  const tokens = tokensByModel().slice(0, 5);
-  const tokensMax = Math.max(1, ...tokens.map((t) => t.tokens));
-  const daily = dailyCost();
-  const dailyMax = Math.max(0.0001, ...daily.map((b) => b.cost));
-  // Static SVG cost line (6 buckets → 6 points).
-  const W = 560, H = 120, PAD = 12;
-  const pts = daily.map((b, i) => {
-    const x = PAD + (i / Math.max(1, daily.length - 1)) * (W - PAD * 2);
-    const y = H - PAD - (b.cost / dailyMax) * (H - PAD * 2);
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  });
-  return (
-    <div className="grid gap-4 px-5 py-4 lg:grid-cols-2">
-      <div className="dash-glass-panel px-3.5 py-3">
-        <p className="text-sm font-semibold text-coal">Spend by provider</p>
-        <ul className="mt-1.5 space-y-1.5">
-          {spend.map((s) => (
-            <li key={s.id} className="flex items-center gap-2 text-sm">
-              <span className="w-28 shrink-0 text-[0.8rem] font-medium leading-tight text-coal" title={s.name}>{s.name}</span>
-              <span className="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-coal/10">
-                <span className="block h-full rounded-full bg-warm" style={{ width: `${Math.max(2, Math.round((s.spend / spendMax) * 100))}%` }} />
-              </span>
-              <span className="w-14 shrink-0 text-right font-mono text-xs text-coal/55">{money(s.spend)}</span>
-            </li>
-          ))}
-        </ul>
+    <div className="mx-3 mb-2 mt-1 flex min-h-0 flex-col">
+      <div className="grid grid-cols-3 gap-1.5 px-1">
+        <MiniFact value={`${active}/${API_KEYS.length}`} label="active keys" />
+        <MiniFact value={money(totalUsed)} label="budget used" />
+        <MiniFact value={money(totalLimit)} label="budget cap" />
       </div>
-      <div className="dash-glass-panel px-3.5 py-3">
-        <p className="text-sm font-semibold text-coal">Tokens by model · top 5</p>
-        <ul className="mt-1.5 space-y-1.5">
-          {tokens.map((t) => (
-            <li key={t.model} className="flex items-center gap-2 text-sm">
-              <span className="w-36 shrink-0 truncate font-mono text-[0.8rem] leading-tight text-coal">{t.model}</span>
-              <span className="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-coal/10">
-                <span className="block h-full rounded-full bg-peri" style={{ width: `${Math.max(2, Math.round((t.tokens / tokensMax) * 100))}%` }} />
-              </span>
-              <span className="w-14 shrink-0 text-right font-mono text-xs text-coal/55">{t.tokens >= 1000 ? `${(t.tokens / 1000).toFixed(1)}k` : t.tokens}</span>
-            </li>
-          ))}
-        </ul>
+      <div className="mt-2 grid min-h-0 flex-1 content-start gap-2 overflow-auto pr-0.5">
+        {API_KEYS.map((k) => {
+          const u = keyUsage(k.id);
+          const pct = Math.min(100, Math.round((u.used / u.limit) * 100));
+          return (
+            <div key={k.id} className="dash-glass-card px-3 py-2">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="font-medium text-coal">{k.id}</span>
+                <span className="rounded-full border border-coal/15 bg-white/60 px-2 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-[0.06em] text-coal/70">
+                  {k.scope}
+                </span>
+                <span
+                  className={`ml-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                    k.status === "active" ? "bg-mint/60 text-coal" : "bg-coal/10 text-coal/70"
+                  }`}
+                >
+                  <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
+                  {k.status}
+                </span>
+              </div>
+              <p className="mt-0.5 font-mono text-[10px] text-coal/60">
+                {k.masked} · last used {u.lastUsed}
+              </p>
+              <div className="mt-1.5 flex items-center gap-2">
+                <Meter value={pct} accent={pct > 85 ? "bg-warm" : "bg-mint"} />
+                <span className="w-20 shrink-0 text-right font-mono text-[10px] text-coal">
+                  {money(u.used)} / {money(u.limit)}
+                </span>
+              </div>
+            </div>
+          );
+        })}
       </div>
-      <div className="dash-glass-panel px-3.5 py-3 lg:col-span-2">
-        <p className="text-sm font-semibold text-coal">Daily cost</p>
-        <svg viewBox={`0 0 ${W} ${H}`} className="mt-1 h-20 w-full" role="img" aria-label={`Daily cost line, total ${money(KPIS.spendToday)}`}>
-          <polyline points={pts.join(" ")} fill="none" stroke="var(--color-mint)" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />
-          {pts.map((pt, i) => {
-            const [x, y] = pt.split(",").map(Number);
-            return <circle key={daily[i].label} cx={x} cy={y} r={3.5} fill="var(--color-coal)" />;
-          })}
-        </svg>
-        <div className="mt-1 flex justify-between font-mono text-[0.7rem] text-coal/45">
-          {daily.map((b) => <span key={b.label}>{b.label} · {money(b.cost)}</span>)}
-        </div>
-      </div>
+      <p className="px-1 pt-1.5 font-mono text-[10px] text-coal/60">
+        {API_KEYS.length} keys · caps reserved before each call
+      </p>
     </div>
   );
 }
@@ -423,19 +456,144 @@ const BODIES: Record<PageId, () => React.JSX.Element> = {
   Overview: OverviewBody,
   Providers: ProvidersBody,
   "API Keys": KeysBody,
-  Guardrails: GuardrailsBody,
-  "Request Logs": LogsBody,
-  Analytics: AnalyticsBody,
 };
 
 const HEADINGS: Record<PageId, string> = {
   Overview: "Request Activity",
   Providers: "Providers",
   "API Keys": "API Keys",
-  Guardrails: "Guardrails",
-  "Request Logs": "Request Logs",
-  Analytics: "Analytics",
 };
+
+/** Window-chrome styles driven by the ScrollStack progress/depth vars. */
+function WindowStyles() {
+  return (
+    <style>{`
+      .dash-window {
+        outline: 1px solid transparent;
+        outline-offset: -1px;
+        transition:
+          outline-color 480ms var(--ease-ios),
+          box-shadow 480ms var(--ease-ios);
+      }
+      .scroll-stack__slot[data-stack-active="true"] .dash-window {
+        outline-color: color-mix(in srgb, var(--color-mint) 55%, transparent);
+      }
+      .dash-tab {
+        width: 18px;
+        height: 3px;
+        border-radius: 999px;
+        background: color-mix(in srgb, var(--color-coal) 16%, transparent);
+        transition:
+          background-color 420ms var(--ease-ios),
+          width 420ms var(--ease-ios);
+      }
+      .dash-tab--on {
+        width: 26px;
+        background: var(--color-coal);
+      }
+      .dash-progress {
+        display: block;
+        height: 2px;
+        background: color-mix(in srgb, var(--color-coal) 8%, transparent);
+      }
+      .dash-progress > span {
+        display: block;
+        height: 100%;
+        width: calc(var(--scroll-stack-progress, 0) * 100%);
+        background: linear-gradient(90deg, var(--color-mint), var(--color-peri));
+        transition: width 120ms linear;
+      }
+      .dash-tick {
+        width: 5px;
+        height: 5px;
+        border-radius: 999px;
+        background: color-mix(in srgb, var(--color-coal) 18%, transparent);
+      }
+      .dash-tick--on {
+        background: var(--color-coal);
+      }
+      .dash-rate-ring {
+        --rate: 50;
+        position: relative;
+        display: grid;
+        place-items: center;
+        width: 52px;
+        height: 52px;
+        flex: none;
+        border-radius: 999px;
+        background: conic-gradient(
+          var(--color-mint) calc(var(--rate) * 1%),
+          color-mix(in srgb, var(--color-coal) 10%, transparent) 0
+        );
+      }
+      .dash-rate-ring::before {
+        content: "";
+        position: absolute;
+        inset: 5px;
+        border-radius: inherit;
+        background: rgba(255, 255, 252, 0.92);
+      }
+      .dash-rate-ring > span {
+        position: relative;
+        font-family: var(--font-mono), monospace;
+        font-size: 9px;
+        font-weight: 700;
+        color: var(--color-coal);
+      }
+      .dash-sub {
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1.2;
+        color: var(--color-coal);
+      }
+      .dash-note {
+        font-family: var(--font-mono), monospace;
+        font-size: 9px;
+        line-height: 1;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: color-mix(in srgb, var(--color-coal) 55%, transparent);
+      }
+      .dash-chart {
+        position: relative;
+      }
+      .dash-gridlines {
+        position: absolute;
+        inset: 0 0 14px 0;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        pointer-events: none;
+      }
+      .dash-gridlines > span {
+        display: block;
+        border-top: 1px dashed color-mix(in srgb, var(--color-coal) 12%, transparent);
+      }
+      .dash-kpi {
+        transition:
+          background-color 420ms var(--ease-ios),
+          border-color 420ms var(--ease-ios);
+      }
+      .scroll-stack__slot[data-stack-active="true"] .dash-kpi {
+        background: rgba(255, 255, 255, 0.75);
+      }
+      .dash-glass-card,
+      .dash-glass-panel {
+        transition: background-color 420ms var(--ease-ios);
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .dash-window,
+        .dash-tab,
+        .dash-progress > span,
+        .dash-kpi,
+        .dash-glass-card,
+        .dash-glass-panel {
+          transition: none;
+        }
+      }
+    `}</style>
+  );
+}
 
 export default function DashboardStack() {
   const regionRef = useRef<HTMLDivElement | null>(null);
@@ -501,7 +659,6 @@ export default function DashboardStack() {
   }, [static_]);
 
   if (static_) {
-    // No-JS / reduced-motion: complete final state, plain vertical list.
     return (
       <div ref={regionRef} id="activity" data-active-page="Overview" className="mx-auto mt-14 flex max-w-6xl flex-col gap-8 scroll-mt-24">
         {PAGES.map((p) => {
@@ -514,6 +671,7 @@ export default function DashboardStack() {
             </div>
           );
         })}
+        <WindowStyles />
       </div>
     );
   }
@@ -556,6 +714,7 @@ export default function DashboardStack() {
       <span ref={liveRef} className="sr-only" aria-live="polite">
         Overview window on top.
       </span>
+      <WindowStyles />
     </div>
   );
 }

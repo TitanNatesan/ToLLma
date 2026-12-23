@@ -6,7 +6,8 @@
 // All figures are SAMPLE data for illustration — never real usage.
 // Truth anchors (imported, never redeclared): provider API surfaces
 // + streaming/tool flags from site.ts PROVIDERS; the 10 guardrail
-// categories from site.ts GUARDRAIL_CATEGORIES.
+// categories from site.ts GUARDRAIL_CATEGORIES (also used by the
+// reconcile script's guardrail totals).
 // ============================================================
 
 import { GUARDRAIL_CATEGORIES, PROVIDERS } from "../lib/site";
@@ -19,13 +20,7 @@ export type ProviderId =
   | "bedrock"
   | "custom";
 
-export type PageId =
-  | "Overview"
-  | "Providers"
-  | "API Keys"
-  | "Guardrails"
-  | "Request Logs"
-  | "Analytics";
+export type PageId = "Overview" | "Providers" | "API Keys";
 
 /** Window order (top → bottom of the stack): three windows only. */
 export const PAGES: PageId[] = [
@@ -116,6 +111,15 @@ function meta(id: ProviderId) {
   return m;
 }
 
+const PROVIDER_NOTES: Record<ProviderId, string> = {
+  openai: "tools · streaming · vision",
+  anthropic: "tools · thinking · vision",
+  gemini: "tools · streaming · vision",
+  bedrock: "tools · vision · video",
+  vertex: "tools · streaming · API-supported",
+  custom: "OpenAI-compatible · egress checked",
+};
+
 export const PROVIDER_ROWS: ProviderRow[] = (
   ["openai", "anthropic", "gemini", "bedrock", "vertex", "custom"] as ProviderId[]
 ).map((id) => {
@@ -123,30 +127,26 @@ export const PROVIDER_ROWS: ProviderRow[] = (
   return {
     id,
     name: m.name,
-    api: id === "openai" ? "Chat Completions + Responses" : m.api,
-    note:
-      id === "gemini"
-        ? "generateContent · streaming-only, no tools"
-        : id === "custom"
-          ? "Chat Completions · OpenAI-compatible"
-          : `${m.api} · ${m.streaming ? "streaming" : "no stream"}${m.tools ? " · tools" : ""}`,
+    api: m.api,
+    note: PROVIDER_NOTES[id],
   };
 });
 
 /* ---------- API keys ---------- */
 export interface ApiKey {
   id: string;
+  /** Show-once key masked as tma_sk_live_<prefix>… after creation. */
   masked: string;
-  scope: "global" | "per-key";
+  scope: "personal" | "org";
   budgetLimit: number;
   lastUsed: string;
   status: "active" | "revoked";
 }
 
 export const API_KEYS: ApiKey[] = [
-  { id: "checkout-api", masked: "tlm_live_••••3a9c", scope: "global", budgetLimit: 0.5, lastUsed: "22:14:58", status: "active" },
-  { id: "support-bot", masked: "tlm_live_••••7f2e", scope: "per-key", budgetLimit: 0.25, lastUsed: "17:29:05", status: "active" },
-  { id: "research-notebook", masked: "tlm_live_••••b811", scope: "per-key", budgetLimit: 0.05, lastUsed: "20:36:44", status: "revoked" },
+  { id: "checkout-api", masked: "tma_sk_live_3a9c…", scope: "org", budgetLimit: 0.5, lastUsed: "22:14:58", status: "active" },
+  { id: "support-bot", masked: "tma_sk_live_7f2e…", scope: "personal", budgetLimit: 0.25, lastUsed: "17:29:05", status: "active" },
+  { id: "research-notebook", masked: "tma_sk_live_b811…", scope: "org", budgetLimit: 0.05, lastUsed: "20:36:44", status: "revoked" },
 ];
 
 /* ---------- guardrails: modes + scopes per category ---------- */
@@ -178,7 +178,8 @@ export const GUARDRAIL_SCOPES: Record<string, "global" | "provider" | "key"> = {
 
 /* ---------- derivations (single source: REQUEST_LOGS) ---------- */
 
-/** Denials counted as errors: policy blocks + rate-limit + auth. */
+/** Pre-provider denials counted in the Denial rate column: policy blocks,
+ *  rate limits, and auth failures (not upstream provider errors). */
 export function isError(l: RequestLog): boolean {
   return l.status === "Blocked" || l.status === "Throttled" || l.status === "401" || l.status === "403";
 }
@@ -200,6 +201,7 @@ export const KPIS = (() => {
 export interface ProviderStats {
   req24h: number;
   p50Ms: number;
+  /** Share of denials (pre-provider blocks/limits/auth), shown as "Denial rate". */
   errorRate: number;
   status: "Operational" | "Degraded";
 }
@@ -209,9 +211,11 @@ export function providerStats(id: ProviderId): ProviderStats {
   const lat = rows.map((l) => l.latencyMs).sort((a, b) => a - b);
   const mid = Math.floor(lat.length / 2);
   const p50 = lat.length === 0 ? 0 : lat.length % 2 === 1 ? lat[mid] : Math.round((lat[mid - 1] + lat[mid]) / 2);
-  const errors = rows.filter(isError).length;
-  const rate = rows.length === 0 ? 0 : errors / rows.length;
-  return { req24h: rows.length, p50Ms: p50, errorRate: rate, status: rate > 0.05 ? "Degraded" : "Operational" };
+  const denials = rows.filter(isError).length;
+  const rate = rows.length === 0 ? 0 : denials / rows.length;
+  // Pre-provider denials are not provider degradation; the sample log has
+  // no upstream provider error status, so providers stay Operational.
+  return { req24h: rows.length, p50Ms: p50, errorRate: rate, status: "Operational" };
 }
 
 export interface KeyUsage {
